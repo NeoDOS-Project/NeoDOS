@@ -42,6 +42,7 @@ use self::cm::*;
 pub use self::tests::{register_syscall_table_tests, register_sync_tests, register_path_tests};
 pub use self::ob::register_ob_stats_tests;
 pub use self::ob::register_ob_set_tests;
+pub use self::ob::register_ob_boundary_tests;
 
 
 // ── Syscall Number Constants (frozen ABI) ──

@@ -27,6 +27,18 @@ pub use stats::register_ob_stats_tests;
 /// smaller limits.
 pub const MAX_OB_IO_BUF: usize = 64 * 1024;
 
+/// Reject a payload size above [`MAX_OB_IO_BUF`] before any allocation.
+///
+/// Shared by the Ob query, set and snapshot entry points so every path that
+/// sizes a kernel buffer from a Ring-3 argument enforces the same cap (#764).
+pub fn check_ob_io_buf_cap(buf_size: usize) -> Result<(), SyscallError> {
+    if buf_size > MAX_OB_IO_BUF {
+        Err(SyscallError::Inval)
+    } else {
+        Ok(())
+    }
+}
+
 /// True if `info_class` is routed by some query domain. Completeness guard for
 /// ObInfoClass (NEODOS-06/#636, CH-06/#510, AUD-006/#526).
 pub fn info_class_handled(info_class: u32) -> bool {
@@ -52,7 +64,7 @@ pub fn handler_ob_query_info(regs: crate::syscall::Registers) -> u64 {
     if buf_ptr == 0 || buf_size == 0 {
         return err_to_u64(SyscallError::Inval);
     }
-    if buf_size > MAX_OB_IO_BUF {
+    if check_ob_io_buf_cap(buf_size).is_err() {
         return err_to_u64(SyscallError::Inval);
     }
     if !is_user_ptr_valid(buf_ptr, buf_size as u64) {

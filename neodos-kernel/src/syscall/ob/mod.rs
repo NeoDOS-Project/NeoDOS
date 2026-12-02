@@ -43,6 +43,12 @@ pub(super) fn handler_ob_snapshot(regs: super::Registers) -> u64 {
     let buf_ptr = regs.rdx;
     let buf_size = regs.r8 as usize;
 
+    // #764: snapshot LIST/EXTRACT size a kernel buffer from this length, so
+    // reject oversized payloads before resolving the drive or allocating.
+    if crate::syscall::ob::query::check_ob_io_buf_cap(buf_size).is_err() {
+        return err_to_u64(SyscallError::Inval);
+    }
+
     let drive_idx = match crate::syscall::ob::destroy::resolve_handle_drive(fd) {
         Ok(d) => d,
         Err(e) => return e,
@@ -322,4 +328,70 @@ pub(super) fn handler_ob_service(regs: super::Registers) -> u64 {
         }
         _ => err_to_u64(SyscallError::NoSys),
     }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// #764 — user-sized allocation boundaries
+// ═══════════════════════════════════════════════════════════════════════
+
+pub fn register_ob_boundary_tests() {
+    use crate::syscall::{err_to_u64, Registers, SyscallError};
+    use crate::{test_case, test_eq, test_true};
+
+    test_case!("ob_io_buf_cap_boundary", {
+        let max = crate::syscall::ob::query::MAX_OB_IO_BUF;
+        test_eq!(max, 64 * 1024);
+        test_true!(crate::syscall::ob::query::check_ob_io_buf_cap(0).is_ok());
+        test_true!(crate::syscall::ob::query::check_ob_io_buf_cap(max).is_ok());
+        test_true!(crate::syscall::ob::query::check_ob_io_buf_cap(max + 1).is_err());
+        // 32 MB fits in the user window but is twice the 16 MB kernel heap.
+        test_true!(crate::syscall::ob::query::check_ob_io_buf_cap(32 * 1024 * 1024).is_err());
+    });
+
+    test_case!("ob_query_oversized_payload_rejected", {
+        // The cap is enforced before the handle lookup, so an invalid fd and
+        // pointer still prove the allocation never starts.
+        let regs = Registers::new(
+            0,
+            0,
+            crate::object::types::ObInfoClass::ReadContent as u64,
+            1,
+            32 * 1024 * 1024,
+            0,
+        );
+        test_eq!(
+            crate::syscall::ob::query::handler_ob_query_info(regs),
+            err_to_u64(SyscallError::Inval)
+        );
+    });
+
+    test_case!("ob_set_oversized_payload_rejected", {
+        let max = crate::syscall::ob::query::MAX_OB_IO_BUF as u64;
+        let regs = Registers::new(
+            0,
+            0,
+            crate::object::types::ObSetInfoClass::Security as u64,
+            1,
+            max + 1,
+            0,
+        );
+        test_eq!(
+            crate::syscall::ob::set::handler_ob_set_info(regs),
+            err_to_u64(SyscallError::Inval)
+        );
+    });
+
+    test_case!("ob_snapshot_oversized_payload_rejected", {
+        // Snapshot LIST (op 2) used to size its kernel buffer from `buf_size`.
+        let regs = Registers::new(0, 0, 2, 1, 32 * 1024 * 1024, 0);
+        test_eq!(handler_ob_snapshot(regs), err_to_u64(SyscallError::Inval));
+    });
+
+    test_case!("ob_enum_entries_capped", {
+        use crate::syscall::ob::r#enum::{clamp_enum_entries, MAX_OB_ENUM_ENTRIES};
+        test_eq!(clamp_enum_entries(0), 0);
+        test_eq!(clamp_enum_entries(64), 64);
+        test_eq!(clamp_enum_entries(MAX_OB_ENUM_ENTRIES), MAX_OB_ENUM_ENTRIES);
+        test_eq!(clamp_enum_entries(usize::MAX), MAX_OB_ENUM_ENTRIES);
+    });
 }

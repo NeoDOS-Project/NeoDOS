@@ -278,6 +278,8 @@ Query object info by fd and info class (see `ObInfoClass`).
 
 - **Args**: `RBX`=fd, `RCX`=class, `RDX`=buf, `R8`=size.
 - **Returns**: Bytes written, or error code.
+- **Limit**: `size` is capped at 64 KiB (`MAX_OB_IO_BUF`); larger payloads
+  return `EINVAL` before any kernel allocation (#764).
 
 #### 43 — `sys_ob_set_info`
 
@@ -285,6 +287,8 @@ Set object info by fd and set-info class (see `ObSetInfoClass`).
 
 - **Args**: `RBX`=fd, `RCX`=class, `RDX`=buf, `R8`=size.
 - **Returns**: `0` on success, or error code.
+- **Limit**: `size` is capped at 64 KiB (`MAX_OB_IO_BUF`); larger payloads
+  return `EINVAL` before any kernel allocation (#764).
 - **Clock**: class `50` (`DateTime`) sets the system (RTC) clock from a
   `SysDateTime` payload on `\Global\Info\DateTime`; admin only. `ntpd` uses it
   to apply NTP-corrected time. See `docs/services/ntpd.md`.
@@ -294,7 +298,8 @@ Set object info by fd and set-info class (see `ObSetInfoClass`).
 Enumerate contents of an Ob directory by fd.
 
 - **Args**: `RBX`=dir_fd, `RCX`=buf, `RDX`=max_entries.
-- **Returns**: Entries written, or error code.
+- **Returns**: Entries written, or error code. At most 4096 entries per call
+  (`MAX_OB_ENUM_ENTRIES`); larger requests are clamped (#764).
 
 #### 45 — `sys_ob_wait`
 
@@ -330,6 +335,7 @@ Filesystem snapshot operations: CREATE(0), RESTORE(1), LIST(2), PURGE(3).
 
 - **Args**: `RBX`=fd, `RCX`=op, `RDX`=buf, `R8`=size.
 - **Returns**: snapshot_id (CREATE), count (LIST), or error code.
+- **Limit**: `size` is capped at 64 KiB (`MAX_OB_IO_BUF`) (#764).
 
 ### ObCreate(Process) identity flag
 

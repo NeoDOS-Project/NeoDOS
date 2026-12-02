@@ -6,6 +6,13 @@
 
 ### Security
 
+- **Topes de asignación en la frontera de syscalls (#764).** `ObQueryInfo`,
+  `ObSetInfo` y `ObSnapshot` comparten el límite de 64 KiB (`MAX_OB_IO_BUF`)
+  antes de reservar, de modo que un `buf_size` de hasta 32 MB desde Ring 3
+  devuelve `EINVAL` en lugar de agotar el heap de 16 MB. `ObEnum` acota
+  `max_entries` a 4096 (`MAX_OB_ENUM_ENTRIES`) y deja de leer el directorio
+  completo cuando ya tiene las entradas pedidas. Tests de frontera en
+  `register_ob_boundary_tests`.
 - **Endurecimiento de ObSetInfo (#812/#813/#817).** `ObjectName` rechaza
   renombrar objetos del namespace y convertir un nombre en ruta (evita fabricar
   rutas VFS para `FileDelete`/`VfsRename`); la DACL solo la cambia el propietario
