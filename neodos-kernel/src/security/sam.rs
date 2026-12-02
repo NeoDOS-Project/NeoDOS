@@ -29,6 +29,10 @@ pub enum SamError {
     TooManyEntries,
     InvalidSid,
     UsernameTooLong,
+    InvalidUsername,
+    InvalidPassword,
+    AlreadyExists,
+    ProtectedAccount,
     EntryNotFound,
     BadPassword,
     AccountDisabled,
@@ -175,6 +179,115 @@ impl SamDatabase {
         Ok(())
     }
 
+    /// Create a new local account with a password (#792 follow-up).
+    ///
+    /// The username must be usable as a profile directory (same validation as
+    /// `security::profile`), must not already exist (case-insensitive) and the
+    /// password must be 1..=64 bytes. Local RIDs start at 1002 and grow
+    /// monotonically; `is_admin` also grants the Administrators group through
+    /// [`crate::security::token::Token::from_sam`].
+    pub fn create_user(
+        &mut self,
+        username: &str,
+        password: &[u8],
+        is_admin: bool,
+    ) -> Result<SamEntry, SamError> {
+        if crate::security::profile::validate_profile_name(username).is_err() {
+            return Err(SamError::InvalidUsername);
+        }
+        if password.is_empty() || password.len() > 64 {
+            return Err(SamError::InvalidPassword);
+        }
+        if self.find_by_username(username).is_some() {
+            return Err(SamError::AlreadyExists);
+        }
+        if self.entries.len() >= MAX_SAM_ENTRIES as usize {
+            return Err(SamError::TooManyEntries);
+        }
+
+        let rid = self.next_local_rid();
+        let mut entry = SamEntry::new(username, crate::security::sid::sid_builtin_account(rid), is_admin);
+        entry.full_name = alloc::string::String::from(username);
+        entry.comment = alloc::string::String::from(if is_admin {
+            "Local administrative account"
+        } else {
+            "Local user account"
+        });
+        entry.set_password(password);
+        self.entries.push(entry.clone());
+        Ok(entry)
+    }
+
+    /// Next free RID in the built-in account domain (`S-1-5-21-0-0-0-<rid>`).
+    ///
+    /// Starts at 1002 so the development accounts (NeoDOS = 1000,
+    /// amartinper = 1001) are never reused, and skips any existing local RID.
+    fn next_local_rid(&self) -> u32 {
+        let mut max_rid = 1001u32;
+        for entry in &self.entries {
+            if let Some(rid) = local_rid(&entry.sid) {
+                max_rid = max_rid.max(rid);
+            }
+        }
+        max_rid.saturating_add(1)
+    }
+
+    /// Delete a local account (NT `NET USER <user> /DELETE`).
+    ///
+    /// Built-in accounts and the seeded development accounts (RIDs below 1002)
+    /// are protected: deleting them would remove the only way back in.
+    pub fn delete_user(&mut self, username: &str) -> Result<SamEntry, SamError> {
+        let idx = self
+            .entries
+            .iter()
+            .position(|entry| entry.username.eq_ignore_ascii_case(username))
+            .ok_or(SamError::EntryNotFound)?;
+        if is_protected(&self.entries[idx]) {
+            return Err(SamError::ProtectedAccount);
+        }
+        Ok(self.entries.remove(idx))
+    }
+
+    /// Modify an existing account (NT `NET USER <user> <password> [/ADMIN]`).
+    ///
+    /// `password = Some(bytes)` replaces the password; `is_admin =
+    /// Some(bool)` promotes or demotes the account. At least one operation is
+    /// required. The admin bit of protected accounts cannot change.
+    pub fn set_user(
+        &mut self,
+        username: &str,
+        password: Option<&[u8]>,
+        is_admin: Option<bool>,
+    ) -> Result<SamEntry, SamError> {
+        if password.is_none() && is_admin.is_none() {
+            return Err(SamError::InvalidPassword);
+        }
+        if let Some(password) = password {
+            if password.is_empty() || password.len() > 64 {
+                return Err(SamError::InvalidPassword);
+            }
+        }
+        let entry = self
+            .find_by_username_mut(username)
+            .ok_or(SamError::EntryNotFound)?;
+        if let Some(password) = password {
+            entry.set_password(password);
+        }
+        if let Some(admin) = is_admin {
+            if entry.is_admin() != admin {
+                if is_protected(entry) {
+                    return Err(SamError::ProtectedAccount);
+                }
+                if admin {
+                    entry.flags |= SAM_FLAG_ADMIN;
+                } else {
+                    entry.flags &= !SAM_FLAG_ADMIN;
+                }
+            }
+        }
+        Ok(entry.clone())
+    }
+
     pub fn find_by_username(&self, name: &str) -> Option<&SamEntry> {
         self.entries.iter().find(|e| e.username.eq_ignore_ascii_case(name))
     }
@@ -238,11 +351,32 @@ impl SamDatabase {
     }
 }
 
-fn hash_password(salt: &[u8; SAM_SALT_LEN], password: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
+fn hash_password(salt: &[u8; SAM_SALT_LEN], password: &[u8]) -> [u8; 32] {    let mut hasher = Sha256::new();
     hasher.update(salt);
     hasher.update(password);
     hasher.finalize()
+}
+
+/// RID of an account in the local domain (`S-1-5-21-0-0-0-<rid>`).
+fn local_rid(sid: &Sid) -> Option<u32> {
+    if sid.identifier_authority == [0, 0, 0, 0, 0, 5]
+        && sid.sub_authority_count == 5
+        && sid.sub_authorities[..4] == [21, 0, 0, 0]
+    {
+        Some(sid.sub_authorities[4])
+    } else {
+        None
+    }
+}
+
+/// Built-in and seeded development accounts cannot be deleted and keep their
+/// admin bit; new accounts start at RID 1002.
+fn is_protected(entry: &SamEntry) -> bool {
+    if let Some(rid) = local_rid(&entry.sid) {
+        return rid < 1002;
+    }
+    // Well-known NT AUTHORITY accounts (SYSTEM = S-1-5-18).
+    entry.sid.identifier_authority == [0, 0, 0, 0, 0, 5] && entry.sid.sub_authority_count == 1
 }
 
 // ── Binary serialisation helpers ────────────────────────────────────
@@ -567,5 +701,78 @@ pub fn register_sam_tests() {
         test_true!(!local.is_admin());
         test_true!(!local.is_disabled());
         test_eq!(local.sid, crate::security::sid::sid_builtin_account(1001));
+    });
+
+    test_case!("sam_create_user_registers_and_authenticates", {
+        let mut db = SamDatabase::with_builtins();
+        let entry = db.create_user("bob", b"s3cret", false).unwrap();
+        test_eq!(entry.username, "bob");
+        test_false!(entry.is_admin());
+        test_eq!(entry.sid, crate::security::sid::sid_builtin_account(1002));
+        test_eq!(db.find_by_username("BOB").unwrap().sid, entry.sid);
+        test_true!(db.authenticate("bob", b"s3cret").is_ok());
+        test_true!(db.authenticate("bob", b"wrong").is_err());
+    });
+
+    test_case!("sam_create_user_assigns_next_local_rid", {
+        let mut db = SamDatabase::with_builtins();
+        let bob = db.create_user("bob", b"pw", false).unwrap();
+        let alice = db.create_user("alice", b"pw", true).unwrap();
+        test_eq!(bob.sid, crate::security::sid::sid_builtin_account(1002));
+        test_eq!(alice.sid, crate::security::sid::sid_builtin_account(1003));
+        test_true!(alice.is_admin());
+        test_false!(alice.is_disabled());
+    });
+
+    test_case!("sam_create_user_rejects_invalid_input", {
+        let mut db = SamDatabase::with_builtins();
+        test_eq!(db.create_user("bob", b"pw", false).unwrap().username, "bob");
+        // Duplicate names are rejected case-insensitively.
+        test_eq!(db.create_user("BOB", b"pw", false).unwrap_err(), SamError::AlreadyExists);
+        test_eq!(db.create_user("amartinper", b"pw", false).unwrap_err(), SamError::AlreadyExists);
+        // Invalid names (empty, path separators, reserved devices).
+        test_eq!(db.create_user("", b"pw", false).unwrap_err(), SamError::InvalidUsername);
+        test_eq!(db.create_user("bad/name", b"pw", false).unwrap_err(), SamError::InvalidUsername);
+        test_eq!(db.create_user("CON", b"pw", false).unwrap_err(), SamError::InvalidUsername);
+        // Password must be 1..=64 bytes.
+        test_eq!(db.create_user("carol", b"", false).unwrap_err(), SamError::InvalidPassword);
+        test_eq!(db.create_user("carol", &[b'x'; 65], false).unwrap_err(), SamError::InvalidPassword);
+    });
+
+    test_case!("sam_delete_user_protects_seeded_accounts", {
+        let mut db = SamDatabase::with_builtins();
+        db.create_user("bob", b"pw", false).unwrap();
+        test_eq!(db.delete_user("BOB").unwrap().username, "bob");
+        test_true!(db.find_by_username("bob").is_none());
+        // Built-in and seeded development accounts are protected (RID < 1002).
+        test_eq!(db.delete_user("Administrator").unwrap_err(), SamError::ProtectedAccount);
+        test_eq!(db.delete_user("amartinper").unwrap_err(), SamError::ProtectedAccount);
+        test_eq!(db.delete_user("NeoDOS").unwrap_err(), SamError::ProtectedAccount);
+        test_eq!(db.delete_user("SYSTEM").unwrap_err(), SamError::ProtectedAccount);
+        test_eq!(db.delete_user("missing").unwrap_err(), SamError::EntryNotFound);
+    });
+
+    test_case!("sam_set_user_password_and_admin_bit", {
+        let mut db = SamDatabase::with_builtins();
+        db.create_user("bob", b"old", false).unwrap();
+        // Password change only.
+        let updated = db.set_user("bob", Some(b"new"), None).unwrap();
+        test_false!(updated.is_admin());
+        test_true!(db.authenticate("bob", b"new").is_ok());
+        test_true!(db.authenticate("bob", b"old").is_err());
+        // Promote, then demote.
+        let admin = db.set_user("bob", None, Some(true)).unwrap();
+        test_true!(admin.is_admin());
+        let user = db.set_user("bob", None, Some(false)).unwrap();
+        test_false!(user.is_admin());
+        // No operation is a payload error.
+        test_eq!(db.set_user("bob", None, None).unwrap_err(), SamError::InvalidPassword);
+        test_eq!(db.set_user("bob", Some(b""), None).unwrap_err(), SamError::InvalidPassword);
+        test_eq!(db.set_user("missing", None, Some(true)).unwrap_err(), SamError::EntryNotFound);
+        // The admin bit of protected accounts cannot change.
+        test_eq!(
+            db.set_user("Administrator", None, Some(false)).unwrap_err(),
+            SamError::ProtectedAccount
+        );
     });
 }

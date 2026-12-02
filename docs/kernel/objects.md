@@ -113,6 +113,7 @@ ID; pipes keep their per-entry refcount/KOBJ lifecycle inside the slot table.
 | 20 | Service | Managed service process (Sm) |
 | 21 | PowerManager | Power management (kernel-created, `\System\PowerManager`) |
 | 22 | KeyboardDevice | Keyboard device — NeoKBD (kernel-created, `\Device\Keyboard`) |
+| 23 | Sam | Security Accounts Manager (`\Security\Sam`; account CRUD via `ObSetInfo`, admin-only) |
 
 ## Namespace Hierarchy
 
@@ -149,8 +150,9 @@ ID; pipes keep their per-entry refcount/KOBJ lifecycle inside the slot table.
 │   └── PowerManager               — power management (ObType::PowerManager, selo shutdown/reboot via ob_set_info)
 ├── \Registry\                     — registry keys (Cm)
 ├── \Service\                      — registered service objects (ObType::Service)
+├── \Security\                     — security objects
+│   └── Sam                        — Security Accounts Manager (ObType::Sam; `NET USER`)
 ├── \Ob\Process\                   — PID-indexed process objects
-├── \Security\                     — security objects (future)
 └── \DosDevices\                   — drive letter symlinks (C:, A:)
 ```
 

@@ -19,6 +19,7 @@ mod power;
 mod object;
 mod time;
 mod session;
+mod sam;
 
 /// Privilege gate for `ObSetInfo` classes that change system configuration
 /// (services, NIC address/gateway, volume label, fsck repair).
@@ -46,6 +47,7 @@ pub fn set_class_handled(info_class: u32) -> bool {
         || object::handles(info_class)
         || time::handles(info_class)
         || session::handles(info_class)
+        || sam::handles(info_class)
 }
 
 /// Set-info classes that carry no payload: the operation ignores the buffer, so
@@ -110,6 +112,7 @@ pub fn handler_ob_set_info(regs: crate::syscall::Registers) -> u64 {
         _ if object::handles(info_class) => object::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ if time::handles(info_class) => time::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ if session::handles(info_class) => session::dispatch(info_class, fd, entry, buf_ptr, buf_size),
+        _ if sam::handles(info_class) => sam::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ => err_to_u64(SyscallError::Inval),
     }
 }
@@ -218,18 +221,20 @@ pub fn register_ob_set_tests() {
         // Complete coverage guard (NEODOS-06/#636, CH-06/#510, AUD-006/#526):
         // every ObInfoClass variant must be routed by a query domain.
         // Bump the upper bound when a new variant is appended.
-        for c in 0..=crate::object::types::ObInfoClass::SessionInfo as u32 {
+        for c in 0..=crate::object::types::ObInfoClass::SamUsers as u32 {
             test_true!(crate::syscall::ob::query::info_class_handled(c));
         }
         // Every defined ObSetInfoClass variant must be routed.
         for c in [
             0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
             22, 23, 24, 25, 26, 27, 28, 29, 33, 34, 35, 36, 37, 38, 39, 43, 44, 45, 46, 47,
-            49, 50, 51, 55, 56, 57, 58, 59,
+            49, 50, 51, 55, 56, 57, 58, 59, 60, 61, 62,
         ] {
             test_true!(set_class_handled(c));
         }
     });
+
+    sam::register_tests();
 
     // #491: the RTC-write ACK guard lives in `time` (the module that already
     // owns the `rtc_bridge` dependency).

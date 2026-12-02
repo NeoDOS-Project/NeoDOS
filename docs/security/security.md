@@ -88,7 +88,16 @@ when the path is `\Session`) in `LoggedOff` and returns a handle.
   are installed lazily on the first logon: `amartinper` / `neodos`
   (non-admin, `-1001`) and `Administrator` / `neodos` (admin, `-500`).
   `NeoDOS` (`-1000`) has no password and accepts the empty string. Change these
-  defaults before any real deployment; a password-management tool is pending.
+  defaults before any real deployment.
+- **Account management** — `NET USER` (NT-style, `net.nxe`) lists and shows
+  accounts, creates them with `/ADD`, changes password/group, and deletes them
+  with `/DELETE`. The kernel exposes it as `ObInfoClass::SamUsers = 53` and
+  `ObSetInfoClass::{SamCreateUser=60, SamDeleteUser=61, SamSetUser=62}` on
+  `\Security\Sam`. Mutations require an administrator token; listing is
+  readable. New accounts get local RIDs from 1002 upwards with the
+  Administrators group when `/ADMIN` is used. Accounts below RID 1002 and
+  `SYSTEM` cannot be deleted or demoted. Changes are RAM-only until SAM gains
+  persistence.
 - **Userland** — `neologon.nxe` implements `LOGON` (any account) and
   `RUNAS` (administrator only), then opens a shell in the new session.
 

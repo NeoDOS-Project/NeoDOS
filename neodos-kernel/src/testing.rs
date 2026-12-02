@@ -231,6 +231,7 @@ pub fn register_tests() {
     crate::paths::register_tests();
     crate::random::register_tests();
     crate::syscall::register_ob_set_tests();
+    crate::syscall::register_ob_query_tests();
     crate::syscall::register_ob_boundary_tests();
     crate::syscall::register_mmap_tests();
     crate::nem::register_nem_tests();

@@ -35,7 +35,42 @@ pub fn current_token() -> token::Token {
     })
 }
 
+/// Create a SAM account. The syscall boundary must enforce that the caller is
+/// an administrator; `SamDatabase::create_user` validates the payload.
+pub fn create_sam_user(
+    username: &str,
+    password: &[u8],
+    is_admin: bool,
+) -> Result<sam::SamEntry, sam::SamError> {
+    SAM_DB.lock().create_user(username, password, is_admin)
+}
+
+/// Delete a SAM account. Callers must be administrators at the syscall
+/// boundary; built-in and seeded accounts are protected by SAM itself.
+pub fn delete_sam_user(username: &str) -> Result<sam::SamEntry, sam::SamError> {
+    SAM_DB.lock().delete_user(username)
+}
+
+/// Modify a SAM account: password and/or administrator bit.
+pub fn set_sam_user(
+    username: &str,
+    password: Option<&[u8]>,
+    is_admin: Option<bool>,
+) -> Result<sam::SamEntry, sam::SamError> {
+    SAM_DB.lock().set_user(username, password, is_admin)
+}
+
 pub fn init_security() {
+    // SAM object: account management is an ObSetInfo operation on this object,
+    // gated by the caller token (admin-only) in the syscall handler.
+    {
+        use crate::object::{self, ObType};
+        let _ = object::namespace::ob_create_directory("\\Security");
+        if let Ok(sam_id) = object::ob_create_object(ObType::Sam, "Sam", 0, 0, None) {
+            let _ = object::namespace::ob_insert_object("\\Security\\Sam", sam_id);
+        }
+    }
+
     kinfo!(LogSubsys::Security, "Security subsystem initialized");
     kinfo!(LogSubsys::Security, "System SID: {}", sid::sid_builtin_system());
     kinfo!(LogSubsys::Security, "Administrator SID: {}", sid::sid_builtin_administrator());
@@ -45,8 +80,7 @@ pub fn init_security() {
     kinfo!(LogSubsys::Security, "SAM initialized with {} built-in accounts", count);
 }
 
-pub fn register_security_tests() {
-    sam::register_sam_tests();
+pub fn register_security_tests() {    sam::register_sam_tests();
     profile::register_profile_tests();
     session::register_session_tests();
     use crate::test_case;
