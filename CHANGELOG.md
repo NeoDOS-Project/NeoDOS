@@ -123,6 +123,16 @@
 
 ### Fixed
 
+- **`mmap` asigna una base real (#763).** `sys_mmap` ya no devuelve 0: el
+  scheduler asigna la primera VA libre de la ventana de 32 MB
+  (`Eprocess::mmap_add`), redondea `len` a página y responde `ENOMEM` si la
+  ventana se agota o el rango se solapa. `munmap(0)`, direcciones desalineadas o
+  regiones inexistentes devuelven `EINVAL`, y `is_user_ptr_valid` ignora
+  entradas de base 0. Tests en `mmap_add_assigns_base_inside_window`,
+  `mmap_add_rounds_unaligned_len`, `mmap_remove_is_idempotent`,
+  `mmap_window_exhaustion`, `mmap_user_ptr_rejects_null` y
+  `sys_munmap_rejects_zero_and_unaligned`.
+
 - **Capacidad del buffer en `poll_packet` (#821).** e1000 usa `*out_len` como
   capacidad y descarta con `-EMSGSIZE` las tramas que no caben; el bridge del
   kernel rechaza longitudes mayores que su buffer. Test
