@@ -43,6 +43,7 @@ pub use self::tests::{register_syscall_table_tests, register_sync_tests, registe
 pub use self::ob::register_ob_stats_tests;
 pub use self::ob::register_ob_set_tests;
 pub use self::ob::register_ob_boundary_tests;
+pub use self::handlers::register_mmap_tests;
 
 
 // ── Syscall Number Constants (frozen ABI) ──

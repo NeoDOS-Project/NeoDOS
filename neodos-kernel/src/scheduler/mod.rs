@@ -763,14 +763,9 @@ pub fn add_current_mmap_region(region: MmapRegion) -> Option<u64> {
     let mut lock = SCHEDULER.lock();
     let _mem_guard = crate::syscall::util::USER_MEMORY_LOCK.lock();
     let result = if let Some(ep) = lock.current_eprocess_mut() {
-        // Use try_reserve to avoid panic on OOM (P0.2)
-        if ep.mmap_regions.try_reserve(1).is_err() {
-            None
-        } else {
-            ep.mmap_regions.push(region);
-            ep.mmap_next = region.base + region.len;
-            Some(region.base)
-        }
+        // #763: the scheduler owns base assignment; a caller-supplied base of 0
+        // means "pick the next free page inside the mmap window".
+        ep.mmap_add(region)
     } else {
         None
     };
@@ -785,8 +780,7 @@ pub fn remove_current_mmap_region(base: u64) -> Option<MmapRegion> {
     let mut lock = SCHEDULER.lock();
     let _mem_guard = crate::syscall::util::USER_MEMORY_LOCK.lock();
     let result = if let Some(ep) = lock.current_eprocess_mut() {
-        let idx = ep.mmap_regions.iter().position(|r| r.base == base);
-        idx.map(|i| ep.mmap_regions.remove(i))
+        ep.mmap_remove(base)
     } else {
         None
     };

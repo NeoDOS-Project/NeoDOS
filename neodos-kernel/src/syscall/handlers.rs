@@ -445,7 +445,8 @@ pub(super) fn handler_munmap(regs: super::Registers) -> u64 {
     let addr = regs.rbx;
     let length = regs.rcx;
 
-    if length == 0 || addr & 0xFFF != 0 {
+    // #763: base 0 is not a valid mapping and must never free anything.
+    if length == 0 || addr == 0 || addr & 0xFFF != 0 {
         return err_to_u64(SyscallError::Inval);
     }
 
@@ -709,4 +710,46 @@ pub(super) fn handler_debug_dump(_regs: super::Registers) -> u64 {
     crate::arch::x64::idt::kbd_irq_dump();
     crate::interrupts::ioapic::dump_irq_routing(1);
     0
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// #763 — mmap argument validation
+// ═══════════════════════════════════════════════════════════════════════
+
+pub fn register_mmap_tests() {
+    use crate::syscall::{err_to_u64, Registers, SyscallError};
+    use crate::{test_case, test_eq};
+
+    test_case!("sys_mmap_rejects_invalid_args", {
+        // RBX=hint, RCX=len, RDX=prot, R8=flags, R9=fd.
+        let invalid = [
+            Registers::new(0, 0, 0, 1, 1, 0),          // len 0
+            Registers::new(0, 0, 0x100001, 1, 1, 0),   // > 1 MB
+            Registers::new(0, 0, 0x1000, 4, 1, 0),     // prot bits outside RW
+        ];
+        for regs in invalid {
+            test_eq!(handler_mmap(regs), err_to_u64(SyscallError::Inval));
+        }
+    });
+
+    test_case!("sys_munmap_rejects_zero_and_unaligned", {
+        // RBX=addr, RCX=len.
+        test_eq!(
+            handler_munmap(Registers::new(0, 0, 0x1000, 0, 0, 0)),
+            err_to_u64(SyscallError::Inval)
+        );
+        test_eq!(
+            handler_munmap(Registers::new(0, 0x2000_1001, 0x1000, 0, 0, 0)),
+            err_to_u64(SyscallError::Inval)
+        );
+        test_eq!(
+            handler_munmap(Registers::new(0, 0x2000_1000, 0, 0, 0, 0)),
+            err_to_u64(SyscallError::Inval)
+        );
+        // Not a registered region: EINVAL, never a silent free.
+        test_eq!(
+            handler_munmap(Registers::new(0, 0x2000_1000, 0x1000, 0, 0, 0)),
+            err_to_u64(SyscallError::Inval)
+        );
+    });
 }

@@ -46,6 +46,10 @@ pub(crate) fn is_user_ptr_valid(ptr: u64, len: u64) -> bool {
     }
     let regions = crate::scheduler::current_process_mmap_regions();
     for r in &regions {
+        // #763: base 0 is not a real mapping; never treat it as user memory.
+        if r.base == 0 {
+            continue;
+        }
         if ptr >= r.base && ptr.saturating_add(len) <= r.base + r.len {
             return true;
         }
@@ -77,6 +81,9 @@ fn is_valid_user_byte_locked(sched: &Scheduler, p: u64) -> bool {
             return is_page_present(p);
         }
         for r in &ep.mmap_regions {
+            if r.base == 0 {
+                continue;
+            }
             if p >= r.base && p < r.base + r.len {
                 // mmap pages are 4KB demand-paged — must be PRESENT.
                 return is_page_present(p);

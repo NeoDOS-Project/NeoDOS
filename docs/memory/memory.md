@@ -241,14 +241,20 @@ pub struct MmapRegion {
 }
 ```
 
-- `sys_mmap(RAX=11)` -- registers the VMA only; no physical pages allocated
-- `sys_munmap(RAX=12)` -- frees pages, removes VMA
+- `sys_mmap(RAX=11)` -- registers the VMA and assigns its base; no physical
+  pages allocated. The scheduler picks the first free page in the window
+  (`Eprocess::mmap_add`), rounds `len` to a page and returns `ENOMEM` when the
+  window is exhausted or the range overlaps (#763).
+- `sys_munmap(RAX=12)` -- frees pages, removes the VMA and rolls `mmap_next`
+  back when the tail is freed. `addr == 0`, unaligned or unknown regions are
+  rejected with `EINVAL` (`Eprocess::mmap_remove`).
 - Anonymous faults: `allocate_frame()` + zero-fill + map USER_ACCESSIBLE
 - File-backed faults: read from VFS (checking PageCache first) into a freshly
   allocated physical frame, then map USER_ACCESSIBLE
 
 `is_user_ptr_valid()` extends to cover both the user window (0x400000..0x2400000)
-and all registered mmap regions. Process exit frees every mmap region.
+and all registered mmap regions, ignoring base-0 entries. Process exit frees
+every mmap region.
 
 Cross-CPU TLB shootdown: `shootdown_single_page()` / `shootdown_range()` builds a
 CPU bitmask of **all online CPUs except the caller** and sends IPI vector 0xF1.

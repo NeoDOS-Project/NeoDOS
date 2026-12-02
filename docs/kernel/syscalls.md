@@ -176,6 +176,12 @@ Lazy mapping: registers VMA without pages. Allocated on first access.
 
 - **Args**: `RBX`=hint, `RCX`=len, `RDX`=prot, `R8`=flags(1=anon), `R9`=fd.
 - **Returns**: Base address, or error code.
+- **Base**: the scheduler assigns the first free page in
+  `0x20000000..0x22000000`; `hint` is ignored today and a region never starts at
+  0. `len` is rounded up to a page, and 0 or more than 1 MB is `EINVAL`.
+  `ENOMEM` means the 32 MB window is exhausted or the range overlaps.
+- `munmap` of the tail region rolls `mmap_next` back, so repeated
+  mapping/unmapping of the same size does not leak virtual address space.
 
 #### 12 — `sys_munmap`
 
@@ -183,6 +189,8 @@ Unmaps a previously mmap'd region.
 
 - **Args**: `RBX`=addr, `RCX`=len.
 - **Returns**: `0` on success, or error code.
+- `addr == 0`, an unaligned address or a region that is not registered returns
+  `EINVAL`; nothing is freed in those cases (#763).
 
 ### I/O (RAX 20-25)
 
