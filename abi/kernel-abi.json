@@ -13,9 +13,9 @@
   },
   "counts": {
     "syscalls": 37,
-    "ob_types": 23,
-    "ob_info_classes": 53,
-    "ob_set_info_classes": 50
+    "ob_types": 24,
+    "ob_info_classes": 54,
+    "ob_set_info_classes": 53
   },
   "syscalls": [
     { "rax": 0, "name": "exit", "handler": "handler_exit", "permission": "user" },
@@ -79,7 +79,8 @@
     { "value": 19, "name": "Session" },
     { "value": 20, "name": "Service" },
     { "value": 21, "name": "PowerManager" },
-    { "value": 22, "name": "KeyboardDevice" }
+    { "value": 22, "name": "KeyboardDevice" },
+    { "value": 23, "name": "Sam" }
   ],
   "ob_info_classes": [
     { "value": 0, "name": "Basic" },
@@ -134,7 +135,8 @@
     { "value": 49, "name": "RandomCaps" },
     { "value": 50, "name": "FileSecurity" },
     { "value": 51, "name": "TokenInfo" },
-    { "value": 52, "name": "SessionInfo" }
+    { "value": 52, "name": "SessionInfo" },
+    { "value": 53, "name": "SamUsers" }
   ],
   "ob_set_info_classes": [
     { "value": 0, "name": "ProcessPriority" },
@@ -186,6 +188,9 @@
     { "value": 56, "name": "SessionLogon" },
     { "value": 57, "name": "SessionLock" },
     { "value": 58, "name": "SessionLogoff" },
-    { "value": 59, "name": "SessionUnlock" }
+    { "value": 59, "name": "SessionUnlock" },
+    { "value": 60, "name": "SamCreateUser" },
+    { "value": 61, "name": "SamDeleteUser" },
+    { "value": 62, "name": "SamSetUser" }
   ]
 }
