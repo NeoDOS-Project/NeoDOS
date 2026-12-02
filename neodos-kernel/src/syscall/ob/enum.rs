@@ -6,10 +6,22 @@ use crate::log::LogSubsys;
 use crate::syscall::{current_handle_entry, copy_handle_entry_for_child, resolve_chdir_target, err_to_u64, ob_err_to_syscall, SyscallError, copy_to_user};
 use crate::syscall::util::{is_user_ptr_valid};
 
+/// Upper bound on the entries a single `ObEnum` call returns.
+///
+/// The caller passes the capacity of its user buffer, but the kernel builds an
+/// intermediate `Vec`; cap both so a large `max_entries` cannot turn the enum
+/// path into an unbounded allocation (#764).
+pub const MAX_OB_ENUM_ENTRIES: usize = 4096;
+
+/// Clamp a caller-supplied entry count to [`MAX_OB_ENUM_ENTRIES`].
+pub fn clamp_enum_entries(max_entries: usize) -> usize {
+    max_entries.min(MAX_OB_ENUM_ENTRIES)
+}
+
 pub fn handler_ob_enum(regs: crate::syscall::Registers) -> u64 {
     let dir_fd = regs.rbx as u8;
     let buf_ptr = regs.rcx;
-    let max_entries = regs.rdx as usize;
+    let max_entries = clamp_enum_entries(regs.rdx as usize);
 
     if buf_ptr == 0 || max_entries == 0 {
         return err_to_u64(SyscallError::Inval);
@@ -43,6 +55,11 @@ pub fn handler_ob_enum(regs: crate::syscall::Registers) -> u64 {
         let result: Result<(), ()> = crate::globals::with_vfs(|vfs| {
             let mut idx = 0usize;
             loop {
+                // The caller only receives `max_entries`, so stop reading the
+                // directory once we have enough instead of buffering it all.
+                if entries.len() >= max_entries {
+                    break;
+                }
                 match vfs.readdir(drive_idx, dir_inode, idx) {
                     Ok(Some(vfs_entry)) => {
                         let name_bytes = vfs_entry.name.as_bytes();
