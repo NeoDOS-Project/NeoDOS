@@ -123,6 +123,16 @@
 
 ### Fixed
 
+- **Un DACL ya no repunta la raíz de un directorio (#792).** Al publicar el
+  `security_id` de un directorio, `set_security_bytes` reescribía su `c.root`
+  con el árbol del padre. Los `mkdir`/`create` posteriores (perfiles de
+  `/Users`) insertaban entradas en el directorio equivocado y podían producir
+  ciclos en el B-tree, con el consiguiente cuelgue al montar o fallos masivos de
+  lectura. Ahora solo los ficheros guardan la raíz del padre; el DACL del
+  volumen raíz se persiste en `reserved[16..20]` del superblock en vez de
+  insertar una entrada falsa `\`. Test
+  `neofs_v2_security_keeps_directory_root`.
+
 - **`mmap` asigna una base real (#763).** `sys_mmap` ya no devuelve 0: el
   scheduler asigna la primera VA libre de la ventana de 32 MB
   (`Eprocess::mmap_add`), redondea `len` a página y responde `ENOMEM` si la
