@@ -6,6 +6,17 @@
 
 ### Security
 
+- **Cuentas SAM y comando `NET USER` (estilo NT).** Nuevo objeto
+  `ObType::Sam` en `\Security\Sam` con `ObInfoClass::SamUsers = 53` (listado) y
+  `ObSetInfoClass::{SamCreateUser=60, SamDeleteUser=61, SamSetUser=62}` para
+  crear, eliminar y modificar cuentas. Las mutaciones exigen token de
+  administrador; el listado es legible. Los RIDs nuevos empiezan en 1002 y
+  `/ADMIN` añade el grupo Administradores. Las cuentas integradas y las de
+  desarrollo (RID < 1002 y SYSTEM) no se pueden borrar ni degradar. `net.nxe`
+  implementa `NET USER`, `NET USER <usuario>`, `/ADD`, `/DELETE`, cambio de
+  password y `/ADMIN|/STANDARD`; la password se pide enmascarada o se pasa como
+  argumento y SAM solo guarda el hash con sal. SAM sigue siendo RAM-only.
+
 - **Topes de asignación en la frontera de syscalls (#764).** `ObQueryInfo`,
   `ObSetInfo` y `ObSnapshot` comparten el límite de 64 KiB (`MAX_OB_IO_BUF`)
   antes de reservar, de modo que un `buf_size` de hasta 32 MB desde Ring 3

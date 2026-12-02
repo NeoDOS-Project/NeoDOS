@@ -18,8 +18,14 @@ mod session;
 mod keyboard;
 mod random;
 mod power;
+mod sam;
 
 pub use stats::register_ob_stats_tests;
+
+/// Register the Ob query-domain tests (SAM account listing).
+pub fn register_ob_query_tests() {
+    sam::register_tests();
+}
 
 /// Upper bound for a single `ob_query_info`/`ob_set_info` payload. Prevents a
 /// Ring-3 caller from sizing a kernel allocation to the whole user window
@@ -53,6 +59,7 @@ pub fn info_class_handled(info_class: u32) -> bool {
         || keyboard::handles(info_class)
         || random::handles(info_class)
         || power::handles(info_class)
+        || sam::handles(info_class)
 }
 
 pub fn handler_ob_query_info(regs: crate::syscall::Registers) -> u64 {
@@ -88,6 +95,7 @@ pub fn handler_ob_query_info(regs: crate::syscall::Registers) -> u64 {
         _ if keyboard::handles(info_class) => keyboard::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ if random::handles(info_class) => random::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ if power::handles(info_class) => power::dispatch(info_class, fd, entry, buf_ptr, buf_size),
+        _ if sam::handles(info_class) => sam::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ => err_to_u64(SyscallError::Inval),
     }
 }

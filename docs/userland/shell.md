@@ -106,6 +106,23 @@ autenticada; sin comando abre un shell. `WHO` enumera las sesiones
 (`\Session` + `SessionInfo`) y `LOGOFF` cierra la sesión del shell actual; el
 shell detecta la sesión cerrada y termina, volviendo al shell anterior.
 
+`NET USER` gestiona cuentas SAM al estilo NT (`net.nxe`, en
+`C:\NeoDOS\System\Tools`):
+
+| Comando | Efecto |
+| ------- | ------ |
+| `NET USER` | Lista las cuentas locales (nombre, nombre completo, grupo, estado) |
+| `NET USER <usuario>` | Muestra el detalle de una cuenta (SID, grupo, estado) |
+| `NET USER <usuario> [<password>] /ADD [/ADMIN]` | Crea la cuenta; `/ADMIN` la añade a Administradores |
+| `NET USER <usuario> [<password>] [/ADMIN\|/STANDARD]` | Cambia la contraseña y/o el grupo |
+| `NET USER <usuario> /DELETE` | Elimina la cuenta |
+
+Sin `<password>` se solicita por teclado (con confirmación). Crear, modificar y
+eliminar exigen una sesión de administrador; listar y consultar no. Las cuentas
+integradas y las de desarrollo (`Administrator`, `Guest`, `SYSTEM`, `NeoDOS`,
+`amartinper`) están protegidas: no se pueden borrar ni degradar. SAM es
+RAM-only, así que los cambios desaparecen al reiniciar.
+
 ## System Commands
 
 | Command | Implementation |

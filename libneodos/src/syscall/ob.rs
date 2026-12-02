@@ -91,6 +91,8 @@ pub enum ObInfoClass {
     TokenInfo = 51,
     /// Login session metadata (state, identity, process count).
     SessionInfo = 52,
+    /// Local SAM accounts (`ObSamUserInfo[]`); used by `NET USER` listing.
+    SamUsers = 53,
 }
 
 pub mod ob_type {
@@ -179,6 +181,14 @@ pub enum ObSetInfoClass {
     SessionLogoff = 58,
     /// Unlock a locked session by re-authenticating its user (`#38`).
     SessionUnlock = 59,
+    /// Create a SAM account (`ObSamUser` payload, admin only; NT `NET USER
+    /// <user> /ADD`).
+    SamCreateUser = 60,
+    /// Delete a SAM account (`ObSamUser` payload, username only; admin only).
+    SamDeleteUser = 61,
+    /// Modify a SAM account: password and/or administrator bit (`ObSamUser`
+    /// payload, admin only).
+    SamSetUser = 62,
 }
 
 /// Backward-compatible constants for `ObSetInfoClass`.
@@ -278,6 +288,42 @@ pub struct ObSessionInfo {
 pub struct ObSessionCredentials {
     pub username: [u8; 32],
     pub password: [u8; 64],
+}
+
+/// Account payload for `ObSetInfoClass::SamCreateUser` (NT `NET USER /ADD`).
+/// Both strings are NUL-terminated UTF-8; bit 0 of `flags` creates the account
+/// in the Administrators group.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ObSamUser {
+    pub username: [u8; 32],
+    pub password: [u8; 64],
+    pub flags: u32,
+    pub _pad: [u8; 4],
+}
+
+/// `ObSamUser.flags` bit 0: create the account as an administrator.
+pub const SAM_USER_FLAG_ADMIN: u32 = 1;
+/// `ObSamUser.flags` bit 1 (`SamSetUser`): apply the administrator bit.
+pub const SAM_USER_SET_ADMIN: u32 = 2;
+/// `ObSamUser.flags` bit 2 (`SamSetUser`): replace the password.
+pub const SAM_USER_SET_PASSWORD: u32 = 4;
+
+/// SAM entry flags returned by `ObInfoClass::SamUsers`.
+pub const SAM_FLAG_ADMIN: u32 = 1;
+pub const SAM_FLAG_DISABLED: u32 = 2;
+pub const SAM_FLAG_LOCKED: u32 = 4;
+
+/// One local account returned by `ObInfoClass::SamUsers` (NT `NET USER`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ObSamUserInfo {
+    pub username: [u8; 32],
+    pub full_name: [u8; 48],
+    pub sid: [u8; 40],
+    pub flags: u32,
+    pub sid_len: u8,
+    pub _pad: [u8; 3],
 }
 
 /// NT security metadata for one file/directory (RAX=62, class=50).
@@ -528,9 +574,101 @@ pub fn ob_session_unlock(fd: u8, password: &str) -> Result<(), i64> {
     sys_ob_set_info(fd, ObSetInfoClass::SessionUnlock, bytes)
 }
 
+/// Open the SAM object used to manage local accounts.
+pub fn ob_open_sam() -> Result<u8, i64> {
+    sys_ob_open("\\Security\\Sam", ob_access::READ)
+}
+
+fn sam_payload(username: &str, password: &[u8], flags: u32) -> Result<ObSamUser, i64> {
+    let user = username.as_bytes();
+    if user.is_empty() || user.len() >= 32 || password.len() > 64 {
+        return Err(EINVAL);
+    }
+    let mut payload = ObSamUser {
+        username: [0u8; 32],
+        password: [0u8; 64],
+        flags,
+        _pad: [0u8; 4],
+    };
+    payload.username[..user.len()].copy_from_slice(user);
+    payload.password[..password.len()].copy_from_slice(password);
+    Ok(payload)
+}
+
+fn sam_send(payload: &ObSamUser, class: ObSetInfoClass) -> Result<(), i64> {
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            payload as *const ObSamUser as *const u8,
+            core::mem::size_of::<ObSamUser>(),
+        )
+    };
+    let fd = ob_open_sam()?;
+    let result = sys_ob_set_info(fd, class, bytes);
+    let _ = sys_close(fd);
+    result
+}
+
+/// Create a local SAM account (NT `NET USER <user> /ADD [/ADMIN]`).
+///
+/// The kernel requires an administrator token and returns `EPERM` otherwise.
+/// The password is copied into the fixed-size `ObSamUser` payload and hashed by
+/// the kernel; it is never stored in plaintext.
+pub fn ob_sam_create_user(username: &str, password: &[u8], is_admin: bool) -> Result<(), i64> {
+    if password.is_empty() {
+        return Err(EINVAL);
+    }
+    let flags = if is_admin { SAM_USER_FLAG_ADMIN } else { 0 };
+    let payload = sam_payload(username, password, flags)?;
+    sam_send(&payload, ObSetInfoClass::SamCreateUser)
+}
+
+/// Delete a local SAM account (NT `NET USER <user> /DELETE`).
+pub fn ob_sam_delete_user(username: &str) -> Result<(), i64> {
+    let payload = sam_payload(username, &[], 0)?;
+    sam_send(&payload, ObSetInfoClass::SamDeleteUser)
+}
+
+/// Modify a local SAM account: optionally set a new password and/or change the
+/// administrator bit (NT `NET USER <user> [<password>] [/ADMIN|/STANDARD]`).
+pub fn ob_sam_set_user(
+    username: &str,
+    password: Option<&[u8]>,
+    is_admin: Option<bool>,
+) -> Result<(), i64> {
+    let mut flags = 0;
+    if password.is_some() {
+        flags |= SAM_USER_SET_PASSWORD;
+    }
+    if let Some(admin) = is_admin {
+        flags |= SAM_USER_SET_ADMIN;
+        if admin {
+            flags |= SAM_USER_FLAG_ADMIN;
+        }
+    }
+    if flags & (SAM_USER_SET_ADMIN | SAM_USER_SET_PASSWORD) == 0 {
+        return Err(EINVAL);
+    }
+    let payload = sam_payload(username, password.unwrap_or(&[]), flags)?;
+    sam_send(&payload, ObSetInfoClass::SamSetUser)
+}
+
+/// List local SAM accounts (NT `NET USER`). Returns the number written; pass a
+/// buffer of at least 64 entries to see every account (`MAX_SAM_ENTRIES`).
+pub fn ob_sam_list_users(out: &mut [ObSamUserInfo]) -> Result<usize, i64> {
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            out.as_mut_ptr() as *mut u8,
+            out.len() * core::mem::size_of::<ObSamUserInfo>(),
+        )
+    };
+    let fd = ob_open_sam()?;
+    let result = sys_ob_query_info(fd, ObInfoClass::SamUsers, bytes);
+    let _ = sys_close(fd);
+    result.map(|written| written / core::mem::size_of::<ObSamUserInfo>())
+}
+
 /// Query session metadata (state, identity, process count).
-pub fn ob_query_session_info(fd: u8) -> Result<ObSessionInfo, i64> {
-    let mut info = ObSessionInfo {
+pub fn ob_query_session_info(fd: u8) -> Result<ObSessionInfo, i64> {    let mut info = ObSessionInfo {
         session_id: 0,
         process_count: 0,
         login_tick: 0,

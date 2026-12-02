@@ -361,6 +361,22 @@ Session info classes: `ObInfoClass::SessionInfo = 52`;
 `SessionUnlock = 59`. Spawning into a session requires its creator, an
 administrator, or `SE_IMPERSONATE_PRIVILEGE`.
 
+SAM account classes (object `\Security\Sam`, `ObType::Sam`):
+
+| Class | Operation | Access |
+| ----- | --------- | ------ |
+| `ObInfoClass::SamUsers = 53` | Enumerate local accounts (`ObSamUserInfo[]`, 128 B/entry; returns bytes written) | Any caller with a read handle |
+| `ObSetInfoClass::SamCreateUser = 60` | Create an account (`ObSamUser`) | Administrator only |
+| `ObSetInfoClass::SamDeleteUser = 61` | Delete an account (username only) | Administrator only |
+| `ObSetInfoClass::SamSetUser = 62` | Change password and/or admin bit | Administrator only |
+
+`ObSamUser` is `{username: [u8;32], password: [u8;64], flags: u32, _pad: [u8;4]}`
+with NUL-terminated strings. `flags` bit 0 is the administrator bit; for
+`SamSetUser`, bit 1 applies the admin bit and bit 2 replaces the password.
+Built-in and seeded accounts (RID < 1002, plus `SYSTEM`) cannot be deleted or
+demoted. The plaintext password never leaves the handler: SAM stores a salted
+SHA-256 hash and the kernel copy is zeroed. `NET USER` is the userland command.
+
 ### Registry (RAX 50-59)
 
 | RAX | Syscall | Purpose |
