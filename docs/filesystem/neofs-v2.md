@@ -55,7 +55,7 @@ Offset  Size  Campo            Descripción
 89      4     flags            bit0=dirty, bit1=needs_fsck
 93      8     freelist_lba     LBA de la cabeza de la free list persistida (0 = recuperar al montar)
 101     8     snapshot_table_lba  LBA del nodo de tabla de snapshots (0 = vacía)
-109     403   reserved         CRC32 en [0..4]; security_lba en [4..12]; next_security_id en [12..16]
+109     403   reserved         CRC32 en [0..4]; security_lba en [4..12]; next_security_id en [12..16]; root_security_id en [16..20]
 ```
 
 Total: 512 bytes.
@@ -375,6 +375,11 @@ tabla persistente de `SecurityDescriptor`:
 - codec `NDSD` v1 en `security/acl.rs`, máximo 1 KiB y 32 ACEs;
 - tabla en un B-tree propio; su raíz se guarda en `reserved[4..12]` del
   superblock (después del CRC) y el siguiente id en `reserved[12..16]`;
+- el `security_id` de un hijo se publica reescribiendo su `DirEntry` en el
+  árbol del **padre** (COW). Publicar el DACL de un directorio **no** cambia la
+  raíz de su propio árbol: solo se actualiza la entrada del padre (#792). El
+  volumen raíz no tiene entrada padre, así que su id vive en
+  `reserved[16..20]` del superblock;
 - `ObOpen`, read/write, create, delete, rename y destroy comprueban
   `SeAccessCheck`; el handle conserva la máscara concedida;
 - el recorrido de directorios exige `EXECUTE` por componente.

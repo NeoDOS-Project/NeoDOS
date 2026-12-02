@@ -31,7 +31,7 @@ Located at LBA 0, exactly 512 bytes. Magic value: `0x0032454E` ("NE2\0").
 | 89     | 4    | flags              | Feature flags (reserved)         |
 | 93     | 8    | freelist_lba       | Freelist root block              |
 | 101    | 8    | snapshot_table_lba | Snapshot table block             |
-| 109    | 403  | reserved           | Padding to 512 bytes             |
+| 109    | 403  | reserved           | CRC32 + security ids + padding  |
 
 ### Architecture
 

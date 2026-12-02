@@ -60,6 +60,18 @@ impl SuperblockNE2 {
     fn set_next_security_id(&mut self, id: u32) {
         self.reserved[12..16].copy_from_slice(&id.to_le_bytes());
     }
+
+    /// Security id of the volume root. The root has no parent `DirEntry` to
+    /// hold it field, so it lives in the superblock reserved area (#792).
+    fn root_security_id(&self) -> u32 {
+        u32::from_le_bytes([
+            self.reserved[16], self.reserved[17], self.reserved[18], self.reserved[19],
+        ])
+    }
+
+    fn set_root_security_id(&mut self, id: u32) {
+        self.reserved[16..20].copy_from_slice(&id.to_le_bytes());
+    }
 }
 
 /// Entrada del inode cache: raíz del B-tree del directorio (o del directorio
@@ -163,11 +175,11 @@ impl NeoDosFsV2 {
         if bytes.len() > crate::security::acl::MAX_SECURITY_DESCRIPTOR_BYTES {
             return Err(VfsError::InvalidPath);
         }
-        let (dir_root, mut entry, parent) = self
+        let (mut entry, parent) = self
             .inode_cache
             .get(inode as usize)
             .and_then(|x| x.as_ref())
-            .map(|c| (c.root, c.entry.clone(), c.parent))
+            .map(|c| (c.entry.clone(), c.parent))
             .ok_or(VfsError::NotFound)?;
 
         let mut id = entry.security_id;
@@ -200,16 +212,22 @@ impl NeoDosFsV2 {
         }
         self.sb.set_security_lba(new_root);
 
-        // Publish security_id in the parent directory entry.
-        let current_dir_root = match parent {
-            Some(p) => self
-                .inode_cache
-                .get(p as usize)
-                .and_then(|x| x.as_ref())
-                .map(|c| c.root)
-                .unwrap_or(dir_root),
-            None => dir_root,
+        // Publish security_id in the parent directory entry. The root has no
+        // parent entry: keep its id in the superblock instead of inserting a
+        // bogus "\\" child into the root tree (#792).
+        let Some(parent) = parent else {
+            self.sb.set_root_security_id(id);
+            if let Some(c) = self.inode_cache.get_mut(inode as usize).and_then(|x| x.as_mut()) {
+                c.entry.security_id = id;
+            }
+            return self.save_sb().map_err(|_| VfsError::IOError);
         };
+        let current_dir_root = self
+            .inode_cache
+            .get(parent as usize)
+            .and_then(|x| x.as_ref())
+            .map(|c| c.root)
+            .ok_or(VfsError::IOError)?;
         entry.security_id = id;
         let mut tmp = [0u8; DIRENTRY_SIZE];
         entry.serialize(&mut tmp);
@@ -225,11 +243,15 @@ impl NeoDosFsV2 {
         for lba in garbage {
             self.cow_garbage.push((lba, 1));
         }
-        if let Some(p) = parent {
-            self.propagate_dir_root(p, new_dir_root);
-        }
+        self.propagate_dir_root(parent, new_dir_root);
         if let Some(c) = self.inode_cache.get_mut(inode as usize).and_then(|x| x.as_mut()) {
-            c.root = new_dir_root;
+            // A directory's cached root is its own tree; only a file stores
+            // the parent directory's root. Repointing a directory at its
+            // parent's tree made later mkdir/create insert entries into the
+            // wrong directory and produced B-tree cycles (#792).
+            if !c.entry.is_dir() {
+                c.root = new_dir_root;
+            }
             c.entry = entry;
         }
         self.save_sb().map_err(|_| VfsError::IOError)
@@ -265,7 +287,8 @@ impl NeoDosFsV2 {
             num_blocks, num_used, num_free, label_len, label, flags, freelist_lba, snapshot_table_lba, reserved };
 
         let mut inode_cache = Vec::new();
-        let root_entry = DirEntryV2::new_dir("\\");
+        let mut root_entry = DirEntryV2::new_dir("\\");
+        root_entry.security_id = sb.root_security_id();
         inode_cache.push(Some(CachedInode { root: sb.root_btree_lba, entry: root_entry, parent: None }));
         let snapshot_table = if sb.snapshot_table_lba > 0 {
             let mut node_buf = [0u8; NODE_SIZE];
@@ -1918,6 +1941,55 @@ pub fn register_neodos_v2_tests() {
         let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
         let ino2 = fs2.lookup(0, "SEC.TXT").unwrap().inode;
         crate::test_eq!(fs2.security_bytes(ino2).unwrap(), bytes);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_security_keeps_directory_root", {
+        use crate::security::acl::serialize_security_descriptor;
+        use crate::security::access::descriptor_for_token;
+        use crate::security::token::Token;
+
+        // #792: publishing a DACL on a directory rewrote its cached root with
+        // the parent's tree, so later mkdir/create inserted entries into the
+        // wrong directory (e.g. `Desktop` appearing at the volume root).
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.mkdir(0, "USERS").unwrap();
+        let users = fs.lookup(0, "USERS").unwrap().inode;
+        fs.mkdir(users, "BOB").unwrap();
+        let bob = fs.lookup(users, "BOB").unwrap().inode;
+        fs.create(bob, "A.TXT").unwrap();
+
+        let bob_root_before = fs.inode_cache[bob as usize].as_ref().unwrap().root;
+        let sd = descriptor_for_token(&Token::new_admin());
+        let bytes = serialize_security_descriptor(&sd).unwrap();
+        fs.set_security_bytes(bob, &bytes).unwrap();
+        let bob_root_after = fs.inode_cache[bob as usize].as_ref().unwrap().root;
+        crate::test_eq!(bob_root_before, bob_root_after);
+        crate::test_true!(fs.lookup(bob, "A.TXT").is_ok());
+
+        // A new entry must land in BOB's tree, never in the volume root.
+        fs.create(bob, "B.TXT").unwrap();
+        crate::test_true!(fs.lookup(bob, "B.TXT").is_ok());
+        crate::test_true!(fs.lookup(0, "B.TXT").is_err());
+        crate::test_true!(fs.lookup(users, "B.TXT").is_err());
+
+        // Same for the directory created after the DACL was published.
+        fs.mkdir(bob, "SUB").unwrap();
+        crate::test_true!(fs.lookup(bob, "SUB").is_ok());
+        crate::test_true!(fs.lookup(0, "SUB").is_err());
+
+        // A root DACL is persisted in the superblock, not as a fake child.
+        fs.set_security_bytes(0, &bytes).unwrap();
+        crate::test_true!(fs.lookup(0, "\\").is_err());
+        drop(fs);
+        let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
+        crate::test_true!(fs2.security_bytes(0).is_some());
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
