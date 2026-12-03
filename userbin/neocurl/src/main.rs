@@ -336,6 +336,9 @@ fn run(raw: &[u8]) -> Result<(), u32> {
         }
         Err(http_err) => {
             if out_fd != 1 {
+                // A fatal TLS alert can truncate a close-delimited body; do
+                // not leave a partial file behind (#771).
+                let _ = syscall::ob_file_delete(out_fd);
                 let _ = syscall::sys_close(out_fd);
             }
             fail(http_err.as_str());

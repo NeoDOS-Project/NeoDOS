@@ -381,6 +381,11 @@ fn read_exact<T: Transport>(transport: &mut T, buf: &mut [u8]) -> Result<(), Tls
     Ok(())
 }
 
+/// `close_notify` is the only alert that means a clean end of stream (#771).
+fn is_close_notify(alert: &[u8]) -> bool {
+    alert.len() >= 2 && alert[0] == 1 && alert[1] == 0
+}
+
 /// The record header of the record just read; `open` needs it as AAD. The
 /// caller passes the payload, so rebuild the header from its length.
 fn last_header(payload: &[u8]) -> [u8; 5] {
@@ -516,9 +521,12 @@ impl<T: Transport> TlsStream<T> {
             let (content_type, payload) = read_record(&mut self.transport)?;
             match content_type {
                 CT_ALERT => {
-                    self.closed = true;
-                    self.transport.close();
-                    return Ok(0);
+                    if is_close_notify(&payload) {
+                        self.closed = true;
+                        self.transport.close();
+                        return Ok(0);
+                    }
+                    return Err(self.abort());
                 }
                 CT_APPLICATION_DATA => {}
                 record::CT_CHANGE_CIPHER_SPEC => continue,
@@ -528,9 +536,12 @@ impl<T: Transport> TlsStream<T> {
                 self.read_keys.open(&last_header(&payload), &payload)?;
             match inner_type {
                 CT_ALERT => {
-                    self.closed = true;
-                    self.transport.close();
-                    return Ok(0);
+                    if is_close_notify(&plaintext) {
+                        self.closed = true;
+                        self.transport.close();
+                        return Ok(0);
+                    }
+                    return Err(self.abort());
                 }
                 // Post-handshake messages (NewSessionTicket, KeyUpdate) are
                 // ignored: resumption is not implemented.
@@ -539,6 +550,17 @@ impl<T: Transport> TlsStream<T> {
                 _ => return Err(TlsError::Protocol),
             }
         }
+    }
+
+    /// Answer a fatal alert with `close_notify` and surface the failure.
+    fn abort(&mut self) -> TlsError {
+        let mut out = Vec::new();
+        if self.write_keys.seal(CT_ALERT, &[0x01, 0x00], &mut out).is_ok() {
+            let _ = self.transport.write_all(&out);
+        }
+        self.closed = true;
+        self.transport.close();
+        TlsError::Alert
     }
 
     /// Encrypt and send application data, splitting it into records of at
@@ -826,6 +848,77 @@ mod tests {
         }
 
         fn close(&mut self) {}
+    }
+
+    struct ReadTransport {
+        input: Vec<u8>,
+        pos: usize,
+        out: Vec<u8>,
+    }
+
+    impl Transport for ReadTransport {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
+            if self.pos >= self.input.len() {
+                return Err(TlsError::Closed);
+            }
+            let n = buf.len().min(self.input.len() - self.pos);
+            buf[..n].copy_from_slice(&self.input[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+
+        fn write_all(&mut self, data: &[u8]) -> Result<(), TlsError> {
+            self.out.extend_from_slice(data);
+            Ok(())
+        }
+
+        fn close(&mut self) {}
+    }
+
+    fn server_record(content_type: u8, data: &[u8]) -> Vec<u8> {
+        let mut keys = Keys::new([9u8; 32], [9u8; 12]);
+        let mut out = Vec::new();
+        keys.seal(content_type, data, &mut out).unwrap();
+        out
+    }
+
+    fn alert_stream(bytes: Vec<u8>) -> TlsStream<ReadTransport> {
+        TlsStream {
+            transport: ReadTransport { input: bytes, pos: 0, out: Vec::new() },
+            read_keys: Keys::new([9u8; 32], [9u8; 12]),
+            write_keys: Keys::new([3u8; 32], [3u8; 12]),
+            read_buf: Vec::new(),
+            closed: false,
+        }
+    }
+
+    #[test]
+    fn fatal_alert_is_an_error_not_eof() {
+        let bytes = server_record(CT_ALERT, &[2, 0x50]);
+        let mut stream = alert_stream(bytes);
+        assert_eq!(stream.read(&mut [0u8; 8]), Err(TlsError::Alert));
+        // The client answers with close_notify before closing.
+        assert!(!stream.transport.out.is_empty());
+    }
+
+    #[test]
+    fn close_notify_is_clean_eof() {
+        let bytes = server_record(CT_ALERT, &[1, 0x00]);
+        let mut stream = alert_stream(bytes);
+        assert_eq!(stream.read(&mut [0u8; 8]), Ok(0));
+    }
+
+    #[test]
+    fn partial_body_then_fatal_alert_errors() {
+        let mut keys = Keys::new([9u8; 32], [9u8; 12]);
+        let mut bytes = Vec::new();
+        keys.seal(CT_APPLICATION_DATA, b"hello", &mut bytes).unwrap();
+        keys.seal(CT_ALERT, &[2, 0x50], &mut bytes).unwrap();
+        let mut stream = alert_stream(bytes);
+        let mut buf = [0u8; 8];
+        assert_eq!(stream.read(&mut buf), Ok(5));
+        assert_eq!(&buf[..5], b"hello");
+        assert_eq!(stream.read(&mut buf), Err(TlsError::Alert));
     }
 
     #[test]
