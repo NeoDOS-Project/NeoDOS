@@ -158,8 +158,8 @@ core::arch::global_asm!(
     "mov byte ptr gs:[{need_resched_off}], 0", // OFFSET_NEED_RESCHED
     // Also clear the global NEED_RESCHED (backward compat) and do work
     "call clear_need_resched",
-    "test al, al",
-    "jz 2f",
+    // The global NEED_RESCHED may have been consumed by another CPU's
+    // syscall. This CPU still had its per-CPU flag set, so it must reschedule.
     "call syscall_resched_enabled",
     "test rax, rax",
     "jz 2f",
