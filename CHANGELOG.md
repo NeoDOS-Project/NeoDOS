@@ -6,6 +6,12 @@
 
 ### Added
 
+- **SOFTWARE.hiv generado externamente (#786).** `gen-hiv --software` crea el
+  hive de configuración de aplicaciones (raíz `SOFTWARE`, `NeoDOS\Trust`) y
+  NeoDev lo empaqueta como `/NeoDOS/System/config/SOFTWARE.hiv`, igual que
+  `SYSTEM.hiv`. El primer flush sigue sirviendo de fallback en imágenes
+  antiguas y el test de DACL se mantiene.
+
 - **i18n: reglas de plural como datos, contextos y app piloto (#885).** El
   perfil regional v2 incluye un bloque Plural con bytecode RPN compacto
   (push n, mod, eq/neq/range, and/or/not) generado por `nltc`; `plural_rules`

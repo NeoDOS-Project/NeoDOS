@@ -1041,9 +1041,10 @@ pub fn register_cm_tests() {
         test_true!(hive.alloc_cell(hive::Cell::Free).is_none());
     });
     test_case!("cm_software_hive_flush_applies_default_dacl", {
-        // #786: SOFTWARE.hiv does not exist in the image, so the first flush
-        // creates it through VFS. A created entry carries security_id = 0,
-        // which maps to the safe default DACL (Everyone read, admins write).
+        // #786: the image now ships SOFTWARE.hiv (gen-hiv, like SYSTEM.hiv),
+        // and a flush rewrites it through VFS. The entry carries security_id =
+        // 0, which maps to the safe default DACL (Everyone read, admins write).
+        // The pre-image fallback still created it on first flush.
         use crate::object::{ob_close_object, ob_open_path, ObError};
         use crate::security::acl::ACCESS_READ;
         use crate::security::acl::ACCESS_WRITE;

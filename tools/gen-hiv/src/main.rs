@@ -387,17 +387,38 @@ fn build_default_system_hive(enable_tests: bool, enable_network_test: bool) -> H
     }
 }
 
+/// Minimal SOFTWARE hive: the app configuration root and the public CA store.
+fn build_default_software_hive() -> HiveResult {
+    let mut b = HiveBuilder::new();
+    const ROOT: u32 = 0;
+    const NEO: u32 = 1;
+    const TRUST: u32 = 2;
+    b.add_key(TRUST, "Trust", NEO, NULL_CELL, NULL_CELL, NULL_CELL, NULL_CELL, 0);
+    b.add_key(NEO, "NeoDOS", ROOT, TRUST, NULL_CELL, NULL_CELL, NULL_CELL, 0);
+    b.add_key(ROOT, "SOFTWARE", NULL_CELL, NEO, NULL_CELL, NULL_CELL, NULL_CELL, 0);
+    let cell_count = b.cells.len();
+    HiveResult {
+        data: b.serialize(),
+        cell_count,
+        keys: b.keys,
+        values: b.values,
+        key_values: b.key_values,
+    }
+}
+
 fn print_usage() {
     eprintln!("Usage: gen-hiv [options] [output_path]");
     eprintln!("Options:");
     eprintln!("  --enable-tests         Set EnableTests=1 (boot-time tests)");
     eprintln!("  --enable-network-test  Set EnableNetworkTest=1");
-    eprintln!("Default output: data/system.hiv");
+    eprintln!("  --software             Build the SOFTWARE hive instead of SYSTEM");
+    eprintln!("Default output: data/system.hiv or data/software.hiv");
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let mut output = PathBuf::from("data/system.hiv");
+    let mut output: Option<PathBuf> = None;
+    let mut software = false;
     let mut enable_tests = false;
     let mut enable_network_test = false;
     let mut i = 1;
@@ -407,9 +428,10 @@ fn main() {
             "--help" | "-h" => { print_usage(); return; }
             "--enable-tests" => enable_tests = true,
             "--enable-network-test" => enable_network_test = true,
+            "--software" => software = true,
             _ => {
                 if !args[i].starts_with("--") {
-                    output = PathBuf::from(&args[i]);
+                    output = Some(PathBuf::from(&args[i]));
                 } else {
                     eprintln!("Unknown option: {}", args[i]);
                     print_usage();
@@ -420,11 +442,22 @@ fn main() {
         i += 1;
     }
 
+    let output = output.unwrap_or_else(|| {
+        PathBuf::from(if software {
+            "data/software.hiv"
+        } else {
+            "data/system.hiv"
+        })
+    });
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent).ok();
     }
 
-    let result = build_default_system_hive(enable_tests, enable_network_test);
+    let result = if software {
+        build_default_software_hive()
+    } else {
+        build_default_system_hive(enable_tests, enable_network_test)
+    };
     fs::write(&output, &result.data).unwrap_or_else(|e| {
         eprintln!("Error writing {}: {}", output.display(), e);
         process::exit(1);
@@ -432,7 +465,7 @@ fn main() {
 
     println!("Generated {} ({} bytes, NEOHv1)", output.display(), result.data.len());
     println!("  Cells: {}", result.cell_count);
-    println!("  Root key: SYSTEM");
+    println!("  Root key: {}", if software { "SOFTWARE" } else { "SYSTEM" });
 
     // Build path cache
     fn build_path(idx: u32, keys: &BTreeMap<u32, KeyMeta>, cache: &mut BTreeMap<u32, String>) -> String {
