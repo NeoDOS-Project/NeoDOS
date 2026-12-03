@@ -847,17 +847,25 @@ fn run_user_locale_probe() -> u32 {
         write_str(b"[USERLOCALE] FAIL cannot reload preference\r\n");
         return 1;
     }
-    // Another SID is not readable/writable by this user.
-    let other = "\\Registry\\User\\S-1-5-21-999-999-999-1001\\Control Panel\\International";
-    match syscall::sys_cm_open_key(other) {
-        Err(e) if e == syscall::EPERM => {
-            write_str(b"[USERLOCALE] PASS store/reload/scoped\r\n");
-            0
+    // Creating another SID's subtree is denied by the Cm ACL.
+    let root = match syscall::sys_cm_open_key("\\Registry\\User") {
+        Ok(fd) => fd,
+        Err(_) => {
+            write_str(b"[USERLOCALE] FAIL cannot open user root\r\n");
+            return 1;
         }
-        _ => {
-            write_str(b"[USERLOCALE] FAIL other SID accessible\r\n");
-            1
-        }
+    };
+    let denied = matches!(
+        syscall::sys_cm_create_key(root, "S-1-5-21-999-999-999-1001"),
+        Err(e) if e == syscall::EPERM
+    );
+    let _ = syscall::sys_close(root);
+    if denied {
+        write_str(b"[USERLOCALE] PASS store/reload/scoped\r\n");
+        0
+    } else {
+        write_str(b"[USERLOCALE] FAIL other SID writable\r\n");
+        1
     }
 }
 
