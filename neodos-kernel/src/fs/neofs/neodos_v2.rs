@@ -207,9 +207,6 @@ impl NeoDosFsV2 {
             &mut garbage,
         )
         .ok_or(VfsError::IOError)?;
-        for lba in garbage {
-            self.cow_garbage.push((lba, 1));
-        }
         self.sb.set_security_lba(new_root);
 
         // Publish security_id in the parent directory entry. The root has no
@@ -217,6 +214,9 @@ impl NeoDosFsV2 {
         // bogus "\\" child into the root tree (#792).
         let Some(parent) = parent else {
             self.sb.set_root_security_id(id);
+            for lba in garbage {
+                self.cow_garbage.push((lba, 1));
+            }
             if let Some(c) = self.inode_cache.get_mut(inode as usize).and_then(|x| x.as_mut()) {
                 c.entry.security_id = id;
             }
@@ -231,19 +231,23 @@ impl NeoDosFsV2 {
         live.security_id = id;
         let mut tmp = [0u8; DIRENTRY_SIZE];
         live.serialize(&mut tmp);
-        let mut garbage = Vec::new();
+        let mut dir_garbage = Vec::new();
         let new_dir_root = BTree::insert_tracked(
             self,
             current_dir_root,
             &live.name,
             &tmp,
-            &mut garbage,
+            &mut dir_garbage,
         )
         .ok_or(VfsError::IOError)?;
-        for lba in garbage {
+        // Only free the replaced nodes once the new root is published all the
+        // way to the volume root; otherwise the parent still references them.
+        if !self.propagate_dir_root(parent, new_dir_root) {
+            return Err(VfsError::IOError);
+        }
+        for lba in garbage.into_iter().chain(dir_garbage) {
             self.cow_garbage.push((lba, 1));
         }
-        self.propagate_dir_root(parent, new_dir_root);
         if let Some(c) = self.inode_cache.get_mut(inode as usize).and_then(|x| x.as_mut()) {
             // A directory's cached root is its own tree; only a file stores
             // the parent directory's root. Repointing a directory at its
@@ -537,6 +541,15 @@ impl NeoDosFsV2 {
         if self.sb.snapshot_table_lba != 0 {
             used.push(self.sb.snapshot_table_lba);
         }
+        // La tabla de descriptores de seguridad tiene su propio B-tree y no es
+        // alcanzable desde la raíz de directorios. Si se omite aquí,
+        // `recover_freelist` la marca libre tras cualquier mutación (que deja
+        // `freelist_lba = 0`) y la primera asignación del siguiente montaje
+        // reutiliza sus bloques: los perfiles pierden su DACL.
+        let security_root = self.sb.security_lba();
+        if security_root != 0 {
+            BTree::walk_lbas(self, security_root, &mut |lba| used.push(lba));
+        }
         used.sort_unstable();
         used.dedup();
         used
@@ -702,40 +715,58 @@ impl NeoDosFsV2 {
     /// actualiza su `DirEntry.extent_lba` en el directorio padre, reinserta esa
     /// entrada en el árbol del padre (COW) y continúa con el abuelo. Para la
     /// raíz (inode 0) actualiza `sb.root_btree_lba`.
-    fn propagate_dir_root(&mut self, inode: u32, new_root: u64) {
+    ///
+    /// Devuelve `false` si algún eslabón no se pudo publicar. En ese caso el
+    /// llamante **no debe** liberar los nodos viejos: el padre sigue
+    /// apuntando a la raíz anterior. Se acumula toda la basura y solo se
+    /// entrega a `cow_garbage` si la cadena completa tuvo éxito.
+    fn propagate_dir_root(&mut self, inode: u32, new_root: u64) -> bool {
+        let mut garbage = Vec::new();
+        let ok = self.propagate_dir_root_inner(inode, new_root, &mut garbage);
+        if ok {
+            for lba in garbage {
+                self.cow_garbage.push((lba, 1));
+            }
+        }
+        ok
+    }
+
+    fn propagate_dir_root_inner(
+        &mut self,
+        inode: u32,
+        new_root: u64,
+        garbage: &mut Vec<u64>,
+    ) -> bool {
         if inode == 0 {
             self.sb.root_btree_lba = new_root;
             if let Some(c) = self.inode_cache.get_mut(0).and_then(|x| x.as_mut()) {
                 c.root = new_root;
             }
-            return;
+            return true;
         }
         let (name, mut entry, parent) = match self.inode_cache.get(inode as usize).and_then(|x| x.as_ref()) {
             Some(c) => (c.entry.name.clone(), c.entry.clone(), c.parent),
-            None => return,
-        };        entry.extent_lba = new_root;
+            None => return false,
+        };
+        entry.extent_lba = new_root;
         if let Some(c) = self.inode_cache.get_mut(inode as usize).and_then(|x| x.as_mut()) {
             c.root = new_root;
             c.entry.extent_lba = new_root;
         }
-        let parent = match parent { Some(p) => p, None => return };
+        let parent = match parent { Some(p) => p, None => return false };
         // The parent's cached root can be stale if another handle COW'd it;
-        // always insert against its live tree (#756).
+        // always insert against its live tree (#756). Never fall back to
+        // `c.root`: it may point at an already-freed node.
         let parent_root = match self.live_dir_root(parent) {
             Some(root) => root,
-            None => match self.inode_cache.get(parent as usize).and_then(|x| x.as_ref()) {
-                Some(c) => c.root,
-                None => return,
-            },
+            None => return false,
         };
-        let mut garbage = Vec::new();
         let mut tmp = [0u8; DIRENTRY_SIZE];
         entry.serialize(&mut tmp);
-        let new_parent_root = match BTree::insert_tracked(self, parent_root, &name, &tmp.to_vec(), &mut garbage) {
+        let new_parent_root = match BTree::insert_tracked(self, parent_root, &name, &tmp.to_vec(), garbage) {
             Some(r) => r,
-            None => return,
+            None => return false,
         };
-        for lba in garbage { self.cow_garbage.push((lba, 1)); }
         // Keep sibling caches coherent: files store the parent's root as their
         // fallback, and duplicate directory inodes for this entry must point at
         // the same live tree.
@@ -751,7 +782,7 @@ impl NeoDosFsV2 {
                 }
             }
         }
-        self.propagate_dir_root(parent, new_parent_root);
+        self.propagate_dir_root_inner(parent, new_parent_root, garbage)
     }
 
     /// Publish the root returned by a delete: `None` means the directory became
@@ -769,7 +800,9 @@ impl NeoDosFsV2 {
             }
             None => 0,
         };
-        self.propagate_dir_root(dir_inode, root);
+        if !self.propagate_dir_root(dir_inode, root) {
+            return Err(VfsError::IOError);
+        }
         Ok(())
     }
 
@@ -920,18 +953,23 @@ impl FileSystem for NeoDosFsV2 {
         })?;
 
         // Los extents antiguos del archivo quedan reemplazados por los nuevos
-        // bloques COW; se reclamarán cuando no haya snapshots.
-        if entry.extent_lba != 0 && entry.extent_count > 0 {
-            self.cow_garbage.push((entry.extent_lba, entry.extent_count));
-        }
-
+        // bloques COW; se reclamarán cuando no haya snapshots. No se encolan
+        // hasta que la entrada nueva esté publicada (si la propagación falla,
+        // el fichero sigue apuntando a ellos).
         let mut garbage = Vec::new();
         let new_root = BTree::insert_tracked(self, insert_root, &new_entry.name, &{
             let mut tmp = [0u8; DIRENTRY_SIZE]; new_entry.serialize(&mut tmp); tmp.to_vec()
         }, &mut garbage).ok_or(VfsError::IOError)?;
-        for lba in garbage { self.cow_garbage.push((lba, 1)); }
 
-        if let Some(p) = parent { self.propagate_dir_root(p, new_root); }
+        if let Some(p) = parent {
+            if !self.propagate_dir_root(p, new_root) {
+                return Err(VfsError::IOError);
+            }
+        }
+        if entry.extent_lba != 0 && entry.extent_count > 0 {
+            self.cow_garbage.push((entry.extent_lba, entry.extent_count));
+        }
+        for lba in garbage { self.cow_garbage.push((lba, 1)); }
         if let Some(c) = self.inode_cache.get_mut(inode as usize).and_then(|x| x.as_mut()) {
             c.root = new_root;
             c.entry = new_entry;
@@ -1001,9 +1039,11 @@ impl FileSystem for NeoDosFsV2 {
         let new_root = BTree::insert_tracked(self, btree_root, name.as_bytes(), &{
             let mut tmp = [0u8; DIRENTRY_SIZE]; entry.serialize(&mut tmp); tmp.to_vec()
         }, &mut garbage).ok_or(VfsError::IOError)?;
+        if !self.propagate_dir_root(dir_inode, new_root) {
+            return Err(VfsError::IOError);
+        }
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
 
-        self.propagate_dir_root(dir_inode, new_root);
         self.save_sb().map_err(|_| VfsError::IOError)?;
         let inum = self.cache(dir_inode, entry, new_root);
         Ok(VfsNode { inode: inum, mode: MODE_DIR | PERM_R | PERM_W | PERM_X | PERM_D, size: 0 })
@@ -1016,8 +1056,10 @@ impl FileSystem for NeoDosFsV2 {
         let new_root = BTree::insert_tracked(self, btree_root, name.as_bytes(), &{
             let mut tmp = [0u8; DIRENTRY_SIZE]; entry.serialize(&mut tmp); tmp.to_vec()
         }, &mut garbage).ok_or(VfsError::IOError)?;
+        if !self.propagate_dir_root(dir_inode, new_root) {
+            return Err(VfsError::IOError);
+        }
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
-        self.propagate_dir_root(dir_inode, new_root);
         self.save_sb().map_err(|_| VfsError::IOError)?;
         let inum = self.cache(dir_inode, entry, new_root);
         Ok(VfsNode { inode: inum, mode: MODE_FILE | PERM_R | PERM_W | PERM_X | PERM_D, size: 0 })
@@ -1051,31 +1093,38 @@ impl FileSystem for NeoDosFsV2 {
     fn remove_file(&mut self, dir_inode: u32, name: &str) -> Result<(), VfsError> {
         let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         // Los extents se enrutan por la basura COW: si hay snapshots que
-        // los referencian, se retienen hasta PURGE (#569).
-        if let Some(e) = dir_lookup(self, btree_root, name) {
-            if e.extent_lba != 0 && e.extent_count > 0 { self.cow_garbage.push((e.extent_lba, e.extent_count)); }
-        }
+        // los referencian, se retienen hasta PURGE (#569). Se encolan solo
+        // después de publicar el borrado.
+        let removed_extent = dir_lookup(self, btree_root, name)
+            .filter(|e| e.extent_lba != 0 && e.extent_count > 0)
+            .map(|e| (e.extent_lba, e.extent_count));
         let mut garbage = Vec::new();
         let nr = BTree::delete_tracked(self, btree_root, name.as_bytes(), &mut garbage).ok_or(VfsError::IOError)?;
-        for lba in garbage { self.cow_garbage.push((lba, 1)); }
         self.publish_dir_root(dir_inode, nr)?;
+        if let Some(extent) = removed_extent { self.cow_garbage.push(extent); }
+        for lba in garbage { self.cow_garbage.push((lba, 1)); }
         self.invalidate_cached_child(dir_inode, name.as_bytes(), false);
         self.save_sb().map_err(|_| VfsError::IOError)
     }
 
     fn remove_dir(&mut self, dir_inode: u32, name: &str) -> Result<(), VfsError> {
         let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
+        let mut removed_extent = None;
         if let Some(e) = dir_lookup(self, btree_root, name) {
             if e.is_dir() {
                 let count = dir_count(self, e.extent_lba);
                 if count > 0 { return Err(VfsError::NotAFile); }
+                // El directorio vacío conserva su hoja raíz: también se libera.
+                if e.extent_lba != 0 { removed_extent = Some((e.extent_lba, 1)); }
+            } else if e.extent_lba != 0 && e.extent_count > 0 {
+                removed_extent = Some((e.extent_lba, e.extent_count));
             }
-            if e.extent_lba != 0 && e.extent_count > 0 { self.cow_garbage.push((e.extent_lba, e.extent_count)); }
         }
         let mut garbage = Vec::new();
         let nr = BTree::delete_tracked(self, btree_root, name.as_bytes(), &mut garbage).ok_or(VfsError::IOError)?;
-        for lba in garbage { self.cow_garbage.push((lba, 1)); }
         self.publish_dir_root(dir_inode, nr)?;
+        if let Some(extent) = removed_extent { self.cow_garbage.push(extent); }
+        for lba in garbage { self.cow_garbage.push((lba, 1)); }
         self.invalidate_cached_child(dir_inode, name.as_bytes(), true);
         self.save_sb().map_err(|_| VfsError::IOError)
     }
@@ -1094,8 +1143,10 @@ impl FileSystem for NeoDosFsV2 {
         let nr = BTree::insert_tracked(self, ad, new.as_bytes(), &{
             let mut tmp = [0u8; DIRENTRY_SIZE]; renamed.serialize(&mut tmp); tmp.to_vec()
         }, &mut garbage).ok_or(VfsError::IOError)?;
+        if !self.propagate_dir_root(dir_inode, nr) {
+            return Err(VfsError::IOError);
+        }
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
-        self.propagate_dir_root(dir_inode, nr);
         self.rename_cached_child(dir_inode, old.as_bytes(), new.as_bytes(), is_dir);
         self.save_sb().map_err(|_| VfsError::IOError)
     }
@@ -2084,6 +2135,18 @@ pub fn register_neodos_v2_tests() {
         let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
         let ino2 = fs2.lookup(0, "SEC.TXT").unwrap().inode;
         crate::test_eq!(fs2.security_bytes(ino2).unwrap(), bytes);
+
+        // `save_sb` invalidates the persisted free list (`freelist_lba = 0`), so
+        // the next mount rebuilds it by walking live blocks. The security table
+        // is not reachable from the directory tree and used to be marked free:
+        // force reuse with a batch of files/writes before reading it again.
+        for i in 0..48u32 {
+            let name = alloc::format!("FILL{}.BIN", i);
+            let node = fs2.create(0, &name).unwrap();
+            fs2.write(node.inode, 0, &[0xA5u8; 4096]).unwrap();
+        }
+        let ino3 = fs2.lookup(0, "SEC.TXT").unwrap().inode;
+        crate::test_eq!(fs2.security_bytes(ino3).unwrap(), bytes);
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
