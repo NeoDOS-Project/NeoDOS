@@ -141,6 +141,7 @@ pub extern "C" fn syscall_trace_frame(frame_rsp: u64, phase: u64) {
 
 #[no_mangle]
 pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
+    let old_thread = unsafe { crate::arch::x64::cpu_local::this_cpu_current_thread() };
     if cfg!(feature = "validation") && crate::invariants::is_in_timer_irq() {
         kdebug!(LogSubsys::Syscall, "resched called from timer IRQ context!");
     }
@@ -265,7 +266,7 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
                     crate::arch::x64::cpu_local::this_cpu_inc_context_switch_count();
                 }
                 audit_iretq(&scheduler, next_rsp, next, "resched_kernel_dispatch");
-                return next_rsp;
+                { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
             }
             let current_is_blocked = scheduler.find_kthread(tid)
                 .map(|k| matches!(k.state, ThreadState::Blocked { .. }))

@@ -410,6 +410,7 @@ impl Scheduler {
             rsp: boot_ks_top,
             rip: 0,
             rflags: 0x202,
+            fx: crate::arch::x64::fpu::FxArea::initial(),
             tid: BOOT_TID,
             pid: 0,
             state: ThreadState::Running,
@@ -648,7 +649,7 @@ pub fn dump_per_cpu_current() {
         let name: &str = if cur_ptr == 0 { "" } else {
             unsafe { (*(cur_ptr as *const Kthread)).name() }
         };
-        let qlen = crate::arch::x64::cpu_local::with_runqueue(cpu, |rq| rq.len());
+        let qlen = crate::arch::x64::cpu_local::with_runqueue(cpu, |rq| rq.len() as usize);
         crate::serial_println!(
             "[AP_EVIDENCE] cpu={} kprcb=0x{:x} current_tid={} current_pid={} name={} idle={} qlen={}",
             cpu, kprcb, tid, cur_pid, name, idle, qlen);

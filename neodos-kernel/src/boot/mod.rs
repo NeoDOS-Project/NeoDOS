@@ -65,6 +65,8 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     // ============================================
     println!("[+] Initializing GDT...");
     arch::x64::init_gdt();
+    // FPU/SSE must be usable before the first Kthread (FXSAVE areas).
+    arch::x64::fpu::init();
 
     println!("[+] Initializing IDT...");
     arch::x64::init_idt();
@@ -218,6 +220,7 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     // support.
     arch::x64::features::detect();
     unsafe { arch::x64::features::enable_on_this_cpu(); }
+    arch::x64::fpu::init();
     println!(
         "[+] Initializing SMP (per-CPU data structures)... [CPU_FEAT] SMEP={}/{} SMAP={}/{} NX={}/{}",
         arch::x64::features::smep_supported(), arch::x64::features::smep_enabled(),
