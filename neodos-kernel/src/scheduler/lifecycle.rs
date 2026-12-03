@@ -1022,6 +1022,9 @@ impl Scheduler {
             Self::remove_from_run_queue(k);
             k.state = ThreadState::Terminated;
         }
+        // #765: the stack of this thread is still the live context of this
+        // CPU. Defer reclamation to a later schedule() on another stack.
+        self.reap_pending.push(tid);
         let mut do_reap: Option<u32> = None;
         if let Some(ep) = self.find_eprocess_mut(pid) {
             ep.thread_count = ep.thread_count.saturating_sub(1);
@@ -1091,6 +1094,36 @@ impl Scheduler {
 
     /// Remove a single terminated thread.  Returns true if the thread was found.
     /// Does NOT free EPROCESS resources — only frees the kernel stack.
+    /// Reclaim terminated threads whose kernel stack is no longer the live
+    /// execution context of any CPU (#765).
+    ///
+    /// Called at the start of scheduling: by then the caller is running on a
+    /// different stack, so any pending thread whose `KPRCB.current_thread` no
+    /// longer points at it can be freed safely. Threads still current on some
+    /// CPU (or this one) stay queued for the next safe point.
+    pub fn reap_terminated(&mut self) -> usize {
+        if self.reap_pending.is_empty() {
+            return 0;
+        }
+        let pending = core::mem::take(&mut self.reap_pending);
+        let current = self.current_tid_for_this_cpu();
+        let mut reaped = 0usize;
+        for tid in pending {
+            let Some(kthread) = self.find_kthread(tid) else { continue };
+            let kptr = kthread as *const Kthread;
+            let still_running =
+                crate::arch::x64::cpu_local::kthread_current_cpu(kptr).is_some();
+            if tid == current || still_running {
+                self.reap_pending.push(tid);
+                continue;
+            }
+            if self.recycle_thread(tid) {
+                reaped += 1;
+            }
+        }
+        reaped
+    }
+
     pub fn recycle_thread(&mut self, tid: u32) -> bool {
         // Unregister thread Ob
         if let Some(th) = self.find_kthread(tid) {

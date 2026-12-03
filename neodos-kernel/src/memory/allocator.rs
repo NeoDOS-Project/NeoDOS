@@ -8,6 +8,11 @@ pub const HEAP_SIZE: u64 = 0x0100_0000; // 16 MB heap (36-52 MB)
 pub static ALLOCATOR: SlabAllocator = SlabAllocator::new();
 
 /// One-line heap statistics for the fallback heap + slab pool. Diagnostic.
+/// Bytes currently allocated from the kernel heap (test/diagnostic helper).
+pub fn heap_used_bytes() -> usize {
+    ALLOCATOR.usage().3 as usize
+}
+
 pub fn heap_stats_str(tag: &str) {
     let (fb_free, fb_used, fb_size) = ALLOCATOR.fallback_stats();
     let (pages, _cap, alloc, used_bytes) = ALLOCATOR.usage();

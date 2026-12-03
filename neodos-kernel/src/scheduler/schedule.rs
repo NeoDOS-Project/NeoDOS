@@ -618,6 +618,8 @@ impl Scheduler {
     /// exception path passes `false`.
     pub fn schedule_with_handoff(&mut self, require_ring3: bool, allow_handoff: bool) -> *mut Kthread {
         ktrace!(LogSubsys::Sched, "schedule entry");
+        // #765: safe point to reclaim terminated threads from earlier switches.
+        let _ = self.reap_terminated();
         SCHEDULE_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // Count every schedule decision, not just global-scan fallbacks.
         self.schedule_count += 1;

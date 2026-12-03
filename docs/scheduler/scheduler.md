@@ -342,6 +342,17 @@ Kernel threads are created with:
 The kernel stack is freed when the Kthread is dropped (via `kill_pid` or
 `recycle_thread`), which drops the `Box<AlignedKStack>`.
 
+### Deferred reclamation of terminated threads (#765)
+
+A terminating thread cannot free the stack it is still running on.
+`terminate_current` marks it `Terminated` and queues its TID in
+`reap_pending`. The next `schedule()` call — which runs on another thread's
+stack — calls `reap_terminated`, which frees the slot and stack only after
+`kthread_current_cpu()` confirms that no CPU still has the Kthread as its live
+`KPRCB.current_thread`. Threads still owned by a CPU stay queued for a later
+safe point. This keeps the stack alive across the context switch without
+leaking 16 KB per terminated thread.
+
 ### `netpump` — network kernel thread (RX pump)
 
 ```rust

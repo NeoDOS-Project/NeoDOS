@@ -195,6 +195,10 @@ pub struct Scheduler {
     /// index miss (e.g. a test or legacy direct write).
     pid_index: IdIndex,
     tid_index: IdIndex,
+    /// Threads marked `Terminated` whose kernel stack/slot can only be freed
+    /// once no CPU is executing on them (#765). Reaped at the start of a later
+    /// `schedule()`, which runs on another thread's stack.
+    reap_pending: Vec<u32>,
 }
 
 #[allow(unused_macros)]
@@ -474,6 +478,7 @@ impl Scheduler {
             schedule_count: 0,
             pid_index: IdIndex::new(),
             tid_index: IdIndex::new(),
+            reap_pending: Vec::new(),
         }
     }
 

@@ -49,6 +49,14 @@
 
 ### Fixed
 
+- **Reciclaje de stacks de hilos terminados (#765).** `terminate_current`
+  encola el TID en `reap_pending`; el siguiente `schedule()` ejecuta
+  `reap_terminated`, que libera el slot y los 16 KB de stack solo cuando
+  `KPRCB.current_thread` de ninguna CPU apunta todavía al hilo. Antes cada hilo
+  terminado filtraba su slot y stack hasta el fin del proceso. Tests: barrera
+  "aún es current" y 500 hilos crear/terminar con heap y slots de vuelta al
+  nivel inicial; validado a 1, 2 y 4 vCPU.
+
 - **Alertas TLS fatales ya no son EOF (#771).** Solo `close_notify` (nivel 1,
   descripción 0) termina el stream; cualquier alerta de nivel 2 devuelve
   `TlsError::Alert`, el cliente responde con `close_notify` y `neocurl -o`
