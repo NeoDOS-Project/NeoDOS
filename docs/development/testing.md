@@ -53,18 +53,25 @@ test. The `Host tests` CI job runs the same two commands.
 
 ## Harness caveats
 
-- **Disk image freshness.** Some kernel tests mutate the NeoFS volume (mkdir/rmdir,
-  unlink, rename, copy-on-write). After interactive boots (`neodev run`) the
-  `disk_image.img` may be left dirty, which produces false FS-test failures
-  (e.g. `752/754`) even though no code regressed. Rebuild the image before
-  measuring:
+- **Disk image freshness.** Kernel tests mutate the NeoFS volume (mkdir/rmdir,
+  unlink, rename, copy-on-write), and a panic can leave it inconsistent.
+  Current NeoDev rebuilds the test hive and the NE2/ESP/GPT images from the
+  build artifacts before every iteration, so `neodev test` always starts from
+  the same pristine disk. With an older NeoDev (or `--keep-disk`) rebuild it
+  yourself before measuring:
 
   ```bash
   neodev build --quick --image
   neodev test
   ```
 
-  Expected result is all tests passing (e.g. `1,042/1,042 PASS`); any failure is a regression.
+  `neodev image --no-build` is **not** equivalent: it may package the stale
+  NEM drivers in `data/nem_bin` (for example an old `rtc.nem` without
+  `EVENT_RTC_WRITE`, which fails `ob_set_datetime_rtc_write_acks`). Rebuilding
+  the drivers is part of the refresh.
+
+  Expected result is all tests passing (e.g. `1,114/1,114 PASS`); any failure
+  is a regression.
 - **Serial log growth.** `neodev test` writes `qemu_output.log` (gitignored). Very
   large logs (hundreds of MB) can destabilise the run; rotate/delete it if a run
   exits early.
