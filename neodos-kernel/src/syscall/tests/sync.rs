@@ -151,6 +151,19 @@ pub fn register_sync_tests() {
         test_true!(probe_read_u8(0x1_0000_0000).is_none());
         test_true!(!probe_armed());
     });
+    test_case!("syscall_io_buffer_zero_and_large_lengths", {
+        use crate::syscall::handlers::clamp_io_len;
+        test_eq!(clamp_io_len(0), 0);
+        test_eq!(clamp_io_len(4096), 4096);
+        // Larger buffers are partial, never EFAULT (#774).
+        test_eq!(clamp_io_len(4097), 4096);
+        test_eq!(clamp_io_len(64 * 1024), 4096);
+        // Zero-length copies accept a null pointer symmetrically.
+        let mut empty: [u8; 0] = [];
+        test_true!(crate::syscall::copy_from_user(&mut empty, 0).is_ok());
+        test_true!(crate::syscall::copy_to_user(0, &[]).is_ok());
+    });
+
 }
 
 // ── DOS path canonicalization tests (cd/chdir resolution) ──────────────

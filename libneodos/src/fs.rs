@@ -22,13 +22,49 @@ impl File {
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, i64> {
-        let ret = (export::get_table().file_read)(self.fd, buf.as_mut_ptr(), buf.len());
-        if ret < 0 { Err(ret) } else { Ok(ret as usize) }
+        // The kernel copies at most 4 KiB per call (#774).
+        let mut total = 0usize;
+        while total < buf.len() {
+            let end = (total + 4096).min(buf.len());
+            let want = end - total;
+            let ret = (export::get_table().file_read)(
+                self.fd,
+                buf[total..end].as_mut_ptr(),
+                want,
+            );
+            if ret < 0 {
+                return if total > 0 { Ok(total) } else { Err(ret) };
+            }
+            let n = ret as usize;
+            total += n;
+            if n < want {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     pub fn write(&mut self, buf: &[u8]) -> Result<usize, i64> {
-        let ret = (export::get_table().file_write)(self.fd, buf.as_ptr(), buf.len());
-        if ret < 0 { Err(ret) } else { Ok(ret as usize) }
+        // Partial writes: loop until the kernel accepts the whole buffer.
+        let mut total = 0usize;
+        while total < buf.len() {
+            let end = (total + 4096).min(buf.len());
+            let want = end - total;
+            let ret = (export::get_table().file_write)(
+                self.fd,
+                buf[total..end].as_ptr(),
+                want,
+            );
+            if ret < 0 {
+                return if total > 0 { Ok(total) } else { Err(ret) };
+            }
+            let n = ret as usize;
+            total += n;
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     pub fn fd(&self) -> u8 { self.fd }

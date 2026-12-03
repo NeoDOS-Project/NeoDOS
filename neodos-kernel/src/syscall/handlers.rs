@@ -49,13 +49,18 @@ pub(super) fn handler_exit(regs: super::Registers) -> u64 {
 // I/O handlers
 // ═══════════════════════════════════════════════════════════════════════
 
+/// Largest buffer a single legacy `sys_read`/`sys_write` copies through its
+/// 4 KiB kernel bounce buffer. Larger user buffers are written partially; the
+/// userland shims in `libneodos` loop (#774).
+pub(super) const MAX_IO_BYTES: usize = 4096;
+
+pub(super) fn clamp_io_len(len: usize) -> usize {
+    len.min(MAX_IO_BYTES)
+}
+
 pub(super) fn handler_write(regs: super::Registers) -> u64 {
     let fd = regs.rbx as u8;
-    let len = regs.rdx as usize;
-
-    if len > 4096 {
-        return err_to_u64(SyscallError::Fault);
-    }
+    let len = clamp_io_len(regs.rdx as usize);
     // Fault-safe copy: validation + read happen atomically under
     // SCHEDULER -> USER_MEMORY_LOCK (NEODOS-04 / #634).
     let mut kbuf = [0u8; 4096];
@@ -137,11 +142,7 @@ pub(super) fn handler_yield(_regs: super::Registers) -> u64 {
 pub(super) fn handler_read(regs: super::Registers) -> u64 {
     let fd = regs.rbx as u8;
     let buf_ptr = regs.rcx;
-    let count = regs.rdx as usize;
-
-    if count > 4096 {
-        return err_to_u64(SyscallError::Fault);
-    }
+    let count = clamp_io_len(regs.rdx as usize);
 
     let entry = current_handle_entry(fd);
     if entry.obj_type() == Some(crate::object::ObType::Filesystem)
