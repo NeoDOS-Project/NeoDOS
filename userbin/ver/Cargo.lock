@@ -49,5 +49,6 @@ version = "0.1.0"
 name = "ver"
 version = "0.1.1"
 dependencies = [
+ "libi18n",
  "libneodos",
 ]

@@ -81,6 +81,7 @@ pub fn plural(
     language_id: u32,
     id: u32,
     n: u64,
+    rules: Option<&libnlt::region::Region<'_>>,
     out: &mut [u8],
 ) -> Result<usize, Error> {
     let (offset, flags) =
@@ -89,7 +90,8 @@ pub fn plural(
         let value = libnlt::str_at(payload, offset).ok_or(Error::Malformed)?;
         return copy_str(value, out);
     }
-    let value = libnlt::plural::select(payload, offset, language_id, n).ok_or(Error::Malformed)?;
+    let value = libnlt::plural::select_with(payload, offset, language_id, n, rules)
+        .ok_or(Error::Malformed)?;
     copy_str(value, out)
 }
 
@@ -518,15 +520,15 @@ mod tests {
         let payload = plural_payload();
         let mut out = [0u8; 16];
         // English: one vs other.
-        assert_eq!(plural(&payload, 3, 1, 1, 1, 1, &mut out), Ok(3));
+        assert_eq!(plural(&payload, 3, 1, 1, 1, 1, None, &mut out), Ok(3));
         assert_eq!(&out[..3], b"one");
-        assert_eq!(plural(&payload, 3, 1, 1, 1, 5, &mut out), Ok(4));
+        assert_eq!(plural(&payload, 3, 1, 1, 1, 5, None, &mut out), Ok(4));
         assert_eq!(&out[..4], b"many");
         // French treats 0 as singular.
-        assert_eq!(plural(&payload, 3, 1, 3, 1, 0, &mut out), Ok(3));
+        assert_eq!(plural(&payload, 3, 1, 3, 1, 0, None, &mut out), Ok(3));
         // A plain entry still works through the plural API.
         let single = single_payload(1, "plain");
-        assert_eq!(plural(&single, 3, 1, 1, 1, 9, &mut out), Ok(5));
+        assert_eq!(plural(&single, 3, 1, 1, 1, 9, None, &mut out), Ok(5));
     }
 
     #[test]
@@ -588,6 +590,7 @@ mod tests {
                 "Sunday",
             ],
             weekdays_short: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+            plural_raw: None,
         }
     }
 
@@ -629,6 +632,7 @@ mod tests {
                 "domingo",
             ],
             weekdays_short: ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"],
+            plural_raw: None,
         }
     }
 

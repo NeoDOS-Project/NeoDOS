@@ -60,6 +60,9 @@ struct RegionSource {
     weekdays_long: Vec<String>,
     #[serde(default)]
     weekdays_short: Vec<String>,
+    /// Override the CLDR rule set used for the Plural block (`en`, `fr`, `ru`…).
+    #[serde(default)]
+    plural_rules: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -248,13 +251,58 @@ fn names7(values: &[String]) -> [&str; 7] {
     out
 }
 
-fn build_region(src: &RegionSource) -> Vec<u8> {
+fn plural_program(name: &str) -> Option<&'static [(u8, &'static [u8])]> {
+    // Compact RPN: 0 push n, 1 mod, 2 eq, 3 neq, 4 range, 5 and, 6 or, 7 not.
+    const EN: &[(u8, &[u8])] = &[(1, &[0, 2, 1])];
+    const FR: &[(u8, &[u8])] = &[(1, &[0, 4, 0, 1])];
+    const RU: &[(u8, &[u8])] = &[
+        (1, &[0, 1, 10, 2, 1, 0, 1, 100, 3, 11, 5]),
+        (3, &[0, 1, 10, 4, 2, 4, 0, 1, 100, 4, 12, 14, 7, 5]),
+        (
+            4,
+            &[
+                0, 1, 10, 2, 0, 0, 1, 10, 4, 5, 9, 6, 0, 1, 100, 4, 11, 14, 6,
+            ],
+        ),
+    ];
+    const AR: &[(u8, &[u8])] = &[
+        (0, &[0, 2, 0]),
+        (1, &[0, 2, 1]),
+        (2, &[0, 2, 2]),
+        (3, &[0, 1, 100, 4, 3, 10]),
+        (4, &[0, 1, 100, 4, 11, 99]),
+    ];
+    match name.split(['-', '_']).next().unwrap_or(name) {
+        "fr" => Some(FR),
+        "ru" | "pl" | "cs" | "uk" => Some(RU),
+        "ar" => Some(AR),
+        "en" | "es" | "ca" | "de" | "it" | "pt" => Some(EN),
+        _ => None,
+    }
+}
+
+fn plural_payload(name: &str) -> Vec<u8> {
+    let Some(rules) = plural_program(name) else {
+        return Vec::new();
+    };
+    let mut out = vec![rules.len() as u8];
+    for (category, program) in rules {
+        out.push(*category);
+        out.push(program.len() as u8);
+        out.extend_from_slice(program);
+    }
+    out
+}
+
+fn build_region(src: &RegionSource, language: &str) -> Vec<u8> {
     let mut buf = [0u8; 2048];
     let has_names = !src.months_long.is_empty()
         || !src.months_short.is_empty()
         || !src.weekdays_long.is_empty()
         || !src.weekdays_short.is_empty();
-    let n = if has_names {
+    let rules_name = src.plural_rules.as_deref().unwrap_or(language);
+    let rules = plural_payload(rules_name);
+    let n = if has_names || !rules.is_empty() {
         region::encode_v2(
             &src.decimal_separator,
             &src.thousands_separator,
@@ -269,6 +317,11 @@ fn build_region(src: &RegionSource) -> Vec<u8> {
             &names12(&src.months_short),
             &names7(&src.weekdays_long),
             &names7(&src.weekdays_short),
+            if rules.is_empty() {
+                None
+            } else {
+                Some(&rules[..])
+            },
             &mut buf,
         )
     } else {
@@ -321,7 +374,11 @@ fn build_nlt(source: &NltSource, opts: &BuildOptions, verbose: bool) -> Result<V
         flags |= FLAG_COMPRESSED;
     }
 
-    let region_block = source.region.as_ref().map(build_region).unwrap_or_default();
+    let region_block = source
+        .region
+        .as_ref()
+        .map(|region| build_region(region, &source.meta.language))
+        .unwrap_or_default();
     if !region_block.is_empty() {
         flags |= FLAG_REGION;
     }
@@ -892,12 +949,35 @@ fn cmd_compile(input: &Path, output: &Path, opts: &BuildOptions) {
     }
 }
 
+/// Key grammar: dotted identifiers are contexts (`menu.file`), `__` is reserved.
+fn valid_key(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with("__")
+        && name.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
 fn validate_source(source: &NltSource) -> Result<(), String> {
     if source.meta.app.is_empty() {
         return Err("[meta] app field is required".into());
     }
     if source.meta.language.is_empty() {
         return Err("[meta] language field is required".into());
+    }
+    for name in source.strings.keys().chain(source.plural.keys()) {
+        if !valid_key(name) {
+            return Err(format!("invalid key/context '{name}'"));
+        }
+    }
+    if let Some(rules) = source
+        .region
+        .as_ref()
+        .and_then(|r| r.plural_rules.as_deref())
+    {
+        if plural_program(rules).is_none() {
+            return Err(format!("unknown plural_rules '{rules}'"));
+        }
     }
     compile(source).map(|_| ())
 }
@@ -1270,6 +1350,17 @@ mod tests {
         let m = catalog_id_map(&src);
         assert_eq!(m.get("A"), Some(&1001));
         assert_eq!(m.get("B"), Some(&1002));
+    }
+
+    #[test]
+    fn dotted_keys_are_contexts_and_reserved_prefix_is_rejected() {
+        assert!(valid_key("SIMPLE"));
+        assert!(valid_key("menu.file.open"));
+        assert!(!valid_key(""));
+        assert!(!valid_key("menu..file"));
+        assert!(!valid_key(".menu"));
+        assert!(!valid_key("menu file"));
+        assert!(!valid_key("__reserved"));
     }
 
     #[test]

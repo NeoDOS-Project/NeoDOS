@@ -346,6 +346,7 @@ unsafe extern "C" fn catalog_get_plural(
     }
     let payload = unsafe { core::slice::from_raw_parts(c.payload, c.payload_len) };
     let out_slice = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    let region = region_of(c);
     match engine_core::plural(
         payload,
         c.format_version,
@@ -353,6 +354,7 @@ unsafe extern "C" fn catalog_get_plural(
         c.language_id,
         id,
         n,
+        region.as_ref(),
         out_slice,
     ) {
         Ok(len) => {

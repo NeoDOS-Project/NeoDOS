@@ -114,6 +114,8 @@ jobs:
         run: cargo test --manifest-path libi18n/Cargo.toml --lib
       - name: libi18n-core host tests
         run: cargo test --manifest-path libi18n-core/Cargo.toml --lib
+      - name: nltc host tests
+        run: cargo test --manifest-path tools/nltc/Cargo.toml
       - name: libi18n-pack host tests
         run: cargo test --manifest-path libi18n-pack/Cargo.toml --lib --features signatures
 

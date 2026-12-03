@@ -10,6 +10,12 @@ GREETING = 2
 [strings]
 GREETING = "Hello, {0}! You have {1:d} items."
 
+[region]
+# Catalog rules override the language id: en-US text with Russian CLDR rules.
+plural_rules = "ru"
+
 [plural.ITEM]
 one = "one item"
+few = "few items {0:d}"
+many = "many items {0:d}"
 other = "{0:d} items"

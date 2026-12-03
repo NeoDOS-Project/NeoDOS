@@ -6,6 +6,16 @@
 
 ### Added
 
+- **i18n: reglas de plural como datos, contextos y app piloto (#885).** El
+  perfil regional v2 incluye un bloque Plural con bytecode RPN compacto
+  (push n, mod, eq/neq/range, and/or/not) generado por `nltc`; `plural_rules`
+  permite sustituir el idioma del catálogo y las reglas se evalúan en runtime
+  con fallback al `language_id`. Las claves admiten contextos punteados
+  (`menu.file`) y `__` queda reservado, validado por `nltc --check`. `ver` es
+  la app piloto migrada a `libi18n::Context` (QEMU: "Muestra la versión del
+  kernel de NeoDOS."). La sonda Ring 3 comprueba reglas rusas en un catálogo
+  en-US (`few`/`many`).
+
 - **i18n: perfil regional v2 con nombres de mes/día (#886).** El bloque
   regional admite la variante TLV v2 (bloques Number/Currency/Date/Time con
   CRC32) manteniendo la lectura v1. Los perfiles en-US/es-ES/ca-ES incluyen
