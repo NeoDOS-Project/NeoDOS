@@ -62,11 +62,30 @@ pub struct I18nCatalog {
     pub locale: I18nTag,
     pub entry_count: u32,
     pub flags: u32,
+    /// NLT language id, needed by CLDR plural selection.
+    pub language_id: u32,
+    pub _pad0: u32,
     /// NLT payload (index + string blob) inside the caller's bytes.
     pub payload: *const u8,
     pub payload_len: usize,
     pub _reserved: [u64; 4],
 }
+
+/// One typed message argument (design §6.2, phase 3 subset).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct I18nArg {
+    pub kind: u32,
+    pub flags: u32,
+    pub i64_value: i64,
+    pub text: *const u8,
+    pub text_len: usize,
+}
+
+/// Argument kinds for [`I18nArg::kind`].
+pub const I18N_ARG_STR: u32 = 0;
+pub const I18N_ARG_I64: u32 = 1;
+pub const I18N_ARG_U64: u32 = 2;
 
 /// Diagnostic view of a catalog (no pointers into the caller's bytes).
 #[repr(C)]
@@ -95,6 +114,8 @@ pub const I18N_FEATURE_PLURAL: u64 = 1 << 2;
 pub const I18N_FEATURE_FORMAT_NUMBER: u64 = 1 << 3;
 pub const I18N_FEATURE_FORMAT_DATE: u64 = 1 << 4;
 pub const I18N_FEATURE_FORMAT_UNIT: u64 = 1 << 5;
+pub const I18N_FEATURE_DECODE: u64 = 1 << 6;
+pub const I18N_FEATURE_MESSAGE_FORMAT: u64 = 1 << 7;
 
 /// Export table published by `i18n.nxl` at its image base.
 ///
@@ -113,6 +134,23 @@ pub struct I18nAbiTable {
     pub catalog_get:
         unsafe extern "C" fn(*const I18nCatalog, u32, *mut u8, usize, *mut usize) -> i64,
     pub capabilities: unsafe extern "C" fn(*mut I18nCapabilities) -> i64,
+    /// Materialize a compressed/UTF-16 NLT as canonical uncompressed UTF-8
+    /// NLTv3 in `out` (caller-owned), using `scratch` for LZSS.
+    pub catalog_decode:
+        unsafe extern "C" fn(*const u8, usize, *mut u8, usize, *mut u8, usize, *mut usize) -> i64,
+    /// Select the CLDR plural form of `id` for `n`.
+    pub catalog_get_plural:
+        unsafe extern "C" fn(*const I18nCatalog, u32, u64, *mut u8, usize, *mut usize) -> i64,
+    /// Format a message with `[I18nArg]` placeholders (`{0}`, `{1:d}`, `{2:x}`).
+    pub message_format: unsafe extern "C" fn(
+        *const I18nCatalog,
+        u32,
+        *const I18nArg,
+        usize,
+        *mut u8,
+        usize,
+        *mut usize,
+    ) -> i64,
     pub _reserved: [u64; 8],
 }
 
@@ -145,6 +183,8 @@ mod tests {
     fn minimum_size_covers_every_mandatory_function() {
         assert!(I18N_ABI_MIN_SIZE as usize <= size_of::<I18nAbiTable>());
         assert!(I18N_ABI_MIN_SIZE >= offset_of!(I18nAbiTable, capabilities) as u32 + 8);
+        assert!(I18N_ABI_MIN_SIZE >= offset_of!(I18nAbiTable, message_format) as u32 + 8);
+        assert!(I18N_ABI_MIN_SIZE < size_of::<I18nAbiTable>() as u32);
         assert_eq!(I18N_ABI_MIN_SIZE % 8, 0);
     }
 
@@ -172,5 +212,7 @@ mod tests {
         assert!(size_of::<I18nCatalog>() >= size_of::<I18nTag>());
         assert_eq!(align_of::<I18nCatalog>(), 8);
         assert_eq!(offset_of!(I18nCatalog, payload) % 8, 0);
+        assert_eq!(size_of::<I18nArg>(), 32);
+        assert_eq!(align_of::<I18nArg>(), 8);
     }
 }

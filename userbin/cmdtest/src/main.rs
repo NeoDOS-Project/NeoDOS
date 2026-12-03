@@ -155,6 +155,10 @@ const LOCALE_KEY: &str =
     "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Locale";
 /// Uncompressed NLTv3 fixture generated for the ABI test.
 const I18N_HELLO: &[u8] = include_bytes!("../../../libi18n/testdata/hello.nlt");
+/// Compressed + UTF-16LE NLTv3 fixture with a plural group (#885).
+const I18N_PLURAL: &[u8] = include_bytes!("../../../libi18n/testdata/plural.nlt");
+/// Real image catalog stored compressed (phase 3 decode path).
+const I18N_VER: &[u8] = include_bytes!("../../../data/locale/en-US/ver.nlt");
 const TRUST_STATE_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS\\TestTrust";
 const TRUST_CA_FILE: &str = "C:\\NeoDOS\\System\\config\\TESTCA.der";
 const TRUST_CORRUPT_ARG: &[u8] = b"TRUSTCORRUPT";
@@ -799,7 +803,87 @@ fn run_i18n_probe() -> u32 {
         return 1;
     }
 
-    write_str(b"[I18N] PASS tag/caps/catalog/context/legacy\r\n");
+    // Phase 3: compressed/UTF-16 decode plus plural selection and formatting.
+    if !matches!(libi18n::Catalog::open(I18N_PLURAL, "cmdtest"), Err(Error::Unsupported)) {
+        write_str(b"[I18N] FAIL compressed catalog accepted without decode\r\n");
+        return 1;
+    }
+    let mut scratch = alloc::vec![0u8; 4096];
+    let mut decoded = alloc::vec![0u8; 4096];
+    let plural = match libi18n::Catalog::decode(I18N_PLURAL, "cmdtest", &mut scratch, &mut decoded) {
+        Ok(catalog) => catalog,
+        Err(err) => {
+            write_str(b"[I18N] FAIL plural decode ");
+            write_str(match err {
+                libi18n::Error::Unavailable => b"unavailable".as_slice(),
+                libi18n::Error::NotFound => b"not-found".as_slice(),
+                libi18n::Error::Malformed => b"malformed".as_slice(),
+                libi18n::Error::Unsupported => b"unsupported".as_slice(),
+                libi18n::Error::BufferSmall { .. } => b"buffer-small".as_slice(),
+                libi18n::Error::Tag(_) => b"tag".as_slice(),
+            });
+            write_str(b"\r\n");
+            return 1;
+        }
+    };
+    match plural.info() {
+        Ok(info) if info.entry_count == 2 => {}
+        _ => {
+            write_str(b"[I18N] FAIL plural catalog info\r\n");
+            return 1;
+        }
+    }
+    let mut one = [0u8; 32];
+    match plural.get_plural(1, 1, &mut one) {
+        Ok(n) if &one[..n] == b"one item" => {}
+        _ => {
+            write_str(b"[I18N] FAIL plural one\r\n");
+            return 1;
+        }
+    }
+    match plural.get_plural(1, 3, &mut one) {
+        Ok(n) if &one[..n] == b"{0:d} items" => {}
+        _ => {
+            write_str(b"[I18N] FAIL plural other\r\n");
+            return 1;
+        }
+    }
+    let args = [libi18n::Arg::Str("Ada"), libi18n::Arg::I64(3)];
+    let mut message = [0u8; 64];
+    match plural.format(2, &args, &mut message) {
+        Ok(n) if &message[..n] == b"Hello, Ada! You have 3 items." => {}
+        _ => {
+            write_str(b"[I18N] FAIL message format\r\n");
+            return 1;
+        }
+    }
+    match plural.format(2, &args, &mut message[..4]) {
+        Err(Error::BufferSmall { needed }) if needed > 4 => {}
+        _ => {
+            write_str(b"[I18N] FAIL format buffer-small\r\n");
+            return 1;
+        }
+    }
+
+    let mut scratch2 = alloc::vec![0u8; 4096];
+    let mut decoded2 = alloc::vec![0u8; 4096];
+    let ver = match libi18n::Catalog::decode(I18N_VER, "ver", &mut scratch2, &mut decoded2) {
+        Ok(catalog) => catalog,
+        Err(_) => {
+            write_str(b"[I18N] FAIL ver decode\r\n");
+            return 1;
+        }
+    };
+    let mut fallback = [0u8; 32];
+    match ver.get(1003, &mut fallback) {
+        Ok(n) if &fallback[..n] == b"NeoDOS Kernel" => {}
+        _ => {
+            write_str(b"[I18N] FAIL decoded ver lookup\r\n");
+            return 1;
+        }
+    }
+
+    write_str(b"[I18N] PASS tag/caps/catalog/context/decode/plural/format/legacy\r\n");
     0
 }
 

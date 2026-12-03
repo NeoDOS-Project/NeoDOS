@@ -1,0 +1,15 @@
+# Phase 3 fixture (#885): compressed + UTF-16LE NLTv3 with a plural group.
+[meta]
+app = "i18ntest"
+language = "en-US"
+
+[ids]
+ITEM = 1
+GREETING = 2
+
+[strings]
+GREETING = "Hello, {0}! You have {1:d} items."
+
+[plural.ITEM]
+one = "one item"
+other = "{0:d} items"

@@ -1,0 +1,13 @@
+[package]
+name = "libi18n-core"
+version = "0.1.0"
+edition = "2021"
+description = "Pure NLT lookup, plural selection and message formatting shared by i18n.nxl"
+
+[lib]
+name = "libi18n_core"
+path = "src/lib.rs"
+
+[dependencies]
+libi18n-abi = { path = "../libi18n-abi" }
+libnlt = { path = "../libnlt" }
