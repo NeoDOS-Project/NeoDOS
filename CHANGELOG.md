@@ -6,6 +6,15 @@
 
 ### Security
 
+- **Validación X.509 completa (#772).** Se rechaza una hoja con `CA:TRUE` y un
+  intermedio cuyo `extKeyUsage` excluye `serverAuth`; las hojas con
+  `TLS Feature: status_request` (must-staple) se rechazan porque no se valida
+  OCSP. La cadena se limita también por bytes totales (128 KiB, además de 8
+  certs/48 KiB). `pathLen` ya se parseaba como entero real (tests 0/300).
+  Nuevas fixtures DER: hoja CA, must-staple e intermedio clientAuth. Limitaciones
+  (revocación, name constraints, CT) documentadas en
+  `docs/networking/tls-x509.md`.
+
 - **Parser TLS defensivo (#769).** `CertificateVerify` valida longitudes antes
   de indexar (un cuerpo corto o con `len` excesivo devuelve `Protocol`, no
   panic). El handshake limita a 64 KiB y 32 mensajes, la cadena a 8

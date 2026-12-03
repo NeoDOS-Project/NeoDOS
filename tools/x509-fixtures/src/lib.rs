@@ -39,6 +39,7 @@ pub struct Fixtures {
     pub intermediate_pathlen0_layer: Vec<u8>,
     pub intermediate_pathlen1_layer: Vec<u8>,
     pub intermediate_bad_ku: Vec<u8>,
+    pub intermediate_client_eku: Vec<u8>,
     pub leaf_rsa: Vec<u8>,
     pub leaf_pss: Vec<u8>,
     pub leaf_p256: Vec<u8>,
@@ -50,6 +51,9 @@ pub struct Fixtures {
     pub leaf_valid_expired_root: Vec<u8>,
     pub leaf_other_ca: Vec<u8>,
     pub leaf_bad_ku: Vec<u8>,
+    pub leaf_ca: Vec<u8>,
+    pub leaf_must_staple: Vec<u8>,
+    pub leaf_via_client_eku: Vec<u8>,
     pub leaf_via_intermediate: Vec<u8>,
     pub leaf_via_bad_ku: Vec<u8>,
     pub leaf_pathlen0: Vec<u8>,
@@ -318,6 +322,33 @@ fn generate() -> Result<Fixtures, Box<dyn std::error::Error>> {
          authorityKeyIdentifier=keyid:always\n",
     )?;
     w.write(
+        "leaf_ca.ext",
+        "basicConstraints=critical,CA:TRUE\n\
+         keyUsage=critical,digitalSignature,keyCertSign\n\
+         extendedKeyUsage=serverAuth\n\
+         subjectAltName=DNS:test.homelab.arpa\n\
+         subjectKeyIdentifier=hash\n\
+         authorityKeyIdentifier=keyid:always\n",
+    )?;
+    w.write(
+        "leaf_must_staple.ext",
+        "basicConstraints=critical,CA:FALSE\n\
+         keyUsage=critical,digitalSignature\n\
+         extendedKeyUsage=serverAuth\n\
+         subjectAltName=DNS:test.homelab.arpa\n\
+         tlsfeature=status_request\n\
+         subjectKeyIdentifier=hash\n\
+         authorityKeyIdentifier=keyid:always\n",
+    )?;
+    w.write(
+        "ca_client_eku.ext",
+        "basicConstraints=critical,CA:TRUE,pathlen:1\n\
+         keyUsage=critical,keyCertSign,cRLSign\n\
+         extendedKeyUsage=clientAuth\n\
+         subjectKeyIdentifier=hash\n\
+         authorityKeyIdentifier=keyid:always\n",
+    )?;
+    w.write(
         "ca_pathlen0.ext",
         "basicConstraints=critical,CA:TRUE,pathlen:0\n\
          keyUsage=critical,keyCertSign,cRLSign\n\
@@ -549,6 +580,25 @@ fn generate() -> Result<Fixtures, Box<dyn std::error::Error>> {
     w.csr("leaf_rsa_via_bad_ku", leaf_subject);
     w.sign("leaf_rsa_via_bad_ku", "intermediate_bad_ku", "-sha256", VALID_NB, VALID_NA, "leaf.ext", false);
 
+    // Leaf that claims CA:TRUE.
+    w.genrsa("leaf_rsa_ca.key");
+    w.csr("leaf_rsa_ca", leaf_subject);
+    w.sign("leaf_rsa_ca", "ca_rsa_sha256", "-sha256", VALID_NB, VALID_NA, "leaf_ca.ext", false);
+
+    // Leaf with TLS Feature status_request (must-staple).
+    w.genrsa("leaf_rsa_must_staple.key");
+    w.csr("leaf_rsa_must_staple", leaf_subject);
+    w.sign("leaf_rsa_must_staple", "ca_rsa_sha256", "-sha256", VALID_NB, VALID_NA, "leaf_must_staple.ext", false);
+
+    // Intermediate restricted to clientAuth.
+    w.genrsa("intermediate_client_eku.key");
+    w.csr("intermediate_client_eku", "/CN=NeoDOS Test Intermediate clientAuth/O=NeoDOS Tests/C=ES");
+    w.sign("intermediate_client_eku", "ca_rsa_sha256", "-sha256", VALID_NB, VALID_NA, "ca_client_eku.ext", false);
+
+    w.genrsa("leaf_rsa_via_client_eku.key");
+    w.csr("leaf_rsa_via_client_eku", leaf_subject);
+    w.sign("leaf_rsa_via_client_eku", "intermediate_client_eku", "-sha256", VALID_NB, VALID_NA, "leaf.ext", false);
+
     // Size boundaries.
     let ca_at_limit = w.padded_ca(8192);
     let ca_over_limit = w.padded_ca(8193);
@@ -572,6 +622,7 @@ fn generate() -> Result<Fixtures, Box<dyn std::error::Error>> {
         intermediate_pathlen0_layer: w.der("intermediate_pathlen0_layer"),
         intermediate_pathlen1_layer: w.der("intermediate_pathlen1_layer"),
         intermediate_bad_ku: w.der("intermediate_bad_ku"),
+        intermediate_client_eku: w.der("intermediate_client_eku"),
         leaf_rsa: w.der("leaf_rsa"),
         leaf_pss: w.der("leaf_rsa_pss"),
         leaf_p256: w.der("leaf_p256"),
@@ -583,6 +634,9 @@ fn generate() -> Result<Fixtures, Box<dyn std::error::Error>> {
         leaf_valid_expired_root: w.der("leaf_rsa_valid_expired_root"),
         leaf_other_ca: w.der("leaf_rsa_other_ca"),
         leaf_bad_ku: w.der("leaf_rsa_bad_ku"),
+        leaf_ca: w.der("leaf_rsa_ca"),
+        leaf_must_staple: w.der("leaf_rsa_must_staple"),
+        leaf_via_client_eku: w.der("leaf_rsa_via_client_eku"),
         leaf_via_intermediate: w.der("leaf_rsa_via_intermediate"),
         leaf_via_bad_ku: w.der("leaf_rsa_via_bad_ku"),
         leaf_pathlen0: w.der("leaf_rsa_pathlen0"),
