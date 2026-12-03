@@ -7,6 +7,18 @@ name = "libconsole-abi"
 version = "0.1.0"
 
 [[package]]
+name = "libi18n"
+version = "0.1.0"
+dependencies = [
+ "libi18n-abi",
+ "libneodos",
+]
+
+[[package]]
+name = "libi18n-abi"
+version = "0.1.0"
+
+[[package]]
 name = "libneodos"
 version = "0.4.0"
 dependencies = [
@@ -27,6 +39,7 @@ version = "0.1.0"
 name = "nxlocale"
 version = "0.1.2"
 dependencies = [
+ "libi18n",
  "libneodos",
  "libntargs",
 ]

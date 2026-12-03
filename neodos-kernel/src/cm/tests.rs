@@ -783,6 +783,56 @@ pub fn register_cm_tests() {
         test_true!(sid_world() != crate::security::sid::sid_builtin_user());
     });
 
+    test_case!("cm_locale_path_matching_and_acl", {
+        use crate::cm::security::{
+            authorize_delete_token, authorize_token, path_contains_locale, path_is_locale,
+            LOCALE_KEY,
+        };
+        use crate::security::acl::{ACCESS_READ, ACCESS_WRITE};
+        use crate::security::sid::sid_builtin_administrators;
+        use crate::security::token::Token;
+
+        test_true!(path_is_locale(LOCALE_KEY));
+        test_true!(path_is_locale(
+            "\\registry\\machine\\system\\currentcontrolset\\control\\locale\\Language"
+        ));
+        test_true!(!path_is_locale(
+            "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\LocaleEvil"
+        ));
+        test_true!(!path_is_locale(
+            "\\Registry\\Machine\\System\\CurrentControlSet\\Control"
+        ));
+        test_true!(path_contains_locale(
+            "\\Registry\\Machine\\System\\CurrentControlSet\\Control"
+        ));
+        // `System` is an ancestor of the locale key: deleting it would too.
+        test_true!(path_contains_locale("\\Registry\\Machine\\System"));
+        test_true!(!path_contains_locale("\\Registry\\Machine\\Software"));
+
+        let admin = Token::new_admin();
+        let user = Token::new_user();
+        let mut elevated = Token::new_user();
+        elevated.add_group(sid_builtin_administrators());
+
+        // Reading the current locale is public; changing it is not (#883).
+        test_true!(authorize_token(&user, LOCALE_KEY, ACCESS_READ));
+        test_true!(!authorize_token(&user, LOCALE_KEY, ACCESS_WRITE));
+        test_true!(authorize_token(&admin, LOCALE_KEY, ACCESS_WRITE));
+        test_true!(authorize_token(&elevated, LOCALE_KEY, ACCESS_WRITE));
+
+        // Deleting `Control` would delete the locale key with it.
+        let control = "\\Registry\\Machine\\System\\CurrentControlSet\\Control";
+        test_true!(!authorize_delete_token(&user, control));
+        test_true!(authorize_delete_token(&admin, control));
+
+        // Unrelated keys keep their previous behaviour.
+        test_true!(authorize_token(
+            &user,
+            "\\Registry\\Machine\\Software\\NeoDOS\\Other",
+            ACCESS_WRITE
+        ));
+    });
+
     // ── Atomic authorization + cell reuse (#787 follow-up) ──
 
     test_case!("cm_trust_mutation_atomic_authorization", {

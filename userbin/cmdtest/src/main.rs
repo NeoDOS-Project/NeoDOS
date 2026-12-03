@@ -148,6 +148,11 @@ const TRUST_PERSIST_ARG: &[u8] = b"TRUSTPERSIST";
 
 /// Phase 1 probe for `i18n.nxl` (#882): exercises the real Ring 3 client.
 const I18N_ARG: &[u8] = b"I18NTEST";
+/// Phase 2a probes (#883): the system locale is read-only for users.
+const LOCALE_USER_ARG: &[u8] = b"LOCALEAUTH-USER";
+const LOCALE_ADMIN_ARG: &[u8] = b"LOCALEAUTH-ADMIN";
+const LOCALE_KEY: &str =
+    "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Locale";
 /// Uncompressed NLTv3 fixture generated for the ABI test.
 const I18N_HELLO: &[u8] = include_bytes!("../../../libi18n/testdata/hello.nlt");
 const TRUST_STATE_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS\\TestTrust";
@@ -659,6 +664,48 @@ fn test_del() -> bool {
     }
 }
 
+/// #883: a non-admin must get EPERM when writing the system locale, while an
+/// administrator can rewrite the current value (a no-op for the running boot).
+fn run_locale_auth_probe(as_user: bool) -> u32 {
+    let fd = match syscall::sys_cm_open_key(LOCALE_KEY) {
+        Ok(fd) => fd,
+        Err(_) => {
+            write_str(b"[LOCALEAUTH] FAIL cannot open Locale key\r\n");
+            return 1;
+        }
+    };
+    let mut buf = [0u8; 96];
+    let total = match syscall::sys_cm_query_value(fd, "Language", &mut buf) {
+        Ok(total) if total > 8 => total,
+        _ => {
+            let _ = syscall::sys_close(fd);
+            write_str(b"[LOCALEAUTH] FAIL cannot read Language\r\n");
+            return 1;
+        }
+    };
+    let len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+    let len = len.min(total - 8).min(buf.len() - 8);
+    let value = buf[8..8 + len].to_vec();
+    let result = syscall::sys_cm_set_value(fd, "Language", syscall::REG_SZ, &value);
+    let _ = syscall::sys_close(fd);
+
+    if as_user {
+        if matches!(result, Err(e) if e == syscall::EPERM) {
+            write_str(b"[LOCALEAUTH] PASS non-admin denied with EPERM\r\n");
+            0
+        } else {
+            write_str(b"[LOCALEAUTH] FAIL non-admin write was not denied\r\n");
+            1
+        }
+    } else if result.is_ok() {
+        write_str(b"[LOCALEAUTH] PASS admin can rewrite Language\r\n");
+        0
+    } else {
+        write_str(b"[LOCALEAUTH] FAIL admin write rejected\r\n");
+        1
+    }
+}
+
 /// #882 phase 1: load `i18n.nxl` from Ring 3 and validate the ABI end to end.
 fn run_i18n_probe() -> u32 {
     use libi18n::Error;
@@ -795,6 +842,12 @@ pub extern "C" fn _start() -> ! {
     }
     if libneodos::args::trim_ascii(&raw_args) == I18N_ARG {
         syscall::sys_exit(run_i18n_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == LOCALE_USER_ARG {
+        syscall::sys_exit(run_locale_auth_probe(true));
+    }
+    if libneodos::args::trim_ascii(&raw_args) == LOCALE_ADMIN_ARG {
+        syscall::sys_exit(run_locale_auth_probe(false));
     }
 
     let mut passed = 0u32;

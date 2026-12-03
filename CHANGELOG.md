@@ -6,6 +6,15 @@
 
 ### Added
 
+- **i18n: modelo de locale y preferencias del sistema (#883).** Fase 2a:
+  `libi18n::locale` con `Tag`/`Locale` canónicos (Language y Format separados)
+  y cadena de fallback exacta → sin extensiones → sin variantes → `lang-Script`
+  → `lang` → `en-US`; `libi18n::system` lee y escribe `Language`/`Format` del
+  registro. `nxlocale current/region/set` usa el cliente, valida los tags y
+  admite `/FORMAT:<locale>`. Sondas QEMU: `NXLOCALE` (usuario), `NXLOCALE-ADMIN`
+  (escritura y relectura) y `LOCALEAUTH-USER/ADMIN`. Tests host de tags y
+  fallback en `libi18n`.
+
 - **i18n: motor `i18n.nxl` y cliente `libi18n` (#882).** Fase 1 completa:
   motor sin estado (`.data`/`.bss` vacíos) con `tag_parse`, `catalog_open`,
   `catalog_info`, `catalog_get` y `capabilities`; cliente con carga perezosa
@@ -22,6 +31,11 @@
   #882–#888.
 
 ### Security
+
+- **Escritura del locale del sistema solo para administradores (#883).**
+  `\Registry\Machine\System\CurrentControlSet\Control\Locale` es legible por
+  todos pero escribir/borrar requiere SYSTEM o Administrators; un proceso
+  no-admin recibe `EPERM` (verificado en Ring 3).
 
 - **TLS 1.3 conforme a RFC 8446 y timeouts reales (#773).**
   `connect_timeout_ms` limita solo el connect (derivado del deadline total) y

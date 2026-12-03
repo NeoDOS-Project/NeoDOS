@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+use libi18n::locale::{fallback_chain, Tag, MAX_CHAIN};
 use libneodos::i18n;
 use libneodos::syscall;
 use libneodos::tr_id;
@@ -33,11 +34,83 @@ fn print_help() {
     write_str(b"  NXLOCALE                  shows current locale\r\n");
     write_str(b"  NXLOCALE list             lists available locales\r\n");
     write_str(b"  NXLOCALE region           shows regional formats + text direction\r\n");
-    write_str(b"  NXLOCALE set <locale>     changes system locale\r\n\r\n");
+    write_str(b"  NXLOCALE set <locale> [/FORMAT:<locale>]\r\n");
+    write_str(b"                            changes system locale (admin)\r\n\r\n");
 }
 
 fn is_cmd(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.eq_ignore_ascii_case(y))
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+/// `/SELFTEST[:ADMIN]` (QEMU, #883): read the system locale, build its fallback
+/// chain and list catalogs. A user run also proves writes are denied; an admin
+/// run rewrites the same language/format and reads it back.
+fn run_selftest(admin: bool) -> u32 {
+    let locale = libi18n::system::locale();
+    let mut chain = [*locale.language(); MAX_CHAIN];
+    let chain_len = fallback_chain(locale.language(), &mut chain);
+    if chain_len == 0 || !chain[..chain_len].contains(locale.language()) {
+        write_str(b"[NXLOCALE] FAIL fallback chain\r\n");
+        return 1;
+    }
+    if i18n::i18n_available_locales().is_empty() {
+        write_str(b"[NXLOCALE] FAIL no locales\r\n");
+        return 1;
+    }
+    if admin {
+        let language = *locale.language();
+        if libi18n::system::write_system(&language, Some(&language)).is_err() {
+            write_str(b"[NXLOCALE] FAIL admin set\r\n");
+            return 1;
+        }
+        let after = libi18n::system::locale();
+        if after.language() != &language || after.format() != &language {
+            write_str(b"[NXLOCALE] FAIL admin read-back\r\n");
+            return 1;
+        }
+        write_str(b"[NXLOCALE] PASS admin set lang=");
+        write_str(after.language().as_str().as_bytes());
+        write_str(b" format=");
+        write_str(after.format().as_str().as_bytes());
+        write_str(b"\r\n");
+        return 0;
+    }
+
+    let denied = match syscall::sys_cm_open_key(libi18n::system::LOCALE_KEY) {
+        Ok(fd) => {
+            let result = syscall::sys_cm_set_value(
+                fd,
+                libi18n::system::LANGUAGE_VALUE,
+                syscall::REG_SZ,
+                locale.language().as_bytes(),
+            );
+            let _ = syscall::sys_close(fd);
+            matches!(result, Err(e) if e == syscall::EPERM)
+        }
+        Err(_) => false,
+    };
+    if !denied {
+        write_str(b"[NXLOCALE] FAIL non-admin write was not denied\r\n");
+        return 1;
+    }
+
+    write_str(b"[NXLOCALE] PASS lang=");
+    write_str(locale.language().as_str().as_bytes());
+    write_str(b" format=");
+    write_str(locale.format().as_str().as_bytes());
+    write_str(b" chain=");
+    write_str(chain[0].as_str().as_bytes());
+    write_str(b" acl=denied\r\n");
+    0
+}
+
+fn parse_tag(bytes: &[u8]) -> Option<Tag> {
+    core::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| Tag::parse(s).ok())
 }
 
 #[no_mangle]
@@ -48,15 +121,28 @@ pub extern "C" fn _start() -> ! {
     let raw = libneodos::args::read_args();
     let args = libneodos::args::trim_ascii(&raw);
 
+    if let Some(mode) = libntargs::switch_value(args, b"/SELFTEST") {
+        syscall::sys_exit(run_selftest(mode.eq_ignore_ascii_case(b"ADMIN")));
+    }
+    if libntargs::eq_switch(args, b"/SELFTEST") {
+        syscall::sys_exit(run_selftest(false));
+    }
+
     if args.is_empty() || libneodos::args::is_help_flag(&raw) {
         if libneodos::args::is_help_flag(&raw) {
             print_help();
             syscall::sys_exit(0);
         }
 
+        let locale = libi18n::system::locale();
         write_str(b"\r\n");
         write_str(tr_id!(IDS_CURRENT).as_bytes());
-        write_str(i18n::i18n_language().as_bytes());
+        write_str(locale.language().as_str().as_bytes());
+        if !locale.shares_format() {
+            write_str(b" (format: ");
+            write_str(locale.format().as_str().as_bytes());
+            write_str(b")");
+        }
         write_str(b"\r\n\r\n");
         syscall::sys_exit(0);
     }
@@ -81,9 +167,9 @@ pub extern "C" fn _start() -> ! {
             write_str(b"\r\n");
         } else {
             for locale in locales.split(';') {
-                if !locale.is_empty() {
+                if let Some(tag) = parse_tag(locale.as_bytes()) {
                     write_str(b"  ");
-                    write_str(locale.as_bytes());
+                    write_str(tag.as_str().as_bytes());
                     write_str(b"\r\n");
                 }
             }
@@ -93,50 +179,67 @@ pub extern "C" fn _start() -> ! {
     }
 
     if is_cmd(cmd, b"set") || libntargs::eq_switch(cmd, b"/SET") {
-        let rest = rest;
-        let rest = libneodos::args::trim_ascii(rest);
-
-        if rest.is_empty() {
+        let mut tokens = libneodos::args::trim_ascii(rest)
+            .split(|&b| b == b' ' || b == b'\t')
+            .filter(|part| !part.is_empty());
+        let Some(language_arg) = tokens.next() else {
             write_err(b"\r\n");
             write_err(tr_id!(IDS_ERR_UNKNOWN_LOCALE).as_bytes());
             write_err(b"\r\n\r\n");
             syscall::sys_exit(1);
-        }
-
-        let locale_str = core::str::from_utf8(rest).unwrap_or("");
-        let key = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Locale";
-        match syscall::sys_cm_open_key(key) {
-            Ok(fd) => {
-                match syscall::sys_cm_set_value(fd, "Language", syscall::REG_SZ, locale_str.as_bytes()) {
-                    Ok(_) => {
-                        let _ = syscall::sys_close(fd);
-                        i18n::i18n_reload_all();
-                        write_str(b"\r\n");
-                        write_str(tr_id!(IDS_SET_SUCCESS).as_bytes());
-                        write_str(b"\r\n\r\n");
-                    }
-                    Err(_) => {
-                        let _ = syscall::sys_close(fd);
-                        write_err(b"\r\n");
-                        write_err(tr_id!(IDS_ERR_SET).as_bytes());
-                        write_err(b"\r\n\r\n");
-                        syscall::sys_exit(1);
-                    }
-                }
+        };
+        let language = match parse_tag(language_arg) {
+            Some(tag) => tag,
+            None => {
+                write_err(b"\r\n");
+                write_err(tr_id!(IDS_ERR_UNKNOWN_LOCALE).as_bytes());
+                write_err(b"\r\n\r\n");
+                syscall::sys_exit(1);
             }
-            Err(_) => {
+        };
+        let mut format: Option<Tag> = None;
+        for token in tokens {
+            let Some(value) = libntargs::switch_value(token, b"/FORMAT") else {
                 write_err(b"\r\n");
                 write_err(tr_id!(IDS_ERR_UNKNOWN).as_bytes());
                 write_err(b"\r\n\r\n");
                 syscall::sys_exit(1);
+            };
+            match parse_tag(value) {
+                Some(tag) => format = Some(tag),
+                None => {
+                    write_err(b"\r\n");
+                    write_err(tr_id!(IDS_ERR_UNKNOWN_LOCALE).as_bytes());
+                    write_err(b"\r\n\r\n");
+                    syscall::sys_exit(1);
+                }
             }
         }
-        syscall::sys_exit(0);
+
+        match libi18n::system::write_system(&language, format.as_ref()) {
+            Ok(()) => {
+                i18n::i18n_reload_all();
+                write_str(b"\r\n");
+                write_str(tr_id!(IDS_SET_SUCCESS).as_bytes());
+                write_str(b"\r\n\r\n");
+                syscall::sys_exit(0);
+            }
+            Err(_) => {
+                write_err(b"\r\n");
+                write_err(tr_id!(IDS_ERR_SET).as_bytes());
+                write_err(b"\r\n\r\n");
+                syscall::sys_exit(1);
+            }
+        }
     }
 
     if is_cmd(cmd, b"region") || libntargs::eq_switch(cmd, b"/REGION") {
+        let locale = libi18n::system::locale();
         write_str(b"\r\n");
         write_str(tr_id!(IDS_REGION).as_bytes());
+        write_str(b"\r\n");
+        write_str(b"  format: ");
+        write_str(locale.format().as_str().as_bytes());
         write_str(b"\r\n");
         match i18n::i18n_region() {
             Some(r) => {

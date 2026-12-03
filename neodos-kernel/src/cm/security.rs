@@ -25,12 +25,26 @@ use super::hive::Hive;
 /// Registry subtree that owns the system trust store.
 pub const TRUST_STORE_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS\\Trust";
 
+/// Registry key that owns the machine-wide locale (#883).
+pub const LOCALE_KEY: &str =
+    "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Locale";
+
 lazy_static! {
     /// DACL of [`TRUST_STORE_KEY`]:
     /// * `Everyone` can read public anchors.
     /// * Administrators/SYSTEM can do everything (the token admin flag also
     ///   grants access through `se_access_check`).
     static ref TRUST_SD: SecurityDescriptor = {
+        let mut dacl = Acl::new();
+        dacl.insert_ace_canonical(Ace::allow(sid_world(), ACCESS_READ));
+        dacl.insert_ace_canonical(Ace::allow(sid_builtin_system(), ACCESS_ALL));
+        dacl.insert_ace_canonical(Ace::allow(sid_builtin_administrators(), ACCESS_ALL));
+        SecurityDescriptor::new().with_dacl(dacl)
+    };
+
+    /// DACL of [`LOCALE_KEY`]: everyone reads the current locale; only
+    /// administrators/SYSTEM may change it.
+    static ref LOCALE_SD: SecurityDescriptor = {
         let mut dacl = Acl::new();
         dacl.insert_ace_canonical(Ace::allow(sid_world(), ACCESS_READ));
         dacl.insert_ace_canonical(Ace::allow(sid_builtin_system(), ACCESS_ALL));
@@ -67,22 +81,49 @@ pub fn path_contains_trust(path: &str) -> bool {
     path_is_protected(path)
 }
 
-/// Check an open/write against the trust DACL. Paths outside the trust subtree
-/// are unprotected (as before).
-pub fn authorize_token(token: &Token, path: &str, access: u32) -> bool {
-    if !path_is_protected(path) {
-        return true;
+/// True when `path` is the locale key or a descendant of it.
+pub fn path_is_locale(path: &str) -> bool {
+    let prefix = LOCALE_KEY.as_bytes();
+    let bytes = path.as_bytes();
+    if bytes.len() < prefix.len() || !bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return false;
     }
-    se_access_check(token, Some(&TRUST_SD), access)
+    bytes.len() == prefix.len() || bytes[prefix.len()] == b'\\'
+}
+
+/// True when `path` is the locale key, one of its ancestors, or a descendant.
+pub fn path_contains_locale(path: &str) -> bool {
+    let locale = LOCALE_KEY.as_bytes();
+    let bytes = path.as_bytes();
+    if bytes.len() <= locale.len() {
+        return bytes.eq_ignore_ascii_case(&locale[..bytes.len()])
+            && (bytes.len() == locale.len() || locale[bytes.len()] == b'\\');
+    }
+    path_is_locale(path)
+}
+
+/// Check an open/write against the protected DACLs (trust store and locale).
+/// Paths outside both subtrees are unprotected (as before).
+pub fn authorize_token(token: &Token, path: &str, access: u32) -> bool {
+    if path_is_protected(path) {
+        return se_access_check(token, Some(&TRUST_SD), access);
+    }
+    if path_is_locale(path) {
+        return se_access_check(token, Some(&LOCALE_SD), access);
+    }
+    true
 }
 
 /// Check a key deletion. Ancestors of the trust root are protected too,
 /// because deleting them deletes the store.
 pub fn authorize_delete_token(token: &Token, path: &str) -> bool {
-    if !path_contains_trust(path) {
-        return true;
+    if path_contains_trust(path) {
+        return se_access_check(token, Some(&TRUST_SD), ACCESS_DELETE);
     }
-    se_access_check(token, Some(&TRUST_SD), ACCESS_DELETE)
+    if path_contains_locale(path) {
+        return se_access_check(token, Some(&LOCALE_SD), ACCESS_DELETE);
+    }
+    true
 }
 
 /// Full Ob path of a key relative to the hive root. Pure: the caller holds
