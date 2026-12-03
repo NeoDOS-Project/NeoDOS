@@ -394,6 +394,7 @@ fn last_header(payload: &[u8]) -> [u8; 5] {
 
 const MAX_CERT_CHAIN: usize = 8;
 const MAX_CERTIFICATE_BYTES: usize = 48 * 1024;
+const MAX_CERT_CHAIN_BYTES: usize = 128 * 1024;
 
 fn parse_certificate_message(body: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
     // context (u8 len, must be 0 for the server), certificate_list (u24 len),
@@ -408,6 +409,7 @@ fn parse_certificate_message(body: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
     let mut pos = 4usize;
     let end = 4 + list_len;
     let mut chain = Vec::new();
+    let mut total_bytes = 0usize;
     while pos < end {
         if chain.len() >= MAX_CERT_CHAIN || pos + 3 > end {
             return Err(TlsError::Protocol);
@@ -417,6 +419,10 @@ fn parse_certificate_message(body: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
             | body[pos + 2] as usize;
         pos += 3;
         if len == 0 || len > MAX_CERTIFICATE_BYTES || pos + len > end {
+            return Err(TlsError::Protocol);
+        }
+        total_bytes += len;
+        if total_bytes > MAX_CERT_CHAIN_BYTES {
             return Err(TlsError::Protocol);
         }
         chain.push(body[pos..pos + len].to_vec());
@@ -820,6 +826,25 @@ mod tests {
     #[test]
     fn scripted_message_flood_is_protocol() {
         assert_eq!(run_scripted(Mode::MessageFlood), TlsError::Protocol);
+    }
+
+    #[test]
+    fn certificate_chain_total_bytes_are_bounded() {
+        // Three 45 KiB certificates exceed the 128 KiB chain budget while each
+        // one is still under the per-certificate limit.
+        let der = vec![0u8; 45 * 1024];
+        let mut list = Vec::new();
+        for _ in 0..3 {
+            let len = (der.len() as u32).to_be_bytes();
+            list.extend_from_slice(&len[1..]);
+            list.extend_from_slice(&der);
+            list.extend_from_slice(&[0, 0]);
+        }
+        let mut body = vec![0u8];
+        let len = (list.len() as u32).to_be_bytes();
+        body.extend_from_slice(&len[1..]);
+        body.extend_from_slice(&list);
+        assert_eq!(parse_certificate_message(&body), Err(TlsError::Protocol));
     }
 
     #[test]

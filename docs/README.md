@@ -67,6 +67,7 @@
 |----------|-------------|
 | [Stack](networking/stack.md) | TCP/IP stack, sockets, DHCP, e1000 |
 | [Userland](networking/userland.md) | Network userland architecture |
+| [TLS / X.509](networking/tls-x509.md) | TLS 1.3 profile, chain validation and limitations |
 
 ## Security
 

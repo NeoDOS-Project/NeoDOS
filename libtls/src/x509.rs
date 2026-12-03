@@ -4,7 +4,8 @@
 //! signatures, `basicConstraints`, `keyUsage` for anchors and intermediates,
 //! `subjectAltName` (dNSName / iPAddress), validity windows, `pathLenConstraint`
 //! and a bounded chain walk. Name constraints and revocation are not
-//! implemented (documented gap); `must-staple`/SCT are not enforced.
+//! implemented (documented in `docs/networking/tls-x509.md`); a leaf that
+//! requires OCSP stapling is rejected, and embedded SCTs are informational.
 
 use alloc::vec::Vec;
 
@@ -26,6 +27,8 @@ pub enum X509Error {
     NotACa,
     KeyUsageNotCertSign,
     PathLenExceeded,
+    /// The leaf requires a feature we do not implement (TLS must-staple).
+    UnsupportedFeature,
 }
 
 impl X509Error {
@@ -46,6 +49,9 @@ impl X509Error {
                 "certificate chain: issuer keyUsage does not allow keyCertSign"
             }
             X509Error::PathLenExceeded => "certificate chain: path length exceeded",
+            X509Error::UnsupportedFeature => {
+                "certificate chain: required feature is not supported (must-staple)"
+            }
         }
     }
 }
@@ -78,6 +84,9 @@ const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
 const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
 const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
 const OID_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+const OID_TLS_FEATURE: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x18];
+const OID_SCT_LIST: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x02];
+const TLS_FEATURE_STATUS_REQUEST: u32 = 5;
 // Common critical extensions we understand well enough to accept without
 // acting on them (policies, AIA/CRL pointers, SKI/AKI). Anything else that is
 // critical is rejected per RFC 5280.
@@ -87,8 +96,6 @@ const KNOWN_CRITICAL: &[&[u8]] = &[
     &[0x55, 0x1d, 0x20], // certificatePolicies
     &[0x55, 0x1d, 0x1f], // cRLDistributionPoints
     &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01], // authorityInfoAccess
-    &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x18], // TLS Feature
-    &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x02], // SCT list
 ];
 
 /// A parsed certificate. All slices point into the input DER.
@@ -115,6 +122,9 @@ pub struct Certificate<'a> {
     pub key_cert_sign: bool,
     /// `extKeyUsage` contains `serverAuth` (true when the extension is absent).
     pub server_auth: bool,
+    /// TLS Feature requests `status_request` (must-staple); we do not validate
+    /// OCSP staples, so such leaves are rejected.
+    pub requires_staple: bool,
     /// Signature algorithm; `None` when unsupported (usable as a trust anchor,
     /// not verifiable as an issuer).
     pub sig_alg: Option<SigAlg>,
@@ -188,6 +198,7 @@ pub fn parse_certificate(der: &[u8]) -> core::result::Result<Certificate<'_>, X5
     let mut digital_signature = true;
     let mut key_cert_sign = true;
     let mut server_auth = true;
+    let mut requires_staple = false;
 
     // Optional issuerUniqueID [1], subjectUniqueID [2], extensions [3].
     while !t.is_empty() {
@@ -241,6 +252,24 @@ pub fn parse_certificate(der: &[u8]) -> core::result::Result<Certificate<'_>, X5
                         }
                         server_auth = found;
                     }
+                    OID_TLS_FEATURE => {
+                        let mut tf = Der::new(value.value);
+                        let mut list = tf.expect_sequence()?;
+                        while !list.is_empty() {
+                            let tlv = list.next_tlv()?;
+                            let v = integer_bytes(&tlv)?;
+                            let n = non_negative_u32(v).ok_or(X509Error::BadCertificate)?;
+                            if n == TLS_FEATURE_STATUS_REQUEST {
+                                requires_staple = true;
+                            }
+                        }
+                    }
+                    OID_SCT_LIST => {
+                        // Embedded SCTs are informational; CT log
+                        // verification is not implemented. They never make a
+                        // certificate valid on their own, so accepting them
+                        // here does not weaken authentication.
+                    }
                     OID_SAN => {
                         let mut san = Der::new(value.value);
                         let mut names = san.expect_sequence()?;
@@ -293,6 +322,7 @@ pub fn parse_certificate(der: &[u8]) -> core::result::Result<Certificate<'_>, X5
         digital_signature,
         key_cert_sign,
         server_auth,
+        requires_staple,
         sig_alg,
         signature,
     })
@@ -495,8 +525,15 @@ pub fn verify_chain(
         return Err(X509Error::BadCertificate);
     }
     let leaf = &chain[0];
+    if leaf.is_ca {
+        // An end entity must not be a CA (RFC 5280 §4.2.1.9).
+        return Err(X509Error::BadCertificate);
+    }
     if !leaf.digital_signature || !leaf.server_auth {
         return Err(X509Error::BadCertificate);
+    }
+    if leaf.requires_staple {
+        return Err(X509Error::UnsupportedFeature);
     }
     if !hostname_matches(leaf, host) {
         return Err(X509Error::HostnameMismatch);
@@ -596,6 +633,11 @@ pub fn verify_chain(
         if !candidate.key_cert_sign {
             return Err(X509Error::KeyUsageNotCertSign);
         }
+        if !candidate.server_auth {
+            // A CA with an EKU that excludes serverAuth may not issue TLS
+            // server certificates (RFC 5280 §4.2.1.12).
+            return Err(X509Error::BadCertificate);
+        }
         if let Some(limit) = candidate.path_len {
             if depth as u32 > limit {
                 return Err(X509Error::PathLenExceeded);
@@ -630,6 +672,10 @@ mod fixture_tests {
     macro_rules! leaf_valid_expired_root { () => { fixtures().leaf_valid_expired_root.as_slice() } }
     macro_rules! leaf_other_ca { () => { fixtures().leaf_other_ca.as_slice() } }
     macro_rules! leaf_bad_ku { () => { fixtures().leaf_bad_ku.as_slice() } }
+    macro_rules! leaf_ca { () => { fixtures().leaf_ca.as_slice() } }
+    macro_rules! leaf_must_staple { () => { fixtures().leaf_must_staple.as_slice() } }
+    macro_rules! leaf_via_client_eku { () => { fixtures().leaf_via_client_eku.as_slice() } }
+    macro_rules! int_client_eku { () => { fixtures().intermediate_client_eku.as_slice() } }
     macro_rules! leaf_via_intermediate { () => { fixtures().leaf_via_intermediate.as_slice() } }
     macro_rules! leaf_via_bad_ku { () => { fixtures().leaf_via_bad_ku.as_slice() } }
     macro_rules! leaf_pathlen0 { () => { fixtures().leaf_pathlen0.as_slice() } }
@@ -774,6 +820,33 @@ mod fixture_tests {
         assert_eq!(
             verify_chain(&[leaf300, int300], &roots(&[root_rsa!()]), HOST, NOW),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn rejects_a_leaf_with_ca_true() {
+        assert_eq!(
+            check(&[leaf_ca!()], &[root_rsa!()], HOST),
+            Err(X509Error::BadCertificate)
+        );
+    }
+
+    #[test]
+    fn rejects_must_staple_without_ocsp_validation() {
+        assert_eq!(
+            check(&[leaf_must_staple!()], &[root_rsa!()], HOST),
+            Err(X509Error::UnsupportedFeature)
+        );
+    }
+
+    #[test]
+    fn rejects_an_intermediate_restricted_to_client_auth() {
+        let leaf = parse(leaf_via_client_eku!());
+        let intermediate = parse(int_client_eku!());
+        let chain = [leaf, intermediate];
+        assert_eq!(
+            verify_chain(&chain, &roots(&[root_rsa!()]), HOST, NOW),
+            Err(X509Error::BadCertificate)
         );
     }
 
