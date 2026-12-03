@@ -6,6 +6,15 @@
 
 ### Added
 
+- **i18n: packs de idioma (`locale-pack.toml`, #887).** Nuevo crate
+  `libi18n-pack` con parser/builder del manifiesto, validación de rutas
+  (`<tag>/<app>.nlt`, sin `..` ni rutas absolutas), CRC32 por archivo y
+  verificación del header NLT. `neolocale pack/verify/install` empaqueta un
+  directorio, verifica e instala en `NeoDOS/System/Globalization`. Sonda Ring 3
+  `PACKTEST`: manifiesto de dos catálogos, instalación y relectura, rechazo de
+  catálogo corrupto y de ruta con traversal. Tests host del manifiesto,
+  duplicados, CRC inválido, ABI futura y corrupción.
+
 - **i18n: formatos regionales en `i18n.nxl` (#886).** `format_number`,
   `format_currency`, `format_percent`, `format_date`, `format_time` y
   `format_unit` usan el bloque regional del catálogo (separadores, agrupación,

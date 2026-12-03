@@ -204,6 +204,8 @@ pub extern "C" fn _start() -> ! {
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "LOCALEAUTH-ADMIN", false, b"LOCALEAUTH-ADMIN");
         try_spawn_test_with_args("C:\\Programs\\nxlocale.nxe", "NXLOCALE", true, b"/SELFTEST");
         try_spawn_test_with_args("C:\\Programs\\nxlocale.nxe", "NXLOCALE-ADMIN", false, b"/SELFTEST:ADMIN");
+        // #887 phase 5: locale pack install/verify/corruption.
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "PACKTEST", false, b"PACKTEST");
         // #886: graphical-free regional data and datetime integration.
         try_spawn_test_with_args("C:\\Programs\\nxlocale.nxe", "NXLOCALE-REGION", true, b"region");
         try_spawn_test_with_args("C:\\Programs\\datetime.nxe", "DATETIME", true, b"/SELFTEST");

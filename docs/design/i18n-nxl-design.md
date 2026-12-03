@@ -1663,6 +1663,14 @@ empieza la siguiente sin revisar la anterior.
   - Integración opcional con `.nxp`/NeoDOS Update.
 - **Aceptación:** instalar/eliminar un locale sin recompilar; el runtime lo
   detecta; un pack corrupto se rechaza; el sistema sigue arrancando si falta.
+- **Estado (parcial, #887):** manifiesto `locale-pack.toml` (subconjunto TOML
+  estricto) en `libi18n-pack`, con builder, parser, validación de rutas
+  (`<tag>/<app>.nlt`, sin `..`/absolutas), CRC32 por archivo y verificación del
+  header NLT. `neolocale pack/verify/install` empaqueta un directorio,
+  verifica CRCs e instala en `<root>/NeoDOS/System/Globalization`. Sonda Ring 3
+  `PACKTEST`: round-trip de dos catálogos, instalación y relectura, corrupción
+  y traversal. Pendiente: firma del pack, reparto explícito `<locale>/<lang>`
+  en el manifiesto y `uninstall`.
 - **Tests:** host de manifiesto; QEMU de instalación; corrupción.
 - **Riesgo:** atomicidad del VFS; documentar y no prometer de más.
 

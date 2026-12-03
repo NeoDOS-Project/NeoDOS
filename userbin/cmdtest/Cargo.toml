@@ -14,6 +14,7 @@ libclock = { path = "../../libclock", features = ["sys"] }
 libtrust = { path = "../../libtrust", features = ["store"] }
 libneodos = { path = "../../libneodos" }
 libi18n = { path = "../../libi18n" }
+libi18n-pack = { path = "../../libi18n-pack" }
 
 [profile.release]
 panic = "abort"

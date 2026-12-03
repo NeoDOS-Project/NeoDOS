@@ -148,6 +148,8 @@ const TRUST_PERSIST_ARG: &[u8] = b"TRUSTPERSIST";
 
 /// Phase 1 probe for `i18n.nxl` (#882): exercises the real Ring 3 client.
 const I18N_ARG: &[u8] = b"I18NTEST";
+/// Phase 5 probe (#887): locale pack manifest, verification and install.
+const PACK_ARG: &[u8] = b"PACKTEST";
 /// Phase 2a probes (#883): the system locale is read-only for users.
 const LOCALE_USER_ARG: &[u8] = b"LOCALEAUTH-USER";
 const LOCALE_ADMIN_ARG: &[u8] = b"LOCALEAUTH-ADMIN";
@@ -700,6 +702,107 @@ fn region_matches(catalog: &libi18n::Catalog, expected: &[&[u8]; 6]) -> bool {
     true
 }
 
+fn pack_write_file(path: &str, data: &[u8]) -> Result<u8, i64> {
+    let fd = syscall::ob_file_create(path)?;
+    if syscall::sys_ob_set_info(fd, syscall::ObSetInfoClass::WriteContent, data).is_err() {
+        let _ = syscall::ob_file_delete(fd);
+        return Err(-1);
+    }
+    Ok(fd)
+}
+
+/// #887: round-trip a two-file locale pack, install it, then prove that a
+/// corrupted catalog and a traversal path are rejected.
+fn run_pack_probe() -> u32 {
+    use libi18n_pack::{parse, verify_file, write_manifest, Error, FileEntry, MAX_FILES};
+
+    let files = [
+        ("es-ES/packprobe.nlt", I18N_HELLO),
+        ("es-ES/packprobe2.nlt", I18N_PLURAL),
+    ];
+    let mut manifest_bytes = [0u8; 1024];
+    let n = match write_manifest("es-ES", "1.0.0", &files, &mut manifest_bytes) {
+        Ok(n) => n,
+        Err(_) => {
+            write_str(b"[PACK] FAIL build manifest\r\n");
+            return 1;
+        }
+    };
+    let mut storage = [FileEntry { path: "", crc32: 0, size: 0 }; MAX_FILES];
+    let manifest = match parse(&manifest_bytes[..n], &mut storage) {
+        Ok(m) => m,
+        Err(_) => {
+            write_str(b"[PACK] FAIL parse manifest\r\n");
+            return 1;
+        }
+    };
+    if manifest.tag != "es-ES" || manifest.files.len() != 2 {
+        write_str(b"[PACK] FAIL manifest fields\r\n");
+        return 1;
+    }
+    for (entry, (_, data)) in manifest.files.iter().zip(files.iter()) {
+        if verify_file(entry, data).is_err() {
+            write_str(b"[PACK] FAIL verify fixture\r\n");
+            return 1;
+        }
+    }
+
+    // Install both catalogs into the real Globalization tree, then read back.
+    for (entry, (_, data)) in manifest.files.iter().zip(files.iter()) {
+        let path = alloc::format!("C:\\NeoDOS\\System\\Globalization\\{}", entry.path);
+        let fd = match pack_write_file(&path, data) {
+            Ok(fd) => fd,
+            Err(_) => {
+                write_str(b"[PACK] FAIL install write\r\n");
+                return 1;
+            }
+        };
+        let _ = syscall::sys_close(fd);
+        let mut reader = match libneodos::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(_) => {
+                write_str(b"[PACK] FAIL installed open\r\n");
+                return 1;
+            }
+        };
+        let mut buf = alloc::vec![0u8; data.len() + 16];
+        let read = reader.read(&mut buf).unwrap_or(0);
+        drop(reader);
+        if verify_file(entry, &buf[..read]).is_err() {
+            write_str(b"[PACK] FAIL installed verify\r\n");
+            return 1;
+        }
+        let fd = match syscall::ob_file_create(&path) {
+            Ok(fd) => fd,
+            Err(_) => {
+                write_str(b"[PACK] FAIL reopen installed\r\n");
+                return 1;
+            }
+        };
+        let _ = syscall::ob_file_delete(fd);
+    }
+
+    // Corruption: flip one byte of the first catalog.
+    let mut corrupt = alloc::vec![0u8; I18N_HELLO.len()];
+    corrupt.copy_from_slice(I18N_HELLO);
+    corrupt[20] ^= 0x40;
+    if verify_file(&manifest.files[0], &corrupt) != Err(Error::BadFile) {
+        write_str(b"[PACK] FAIL corrupt catalog accepted\r\n");
+        return 1;
+    }
+
+    // Traversal and duplicate entries never reach verification.
+    let bad = b"[pack]\ntag = \"es-ES\"\nversion = \"1\"\n\n[[files]]\npath = \"es-ES/../evil.nlt\"\ncrc32 = \"00000000\"\nsize = 1\n";
+    let mut bad_storage = [FileEntry { path: "", crc32: 0, size: 0 }; MAX_FILES];
+    if parse(bad, &mut bad_storage).err() != Some(Error::BadPath) {
+        write_str(b"[PACK] FAIL traversal accepted\r\n");
+        return 1;
+    }
+
+    write_str(b"[PACK] PASS manifest/verify/install/corrupt/traversal\r\n");
+    0
+}
+
 /// #883: a non-admin must get EPERM when writing the system locale, while an
 /// administrator can rewrite the current value (a no-op for the running boot).
 fn run_locale_auth_probe(as_user: bool) -> u32 {
@@ -1034,6 +1137,9 @@ pub extern "C" fn _start() -> ! {
     }
     if libneodos::args::trim_ascii(&raw_args) == I18N_ARG {
         syscall::sys_exit(run_i18n_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == PACK_ARG {
+        syscall::sys_exit(run_pack_probe());
     }
     if libneodos::args::trim_ascii(&raw_args) == LOCALE_USER_ARG {
         syscall::sys_exit(run_locale_auth_probe(true));
