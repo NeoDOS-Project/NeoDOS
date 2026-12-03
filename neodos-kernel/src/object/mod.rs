@@ -381,6 +381,33 @@ pub fn register_object_tests() {
         ob_close_object(id).unwrap();
     });
 
+    test_case!("ob_open_path_protects_system_config_files", {
+        // #786: the hive and the trust bundle are readable by everyone but
+        // writable only by SYSTEM/Administrators (image entries use the safe
+        // default DACL when security_id = 0).
+        use crate::security::acl::ACCESS_READ;
+        use crate::security::token::Token;
+
+        let user = Token::new_user();
+        let admin = Token::new_admin();
+        for file in ["SYSTEM.hiv", "roots.der"] {
+            let path = alloc::format!(
+                "\\Global\\FileSystem\\C:\\NeoDOS\\System\\config\\{}",
+                file
+            );
+            let id = ob_open_path(&path, &user, ACCESS_READ)
+                .unwrap_or_else(|_| panic!("user cannot read {}", file));
+            ob_close_object(id).unwrap();
+            test_eq!(
+                ob_open_path(&path, &user, crate::security::acl::ACCESS_WRITE),
+                Err(ObError::AccessDenied)
+            );
+            let id = ob_open_path(&path, &admin, crate::security::acl::ACCESS_WRITE)
+                .unwrap_or_else(|_| panic!("admin cannot write {}", file));
+            ob_close_object(id).unwrap();
+        }
+    });
+
     test_case!("ob_open_path_non_existent_object_in_namespace", {
         // Path exists in namespace but ObId doesn't match any ObObject
         let admin_token = crate::security::token::Token::new_admin();
