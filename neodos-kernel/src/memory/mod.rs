@@ -167,16 +167,18 @@ fn overlaps_window(start: u64, size: u64) -> bool {
 /// Place the bitmap in writable memory, preferring the highest clean segment
 /// (away from low memory and the user window). Returns 0 if no candidate is
 /// usable, in which case the caller retries with the legacy bitmap size.
-fn place_bitmap(segments: &mut [(u64, u64)], count: usize, pages: usize) -> u64 {
+/// `avoid` is a live range (the boot stack) the bitmap must never overlap.
+fn place_bitmap(segments: &mut [(u64, u64)], count: usize, pages: usize, avoid: (u64, u64)) -> u64 {
     let bytes = pages as u64 * PAGE_SIZE;
     if bytes == 0 { return 0; }
+    let overlaps_avoid = |candidate: u64| candidate < avoid.1 && avoid.0 < candidate + bytes;
 
     // Highest first: keeps low memory contiguous and avoids the user window.
     for seg in segments[..count].iter_mut().rev() {
         let (s, e) = *seg;
         if e - s < bytes { continue; }
         let candidate = e - bytes;
-        if candidate < BITMAP_MIN_PHYS || overlaps_window(candidate, bytes) { continue; }
+        if candidate < BITMAP_MIN_PHYS || overlaps_window(candidate, bytes) || overlaps_avoid(candidate) { continue; }
         if !unsafe { range_writable(candidate, bytes) } { continue; }
         *seg = (s, candidate);
         return candidate;
@@ -186,7 +188,7 @@ fn place_bitmap(segments: &mut [(u64, u64)], count: usize, pages: usize) -> u64 
         let (s, e) = *seg;
         if e - s < bytes { continue; }
         let candidate = s;
-        if candidate < BITMAP_MIN_PHYS || overlaps_window(candidate, bytes) { continue; }
+        if candidate < BITMAP_MIN_PHYS || overlaps_window(candidate, bytes) || overlaps_avoid(candidate) { continue; }
         if !unsafe { range_writable(candidate, bytes) } { continue; }
         *seg = (candidate + bytes, e);
         return candidate;
@@ -348,8 +350,18 @@ pub fn init(boot_info: &crate::BootInfo) {
     let mut bitmap_pages = bitmap_words.saturating_mul(8).div_ceil(4096);
     let mut bitmap_phys = 0u64;
 
+    // The firmware memory map reports the whole 1 MiB..end as usable, but the
+    // kernel image, the live boot stack and low memory are still in use. The
+    // bitmap was placed at 0x1f03f000, inside the BSP stack, and corrupted it
+    // (wild jumps / BTree pointers) (#844). Reserve a generous window around
+    // the current RSP and keep the bitmap out of it.
+    let boot_rsp = unsafe { crate::hal::raw::raw_read_rsp() };
+    let stack_lo = boot_rsp.saturating_sub(128 * 1024) & !0xFFF;
+    let stack_hi = (boot_rsp + 64 * 1024 + 0xFFF) & !0xFFF;
+    let avoid = (stack_lo, stack_hi);
+
     if bitmap_pages > 0 {
-        bitmap_phys = place_bitmap(&mut clean_segments, clean_count, bitmap_pages);
+        bitmap_phys = place_bitmap(&mut clean_segments, clean_count, bitmap_pages, avoid);
         if bitmap_phys == 0 {
             // Retry with the legacy 4 GB tracking bitmap (128 KB). This is a
             // last resort for maps where no writable segment fits the full
@@ -361,7 +373,7 @@ pub fn init(boot_info: &crate::BootInfo) {
             );
             bitmap_words = crate::memory::buddy::LEGACY_BITMAP_WORDS;
             bitmap_pages = bitmap_words.saturating_mul(8).div_ceil(4096);
-            bitmap_phys = place_bitmap(&mut clean_segments, clean_count, bitmap_pages);
+            bitmap_phys = place_bitmap(&mut clean_segments, clean_count, bitmap_pages, avoid);
         }
         if bitmap_phys == 0 {
             panic!("Cannot allocate bitmap pages for buddy allocator");
@@ -390,6 +402,24 @@ pub fn init(boot_info: &crate::BootInfo) {
     if bitmap_phys > 0 && bitmap_pages > 0 {
         buddy::mark_used_region(bitmap_phys, bitmap_pages as u64 * 4096);
     }
+
+    // Low memory (real-mode IVT/trampoline), the loaded kernel image and the
+    // live boot stack are reported as usable by firmware but must never be
+    // handed out: the bitmap itself was placed inside the BSP stack (#844).
+    let kernel_end = unsafe {
+        extern "C" { static __kernel_end: u8; }
+        (&__kernel_end as *const u8 as u64 + 0xFFF) & !0xFFF
+    };
+    buddy::mark_used_region(0, 0x10_0000);
+    buddy::mark_used_region(0x10_0000, kernel_end.saturating_sub(0x10_0000));
+    buddy::mark_used_region(stack_lo, stack_hi.saturating_sub(stack_lo));
+    kinfo!(
+        LogSubsys::Memory,
+        "Reserved low memory, kernel image 0x100000..0x{:x} and boot stack 0x{:x}..0x{:x}",
+        kernel_end,
+        stack_lo,
+        stack_hi
+    );
 
     // #761: the user window (4-36 MB) is identity-mapped with USER_ACCESSIBLE
     // in the shared page tables. Those physical frames belong to Ring 3 code

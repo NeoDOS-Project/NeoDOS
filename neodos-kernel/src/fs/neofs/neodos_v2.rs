@@ -222,20 +222,20 @@ impl NeoDosFsV2 {
             }
             return self.save_sb().map_err(|_| VfsError::IOError);
         };
-        let current_dir_root = self
-            .inode_cache
-            .get(parent as usize)
-            .and_then(|x| x.as_ref())
-            .map(|c| c.root)
-            .ok_or(VfsError::IOError)?;
-        entry.security_id = id;
+        // Resolve the parent's live root: another handle may have COW'd it
+        // since this inode was cached (#756). Refresh the entry too, so the
+        // insert does not resurrect an obsolete DirEntry.
+        let current_dir_root = self.live_dir_root(parent).ok_or(VfsError::IOError)?;
+        let name_str = core::str::from_utf8(&entry.name).map_err(|_| VfsError::InvalidPath)?;
+        let mut live = dir_lookup(self, current_dir_root, name_str).unwrap_or(entry);
+        live.security_id = id;
         let mut tmp = [0u8; DIRENTRY_SIZE];
-        entry.serialize(&mut tmp);
+        live.serialize(&mut tmp);
         let mut garbage = Vec::new();
         let new_dir_root = BTree::insert_tracked(
             self,
             current_dir_root,
-            &entry.name,
+            &live.name,
             &tmp,
             &mut garbage,
         )
@@ -252,7 +252,7 @@ impl NeoDosFsV2 {
             if !c.entry.is_dir() {
                 c.root = new_dir_root;
             }
-            c.entry = entry;
+            c.entry = live;
         }
         self.save_sb().map_err(|_| VfsError::IOError)
     }
@@ -589,6 +589,76 @@ impl NeoDosFsV2 {
         let i = self.next_inode; self.next_inode += 1; i
     }
 
+    /// Live B-tree root of a directory inode (#756).
+    ///
+    /// The cached `root` can be stale after another handle COWs the directory.
+    /// Resolve the directory entry through the live tree of its parent,
+    /// recursively up to the volume root. Returns `None` for a deleted/
+    /// inconsistent inode.
+    fn live_dir_root(&self, inode: u32) -> Option<u64> {
+        self.live_dir_root_at(inode, 0)
+    }
+
+    fn live_dir_root_at(&self, inode: u32, depth: usize) -> Option<u64> {
+        if inode == 0 {
+            return Some(self.sb.root_btree_lba);
+        }
+        if depth > 64 {
+            return None;
+        }
+        let cached = self.inode_cache.get(inode as usize).and_then(|x| x.as_ref())?;
+        let parent = cached.parent?;
+        let parent_root = self.live_dir_root_at(parent, depth + 1)?;
+        let name = core::str::from_utf8(&cached.entry.name).ok()?;
+        let entry = dir_lookup(self, parent_root, name)?;
+        if !entry.is_dir() {
+            return None;
+        }
+        Some(entry.extent_lba)
+    }
+
+    /// Current on-disk entry for a file/directory inode (#756). File writes
+    /// must start from the live size/extent, not from the cached snapshot.
+    fn live_entry(&self, inode: u32) -> Option<DirEntryV2> {
+        if inode == 0 {
+            return None;
+        }
+        let cached = self.inode_cache.get(inode as usize).and_then(|x| x.as_ref())?;
+        let parent = cached.parent?;
+        let parent_root = self.live_dir_root(parent)?;
+        let name = core::str::from_utf8(&cached.entry.name).ok()?;
+        dir_lookup(self, parent_root, name)
+    }
+
+    /// Invalidate every cached inode for `(parent, name, is_dir)` after a
+    /// delete, so an old handle cannot resurrect the entry (#756).
+    fn invalidate_cached_child(&mut self, parent: u32, name: &[u8], is_dir: bool) {
+        for slot in self.inode_cache.iter_mut() {
+            if let Some(cached) = slot {
+                if cached.parent == Some(parent)
+                    && cached.entry.is_dir() == is_dir
+                    && cached.entry.name == name
+                {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    /// Update cached entries after a rename (the inode keeps its identity).
+    fn rename_cached_child(&mut self, parent: u32, old: &[u8], new: &[u8], is_dir: bool) {
+        for slot in self.inode_cache.iter_mut() {
+            if let Some(cached) = slot {
+                if cached.parent == Some(parent)
+                    && cached.entry.is_dir() == is_dir
+                    && cached.entry.name == old
+                {
+                    cached.entry.name = new.to_vec();
+                }
+            }
+        }
+    }
+
     /// Cachear una entrada. Para directorios, `root` es la raíz de su B-tree
     /// (`entry.extent_lba`); para ficheros, `fallback_root` (raíz del directorio
     /// padre). `parent` es el inode del directorio que la contiene.
@@ -602,24 +672,23 @@ impl NeoDosFsV2 {
         // bloque rompía al otro y, en cascada, los datos de un fichero podían
         // acabar siendo un nodo del árbol (#753).
         let root = if entry.is_dir() { entry.extent_lba } else { fallback_root };
-        if entry.is_dir() && entry.extent_lba > 0 {
-            // La identidad de un directorio es (padre, nombre), no su raíz: el
-            // LBA de la raíz cambia en cada COW y, además, los LBAs se
-            // reutilizan tras liberar un bloque. Comparar por raíz fusionaba
-            // dos directorios distintos (p. ej. C:\NeoDOS y C:\Users\NeoDOS)
-            // en un único inode: la propagación del COW actualizaba la entrada
-            // equivocada y dejaba la otra apuntando a un bloque ya liberado,
-            // que luego se reasignaba a los datos de un fichero (#753).
-            for i in 0..self.inode_cache.len() {
-                if let Some(c) = &self.inode_cache[i] {
-                    if c.parent == Some(parent) && c.entry.is_dir() && c.entry.name == entry.name {
-                        let i = i as u32;
-                        if let Some(c) = self.inode_cache[i as usize].as_mut() {
-                            c.root = root;
-                            c.entry = entry;
-                        }
-                        return i;
+        let is_dir = entry.is_dir();
+        // La identidad es (padre, nombre, tipo), no la raíz: el LBA cambia en
+        // cada COW y se reutiliza tras liberar. Esto vale también para
+        // ficheros: dos lookups del mismo nombre deben compartir inodo para
+        // que dos handles no diverjan tamaño/extent (#756).
+        for i in 0..self.inode_cache.len() {
+            if let Some(c) = &self.inode_cache[i] {
+                if c.parent == Some(parent)
+                    && c.entry.is_dir() == is_dir
+                    && c.entry.name == entry.name
+                {
+                    let i = i as u32;
+                    if let Some(c) = self.inode_cache[i as usize].as_mut() {
+                        c.root = root;
+                        c.entry = entry;
                     }
+                    return i;
                 }
             }
         }
@@ -644,16 +713,20 @@ impl NeoDosFsV2 {
         let (name, mut entry, parent) = match self.inode_cache.get(inode as usize).and_then(|x| x.as_ref()) {
             Some(c) => (c.entry.name.clone(), c.entry.clone(), c.parent),
             None => return,
-        };
-        entry.extent_lba = new_root;
+        };        entry.extent_lba = new_root;
         if let Some(c) = self.inode_cache.get_mut(inode as usize).and_then(|x| x.as_mut()) {
             c.root = new_root;
             c.entry.extent_lba = new_root;
         }
         let parent = match parent { Some(p) => p, None => return };
-        let parent_root = match self.inode_cache.get(parent as usize).and_then(|x| x.as_ref()) {
-            Some(c) => c.root,
-            None => return,
+        // The parent's cached root can be stale if another handle COW'd it;
+        // always insert against its live tree (#756).
+        let parent_root = match self.live_dir_root(parent) {
+            Some(root) => root,
+            None => match self.inode_cache.get(parent as usize).and_then(|x| x.as_ref()) {
+                Some(c) => c.root,
+                None => return,
+            },
         };
         let mut garbage = Vec::new();
         let mut tmp = [0u8; DIRENTRY_SIZE];
@@ -663,7 +736,41 @@ impl NeoDosFsV2 {
             None => return,
         };
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
+        // Keep sibling caches coherent: files store the parent's root as their
+        // fallback, and duplicate directory inodes for this entry must point at
+        // the same live tree.
+        for slot in self.inode_cache.iter_mut() {
+            if let Some(c) = slot {
+                if c.entry.is_dir() {
+                    if c.parent == Some(parent) && c.entry.name == name {
+                        c.root = new_root;
+                        c.entry.extent_lba = new_root;
+                    }
+                } else if c.parent == Some(parent) {
+                    c.root = new_parent_root;
+                }
+            }
+        }
         self.propagate_dir_root(parent, new_parent_root);
+    }
+
+    /// Publish the root returned by a delete: `None` means the directory became
+    /// empty. Update the cached root and the parent entry (0 = empty dir) so a
+    /// later insert does not use the freed node (#844). The volume root keeps
+    /// an empty leaf instead of a null root.
+    fn publish_dir_root(&mut self, dir_inode: u32, new_root: Option<u64>) -> Result<(), VfsError> {
+        let root = match new_root {
+            Some(root) => root,
+            None if dir_inode == 0 => {
+                let empty = BTreeNode::new(NodeType::Leaf);
+                let root = self.write_node(&empty);
+                if root == 0 { return Err(VfsError::IOError); }
+                root
+            }
+            None => 0,
+        };
+        self.propagate_dir_root(dir_inode, root);
+        Ok(())
     }
 
     /// Leer bytes de un `DirEntry` (inline o extents). Usado por `read` y por la
@@ -774,26 +881,31 @@ fn invalidate_cache(io_stack: &IoStack, start_sector: u64, count: u64) {
 
 impl FileSystem for NeoDosFsV2 {
     fn read(&mut self, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
-        let entry = self.inode_cache.get(inode as usize).and_then(|x| x.as_ref()).map(|c| c.entry.clone()).ok_or(VfsError::NotFound)?;
+        let entry = self
+            .live_entry(inode)
+            .or_else(|| self.inode_cache.get(inode as usize).and_then(|x| x.as_ref()).map(|c| c.entry.clone()))
+            .ok_or(VfsError::NotFound)?;
         self.read_entry_bytes(&entry, offset, buf)
     }
 
     fn write(&mut self, inode: u32, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
-        let (btree_root, entry, parent) = self.inode_cache.get(inode as usize).and_then(|x| x.as_ref())
-            .map(|c| (c.root, c.entry.clone(), c.parent)).ok_or(VfsError::NotFound)?;
-        // The cached `root` of a file is the directory root observed when the
-        // file was looked up. Another file in the same directory may have grown
-        // that B-tree since then, so insert against the *current* root of the
-        // parent instead of the stale snapshot (two open handles in one
-        // directory would otherwise lose the second write).
+        let (parent, cached_entry) = self
+            .inode_cache
+            .get(inode as usize)
+            .and_then(|x| x.as_ref())
+            .map(|c| (c.parent, c.entry.clone()))
+            .ok_or(VfsError::NotFound)?;
+        // Resolve both the parent directory's live root and the file's live
+        // entry. Two handles (or a handle and a create) must never publish an
+        // obsolete branch (#756).
         let insert_root = match parent {
-            Some(p) => self
-                .inode_cache
-                .get(p as usize)
-                .and_then(|x| x.as_ref())
-                .map(|c| c.root)
-                .unwrap_or(btree_root),
-            None => btree_root,
+            Some(p) => self.live_dir_root(p).ok_or(VfsError::NotFound)?,
+            None => self.sb.root_btree_lba,
+        };
+        let entry = match self.live_entry(inode) {
+            Some(entry) => entry,
+            None if parent.is_none() => cached_entry,
+            None => return Err(VfsError::NotFound),
         };
         let dev_id = self.io_stack.device_id;
         let part_base = self.io_stack.translate_lba(0);
@@ -834,10 +946,8 @@ impl FileSystem for NeoDosFsV2 {
 
     fn flush(&mut self, inode: u32) -> Result<(), VfsError> {
         let entry = self
-            .inode_cache
-            .get(inode as usize)
-            .and_then(|c| c.as_ref())
-            .map(|c| c.entry.clone())
+            .live_entry(inode)
+            .or_else(|| self.inode_cache.get(inode as usize).and_then(|c| c.as_ref()).map(|c| c.entry.clone()))
             .ok_or(VfsError::NotFound)?;
         if entry.extent_lba == 0 || entry.extent_count == 0 {
             return Ok(());
@@ -854,7 +964,8 @@ impl FileSystem for NeoDosFsV2 {
         })
     }
 
-    fn lookup(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
+    fn lookup(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {
+        let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         let entry = dir_lookup(self, btree_root, name).ok_or(VfsError::NotFound)?;
         let size = if entry.inline_len > 0 { entry.inline_len as u32 } else { entry.size as u32 };
         let mode = entry.mode;
@@ -863,7 +974,7 @@ impl FileSystem for NeoDosFsV2 {
     }
 
     fn readdir(&mut self, dir_inode: u32, index: usize) -> Result<Option<DirEntry>, VfsError> {
-        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
+        let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         match dir_readdir(self, btree_root, index) {
             Some(e) => {
                 let inum = self.cache(dir_inode, e, btree_root);
@@ -877,7 +988,7 @@ impl FileSystem for NeoDosFsV2 {
     }
 
     fn mkdir(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {
-        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
+        let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         let empty = BTreeNode::new(NodeType::Leaf);
         let subdir_root = self.write_node(&empty);
         if subdir_root == 0 { return Err(VfsError::IOError); }
@@ -899,7 +1010,7 @@ impl FileSystem for NeoDosFsV2 {
     }
 
     fn create(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {
-        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
+        let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         let entry = DirEntryV2::new_file(name);
         let mut garbage = Vec::new();
         let new_root = BTree::insert_tracked(self, btree_root, name.as_bytes(), &{
@@ -913,7 +1024,10 @@ impl FileSystem for NeoDosFsV2 {
     }
 
     fn stat(&mut self, inode: u32) -> Result<VfsNode, VfsError> {
-        let entry = self.inode_cache.get(inode as usize).and_then(|x| x.as_ref()).map(|c| c.entry.clone()).ok_or(VfsError::NotFound)?;
+        let entry = self
+            .live_entry(inode)
+            .or_else(|| self.inode_cache.get(inode as usize).and_then(|x| x.as_ref()).map(|c| c.entry.clone()))
+            .ok_or(VfsError::NotFound)?;
         let size = if entry.inline_len > 0 { entry.inline_len as u32 } else { entry.size as u32 };
         Ok(VfsNode { inode, mode: entry.mode, size })
     }
@@ -935,7 +1049,7 @@ impl FileSystem for NeoDosFsV2 {
     }
 
     fn remove_file(&mut self, dir_inode: u32, name: &str) -> Result<(), VfsError> {
-        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
+        let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         // Los extents se enrutan por la basura COW: si hay snapshots que
         // los referencian, se retienen hasta PURGE (#569).
         if let Some(e) = dir_lookup(self, btree_root, name) {
@@ -944,12 +1058,13 @@ impl FileSystem for NeoDosFsV2 {
         let mut garbage = Vec::new();
         let nr = BTree::delete_tracked(self, btree_root, name.as_bytes(), &mut garbage).ok_or(VfsError::IOError)?;
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
-        if let Some(r) = nr { self.propagate_dir_root(dir_inode, r); }
+        self.publish_dir_root(dir_inode, nr)?;
+        self.invalidate_cached_child(dir_inode, name.as_bytes(), false);
         self.save_sb().map_err(|_| VfsError::IOError)
     }
 
     fn remove_dir(&mut self, dir_inode: u32, name: &str) -> Result<(), VfsError> {
-        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
+        let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         if let Some(e) = dir_lookup(self, btree_root, name) {
             if e.is_dir() {
                 let count = dir_count(self, e.extent_lba);
@@ -960,23 +1075,28 @@ impl FileSystem for NeoDosFsV2 {
         let mut garbage = Vec::new();
         let nr = BTree::delete_tracked(self, btree_root, name.as_bytes(), &mut garbage).ok_or(VfsError::IOError)?;
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
-        if let Some(r) = nr { self.propagate_dir_root(dir_inode, r); }
+        self.publish_dir_root(dir_inode, nr)?;
+        self.invalidate_cached_child(dir_inode, name.as_bytes(), true);
         self.save_sb().map_err(|_| VfsError::IOError)
     }
 
+    /// Publish the root returned by a delete: `None` means the directory became
+    /// empty. See `NeoDosFsV2::publish_dir_root`.
     fn rename(&mut self, dir_inode: u32, old: &str, new: &str) -> Result<(), VfsError> {
-        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
+        let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         let entry = dir_lookup(self, btree_root, old).ok_or(VfsError::NotFound)?;
         let entry_clone = entry.clone();
+        let is_dir = entry_clone.is_dir();
         let mut garbage = Vec::new();
         let ad = BTree::delete_tracked(self, btree_root, old.as_bytes(), &mut garbage).ok_or(VfsError::IOError)?;
-        let ad = ad.unwrap_or(btree_root);
+        let ad = ad.unwrap_or(0);
         let mut renamed = entry_clone; renamed.name = new.as_bytes().to_vec();
         let nr = BTree::insert_tracked(self, ad, new.as_bytes(), &{
             let mut tmp = [0u8; DIRENTRY_SIZE]; renamed.serialize(&mut tmp); tmp.to_vec()
         }, &mut garbage).ok_or(VfsError::IOError)?;
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
         self.propagate_dir_root(dir_inode, nr);
+        self.rename_cached_child(dir_inode, old.as_bytes(), new.as_bytes(), is_dir);
         self.save_sb().map_err(|_| VfsError::IOError)
     }
 
@@ -2042,6 +2162,114 @@ pub fn register_neodos_v2_tests() {
         crate::test_eq!(n, data.len());
         crate::test_true!(buf.iter().all(|b| *b == 0xA5));
 
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_remove_one_of_many_keeps_dir", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.mkdir(0, "D").unwrap();
+        let d = fs.lookup(0, "D").unwrap().inode;
+        fs.create(d, "A.TXT").unwrap();
+        fs.create(d, "B.TXT").unwrap();
+        fs.remove_file(d, "A.TXT").unwrap();
+        let root = fs.inode_cache[d as usize].as_ref().unwrap().root;
+        crate::test_true!(root != 0);
+        crate::test_true!(fs.lookup(d, "B.TXT").is_ok());
+        fs.create(d, "C.TXT").unwrap();
+        crate::test_true!(fs.lookup(d, "C.TXT").is_ok());
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_write_after_sibling_create_survives", {
+        // #756: A's inode was cached before B existed. Writing through it must
+        // use the live directory root, not the old branch.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "A.TXT").unwrap();
+        let a = fs.lookup(0, "A.TXT").unwrap().inode;
+        fs.create(0, "B.TXT").unwrap();
+        let data = b"after B was created";
+        crate::test_eq!(fs.write(a, 0, data).unwrap(), data.len());
+        drop(fs);
+
+        let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
+        let a2 = fs2.lookup(0, "A.TXT").unwrap().inode;
+        crate::test_true!(fs2.lookup(0, "B.TXT").is_ok());
+        let mut buf = [0u8; 32];
+        let n = fs2.read(a2, 0, &mut buf).unwrap();
+        crate::test_eq!(&buf[..n], data);
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_two_handles_share_file_inode", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "A.TXT").unwrap();
+        let first = fs.lookup(0, "A.TXT").unwrap().inode;
+        fs.create(0, "B.TXT").unwrap();
+        let second = fs.lookup(0, "A.TXT").unwrap().inode;
+        crate::test_eq!(first, second);
+        crate::test_eq!(fs.write(first, 0, b"hello").unwrap(), 5);
+        crate::test_eq!(fs.write(second, 5, b" world").unwrap(), 6);
+        let mut buf = [0u8; 16];
+        let n = fs.read(second, 0, &mut buf).unwrap();
+        crate::test_eq!(&buf[..n], b"hello world");
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_interleaved_create_write_delete", {
+        let sectors = alloc::vec![[0u8; 512]; 4096];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        let mut live = alloc::vec::Vec::new();
+        for i in 0..40usize {
+            let name = alloc::format!("F{:03}.TXT", i);
+            fs.create(0, &name).unwrap();
+            let ino = fs.lookup(0, &name).unwrap().inode;
+            crate::test_eq!(fs.write(ino, 0, &[i as u8; 32]).unwrap(), 32);
+            live.push(i);
+            if i >= 3 && i % 3 == 0 {
+                let old = alloc::format!("F{:03}.TXT", i - 3);
+                fs.remove_file(0, &old).unwrap();
+                live.retain(|x| *x != i - 3);
+            }
+        }
+        drop(fs);
+        let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
+        for i in 0..40usize {
+            let name = alloc::format!("F{:03}.TXT", i);
+            let found = fs2.lookup(0, &name);
+            crate::test_eq!(found.is_ok(), live.contains(&i));
+        }
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_directory_becomes_empty_then_grows", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.mkdir(0, "D").unwrap();
+        let d = fs.lookup(0, "D").unwrap().inode;
+        fs.create(d, "ONLY.TXT").unwrap();
+        fs.remove_file(d, "ONLY.TXT").unwrap();
+        crate::test_eq!(fs.inode_cache[d as usize].as_ref().unwrap().root, 0);
+        // The next insert must allocate a fresh leaf, not reuse a freed root.
+        fs.create(d, "AGAIN.TXT").unwrap();
+        crate::test_true!(fs.lookup(d, "AGAIN.TXT").is_ok());
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 }

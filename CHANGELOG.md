@@ -134,6 +134,17 @@
 
 ### Fixed
 
+- **Raíz B-tree obsoleta tras vaciar un directorio (#844).** Al borrar la última
+  entrada, `delete_tracked` devolvía `None` y el FS dejaba la raíz cacheada
+  apuntando al nodo liberado; el siguiente `insert` indexaba un nodo interno
+  vacío (`entries[0]`) y el kernel paniqueaba. Ahora se publica `root = 0` /
+  `extent_lba = 0` en el padre (la raíz del volumen mantiene una hoja vacía),
+  `rename` no reutiliza una raíz borrada y los directorios vacíos se deduplican
+  por `(padre, nombre)`. `lookup`/`insert`/`delete` tratan un nodo interno vacío
+  como árbol ausente. Tests: `btree_empty_internal_root_does_not_panic`,
+  `btree_delete_merges_then_insert`, `neofs_v2_empty_directory_identity`,
+  `neofs_v2_directory_becomes_empty_then_grows`.
+
 - **Orden datos → metadatos y `FlushFileBuffers` (#757).** NeoFS vuelca el
   rango de extents escrito (`PageCache::flush_range`) antes de insertar el
   `DirEntry` y publicar la raíz; `save_sb` propaga los errores de escritura del

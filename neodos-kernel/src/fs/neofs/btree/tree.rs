@@ -19,6 +19,9 @@ impl BTree {
                     Err(_) => None,
                 };
             }
+            // A zeroed/freed block deserializes as an internal node with no
+            // entries; treat it as a missing tree instead of indexing [0].
+            if node.entries.is_empty() { return None; }
             let child_idx = child_index(&node, key);
             let child_lba = u64_from_value(&node.entries[child_idx].value)?;
             node = io.read_node(child_lba)?;
@@ -80,6 +83,14 @@ impl BTree {
                 Some(InsertResult::Done(io.write_node(&new_node)))
             }
         } else {
+            if node.entries.is_empty() {
+                crate::raw_serial_println!(
+                    "[BTREE] empty internal node lba=0x{:x} key_len={} (stale root?)",
+                    node_lba,
+                    key.len()
+                );
+                return None;
+            }
             let child_idx = child_index(&node, key);
             let child_lba = u64_from_value(&node.entries[child_idx].value)?;
             match Self::ins(io, child_lba, key, value, garbage)? {
@@ -125,6 +136,12 @@ impl BTree {
             None => Some(None),
             Some(lba) => {
                 if let Some(node) = io.read_node(lba) {
+                    if node.node_type == NodeType::Internal && node.entries.is_empty() {
+                        // A zeroed/stale block: treat the tree as empty instead
+                        // of publishing a root that panics on the next insert.
+                        garbage.push(lba);
+                        return Some(None);
+                    }
                     if node.node_type == NodeType::Internal && node.entries.len() == 1 {
                         if let Some(child_lba) = u64_from_value(&node.entries[0].value) {
                             // El nodo raíz interno colapsado se acaba de escribir
@@ -151,6 +168,9 @@ impl BTree {
             if new_node.entries.is_empty() { Some(None) }
             else { Some(Some(io.write_node(&new_node))) }
         } else {
+            if node.entries.is_empty() {
+                return Some(None);
+            }
             let child_idx = child_index(&node, key);
             let child_lba = u64_from_value(&node.entries[child_idx].value)?;
             let new_child = Self::del(io, child_lba, key, garbage)?;
@@ -165,6 +185,9 @@ impl BTree {
                     if let Some(child_node) = io.read_node(lba) {
                         if node_underfull(&child_node) {
                             Self::try_borrow_or_merge(io, &mut new_node, child_idx, garbage);
+                            // A merge can remove the parent's last entry; never
+                            // write an internal node with zero children.
+                            if new_node.entries.is_empty() { return Some(None); }
                         }
                     }
                 }
