@@ -17,6 +17,12 @@
 
 ### Fixed
 
+- **Escrituras TLS de más de 16 KiB (#770).** `TlsStream::write_all` fragmenta en
+  registros de como máximo `MAX_PLAINTEXT` (16 KiB) en vez de fallar con
+  `RecordLimit`; un POST/PUT HTTPS de 64 KiB funciona. Test unitario con
+  transporte en memoria (2 registros, contenido íntegro) y E2E contra
+  `openssl s_server`.
+
 - **ENOSPC explícito en NeoFS (#760).** `BTreeIO::write_node` devuelve
   `Option<u64>`: cuando el volumen se queda sin bloques, `mkdir`/`create`/
   `remove`/`rename`/`set_security_bytes` propagan `VfsError::NoSpace` en vez de

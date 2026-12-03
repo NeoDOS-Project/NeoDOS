@@ -541,11 +541,15 @@ impl<T: Transport> TlsStream<T> {
         }
     }
 
-    /// Encrypt and send application data.
+    /// Encrypt and send application data, splitting it into records of at
+    /// most [`record::MAX_PLAINTEXT`] bytes (#770).
     pub fn write_all(&mut self, data: &[u8]) -> Result<(), TlsError> {
-        let mut out = Vec::with_capacity(data.len() + 64);
-        self.write_keys.seal(CT_APPLICATION_DATA, data, &mut out)?;
-        self.transport.write_all(&out)
+        for chunk in data.chunks(record::MAX_PLAINTEXT) {
+            let mut out = Vec::with_capacity(chunk.len() + 64);
+            self.write_keys.seal(CT_APPLICATION_DATA, chunk, &mut out)?;
+            self.transport.write_all(&out)?;
+        }
+        Ok(())
     }
 
     /// Send `close_notify` and close the transport.
@@ -804,6 +808,59 @@ mod tests {
             certs.push(&der);
         }
         assert_eq!(parse_certificate_message(&certificate_body(&certs)), Err(TlsError::Protocol));
+    }
+
+    #[derive(Default)]
+    struct Capture {
+        out: Vec<u8>,
+    }
+
+    impl Transport for Capture {
+        fn read(&mut self, _buf: &mut [u8]) -> Result<usize, TlsError> {
+            Err(TlsError::Closed)
+        }
+
+        fn write_all(&mut self, data: &[u8]) -> Result<(), TlsError> {
+            self.out.extend_from_slice(data);
+            Ok(())
+        }
+
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn write_all_fragments_application_data() {
+        use crate::record::MAX_PLAINTEXT;
+
+        let mut stream = TlsStream {
+            transport: Capture::default(),
+            read_keys: Keys::new([0u8; 32], [0u8; 12]),
+            write_keys: Keys::new([1u8; 32], [2u8; 12]),
+            read_buf: Vec::new(),
+            closed: false,
+        };
+        let data = vec![0x5a; MAX_PLAINTEXT + 1];
+        stream.write_all(&data).unwrap();
+
+        let out = &stream.transport.out;
+        let mut decrypt = Keys::new([1u8; 32], [2u8; 12]);
+        let mut pos = 0usize;
+        let mut records = 0usize;
+        let mut plain = Vec::new();
+        while pos + 5 <= out.len() {
+            let len = u16::from_be_bytes([out[pos + 3], out[pos + 4]]) as usize;
+            let end = pos + 5 + len;
+            assert!(end <= out.len());
+            let header: [u8; 5] = out[pos..pos + 5].try_into().unwrap();
+            let (ct, mut body) = decrypt.open(&header, &out[pos + 5..end]).unwrap();
+            assert_eq!(ct, CT_APPLICATION_DATA);
+            plain.append(&mut body);
+            records += 1;
+            pos = end;
+        }
+        assert_eq!(pos, out.len());
+        assert_eq!(records, 2);
+        assert_eq!(plain, data);
     }
 
     #[test]
