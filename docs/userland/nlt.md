@@ -220,6 +220,12 @@ Two authoring styles:
    write_str(tr!("ver.IDS_OK").as_bytes());
    ```
 
+   **New keys use dotted contexts** (`menu.file.open`), so the generated
+   keymap reads `"<app>.menu.file.open"`; the numeric id still comes from
+   `[ids]` and never changes. **Migrated apps rename their keys too**
+   (`ver.usage.line1`), keeping the same ids; apps that are not migrated keep
+   their flat names (`IDS_USAGE_LINE2`).
+
    Regenerate after catalog changes:
 
    ```bash
