@@ -45,12 +45,12 @@ pub extern "C" fn _start() -> ! {
     let mut raw = false;
     let mut verbose = false;
     for token in libneodos::args::trim_ascii(&args).split(|&b| b == b' ' || b == b'\t' || b == 0) {
-        if token.eq_ignore_ascii_case(b"/?") {
+        if libntargs::has_help(token) {
             write_str(b"usage: uptime [/RAW] [/VERBOSE]\r\n");
             syscall::sys_exit(0);
-        } else if token.eq_ignore_ascii_case(b"/RAW") {
+        } else if libntargs::eq_switch(token, b"/RAW") {
             raw = true;
-        } else if token.eq_ignore_ascii_case(b"/VERBOSE") {
+        } else if libntargs::eq_switch(token, b"/VERBOSE") {
             verbose = true;
         }
     }

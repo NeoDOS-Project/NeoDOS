@@ -12,10 +12,15 @@ version = "0.4.0"
 dependencies = [
  "libconsole-abi",
  "libnlt",
+ "libntargs",
 ]
 
 [[package]]
 name = "libnlt"
+version = "0.1.0"
+
+[[package]]
+name = "libntargs"
 version = "0.1.0"
 
 [[package]]
