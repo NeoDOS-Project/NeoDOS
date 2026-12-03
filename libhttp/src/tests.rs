@@ -918,6 +918,7 @@ use core::cell::RefCell;
 struct Recorded {
     written: Vec<u8>,
     closed: bool,
+    connect_dl: Option<Deadline>,
 }
 
 struct FakeConn {
@@ -968,7 +969,8 @@ struct FakeTransport {
 impl Transport for FakeTransport {
     type Conn = FakeConn;
 
-    fn connect(&mut self, _host: &str, _port: u16, _dl: Deadline) -> Result<FakeConn, HttpError> {
+    fn connect(&mut self, _host: &str, _port: u16, dl: Deadline) -> Result<FakeConn, HttpError> {
+        self.recorded.borrow_mut().connect_dl = Some(dl);
         if let Some(err) = self.connect_error {
             return Err(err);
         }
@@ -993,6 +995,24 @@ fn fake(chunks: &[&[u8]]) -> (FakeTransport, Rc<RefCell<Recorded>>) {
 
 fn request(path: &str) -> Request<'static> {
     Request::get(Url::parse(path).unwrap())
+}
+
+#[test]
+fn connect_uses_the_connect_timeout_not_the_total_deadline() {
+    let (mut transport, recorded) = fake(&[b"HTTP/1.1 204 No Content\r\n\r\n"]);
+    let limits = Limits {
+        total_timeout_ms: 30_000,
+        connect_timeout_ms: 2_000,
+        ..Limits::default()
+    };
+    // Total deadline 30 s from t=70 s; connect must end at t=72 s.
+    let dl = Deadline { at_ms: 100_000 };
+    let mut sink = VecSink::default();
+    execute(&mut transport, &request("http://example.test/"), &limits, dl, &mut sink).unwrap();
+    assert_eq!(
+        recorded.borrow().connect_dl,
+        Some(Deadline { at_ms: 72_000 })
+    );
 }
 
 #[test]

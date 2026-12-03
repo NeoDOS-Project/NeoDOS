@@ -33,7 +33,15 @@ pub fn execute<T: Transport>(
 ) -> Result<ResponseHead, HttpError> {
     limits.validate()?;
 
-    let mut conn = transport.connect(&request.url.host, request.url.port, deadline)?;
+    // `deadline` is the absolute end of the whole exchange. Derive the start
+    // from the configured total budget so connect gets its own, shorter limit
+    // instead of consuming the full total timeout (#773).
+    let start_ms = deadline.at_ms.saturating_sub(limits.total_timeout_ms as u64);
+    let connect_at = start_ms
+        .saturating_add(limits.connect_timeout_ms as u64)
+        .min(deadline.at_ms);
+    let connect_deadline = Deadline { at_ms: connect_at };
+    let mut conn = transport.connect(&request.url.host, request.url.port, connect_deadline)?;
 
     let prepared = write_request(&mut conn, request, deadline)
         .and_then(|()| read_head(&mut conn, limits, deadline));

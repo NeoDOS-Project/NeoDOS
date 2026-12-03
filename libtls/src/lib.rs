@@ -41,8 +41,9 @@ use libcrypto::{x25519, Sha256};
 use crate::handshake::{
     derive_handshake_secret, derive_secret, extract_zero_salt, handshake_message,
     hkdf_expand_label, master_secret, parse_server_hello, traffic_keys, HandshakeReader,
-    HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED, HS_SERVER_HELLO,
-    SUITE_CHACHA20_POLY1305_SHA256,
+    HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED,
+    HS_KEY_UPDATE, HS_NEW_SESSION_TICKET, HS_SERVER_HELLO,
+    EXT_ALPN, EXT_SERVER_NAME, SUITE_CHACHA20_POLY1305_SHA256,
 };
 use crate::record::{
     record_header, Keys, CT_ALERT, CT_APPLICATION_DATA, CT_HANDSHAKE, MAX_RECORD,
@@ -141,6 +142,9 @@ pub struct TlsStream<T: Transport> {
     transport: T,
     read_keys: Keys,
     write_keys: Keys,
+    /// Current application traffic secrets, kept for KeyUpdate (RFC 8446 §7.2).
+    read_secret: [u8; 32],
+    write_secret: [u8; 32],
     read_buf: Vec<u8>,
     closed: bool,
 }
@@ -195,6 +199,11 @@ pub fn connect<T: Transport>(
         Err(e) => return Err(close_with(&mut transport, e)),
     };
     probe!("probe: suite={:#06x} keyshare={:?}", server_hello.cipher_suite, server_hello.server_key_share.is_some());
+    if server_hello.session_id.as_slice() != session_id {
+        // TLS 1.3 servers echo the client legacy_session_id (RFC 8446 §4.1.3).
+        probe!("probe: session_id mismatch {:?} vs {:?}", server_hello.session_id, session_id);
+        return Err(close_with(&mut transport, TlsError::Protocol));
+    }
     if server_hello.cipher_suite != SUITE_CHACHA20_POLY1305_SHA256 {
         return Err(close_with(&mut transport, TlsError::NoSharedCipher));
     }
@@ -223,6 +232,7 @@ pub fn connect<T: Transport>(
     let mut cert_chain: Option<Vec<Vec<u8>>> = None;
     let mut cert_verify: Option<(u16, Vec<u8>)> = None;
     let mut server_finished = false;
+    let mut encrypted_extensions_seen = false;
 
     while !server_finished {
         let (content_type, payload) = read_record(&mut transport)?;
@@ -247,6 +257,11 @@ pub fn connect<T: Transport>(
             probe!("probe: handshake msg type={msg_type} len={}", body.len());
             match msg_type {
                 HS_ENCRYPTED_EXTENSIONS => {
+                    if encrypted_extensions_seen {
+                        return Err(close_with(&mut transport, TlsError::Protocol));
+                    }
+                    parse_encrypted_extensions(&body)?;
+                    encrypted_extensions_seen = true;
                     encrypted.extend_from_slice(&handshake_message(msg_type, &body));
                     transcript.update(&handshake_message(msg_type, &body));
                 }
@@ -347,6 +362,8 @@ pub fn connect<T: Transport>(
         transport,
         read_keys: server_ap_keys,
         write_keys: client_ap_keys,
+        read_secret: server_ap,
+        write_secret: client_ap,
         read_buf: Vec::new(),
         closed: false,
     })
@@ -390,6 +407,80 @@ fn is_close_notify(alert: &[u8]) -> bool {
 /// caller passes the payload, so rebuild the header from its length.
 fn last_header(payload: &[u8]) -> [u8; 5] {
     record_header(CT_APPLICATION_DATA, payload.len())
+}
+
+/// `traffic upd` step for a TLS 1.3 application secret (RFC 8446 §7.2).
+fn update_traffic_secret(secret: &mut [u8; 32], keys: &mut Keys) -> Result<(), TlsError> {
+    let mut next = [0u8; 32];
+    hkdf_expand_label(secret, b"traffic upd", &[], &mut next)?;
+    *secret = next;
+    let (key, iv) = traffic_keys(secret);
+    *keys = Keys::new(key, iv);
+    Ok(())
+}
+
+/// Validate EncryptedExtensions: only the empty `server_name` acknowledgment
+/// and an ALPN selection of `http/1.1` (the only protocol we offer) are
+/// accepted; anything unsolicited is a protocol error (RFC 8446 §4.2).
+fn parse_encrypted_extensions(body: &[u8]) -> Result<(), TlsError> {
+    if body.len() < 2 {
+        return Err(TlsError::Protocol);
+    }
+    let len = u16::from_be_bytes([body[0], body[1]]) as usize;
+    if body.len() != 2 + len {
+        return Err(TlsError::Protocol);
+    }
+    let end = 2 + len;
+    let mut pos = 2usize;
+    while pos < end {
+        if pos + 4 > end {
+            return Err(TlsError::Protocol);
+        }
+        let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
+        let ext_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+        pos += 4;
+        if pos + ext_len > end {
+            return Err(TlsError::Protocol);
+        }
+        let data = &body[pos..pos + ext_len];
+        match ext_type {
+            EXT_SERVER_NAME => {
+                if !data.is_empty() {
+                    return Err(TlsError::Protocol);
+                }
+            }
+            // RFC 8446 §4.2.7: the server may advertise the groups it
+            // supports in EncryptedExtensions.
+            0x000a => {
+                if data.len() < 2 || !data.len().is_multiple_of(2) {
+                    return Err(TlsError::Protocol);
+                }
+                let list_len = u16::from_be_bytes([data[0], data[1]]) as usize;
+                if list_len != data.len() - 2 {
+                    return Err(TlsError::Protocol);
+                }
+            }
+            EXT_ALPN => {
+                if data.len() < 3 {
+                    return Err(TlsError::Protocol);
+                }
+                let list_len = u16::from_be_bytes([data[0], data[1]]) as usize;
+                let name_len = data[2] as usize;
+                if list_len != data.len() - 2 || name_len == 0 || 3 + name_len != data.len() {
+                    return Err(TlsError::Protocol);
+                }
+                if &data[3..] != b"http/1.1" {
+                    return Err(TlsError::Protocol);
+                }
+            }
+            _ => {
+                probe!("probe: EE unsolicited extension {:#06x}", ext_type);
+                return Err(TlsError::Protocol);
+            }
+        }
+        pos += ext_len;
+    }
+    Ok(())
 }
 
 const MAX_CERT_CHAIN: usize = 8;
@@ -474,11 +565,6 @@ fn verify_certificate_verify(
             key.verify_pss_sha256(&content, signature, 32)
                 .map_err(|_| TlsError::NotTrusted)
         }
-        handshake::SIG_RSA_PKCS1_SHA256 => {
-            let key = x509::rsa_public_key(leaf.spki).map_err(|_| TlsError::UnsupportedSignature)?;
-            key.verify_pkcs1_sha256(&content, signature)
-                .map_err(|_| TlsError::NotTrusted)
-        }
         handshake::SIG_ECDSA_SECP256R1_SHA256 | handshake::SIG_ECDSA_SECP384R1_SHA384 => {
             let (x, y) = if scheme == handshake::SIG_ECDSA_SECP384R1_SHA384 {
                 x509::p384_public_key(leaf.spki)
@@ -549,9 +635,34 @@ impl<T: Transport> TlsStream<T> {
                     }
                     return Err(self.abort());
                 }
-                // Post-handshake messages (NewSessionTicket, KeyUpdate) are
-                // ignored: resumption is not implemented.
-                CT_HANDSHAKE => continue,
+                CT_HANDSHAKE => {
+                    let mut hs = HandshakeReader::new();
+                    hs.push(&plaintext)?;
+                    while let Some((msg_type, body)) = hs.next_message()? {
+                        match msg_type {
+                            HS_KEY_UPDATE => {
+                                if body.len() != 1 || body[0] > 1 {
+                                    return Err(TlsError::Protocol);
+                                }
+                                update_traffic_secret(&mut self.read_secret, &mut self.read_keys)?;
+                                if body[0] == 1 {
+                                    update_traffic_secret(
+                                        &mut self.write_secret,
+                                        &mut self.write_keys,
+                                    )?;
+                                    let msg = handshake_message(HS_KEY_UPDATE, &[0]);
+                                    let mut out = Vec::new();
+                                    self.write_keys.seal(CT_HANDSHAKE, &msg, &mut out)?;
+                                    self.transport.write_all(&out)?;
+                                }
+                            }
+                            // Resumption is not implemented.
+                            HS_NEW_SESSION_TICKET => {}
+                            _ => return Err(TlsError::Protocol),
+                        }
+                    }
+                    continue;
+                }
                 CT_APPLICATION_DATA => self.read_buf = plaintext,
                 _ => return Err(TlsError::Protocol),
             }
@@ -630,6 +741,7 @@ mod tests {
         OversizedCv,
         HugeCertificate,
         MessageFlood,
+        SessionMismatch,
     }
 
     /// Scripted TLS server: builds a valid ServerHello for the client's
@@ -651,6 +763,7 @@ mod tests {
             let body = client_hello.get(4..).ok_or(TlsError::Protocol)?;
             let mut p = 2 + 32;
             let sid_len = *body.get(p).ok_or(TlsError::Protocol)? as usize;
+            let sid = body.get(p + 1..p + 1 + sid_len).ok_or(TlsError::Protocol)?;
             p += 1 + sid_len;
             let cs_len = u16::from_be_bytes([*body.get(p).ok_or(TlsError::Protocol)?, *body.get(p + 1).ok_or(TlsError::Protocol)?]) as usize;
             p += 2 + cs_len;
@@ -684,7 +797,12 @@ mod tests {
 
             let mut sh = vec![0x03, 0x03];
             sh.extend_from_slice(&[0x5a; 32]);
-            sh.push(0); // session_id
+            if matches!(self.mode, Mode::SessionMismatch) {
+                sh.push(0);
+            } else {
+                sh.push(sid_len as u8);
+                sh.extend_from_slice(sid);
+            }
             sh.extend_from_slice(&SUITE_CHACHA20_POLY1305_SHA256.to_be_bytes());
             sh.push(0); // compression
             let mut exts = Vec::new();
@@ -746,6 +864,9 @@ mod tests {
                     for _ in 0..200 {
                         send(handshake_message(HS_ENCRYPTED_EXTENSIONS, &[0, 0]), &mut keys, &mut self.responses)?;
                     }
+                }
+                Mode::SessionMismatch => {
+                    send(handshake_message(HS_ENCRYPTED_EXTENSIONS, &[0, 0]), &mut keys, &mut self.responses)?;
                 }
             }
             Ok(())
@@ -824,8 +945,77 @@ mod tests {
     }
 
     #[test]
+    fn scripted_session_id_mismatch_is_protocol() {
+        assert_eq!(run_scripted(Mode::SessionMismatch), TlsError::Protocol);
+    }
+
+    #[test]
     fn scripted_message_flood_is_protocol() {
         assert_eq!(run_scripted(Mode::MessageFlood), TlsError::Protocol);
+    }
+
+    #[test]
+    fn encrypted_extensions_accept_the_offered_alpn() {
+        let mut body = vec![0, 15, 0x00, 0x10, 0, 11, 0, 9, 8];
+        body.extend_from_slice(b"http/1.1");
+        assert_eq!(parse_encrypted_extensions(&body), Ok(()));
+        // Empty server_name acknowledgment.
+        assert_eq!(parse_encrypted_extensions(&[0, 4, 0x00, 0x00, 0, 0]), Ok(()));
+    }
+
+    #[test]
+    fn encrypted_extensions_reject_h2_and_unsolicited_extensions() {
+        let mut h2 = vec![0, 9, 0x00, 0x10, 0, 5, 0, 3, 2];
+        h2.extend_from_slice(b"h2");
+        assert_eq!(parse_encrypted_extensions(&h2), Err(TlsError::Protocol));
+        // Unknown extension type.
+        assert_eq!(
+            parse_encrypted_extensions(&[0, 4, 0x00, 0x2b, 0, 0]),
+            Err(TlsError::Protocol)
+        );
+        // Truncated extension list.
+        assert_eq!(parse_encrypted_extensions(&[0, 8, 0x00, 0x10]), Err(TlsError::Protocol));
+    }
+
+    #[test]
+    fn rejects_pkcs1_certificate_verify_in_tls13() {
+        let fixtures = x509_fixtures::fixtures();
+        let leaf = x509::parse_certificate(&fixtures.leaf_rsa).expect("leaf");
+        assert_eq!(
+            verify_certificate_verify(&leaf, SIG_RSA_PKCS1_SHA256, &[], &[0u8; 32]),
+            Err(TlsError::UnsupportedSignature)
+        );
+    }
+
+    #[test]
+    fn key_update_rotates_the_read_keys() {
+        let secret = [5u8; 32];
+        let (key, iv) = traffic_keys(&secret);
+        let mut server = Keys::new(key, iv);
+        let mut next = [0u8; 32];
+        hkdf_expand_label(&secret, b"traffic upd", &[], &mut next).unwrap();
+        let (next_key, next_iv) = traffic_keys(&next);
+        let mut server_new = Keys::new(next_key, next_iv);
+
+        let mut bytes = Vec::new();
+        let update = handshake_message(HS_KEY_UPDATE, &[0]);
+        server.seal(CT_HANDSHAKE, &update, &mut bytes).unwrap();
+        server_new
+            .seal(CT_APPLICATION_DATA, b"after upgrade", &mut bytes)
+            .unwrap();
+
+        let mut stream = TlsStream {
+            transport: ReadTransport { input: bytes, pos: 0, out: Vec::new() },
+            read_keys: Keys::new(key, iv),
+            write_keys: Keys::new([3u8; 32], [3u8; 12]),
+            read_secret: secret,
+            write_secret: [3u8; 32],
+            read_buf: Vec::new(),
+            closed: false,
+        };
+        let mut buf = [0u8; 32];
+        assert_eq!(stream.read(&mut buf), Ok(13));
+        assert_eq!(&buf[..13], b"after upgrade");
     }
 
     #[test]
@@ -912,6 +1102,8 @@ mod tests {
             transport: ReadTransport { input: bytes, pos: 0, out: Vec::new() },
             read_keys: Keys::new([9u8; 32], [9u8; 12]),
             write_keys: Keys::new([3u8; 32], [3u8; 12]),
+            read_secret: [9u8; 32],
+            write_secret: [3u8; 32],
             read_buf: Vec::new(),
             closed: false,
         }
@@ -954,6 +1146,8 @@ mod tests {
             transport: Capture::default(),
             read_keys: Keys::new([0u8; 32], [0u8; 12]),
             write_keys: Keys::new([1u8; 32], [2u8; 12]),
+            read_secret: [0u8; 32],
+            write_secret: [1u8; 32],
             read_buf: Vec::new(),
             closed: false,
         };

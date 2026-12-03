@@ -6,6 +6,17 @@
 
 ### Security
 
+- **TLS 1.3 conforme a RFC 8446 y timeouts reales (#773).**
+  `connect_timeout_ms` limita solo el connect (derivado del deadline total) y
+  el plazo total se comprueba en cada lectura/escritura, no solo en `EAGAIN`.
+  Se rechaza `rsa_pkcs1_sha256` en `CertificateVerify` y deja de ofertarse.
+  `EncryptedExtensions` valida ALPN (`http/1.1`; `h2` → `Protocol`) y rechaza
+  extensiones no solicitadas (salvo `server_name` vacío y `supported_groups`).
+  El `session_id` del ServerHello debe ecoar el del cliente. `KeyUpdate` rota
+  las claves de lectura y responde al `update_requested`. Tests con transporte
+  guionizado para ALPN, extensión desconocida, session_id, PKCS#1 y KeyUpdate;
+  deadline de connect en `libhttp`.
+
 - **Validación X.509 completa (#772).** Se rechaza una hoja con `CA:TRUE` y un
   intermedio cuyo `extKeyUsage` excluye `serverAuth`; las hojas con
   `TLS Feature: status_request` (must-staple) se rechazan porque no se valida
