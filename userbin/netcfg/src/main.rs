@@ -323,10 +323,7 @@ pub extern "C" fn _start() -> ! {
     let args = libneodos::args::trim_ascii(&raw);
     let arg_str = core::str::from_utf8(args).unwrap_or("");
     let cmd_raw = arg_str.split_ascii_whitespace().next().unwrap_or("");
-    let cmd = cmd_raw
-        .strip_prefix('/')
-        .or_else(|| cmd_raw.strip_prefix('-'))
-        .unwrap_or(cmd_raw);
+    let cmd = cmd_raw.strip_prefix('/').unwrap_or(cmd_raw);
     let rest = arg_str[cmd_raw.len()..].trim();
 
     if cmd.is_empty() {

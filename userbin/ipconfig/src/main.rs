@@ -372,10 +372,7 @@ pub extern "C" fn _start() -> ! {
     let args = libneodos::args::trim_ascii(&raw);
     let arg_str = core::str::from_utf8(args).unwrap_or("");
     let first = arg_str.split_ascii_whitespace().next().unwrap_or("");
-    let cmd = first
-        .strip_prefix('/')
-        .or_else(|| first.strip_prefix('-'))
-        .unwrap_or(first);
+    let cmd = first.strip_prefix('/').unwrap_or(first);
     let mode_all = if cmd.is_empty() {
         false
     } else if cmd.eq_ignore_ascii_case("ALL") {

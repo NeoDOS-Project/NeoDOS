@@ -46,10 +46,16 @@ pub fn write_args(args: &[u8]) {
     }
 }
 
-/// Check if the given args slice matches any help flag pattern (/?, -h, --help).
+/// Check whether any argument is the NT help switch (`/?`).
+///
+/// Tokens are matched individually, so `DIR /W /?` prints help. GNU aliases
+/// (`-h`, `--help`) are intentionally not accepted (AGENTS.md rule 17).
 pub fn is_help_flag(args: &[u8]) -> bool {
     let trimmed = trim_ascii(args);
-    trimmed == b"/?" || trimmed == b"-h" || trimmed == b"--help"
+    match core::str::from_utf8(trimmed) {
+        Ok(s) => s.split_ascii_whitespace().any(|token| token == "/?"),
+        Err(_) => false,
+    }
 }
 
 /// Trim leading/trailing whitespace and null bytes from a byte slice.

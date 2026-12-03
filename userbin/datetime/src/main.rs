@@ -242,7 +242,7 @@ pub extern "C" fn _start() -> ! {
     let mut positional = 0;
     for token in trimmed.split_whitespace() {
         let bytes = token.as_bytes();
-        let is_flag = bytes.len() >= 2 && (bytes[0] == b'/' || bytes[0] == b'-');
+        let is_flag = bytes.len() >= 2 && bytes[0] == b'/';
         if is_flag {
             match bytes[1].to_ascii_uppercase() {
                 b'D' => show_d = true,

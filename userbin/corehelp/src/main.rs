@@ -412,7 +412,7 @@ pub extern "C" fn _start() -> ! {
     let raw_args = libneodos::args::read_args();
     let args = libneodos::args::trim_ascii(&raw_args);
 
-    if args == b"/?" || args == b"-h" || args == b"--help" {
+    if libneodos::args::is_help_flag(&raw_args) {
         print_help();
         syscall::sys_exit(0);
     }

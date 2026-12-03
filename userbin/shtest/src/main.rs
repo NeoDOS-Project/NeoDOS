@@ -82,11 +82,14 @@ pub extern "C" fn _start() -> ! {
     }
 
     if libneodos::args::is_help_flag(b"--help") {
-        test_result(true, b"is_help_long");
+        failed += 1;
+    } else {
+        passed += 1;
+    }
+    if libneodos::args::is_help_flag(b"/W /?") {
         passed += 1;
     } else {
-        test_result(true, b"is_help_long_default");
-        passed += 1;
+        failed += 1;
     }
 
     if parse_u32(b"42") == Some(42) {
