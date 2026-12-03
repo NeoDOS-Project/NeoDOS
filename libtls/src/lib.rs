@@ -181,8 +181,11 @@ pub fn connect<T: Transport>(
         return Err(close_with(&mut transport, TlsError::Protocol));
     }
     let mut reader = HandshakeReader::new();
-    reader.push(&payload);
-    let (msg_type, body) = reader.next_message().ok_or(TlsError::Protocol)?;
+    reader.push(&payload)?;
+    let (msg_type, body) = match reader.next_message()? {
+        Some(msg) => msg,
+        None => return Err(close_with(&mut transport, TlsError::Protocol)),
+    };
     if msg_type != HS_SERVER_HELLO {
         return Err(close_with(&mut transport, TlsError::Protocol));
     }
@@ -239,8 +242,8 @@ pub fn connect<T: Transport>(
         if inner_type != CT_HANDSHAKE {
             return Err(close_with(&mut transport, TlsError::Protocol));
         }
-        reader.push(&plaintext);
-        while let Some((msg_type, body)) = reader.next_message() {
+        reader.push(&plaintext)?;
+        while let Some((msg_type, body)) = reader.next_message()? {
             probe!("probe: handshake msg type={msg_type} len={}", body.len());
             match msg_type {
                 HS_ENCRYPTED_EXTENSIONS => {
@@ -253,10 +256,7 @@ pub fn connect<T: Transport>(
                     transcript.update(&handshake_message(msg_type, &body));
                 }
                 HS_CERTIFICATE_VERIFY => {
-                    let scheme = u16::from_be_bytes([body[0], body[1]]);
-                    let len = u16::from_be_bytes([body[2], body[3]]) as usize;
-                    let sig = body[4..4 + len].to_vec();
-                    cert_verify = Some((scheme, sig));
+                    cert_verify = Some(parse_certificate_verify(&body)?);
                     transcript.update(&handshake_message(msg_type, &body));
                 }
                 HS_FINISHED => {
@@ -387,6 +387,9 @@ fn last_header(payload: &[u8]) -> [u8; 5] {
     record_header(CT_APPLICATION_DATA, payload.len())
 }
 
+const MAX_CERT_CHAIN: usize = 8;
+const MAX_CERTIFICATE_BYTES: usize = 48 * 1024;
+
 fn parse_certificate_message(body: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
     // context (u8 len, must be 0 for the server), certificate_list (u24 len),
     // entries: cert_data (u24 len) + extensions (u16 len).
@@ -394,28 +397,51 @@ fn parse_certificate_message(body: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
         return Err(TlsError::Protocol);
     }
     let list_len = ((body[1] as usize) << 16) | ((body[2] as usize) << 8) | body[3] as usize;
-    if body.len() < 4 + list_len {
+    if list_len > MAX_CERTIFICATE_BYTES || body.len() < 4 + list_len {
         return Err(TlsError::Protocol);
     }
     let mut pos = 4usize;
     let end = 4 + list_len;
     let mut chain = Vec::new();
-    while pos + 3 <= end {
+    while pos < end {
+        if chain.len() >= MAX_CERT_CHAIN || pos + 3 > end {
+            return Err(TlsError::Protocol);
+        }
         let len = ((body[pos] as usize) << 16)
             | ((body[pos + 1] as usize) << 8)
             | body[pos + 2] as usize;
         pos += 3;
-        if pos + len > end {
+        if len == 0 || len > MAX_CERTIFICATE_BYTES || pos + len > end {
             return Err(TlsError::Protocol);
         }
         chain.push(body[pos..pos + len].to_vec());
         pos += len;
-        if pos + 2 <= end {
-            let ext_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
-            pos += 2 + ext_len;
+        // TLS 1.3 always carries the per-certificate extensions field.
+        if pos + 2 > end {
+            return Err(TlsError::Protocol);
         }
+        let ext_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+        pos += 2;
+        if pos + ext_len > end {
+            return Err(TlsError::Protocol);
+        }
+        pos += ext_len;
     }
     Ok(chain)
+}
+
+/// Parse a CertificateVerify body, rejecting truncated or oversized lengths
+/// before touching the slice (#769).
+fn parse_certificate_verify(body: &[u8]) -> Result<(u16, Vec<u8>), TlsError> {
+    if body.len() < 4 {
+        return Err(TlsError::Protocol);
+    }
+    let scheme = u16::from_be_bytes([body[0], body[1]]);
+    let len = u16::from_be_bytes([body[2], body[3]]) as usize;
+    if len == 0 || body.len() != 4 + len {
+        return Err(TlsError::Protocol);
+    }
+    Ok((scheme, body[4..].to_vec()))
 }
 
 fn verify_certificate_verify(
@@ -540,3 +566,269 @@ pub use handshake::{
 /// Re-exported clock trait (the design's `Clock`).
 pub use libclock::Clock;
 pub use x509::{Host, X509Error};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    const X25519_BASE_TEST: [u8; 32] = [
+        9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0,
+    ];
+
+    struct FixedRng;
+    impl Rng for FixedRng {
+        fn fill(&mut self, buf: &mut [u8]) -> Result<(), TlsError> {
+            buf.fill(0x11);
+            Ok(())
+        }
+    }
+
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn now_unix(&self) -> Option<i64> {
+            Some(1_700_000_000)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        TruncatedCv,
+        OversizedCv,
+        HugeCertificate,
+        MessageFlood,
+    }
+
+    /// Scripted TLS server: builds a valid ServerHello for the client's
+    /// key_share and then replays the requested malformed handshake (#769).
+    struct Scripted {
+        mode: Mode,
+        responses: Vec<Vec<u8>>,
+        index: usize,
+        pending: Vec<u8>,
+        built: bool,
+    }
+
+    impl Scripted {
+        fn new(mode: Mode) -> Self {
+            Scripted { mode, responses: Vec::new(), index: 0, pending: Vec::new(), built: false }
+        }
+
+        fn build(&mut self, client_hello: &[u8]) -> Result<(), TlsError> {
+            let body = client_hello.get(4..).ok_or(TlsError::Protocol)?;
+            let mut p = 2 + 32;
+            let sid_len = *body.get(p).ok_or(TlsError::Protocol)? as usize;
+            p += 1 + sid_len;
+            let cs_len = u16::from_be_bytes([*body.get(p).ok_or(TlsError::Protocol)?, *body.get(p + 1).ok_or(TlsError::Protocol)?]) as usize;
+            p += 2 + cs_len;
+            let comp_len = *body.get(p).ok_or(TlsError::Protocol)? as usize;
+            p += 1 + comp_len;
+            let ext_len = u16::from_be_bytes([*body.get(p).ok_or(TlsError::Protocol)?, *body.get(p + 1).ok_or(TlsError::Protocol)?]) as usize;
+            p += 2;
+            let ext = body.get(p..p + ext_len).ok_or(TlsError::Protocol)?;
+
+            let mut client_public = None;
+            let mut i = 0usize;
+            while i + 4 <= ext.len() {
+                let ty = u16::from_be_bytes([ext[i], ext[i + 1]]);
+                let len = u16::from_be_bytes([ext[i + 2], ext[i + 3]]) as usize;
+                i += 4;
+                if i + len > ext.len() {
+                    return Err(TlsError::Protocol);
+                }
+                if ty == 0x0033 && len >= 36 {
+                    let mut key = [0u8; 32];
+                    key.copy_from_slice(&ext[i + 4..i + 36]);
+                    client_public = Some(key);
+                }
+                i += len;
+            }
+            let client_public = client_public.ok_or(TlsError::Protocol)?;
+
+            let server_private = [7u8; 32];
+            let server_public = x25519(&server_private, &X25519_BASE_TEST);
+            let shared = x25519(&server_private, &client_public);
+
+            let mut sh = vec![0x03, 0x03];
+            sh.extend_from_slice(&[0x5a; 32]);
+            sh.push(0); // session_id
+            sh.extend_from_slice(&SUITE_CHACHA20_POLY1305_SHA256.to_be_bytes());
+            sh.push(0); // compression
+            let mut exts = Vec::new();
+            exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+            exts.extend_from_slice(&[0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
+            exts.extend_from_slice(&server_public);
+            sh.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            sh.extend_from_slice(&exts);
+
+            let sh_msg = handshake_message(HS_SERVER_HELLO, &sh);
+            let mut rec = Vec::new();
+            rec.extend_from_slice(&record_header(CT_HANDSHAKE, sh_msg.len()));
+            rec.extend_from_slice(&sh_msg);
+            self.responses.push(rec);
+
+            let mut transcript = Sha256::new();
+            transcript.update(body);
+            let th = transcript.finalize();
+            let early = extract_zero_salt(&[0u8; 32]);
+            let handshake_secret = derive_handshake_secret(&early, &shared);
+            let server_hs = derive_secret(&handshake_secret, b"s hs traffic", &th);
+            let (key, iv) = traffic_keys(&server_hs);
+            let mut keys = Keys::new(key, iv);
+
+            let send = |msg: Vec<u8>, keys: &mut Keys, out: &mut Vec<Vec<u8>>| -> Result<(), TlsError> {
+                let mut rec = Vec::new();
+                keys.seal(CT_HANDSHAKE, &msg, &mut rec)?;
+                out.push(rec);
+                Ok(())
+            };
+
+            match self.mode {
+                Mode::TruncatedCv => {
+                    send(handshake_message(HS_ENCRYPTED_EXTENSIONS, &[0, 0]), &mut keys, &mut self.responses)?;
+                    send(handshake_message(HS_CERTIFICATE, &certificate_body(&[&[0x30, 0x00]])), &mut keys, &mut self.responses)?;
+                    send(
+                        handshake_message(HS_CERTIFICATE_VERIFY, &[0x08, 0x04, 0x00, 0x10, 0xaa, 0xbb]),
+                        &mut keys,
+                        &mut self.responses,
+                    )?;
+                }
+                Mode::OversizedCv => {
+                    send(handshake_message(HS_ENCRYPTED_EXTENSIONS, &[0, 0]), &mut keys, &mut self.responses)?;
+                    send(handshake_message(HS_CERTIFICATE, &certificate_body(&[&[0x30, 0x00]])), &mut keys, &mut self.responses)?;
+                    send(
+                        handshake_message(HS_CERTIFICATE_VERIFY, &[0x08, 0x04, 0xff, 0xff, 0x00]),
+                        &mut keys,
+                        &mut self.responses,
+                    )?;
+                }
+                Mode::HugeCertificate => {
+                    send(handshake_message(HS_ENCRYPTED_EXTENSIONS, &[0, 0]), &mut keys, &mut self.responses)?;
+                    // list_len = 1 MB but the body is tiny: the parser must
+                    // reject the declared size before allocating.
+                    let body = [0u8, 0x0f, 0x42, 0x40];
+                    send(handshake_message(HS_CERTIFICATE, &body), &mut keys, &mut self.responses)?;
+                }
+                Mode::MessageFlood => {
+                    for _ in 0..200 {
+                        send(handshake_message(HS_ENCRYPTED_EXTENSIONS, &[0, 0]), &mut keys, &mut self.responses)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn certificate_body(ders: &[&[u8]]) -> Vec<u8> {
+        let mut list = Vec::new();
+        for der in ders {
+            let len = (der.len() as u32).to_be_bytes();
+            list.extend_from_slice(&len[1..]);
+            list.extend_from_slice(der);
+            list.extend_from_slice(&[0, 0]);
+        }
+        let mut body = vec![0u8];
+        let len = (list.len() as u32).to_be_bytes();
+        body.extend_from_slice(&len[1..]);
+        body.extend_from_slice(&list);
+        body
+    }
+
+    impl Transport for Scripted {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
+            if self.pending.is_empty() {
+                if self.index >= self.responses.len() {
+                    return Err(TlsError::Closed);
+                }
+                self.pending = self.responses[self.index].clone();
+                self.index += 1;
+            }
+            let n = buf.len().min(self.pending.len());
+            buf[..n].copy_from_slice(&self.pending[..n]);
+            self.pending.drain(..n);
+            Ok(n)
+        }
+
+        fn write_all(&mut self, data: &[u8]) -> Result<(), TlsError> {
+            if !self.built {
+                self.build(data)?;
+                self.built = true;
+            }
+            Ok(())
+        }
+
+        fn close(&mut self) {}
+    }
+
+    fn run_scripted(mode: Mode) -> TlsError {
+        let mut rng = FixedRng;
+        let cfg = ClientConfig {
+            roots: &[],
+            clock: &FixedClock,
+            rng: &mut rng,
+            server_name: Some("localhost"),
+            host: Host::Dns("localhost"),
+        };
+        match connect(Scripted::new(mode), cfg) {
+            Ok(_) => panic!("handshake unexpectedly succeeded"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn scripted_truncated_certificate_verify_is_protocol() {
+        assert_eq!(run_scripted(Mode::TruncatedCv), TlsError::Protocol);
+    }
+
+    #[test]
+    fn scripted_oversized_certificate_verify_is_protocol() {
+        assert_eq!(run_scripted(Mode::OversizedCv), TlsError::Protocol);
+    }
+
+    #[test]
+    fn scripted_huge_certificate_is_protocol() {
+        assert_eq!(run_scripted(Mode::HugeCertificate), TlsError::Protocol);
+    }
+
+    #[test]
+    fn scripted_message_flood_is_protocol() {
+        assert_eq!(run_scripted(Mode::MessageFlood), TlsError::Protocol);
+    }
+
+    #[test]
+    fn certificate_chain_is_bounded_while_parsing() {
+        let mut certs: Vec<&[u8]> = Vec::new();
+        let der = [0x30u8, 0x00];
+        for _ in 0..9 {
+            certs.push(&der);
+        }
+        assert_eq!(parse_certificate_message(&certificate_body(&certs)), Err(TlsError::Protocol));
+    }
+
+    #[test]
+    fn handshake_reader_enforces_limits() {
+        use crate::handshake::{MAX_HANDSHAKE_BYTES, MAX_HANDSHAKE_MESSAGES};
+        let mut reader = HandshakeReader::new();
+        assert_eq!(reader.push(&vec![0u8; MAX_HANDSHAKE_BYTES + 1]), Err(TlsError::Protocol));
+
+        let mut reader = HandshakeReader::new();
+        let mut flood = Vec::new();
+        for _ in 0..=MAX_HANDSHAKE_MESSAGES {
+            flood.extend_from_slice(&handshake_message(HS_ENCRYPTED_EXTENSIONS, &[]));
+        }
+        reader.push(&flood).unwrap();
+        let mut seen = 0;
+        loop {
+            match reader.next_message() {
+                Ok(Some(_)) => seen += 1,
+                Ok(None) => panic!("messages ended early"),
+                Err(e) => {
+                    assert_eq!(e, TlsError::Protocol);
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen, MAX_HANDSHAKE_MESSAGES);
+    }
+}
