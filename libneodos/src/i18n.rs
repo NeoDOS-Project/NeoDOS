@@ -366,6 +366,7 @@ pub fn i18n_is_rtl() -> bool {
 /// language → `en-US`. Supports NLTv2 and NLTv3 (compressed / UTF-16 / plural /
 /// region / signed).
 pub fn i18n_load(app: &str) -> Result<(), LoadError> {
+    i18n_set_app_name(app);
     if find_table_idx(app).is_some() {
         return Ok(());
     }
@@ -424,16 +425,18 @@ fn lookup_in(idx: usize, id: u32) -> Option<&'static str> {
     lookup_legacy(idx, id)
 }
 
-/// Look up `id` in all loaded tables. Returns `None` when missing.
+fn current_table_idx() -> Option<usize> {
+    current_app_name().and_then(find_table_idx)
+}
+
+fn current_catalog() -> Option<libi18n::Catalog<'static>> {
+    current_table_idx().and_then(table_catalog)
+}
+
+/// Look up `id` in the **current application's** catalog. Returns `None` when
+/// missing: IDs are namespaced by app, so there is no global by-ID search.
 pub fn i18n_try_get_id(id: u32) -> Option<&'static str> {
-    unsafe {
-        for i in 0..NLT_COUNT {
-            if let Some(s) = lookup_in(i, id) {
-                return Some(s);
-            }
-        }
-    }
-    None
+    lookup_in(current_table_idx()?, id)
 }
 
 /// Look up `id`, falling back to a `#<id>` marker. **Never panics.**
@@ -518,62 +521,56 @@ pub fn try_key_id(key: &str) -> Option<u32> {
 ///
 /// Falls back to a `#<id>` marker when the group is absent.
 pub fn i18n_plural(id: u32, n: u64) -> &'static str {
+    let Some(idx) = current_table_idx() else {
+        return missing_marker(id);
+    };
     unsafe {
-        for i in 0..NLT_COUNT {
-            if let Some(catalog) = table_catalog(i) {
-                let buf = look_slot();
-                if let Ok(len) = catalog.get_plural(id, n, buf) {
-                    return str::from_utf8(&buf[..len]).unwrap_or("?");
-                }
-                continue;
+        if let Some(catalog) = table_catalog(idx) {
+            let buf = look_slot();
+            if let Ok(len) = catalog.get_plural(id, n, buf) {
+                return str::from_utf8(&buf[..len]).unwrap_or("?");
             }
-            // Fallback when the engine is unavailable: read the canonical
-            // NLTv3 header and use the shared libnlt selection.
-            let bytes = table_nlt(i);
-            let Some(header) = libnlt::parse_header(bytes) else {
-                continue;
-            };
-            let start = header.payload_offset as usize;
-            let Some(payload) = bytes.get(start..start + header.payload_size as usize) else {
-                continue;
-            };
-            if let Some((off, flags)) =
-                libnlt::find_entry(payload, header.version, header.entry_count, id)
-            {
-                if flags & libnlt::ENTRY_FLAG_PLURAL != 0 {
-                    return plural::select(payload, off, header.language_id, n)
-                        .unwrap_or_else(|| missing_marker(id));
-                }
-                return libnlt::str_at(payload, off).unwrap_or_else(|| missing_marker(id));
+            return missing_marker(id);
+        }
+        // Fallback when the engine is unavailable: read the canonical NLTv3
+        // header and use the shared libnlt selection.
+        let bytes = table_nlt(idx);
+        let Some(header) = libnlt::parse_header(bytes) else {
+            return missing_marker(id);
+        };
+        let start = header.payload_offset as usize;
+        let Some(payload) = bytes.get(start..start + header.payload_size as usize) else {
+            return missing_marker(id);
+        };
+        if let Some((off, flags)) =
+            libnlt::find_entry(payload, header.version, header.entry_count, id)
+        {
+            if flags & libnlt::ENTRY_FLAG_PLURAL != 0 {
+                return plural::select(payload, off, header.language_id, n)
+                    .unwrap_or_else(|| missing_marker(id));
             }
+            return libnlt::str_at(payload, off).unwrap_or_else(|| missing_marker(id));
         }
     }
     missing_marker(id)
 }
 
-/// Regional-format block of the first loaded table that has one.
+/// Regional-format block of the current application's catalog.
 pub fn i18n_region() -> Option<region::Region<'static>> {
+    let idx = current_table_idx()?;
     unsafe {
-        for i in 0..NLT_COUNT {
-            if let Some(catalog) = table_catalog(i) {
-                if let Some(r) = catalog.region() {
-                    return Some(r);
-                }
-                continue;
-            }
-            let bytes = table_nlt(i);
-            let header = libnlt::parse_header(bytes)?;
-            if header.region_size == 0 {
-                continue;
-            }
-            let start = header.region_offset as usize;
-            let raw = bytes.get(start..start + header.region_size as usize)?;
-            if let Some(r) = region::parse(raw) {
-                return Some(r);
-            }
+        if let Some(catalog) = table_catalog(idx) {
+            return catalog.region();
         }
+        let bytes = table_nlt(idx);
+        let header = libnlt::parse_header(bytes)?;
+        if header.region_size == 0 {
+            return None;
+        }
+        let start = header.region_offset as usize;
+        let raw = bytes.get(start..start + header.region_size as usize)?;
+        region::parse(raw)
     }
-    None
 }
 
 // ── Formatting (#575) ──────────────────────────────────────────────────
@@ -704,69 +701,56 @@ fn put_i32_pad4(out: &mut [u8], pos: usize, v: i32) -> usize {
 ///
 /// Falls back to plain decimal when no region block is loaded.
 pub fn i18n_format_number(value: i64, out: &mut [u8]) -> &str {
-    match i18n_region() {
-        Some(r) => {
-            let n = region::format_number(value, &r, out);
-            str::from_utf8(&out[..n]).unwrap_or("?")
-        }
-        None => {
-            let n = write_i64(value, out);
-            str::from_utf8(&out[..n]).unwrap_or("?")
+    if let Some(catalog) = current_catalog() {
+        if let Ok(n) = catalog.format_number(value, out) {
+            return str::from_utf8(&out[..n]).unwrap_or("?");
         }
     }
+    let n = write_i64(value, out);
+    str::from_utf8(&out[..n]).unwrap_or("?")
 }
 
 /// Format a currency amount (in minor units) using the active region (#579).
 pub fn i18n_format_currency(minor_units: i64, out: &mut [u8]) -> &str {
-    match i18n_region() {
-        Some(r) => {
-            let n = region::format_currency(minor_units, 2, &r, out);
-            str::from_utf8(&out[..n]).unwrap_or("?")
-        }
-        None => {
-            let mut pos = write_i64(minor_units / 100, out);
-            pos = put_str(out, pos, ".");
-            pos = put_u8_pad2(out, pos, (minor_units.abs() % 100) as u8);
-            let n = pos;
-            str::from_utf8(&out[..n]).unwrap_or("?")
+    if let Some(catalog) = current_catalog() {
+        if let Ok(n) = catalog.format_currency(minor_units, 2, out) {
+            return str::from_utf8(&out[..n]).unwrap_or("?");
         }
     }
+    let mut pos = write_i64(minor_units / 100, out);
+    pos = put_str(out, pos, ".");
+    pos = put_u8_pad2(out, pos, (minor_units.abs() % 100) as u8);
+    str::from_utf8(&out[..pos]).unwrap_or("?")
 }
 
 /// Format a date using the active region's short/long pattern (#579).
 pub fn i18n_format_date(year: i32, month: u8, day: u8, long: bool, out: &mut [u8]) -> &str {
-    match i18n_region() {
-        Some(r) => {
-            let n = region::format_date(year, month, day, long, &r, out);
-            str::from_utf8(&out[..n]).unwrap_or("?")
-        }
-        None => {
-            let mut pos = put_i32_pad4(out, 0, year);
-            pos = put_str(out, pos, "-");
-            pos = put_u8_pad2(out, pos, month);
-            pos = put_str(out, pos, "-");
-            pos = put_u8_pad2(out, pos, day);
-            str::from_utf8(&out[..pos]).unwrap_or("?")
+    if let Some(catalog) = current_catalog() {
+        if let Ok(n) = catalog.format_date(year, month, day, long, out) {
+            return str::from_utf8(&out[..n]).unwrap_or("?");
         }
     }
+    let mut pos = put_i32_pad4(out, 0, year);
+    pos = put_str(out, pos, "-");
+    pos = put_u8_pad2(out, pos, month);
+    pos = put_str(out, pos, "-");
+    pos = put_u8_pad2(out, pos, day);
+    str::from_utf8(&out[..pos]).unwrap_or("?")
 }
 
 /// Format a time using the active region's time pattern (#579).
 pub fn i18n_format_time(hour: u8, minute: u8, second: u8, out: &mut [u8]) -> &str {
-    match i18n_region() {
-        Some(r) => {
-            let n = region::format_time(hour, minute, second, &r, out);
-            str::from_utf8(&out[..n]).unwrap_or("?")
-        }
-        None => {
-            let mut pos = put_u8_pad2(out, 0, hour);
-            pos = put_str(out, pos, ":");
-            pos = put_u8_pad2(out, pos, minute);
-            pos = put_str(out, pos, ":");
-            pos = put_u8_pad2(out, pos, second);
-            str::from_utf8(&out[..pos]).unwrap_or("?")
+    if let Some(catalog) = current_catalog() {
+        if let Ok(n) = catalog.format_time(hour, minute, second, out) {
+            return str::from_utf8(&out[..n]).unwrap_or("?");
         }
     }
+    let mut pos = put_u8_pad2(out, 0, hour);
+    pos = put_str(out, pos, ":");
+    pos = put_u8_pad2(out, pos, minute);
+    pos = put_str(out, pos, ":");
+    pos = put_u8_pad2(out, pos, second);
+    str::from_utf8(&out[..pos]).unwrap_or("?")
 }
 
 /// Reorder a logical line into visual order for the active locale.
@@ -781,6 +765,11 @@ pub fn i18n_reorder_visual(input: &str, out: &mut [u8]) -> usize {
 
 /// Unload the table for `app`.
 pub fn i18n_unload(app: &str) {
+    if current_app_name() == Some(app) {
+        unsafe {
+            CURRENT_APP_LEN = 0;
+        }
+    }
     unsafe {
         let idx = match find_table_idx(app) {
             Some(i) => i,
@@ -805,7 +794,11 @@ pub fn i18n_set_language(tag: &str) {
 
 /// Reload all loaded tables (hot language switch).
 pub fn i18n_reload_all() {
+    let mut current = [0u8; MAX_APP_NAME];
+    let mut current_len = 0usize;
     unsafe {
+        current.copy_from_slice(&*core::ptr::addr_of!(CURRENT_APP));
+        current_len = CURRENT_APP_LEN;
         let mut apps: [([u8; MAX_APP_NAME], usize); MAX_TABLES] =
             [([0; MAX_APP_NAME], 0); MAX_TABLES];
         let count = NLT_COUNT;
@@ -820,6 +813,12 @@ pub fn i18n_reload_all() {
             if let Ok(app_name) = str::from_utf8(name_slice) {
                 let _ = i18n_load(app_name);
             }
+        }
+    }
+    // `i18n_load` switches the current app; restore the one that was active.
+    if current_len > 0 {
+        if let Ok(name) = str::from_utf8(&current[..current_len]) {
+            i18n_set_app_name(name);
         }
     }
 }

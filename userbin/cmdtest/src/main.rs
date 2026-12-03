@@ -915,6 +915,23 @@ fn run_i18n_probe() -> u32 {
         write_str(b"[I18N] FAIL facade translation\r\n");
         return 1;
     }
+    // #888: IDs are scoped to the loaded app, not searched globally.
+    if i18n::current_app_name() != Some(APP_NAME) {
+        write_str(b"[I18N] FAIL current app not set\r\n");
+        return 1;
+    }
+    if i18n::i18n_load("ver").is_err() || i18n::current_app_name() != Some("ver") {
+        write_str(b"[I18N] FAIL app switch\r\n");
+        return 1;
+    }
+    if i18n::i18n_try_get_id(IDS_COMPLETE).is_some() {
+        write_str(b"[I18N] FAIL foreign app id visible\r\n");
+        return 1;
+    }
+    if i18n::i18n_load(APP_NAME).is_err() || i18n::i18n_try_get_id(IDS_COMPLETE).is_none() {
+        write_str(b"[I18N] FAIL app switch back\r\n");
+        return 1;
+    }
 
     let mut ctx = libi18n::Context::new();
     if ctx.init("es-419", "cmdtest", I18N_HELLO).is_err() || ctx.locale() != "es-419" {
@@ -1089,7 +1106,7 @@ fn run_i18n_probe() -> u32 {
         }
     }
 
-    write_str(b"[I18N] PASS tag/caps/catalog/context/decode/plural/format/region/facade\r\n");
+    write_str(b"[I18N] PASS tag/caps/catalog/context/decode/plural/format/region/facade/per-app\r\n");
     0
 }
 
