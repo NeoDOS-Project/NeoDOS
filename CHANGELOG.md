@@ -4,6 +4,17 @@
 
 ## Unreleased
 
+### Security
+
+- **Parser TLS defensivo (#769).** `CertificateVerify` valida longitudes antes
+  de indexar (un cuerpo corto o con `len` excesivo devuelve `Protocol`, no
+  panic). El handshake limita a 64 KiB y 32 mensajes, la cadena a 8
+  certificados y 48 KiB por certificado (el límite se aplica al contar, antes
+  de parsear). RSA acota el módulo a 8192 bits y el exponente a 64 bits (`e >=
+  3`). Tests con `Transport` guionizado: CV truncado/excesivo, certificado de
+  1 MB, 200 `EncryptedExtensions`, y límites del `HandshakeReader`; RSA-16384 y
+  exponente de 65 bits en `libcrypto`.
+
 ### Fixed
 
 - **ENOSPC explícito en NeoFS (#760).** `BTreeIO::write_node` devuelve

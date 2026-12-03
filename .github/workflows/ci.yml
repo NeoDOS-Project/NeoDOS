@@ -102,6 +102,8 @@ jobs:
         run: cargo test --manifest-path libtrust/Cargo.toml --lib
       - name: libtls host tests
         run: cargo test --manifest-path libtls/Cargo.toml --lib
+      - name: libcrypto host tests
+        run: cargo test --manifest-path libcrypto/Cargo.toml --lib
 
   guards:
     name: Static guards

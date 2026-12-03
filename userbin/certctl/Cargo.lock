@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "certctl"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libclock",
  "libcrypto",
@@ -27,7 +27,7 @@ version = "0.1.0"
 
 [[package]]
 name = "libcrypto"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "libneodos"
@@ -47,7 +47,7 @@ version = "0.1.0"
 
 [[package]]
 name = "libtls"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libclock",
  "libcrypto",

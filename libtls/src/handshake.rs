@@ -27,9 +27,15 @@ pub const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
 pub const SIG_ECDSA_SECP384R1_SHA384: u16 = 0x0503;
 pub const SIG_RSA_PKCS1_SHA256: u16 = 0x0401;
 
+/// Global handshake limits (RFC 8446 sanity bounds, #769).
+pub const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
+pub const MAX_HANDSHAKE_MESSAGES: usize = 32;
+
 /// Reassembles handshake messages that may be split across records.
 pub struct HandshakeReader {
     buf: Vec<u8>,
+    total: usize,
+    messages: usize,
 }
 
 impl Default for HandshakeReader {
@@ -40,26 +46,39 @@ impl Default for HandshakeReader {
 
 impl HandshakeReader {
     pub fn new() -> Self {
-        HandshakeReader { buf: Vec::new() }
+        HandshakeReader { buf: Vec::new(), total: 0, messages: 0 }
     }
 
-    pub fn push(&mut self, data: &[u8]) {
+    /// Append record plaintext, enforcing the global handshake byte budget.
+    pub fn push(&mut self, data: &[u8]) -> Result<(), TlsError> {
+        self.total = self.total.saturating_add(data.len());
+        if self.total > MAX_HANDSHAKE_BYTES {
+            return Err(TlsError::Protocol);
+        }
         self.buf.extend_from_slice(data);
+        Ok(())
     }
 
-    /// Next complete message, or `None` when more bytes are needed.
-    pub fn next_message(&mut self) -> Option<(u8, Vec<u8>)> {
+    /// Next complete message, or `Ok(None)` when more bytes are needed.
+    pub fn next_message(&mut self) -> Result<Option<(u8, Vec<u8>)>, TlsError> {
         if self.buf.len() < 4 {
-            return None;
+            return Ok(None);
         }
         let len = ((self.buf[1] as usize) << 16) | ((self.buf[2] as usize) << 8) | self.buf[3] as usize;
-        if self.buf.len() < 4 + len {
-            return None;
+        if len > MAX_HANDSHAKE_BYTES {
+            return Err(TlsError::Protocol);
         }
+        if self.buf.len() < 4 + len {
+            return Ok(None);
+        }
+        if self.messages >= MAX_HANDSHAKE_MESSAGES {
+            return Err(TlsError::Protocol);
+        }
+        self.messages += 1;
         let msg_type = self.buf[0];
         let body = self.buf[4..4 + len].to_vec();
         self.buf.drain(..4 + len);
-        Some((msg_type, body))
+        Ok(Some((msg_type, body)))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -295,13 +314,13 @@ mod tests {
     fn handshake_reader_reassembles_fragments() {
         let msg = handshake_message(HS_FINISHED, &[1, 2, 3]);
         let mut r = HandshakeReader::new();
-        r.push(&msg[..2]);
-        assert!(r.next_message().is_none());
-        r.push(&msg[2..]);
-        let (ty, body) = r.next_message().unwrap();
+        r.push(&msg[..2]).unwrap();
+        assert!(r.next_message().unwrap().is_none());
+        r.push(&msg[2..]).unwrap();
+        let (ty, body) = r.next_message().unwrap().unwrap();
         assert_eq!(ty, HS_FINISHED);
         assert_eq!(body, &[1, 2, 3]);
-        assert!(r.next_message().is_none());
+        assert!(r.next_message().unwrap().is_none());
     }
 
     #[test]
