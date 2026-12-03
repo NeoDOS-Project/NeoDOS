@@ -46,7 +46,7 @@ impl BTree {
         if root_lba == 0 {
             let mut root = BTreeNode::new(NodeType::Leaf);
             root.entries.push(BTreeEntry { key: key.to_vec(), value: value.to_vec() });
-            return Some(io.write_node(&root));
+            return write_nonzero(io, &root);
         }
         let result = Self::ins(io, root_lba, key, value, garbage)?;
         match result {
@@ -59,7 +59,7 @@ impl BTree {
                 new_root.entries.push(BTreeEntry {
                     key: median_key, value: right_lba.to_le_bytes().to_vec(),
                 });
-                Some(io.write_node(&new_root))
+                write_nonzero(io, &new_root)
             }
         }
     }
@@ -76,11 +76,11 @@ impl BTree {
             }
             if !node_fits(&new_node) {
                 let (median_key, left, right) = split_node(&new_node);
-                let left_lba = io.write_node(&left);
-                let right_lba = io.write_node(&right);
+                let left_lba = write_nonzero(io, &left)?;
+                let right_lba = write_nonzero(io, &right)?;
                 Some(InsertResult::Split(median_key, left_lba, right_lba))
             } else {
-                Some(InsertResult::Done(io.write_node(&new_node)))
+                Some(InsertResult::Done(write_nonzero(io, &new_node)?))
             }
         } else {
             if node.entries.is_empty() {
@@ -97,7 +97,7 @@ impl BTree {
                 InsertResult::Done(new_child_lba) => {
                     let mut new_node = node.clone();
                     new_node.entries[child_idx].value = new_child_lba.to_le_bytes().to_vec();
-                    Some(InsertResult::Done(io.write_node(&new_node)))
+                    Some(InsertResult::Done(write_nonzero(io, &new_node)?))
                 }
                 InsertResult::Split(median_key, left_lba, right_lba) => {
                     let mut new_node = node.clone();
@@ -107,9 +107,9 @@ impl BTree {
                     });
                     if !node_fits(&new_node) {
                         let (mkey, left, right) = split_internal(&new_node);
-                        Some(InsertResult::Split(mkey, io.write_node(&left), io.write_node(&right)))
+                        Some(InsertResult::Split(mkey, write_nonzero(io, &left)?, write_nonzero(io, &right)?))
                     } else {
-                        Some(InsertResult::Done(io.write_node(&new_node)))
+                        Some(InsertResult::Done(write_nonzero(io, &new_node)?))
                     }
                 }
             }
@@ -166,7 +166,7 @@ impl BTree {
                 new_node.entries.remove(pos);
             }
             if new_node.entries.is_empty() { Some(None) }
-            else { Some(Some(io.write_node(&new_node))) }
+            else { Some(Some(write_nonzero(io, &new_node)?)) }
         } else {
             if node.entries.is_empty() {
                 return Some(None);
@@ -192,7 +192,7 @@ impl BTree {
                     }
                 }
             }
-            Some(Some(io.write_node(&new_node)))
+            Some(Some(write_nonzero(io, &new_node)?))
         }
     }
 
@@ -265,9 +265,6 @@ impl BTree {
         garbage: &mut Vec<u64>,
     ) -> bool {
         let sep = parent.entries[child_idx].key.clone();
-        if let Some(l) = u64_from_value(&parent.entries[child_idx - 1].value) { garbage.push(l); }
-        if let Some(l) = u64_from_value(&parent.entries[child_idx].value) { garbage.push(l); }
-
         if child.is_leaf() {
             let borrowed = left.entries.pop().unwrap();
             child.entries.insert(0, borrowed);
@@ -281,8 +278,11 @@ impl BTree {
             parent.entries[child_idx].key = borrowed.key;
         }
 
-        let new_left_lba = io.write_node(&left);
-        let new_child_lba = io.write_node(&child);
+        let new_left_lba = match write_nonzero(io, &left) { Some(l) => l, None => return false };
+        let new_child_lba = match write_nonzero(io, &child) { Some(l) => l, None => return false };
+        // Only now that both COW nodes exist are the old ones unreachable.
+        if let Some(l) = u64_from_value(&parent.entries[child_idx - 1].value) { garbage.push(l); }
+        if let Some(l) = u64_from_value(&parent.entries[child_idx].value) { garbage.push(l); }
         parent.entries[child_idx - 1].value = new_left_lba.to_le_bytes().to_vec();
         parent.entries[child_idx].value = new_child_lba.to_le_bytes().to_vec();
         true
@@ -299,9 +299,6 @@ impl BTree {
     ) -> bool {
         let right_idx = child_idx + 1;
         let sep = parent.entries[right_idx].key.clone();
-        if let Some(l) = u64_from_value(&parent.entries[child_idx].value) { garbage.push(l); }
-        if let Some(l) = u64_from_value(&parent.entries[right_idx].value) { garbage.push(l); }
-
         if child.is_leaf() {
             let borrowed = right.entries.remove(0);
             child.entries.push(borrowed);
@@ -318,8 +315,10 @@ impl BTree {
             }
         }
 
-        let new_child_lba = io.write_node(&child);
-        let new_right_lba = io.write_node(&right);
+        let new_child_lba = match write_nonzero(io, &child) { Some(l) => l, None => return false };
+        let new_right_lba = match write_nonzero(io, &right) { Some(l) => l, None => return false };
+        if let Some(l) = u64_from_value(&parent.entries[child_idx].value) { garbage.push(l); }
+        if let Some(l) = u64_from_value(&parent.entries[right_idx].value) { garbage.push(l); }
         parent.entries[child_idx].value = new_child_lba.to_le_bytes().to_vec();
         parent.entries[right_idx].value = new_right_lba.to_le_bytes().to_vec();
         true
@@ -335,13 +334,15 @@ impl BTree {
         garbage: &mut Vec<u64>,
     ) -> bool {
         let sep = parent.entries[child_idx].key.clone();
-        if let Some(l) = u64_from_value(&parent.entries[child_idx - 1].value) { garbage.push(l); }
-        if let Some(l) = u64_from_value(&parent.entries[child_idx].value) { garbage.push(l); }
         let merged = merge_nodes(left, child, &sep);
         if !node_fits(&merged) { return false; }
+        // Write the merged node before touching `garbage`/the parent: if the
+        // write fails, both siblings are still referenced and must stay alive.
+        let merged_lba = match write_nonzero(io, &merged) { Some(l) => l, None => return false };
+        if let Some(l) = u64_from_value(&parent.entries[child_idx - 1].value) { garbage.push(l); }
+        if let Some(l) = u64_from_value(&parent.entries[child_idx].value) { garbage.push(l); }
 
         // child_idx-1 apunta al nodo fusionado; eliminamos child_idx
-        let merged_lba = io.write_node(&merged);
         parent.entries[child_idx - 1].value = merged_lba.to_le_bytes().to_vec();
         parent.entries.remove(child_idx);
         true
@@ -357,13 +358,13 @@ impl BTree {
         garbage: &mut Vec<u64>,
     ) -> bool {
         let sep = parent.entries[child_idx + 1].key.clone();
-        if let Some(l) = u64_from_value(&parent.entries[child_idx].value) { garbage.push(l); }
-        if let Some(l) = u64_from_value(&parent.entries[child_idx + 1].value) { garbage.push(l); }
         let merged = merge_nodes(child, right, &sep);
         if !node_fits(&merged) { return false; }
+        let merged_lba = match write_nonzero(io, &merged) { Some(l) => l, None => return false };
+        if let Some(l) = u64_from_value(&parent.entries[child_idx].value) { garbage.push(l); }
+        if let Some(l) = u64_from_value(&parent.entries[child_idx + 1].value) { garbage.push(l); }
 
         // child_idx apunta al fusionado; eliminamos child_idx+1
-        let merged_lba = io.write_node(&merged);
         parent.entries[child_idx].value = merged_lba.to_le_bytes().to_vec();
         parent.entries.remove(child_idx + 1);
         true
@@ -427,6 +428,17 @@ fn node_entries_size(node: &BTreeNode) -> usize {
 /// ¿Cabe el nodo serializado en un bloque de 4 KB?
 fn node_fits(node: &BTreeNode) -> bool {
     HEADER_SIZE + node_entries_size(node) <= NODE_SIZE
+}
+
+/// Write a COW node and treat LBA 0 (out of space) as a failed commit.
+///
+/// Publishing a 0 root silently empties the tree and leaked the old root to
+/// the free list; callers must abort instead.
+fn write_nonzero(io: &mut impl BTreeIO, node: &BTreeNode) -> Option<u64> {
+    match io.write_node(node) {
+        0 => None,
+        lba => Some(lba),
+    }
 }
 
 /// ¿Está el nodo por debajo de la mitad de la capacidad del bloque (en bytes)?
