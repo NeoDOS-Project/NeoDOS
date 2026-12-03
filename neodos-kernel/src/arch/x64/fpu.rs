@@ -28,7 +28,7 @@ impl FxArea {
         area.bytes[0] = 0x7F;
         area.bytes[1] = 0x03;
         area.bytes[4] = 0xFF;
-        area.bytes[5] = 0xFF;
+        area.bytes[5] = 0x00;
         area.bytes[24] = 0x80;
         area.bytes[25] = 0x1F;
         area
