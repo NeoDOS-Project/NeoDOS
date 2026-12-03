@@ -1,8 +1,9 @@
 # i18n.nxl — Servicio centralizado de internacionalización
 
-> **Versión:** v0.1-draft
-> **Estado:** Diseño (sin implementación). Este documento no modifica código,
-> kernel, syscalls ni configuración de producción.
+> **Versión:** v0.2-reviewed
+> **Estado:** Revisado y aprobado para implementación por fases (#882–#888).
+> El diseño no modifica código, kernel, syscalls ni configuración de producción
+> por sí mismo.
 > **Fecha de auditoría:** 2026-12-03
 > **Base auditada:** `develop` @ `5ec88d7` (v0.55.0)
 > **Rama del documento:** `docs/i18n-nxl-design`
@@ -1697,7 +1698,7 @@ bloquea F6 para los 3 locales de la imagen; sí para instalar idiomas nuevos.
 | R16 | Dependencia circular libneodos/libi18n | Media | Medio | `libi18n` depende de `libneodos`; nunca al revés; fachada en libneodos solo si es unidireccional |
 | R17 | Atomicidad de instalación | Media | Medio | Staging + validación; no prometer replace atómico sin VFS |
 
-### 15.2 Decisiones pendientes (ADR)
+### 15.2 Decisiones (ADR) — aceptadas
 
 | # | Decisión | Opciones | Recomendación |
 | --- | --- | --- | --- |
@@ -1713,6 +1714,11 @@ bloquea F6 para los 3 locales de la imagen; sí para instalar idiomas nuevos.
 | D10 | ¿Firma obligatoria? | Sí / No / por imagen | **Por imagen**; dev sin firma, release con firma |
 | D11 | ¿Idioma por app persistente? | Sí / No | **Opt-in**, solo si una app lo justifica |
 | D12 | ¿Enumerar locales o manifiesto? | Scan / índice | **Scan acotado** en v1; índice si crece |
+
+Todas las decisiones D1–D12 quedan **aceptadas** para la implementación. El
+contrato ABI confirmado es `libi18n-abi` v1: tabla *version-first* con
+`version == 1` y `struct_size >= I18N_ABI_MIN_SIZE`, funciones append-only,
+fallback temporal a `libneodos::i18n` si la NXL falta o no es compatible.
 
 ### 15.3 Bloqueos explícitos
 
@@ -1783,6 +1789,15 @@ bytecode. No se crea un formato binario nuevo en la v1.
 
 ### Próximo paso
 
-Revisar y aprobar este diseño. Después, crear las issues de las fases 1–6 y
-empezar por la fase 1 (ABI + esqueleto + cliente mínimo), sin tocar kernel ni
-apps de producción hasta que la fase 0 esté aprobada.
+Diseño revisado y aprobado. Implementación desglosada en:
+
+- #882 — fase 1: ABI, esqueleto de `i18n.nxl` y cliente.
+- #883 — fase 2a: modelo de locale y preferencias del sistema.
+- #884 — fase 2b: locale por usuario (hive/ACL).
+- #885 — fase 3: traducciones, contextos y pluralización.
+- #886 — fase 4: formatos regionales.
+- #887 — fase 5: packs de idioma independientes.
+- #888 — fase 6: integración y migración.
+
+El primer entregable (`libi18n-abi`) ya está en el repositorio con tests de
+layout y compatibilidad.
