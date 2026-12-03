@@ -112,6 +112,8 @@ jobs:
         run: cargo test --manifest-path libi18n-abi/Cargo.toml --lib
       - name: libi18n host tests
         run: cargo test --manifest-path libi18n/Cargo.toml --lib
+      - name: libi18n-core host tests
+        run: cargo test --manifest-path libi18n-core/Cargo.toml --lib
 
   guards:
     name: Static guards

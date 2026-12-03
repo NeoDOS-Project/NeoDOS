@@ -11,6 +11,7 @@
 
 use core::arch::asm;
 use libi18n_abi::*;
+use libi18n_core as engine_core;
 
 #[no_mangle]
 pub extern "C" fn nxl_entry() -> ! {
@@ -143,6 +144,8 @@ unsafe extern "C" fn catalog_open(
         },
         entry_count: header.entry_count,
         flags: header.flags,
+        language_id: header.language_id,
+        _pad0: 0,
         payload,
         payload_len: header.payload_size as usize,
         _reserved: [0; 4],
@@ -209,6 +212,198 @@ unsafe extern "C" fn catalog_get(
     I18N_OK
 }
 
+fn core_status(err: engine_core::Error, out_len: *mut usize) -> i64 {
+    match err {
+        engine_core::Error::NotFound => I18N_NOT_FOUND,
+        engine_core::Error::BufferSmall { needed } => {
+            if !out_len.is_null() {
+                unsafe {
+                    *out_len = needed;
+                }
+            }
+            I18N_BUFFER_SMALL
+        }
+        engine_core::Error::Malformed => I18N_MALFORMED,
+    }
+}
+
+fn put_u32(buf: &mut [u8], off: usize, value: u32) {
+    buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Materialize a compressed/UTF-16 NLT as canonical uncompressed UTF-8 NLTv3.
+unsafe extern "C" fn catalog_decode(
+    data: *const u8,
+    len: usize,
+    scratch: *mut u8,
+    scratch_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i64 {
+    if data.is_null() || len < 8 {
+        return I18N_MALFORMED;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(data, len) };
+    let Some(header) = libnlt::parse_header(bytes) else {
+        return I18N_MALFORMED;
+    };
+    let payload_size = header.payload_size as usize;
+    let region_size = header.region_size as usize;
+    // UTF-16LE can expand by up to 1.5x when rewritten as UTF-8; 2x is a safe
+    // upper bound that also covers the index rewrite.
+    let Some(max_payload) = payload_size.checked_mul(2) else {
+        return I18N_MALFORMED;
+    };
+    let bound = libnlt::HEADER_V3_SIZE + max_payload + region_size;
+    if !out_len.is_null() {
+        unsafe {
+            *out_len = bound;
+        }
+    }
+    if out.is_null() || out_cap < bound {
+        return I18N_BUFFER_SMALL;
+    }
+    if header.is_compressed() && scratch_len < payload_size {
+        return I18N_BUFFER_SMALL;
+    }
+    let scratch_slice: &mut [u8] = if scratch.is_null() || scratch_len == 0 {
+        &mut []
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(scratch, scratch_len) }
+    };
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    let payload_written = {
+        let payload_out = &mut out_slice
+            [libnlt::HEADER_V3_SIZE..libnlt::HEADER_V3_SIZE + max_payload + region_size];
+        match libnlt::decode(bytes, scratch_slice, payload_out) {
+            Some(decoded) => decoded.payload.len(),
+            _ => return I18N_MALFORMED,
+        }
+    };
+
+    // Preserve the optional regional block; it is already decoded/validated.
+    let (region_offset, region_written) = if region_size > 0 {
+        let start = header.region_offset as usize;
+        let Some(region) = bytes.get(start..start + region_size) else {
+            return I18N_MALFORMED;
+        };
+        let dst = libnlt::HEADER_V3_SIZE + payload_written;
+        out_slice[dst..dst + region_size].copy_from_slice(region);
+        (dst as u32, region_size)
+    } else {
+        (0, 0)
+    };
+
+    let flags =
+        header.flags & !(libnlt::FLAG_COMPRESSED | libnlt::FLAG_UTF16 | libnlt::FLAG_SIGNED);
+    put_u32(out_slice, 0, u32::from_le_bytes(*b"NLT3"));
+    out_slice[4..6].copy_from_slice(&libnlt::VERSION_V3.to_le_bytes());
+    out_slice[6..8].copy_from_slice(&[0, 0]);
+    put_u32(out_slice, 8, header.language_id);
+    put_u32(out_slice, 12, header.application_id);
+    put_u32(out_slice, 16, header.entry_count);
+    put_u32(out_slice, 20, flags);
+    put_u32(out_slice, 24, libnlt::HEADER_V3_SIZE as u32);
+    put_u32(out_slice, 28, payload_written as u32);
+    put_u32(out_slice, 32, payload_written as u32);
+    put_u32(
+        out_slice,
+        36,
+        libnlt::crc32(&out_slice[libnlt::HEADER_V3_SIZE..libnlt::HEADER_V3_SIZE + payload_written]),
+    );
+    put_u32(out_slice, 40, region_offset);
+    put_u32(out_slice, 44, region_written as u32);
+    put_u32(out_slice, 48, 0);
+    put_u32(out_slice, 52, 0);
+    out_slice[56..64].fill(0);
+    if !out_len.is_null() {
+        unsafe { *out_len = libnlt::HEADER_V3_SIZE + payload_written + region_written };
+    }
+    I18N_OK
+}
+
+unsafe extern "C" fn catalog_get_plural(
+    cat: *const I18nCatalog,
+    id: u32,
+    n: u64,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i64 {
+    if cat.is_null() || out.is_null() {
+        return I18N_MALFORMED;
+    }
+    let c = unsafe { &*cat };
+    if c.magic != u32::from_le_bytes(*b"I18C") || c.payload.is_null() {
+        return I18N_MALFORMED;
+    }
+    let payload = unsafe { core::slice::from_raw_parts(c.payload, c.payload_len) };
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    match engine_core::plural(
+        payload,
+        c.format_version,
+        c.entry_count,
+        c.language_id,
+        id,
+        n,
+        out_slice,
+    ) {
+        Ok(len) => {
+            if !out_len.is_null() {
+                unsafe {
+                    *out_len = len;
+                }
+            }
+            I18N_OK
+        }
+        Err(err) => core_status(err, out_len),
+    }
+}
+
+unsafe extern "C" fn message_format(
+    cat: *const I18nCatalog,
+    id: u32,
+    args: *const I18nArg,
+    argc: usize,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i64 {
+    if cat.is_null() || out.is_null() || (argc > 0 && args.is_null()) {
+        return I18N_MALFORMED;
+    }
+    let c = unsafe { &*cat };
+    if c.magic != u32::from_le_bytes(*b"I18C") || c.payload.is_null() {
+        return I18N_MALFORMED;
+    }
+    let payload = unsafe { core::slice::from_raw_parts(c.payload, c.payload_len) };
+    let args_slice = if argc == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(args, argc) }
+    };
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    match engine_core::format(
+        payload,
+        c.format_version,
+        c.entry_count,
+        id,
+        args_slice,
+        out_slice,
+    ) {
+        Ok(len) => {
+            if !out_len.is_null() {
+                unsafe {
+                    *out_len = len;
+                }
+            }
+            I18N_OK
+        }
+        Err(err) => core_status(err, out_len),
+    }
+}
+
 unsafe extern "C" fn capabilities(out: *mut I18nCapabilities) -> i64 {
     if out.is_null() {
         return I18N_MALFORMED;
@@ -217,7 +412,11 @@ unsafe extern "C" fn capabilities(out: *mut I18nCapabilities) -> i64 {
         *out = I18nCapabilities {
             abi_version: I18N_ABI_VERSION,
             cldr_version: 0,
-            features: I18N_FEATURE_TAG_PARSE | I18N_FEATURE_CATALOG,
+            features: I18N_FEATURE_TAG_PARSE
+                | I18N_FEATURE_CATALOG
+                | I18N_FEATURE_PLURAL
+                | I18N_FEATURE_MESSAGE_FORMAT
+                | I18N_FEATURE_DECODE,
         }
     };
     I18N_OK
@@ -235,5 +434,8 @@ pub static I18N_EXPORT_TABLE: I18nAbiTable = I18nAbiTable {
     catalog_info,
     catalog_get,
     capabilities,
+    catalog_decode,
+    catalog_get_plural,
+    message_format,
     _reserved: [0; 8],
 };

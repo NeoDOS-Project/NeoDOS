@@ -6,6 +6,19 @@
 
 ### Added
 
+- **i18n: decodificación, plurales y formato de mensajes (#885).**
+  `catalog_decode` materializa NLTv3 comprimido y UTF-16LE como NLTv3 UTF-8
+  canónico en buffers del llamante (sin estado en la NXL); `catalog_get_plural`
+  selecciona la forma CLDR y `message_format` sustituye `{0}`, `{1:d}` y
+  `{2:x}` con argumentos tipados. `libi18n` expone `Catalog::decode`,
+  `get_plural`, `format`/`Arg` y `Context::plural/format`; `libi18n-core`
+  concentra la lógica pura con tests host. Corregido el rewrite UTF-16 de
+  `libnlt` (terminadores NUL y offsets de grupos plurales) y ajustada la regla
+  árabe (100/101 → other). Sonda Ring 3: `[I18N] PASS
+  tag/caps/catalog/context/decode/plural/format/legacy`. Vectores CLDR
+  en/es/ca/fr/ru/pl/ar. La ABI v1 exige ahora la tabla completa (un motor de
+  fase 1 se rechaza y cae al fallback legacy).
+
 - **i18n: modelo de locale y preferencias del sistema (#883).** Fase 2a:
   `libi18n::locale` con `Tag`/`Locale` canónicos (Language y Format separados)
   y cadena de fallback exacta → sin extensiones → sin variantes → `lang-Script`

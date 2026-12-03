@@ -26,10 +26,12 @@ pub fn category(language_id: u32, n: u64) -> usize {
                 ONE
             } else if n == 2 {
                 TWO
-            } else if n % 100 >= 3 && n % 100 <= 10 {
+            } else if (3..=10).contains(&(n % 100)) {
                 FEW
-            } else {
+            } else if (11..=99).contains(&(n % 100)) {
                 MANY
+            } else {
+                OTHER
             }
         }
         // Russian / Polish / Czech style (simplified CLDR)
@@ -88,7 +90,11 @@ pub fn select(payload: &[u8], entry_off: u32, language_id: u32, n: u64) -> Optio
             }
         }
         // fall back: this category -> other -> any
-        candidate = if candidate == OTHER { (candidate + 1) % count } else { OTHER.min(count - 1) };
+        candidate = if candidate == OTHER {
+            (candidate + 1) % count
+        } else {
+            OTHER.min(count - 1)
+        };
     }
     None
 }
@@ -126,6 +132,35 @@ mod tests {
         assert_eq!(category(14, 5), MANY);
         assert_eq!(category(14, 11), MANY);
         assert_eq!(category(14, 21), ONE);
+    }
+
+    #[test]
+    fn cldr_vectors_en_es_ca_fr_ru_pl_ar() {
+        // en/es/ca share the default one/other split.
+        for language in [1, 2, 8] {
+            assert_eq!(category(language, 0), OTHER);
+            assert_eq!(category(language, 1), ONE);
+            assert_eq!(category(language, 2), OTHER);
+        }
+        // French: 0 and 1 are singular.
+        assert_eq!(category(3, 0), ONE);
+        assert_eq!(category(3, 2), OTHER);
+        // Russian and Polish.
+        for language in [14, 17] {
+            assert_eq!(category(language, 1), ONE);
+            assert_eq!(category(language, 2), FEW);
+            assert_eq!(category(language, 5), MANY);
+            assert_eq!(category(language, 21), ONE);
+        }
+        // Arabic: zero/one/two/few/many/other.
+        assert_eq!(category(15, 0), ZERO);
+        assert_eq!(category(15, 1), ONE);
+        assert_eq!(category(15, 2), TWO);
+        assert_eq!(category(15, 3), FEW);
+        assert_eq!(category(15, 11), MANY);
+        assert_eq!(category(15, 100), OTHER);
+        assert_eq!(category(15, 103), FEW);
+        assert_eq!(category(15, 111), MANY);
     }
 
     #[test]

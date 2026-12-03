@@ -7,10 +7,19 @@ name = "libi18n-abi"
 version = "0.1.0"
 
 [[package]]
+name = "libi18n-core"
+version = "0.1.0"
+dependencies = [
+ "libi18n-abi",
+ "libnlt",
+]
+
+[[package]]
 name = "libi18n-nxl"
 version = "0.1.0"
 dependencies = [
  "libi18n-abi",
+ "libi18n-core",
  "libnlt",
 ]
 

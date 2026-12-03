@@ -12,6 +12,7 @@ test = false
 [dependencies]
 libi18n-abi = { path = "../libi18n-abi" }
 libnlt = { path = "../libnlt" }
+libi18n-core = { path = "../libi18n-core" }
 
 [profile.release]
 panic = "abort"

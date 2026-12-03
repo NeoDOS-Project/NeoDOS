@@ -136,6 +136,103 @@ impl<'a> Catalog<'a> {
         Ok(unsafe { info.assume_init() })
     }
 
+    /// Materialize a compressed/UTF-16 NLT into `out` (canonical uncompressed
+    /// UTF-8 NLTv3) and open it. `scratch` is used for LZSS decompression and
+    /// must not overlap `out`.
+    pub fn decode<'d>(
+        data: &[u8],
+        domain: &str,
+        scratch: &mut [u8],
+        out: &'d mut [u8],
+    ) -> Result<Catalog<'d>, Error> {
+        let table = engine::table().ok_or(Error::Unavailable)?;
+        let mut needed = 0usize;
+        let status = unsafe {
+            (table.catalog_decode)(
+                data.as_ptr(),
+                data.len(),
+                scratch.as_mut_ptr(),
+                scratch.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut needed,
+            )
+        };
+        if status == I18N_BUFFER_SMALL {
+            return Err(Error::BufferSmall { needed });
+        }
+        from_status(status)?;
+        Self::open_normalized(&out[..needed], domain)
+    }
+
+    fn open_normalized<'b>(bytes: &'b [u8], domain: &str) -> Result<Catalog<'b>, Error> {
+        let table = engine::table().ok_or(Error::Unavailable)?;
+        let mut view = MaybeUninit::<I18nCatalog>::zeroed();
+        let status = unsafe {
+            (table.catalog_open)(
+                bytes.as_ptr(),
+                bytes.len(),
+                domain.as_ptr(),
+                domain.len(),
+                view.as_mut_ptr(),
+            )
+        };
+        from_status(status)?;
+        Ok(Catalog {
+            bytes,
+            view: unsafe { view.assume_init() },
+        })
+    }
+
+    /// Select the CLDR plural form of `id` for `n`.
+    pub fn get_plural(&self, id: u32, n: u64, out: &mut [u8]) -> Result<usize, Error> {
+        let table = engine::table().ok_or(Error::Unavailable)?;
+        let mut needed = 0usize;
+        let status = unsafe {
+            (table.catalog_get_plural)(&self.view, id, n, out.as_mut_ptr(), out.len(), &mut needed)
+        };
+        if status == I18N_BUFFER_SMALL {
+            return Err(Error::BufferSmall { needed });
+        }
+        from_status(status)?;
+        Ok(needed)
+    }
+
+    /// Format `id` with typed arguments (`{0}`, `{1:d}`, `{2:x}`).
+    pub fn format(&self, id: u32, args: &[Arg], out: &mut [u8]) -> Result<usize, Error> {
+        let table = engine::table().ok_or(Error::Unavailable)?;
+        if args.len() > MAX_ARGS {
+            return Err(Error::Malformed);
+        }
+        let mut raw = [I18nArg {
+            kind: I18N_ARG_STR,
+            flags: 0,
+            i64_value: 0,
+            text: core::ptr::null(),
+            text_len: 0,
+        }; MAX_ARGS];
+        for (slot, arg) in raw.iter_mut().zip(args.iter()) {
+            *slot = arg.to_abi();
+        }
+        let mut needed = 0usize;
+        let status = unsafe {
+            (table.message_format)(
+                &self.view,
+                id,
+                raw.as_ptr(),
+                args.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut needed,
+            )
+        };
+        if status == I18N_BUFFER_SMALL {
+            return Err(Error::BufferSmall { needed });
+        }
+        from_status(status)?;
+        Ok(needed)
+    }
+
     /// Copy the message for `id` into `out`, returning its byte length.
     pub fn get(&self, id: u32, out: &mut [u8]) -> Result<usize, Error> {
         let table = engine::table().ok_or(Error::Unavailable)?;
@@ -200,6 +297,20 @@ impl<'a> Context<'a> {
         core::str::from_utf8(&self.locale[..self.locale_len as usize]).unwrap_or("")
     }
 
+    /// Select the plural form of `id` for `n` into the context buffer.
+    pub fn plural(&mut self, id: u32, n: u64) -> Result<&str, Error> {
+        let catalog = self.catalog.as_ref().ok_or(Error::Unavailable)?;
+        let len = catalog.get_plural(id, n, &mut self.scratch)?;
+        core::str::from_utf8(&self.scratch[..len]).map_err(|_| Error::Malformed)
+    }
+
+    /// Format `id` with typed arguments into the context buffer.
+    pub fn format(&mut self, id: u32, args: &[Arg]) -> Result<&str, Error> {
+        let catalog = self.catalog.as_ref().ok_or(Error::Unavailable)?;
+        let len = catalog.format(id, args, &mut self.scratch)?;
+        core::str::from_utf8(&self.scratch[..len]).map_err(|_| Error::Malformed)
+    }
+
     /// Translate `id` from the open catalog, or from the legacy table when no
     /// catalog is open. The string lives in the context's buffer.
     pub fn tr(&mut self, id: u32) -> Result<&str, Error> {
@@ -214,6 +325,48 @@ impl<'a> Context<'a> {
 impl<'a> Default for Context<'a> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Maximum typed arguments accepted by [`Catalog::format`].
+pub const MAX_ARGS: usize = 8;
+
+/// Borrowed typed message argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arg<'a> {
+    /// UTF-8 string.
+    Str(&'a str),
+    /// Signed decimal/hex integer.
+    I64(i64),
+    /// Unsigned decimal/hex integer.
+    U64(u64),
+}
+
+impl<'a> Arg<'a> {
+    fn to_abi(self) -> I18nArg {
+        match self {
+            Arg::Str(text) => I18nArg {
+                kind: I18N_ARG_STR,
+                flags: 0,
+                i64_value: 0,
+                text: text.as_ptr(),
+                text_len: text.len(),
+            },
+            Arg::I64(value) => I18nArg {
+                kind: I18N_ARG_I64,
+                flags: 0,
+                i64_value: value,
+                text: core::ptr::null(),
+                text_len: 0,
+            },
+            Arg::U64(value) => I18nArg {
+                kind: I18N_ARG_U64,
+                flags: 0,
+                i64_value: value as i64,
+                text: core::ptr::null(),
+                text_len: 0,
+            },
+        }
     }
 }
 
