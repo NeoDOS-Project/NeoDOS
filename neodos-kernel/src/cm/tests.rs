@@ -895,4 +895,15 @@ pub fn register_cm_tests() {
         }
         test_true!(hive.alloc_cell(hive::Cell::Free).is_none());
     });
+    test_case!("cm_mount_objects_point_at_their_hive", {
+        use crate::cm::decode_cell;
+        let cm = crate::cm::CM_MANAGER.lock();
+        for (idx, hm) in cm.hives.iter().enumerate() {
+            if let Some(obj) = crate::object::ob_lookup(hm.ob_id) {
+                // The mount object must encode its own hive index, not always 0.
+                crate::test_eq!(decode_cell(obj.native_id).0 as usize, idx);
+            }
+        }
+    });
+
 }

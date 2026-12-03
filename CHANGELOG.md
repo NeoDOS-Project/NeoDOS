@@ -70,6 +70,16 @@
 
 ### Fixed
 
+- **Trust store: resolución de hives y prueba Ring 3 (#786).** El objeto de
+  montaje de `SOFTWARE` codificaba el índice de hive 0 (SYSTEM), así que
+  `\Registry\Machine\Software\...` resolvía contra el hive equivocado y la
+  DACL del trust store no se aplicaba. Ahora cada montaje codifica su propio
+  índice y la resolución elige el prefijo de montaje **más largo**. Nuevo probe
+  Ring 3 `TRUSTAUTH-USER/ADMIN` en `cmdtest`/NeoInit: lectura pública, EPERM en
+  create/set/delete para no-admin y create/flush/delete para admin/SYSTEM.
+  Tests: `cm_split_mount_path_prefers_the_longest_prefix`,
+  `cm_mount_objects_point_at_their_hive`.
+
 - **Aritmética de deadlines compartida y testeada (#867).** `libhttp` expone
   `io_deadline`/`remaining_min`, que combinan el timeout de inactividad con el
   plazo total; `libnet` las usa en cada lectura/escritura. Tests host en

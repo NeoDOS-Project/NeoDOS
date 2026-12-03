@@ -127,7 +127,9 @@ pub(crate) fn cm_create_key_as(
     let hm = cm.hives.get_mut(hive_idx as usize).ok_or(CmError::NotFound)?;
     let path = security::new_key_path(&hm.mount_path, &hm.hive, cell_idx, name)
         .ok_or(CmError::NotFound)?;
-    if !security::authorize_token(token, &path, ACCESS_WRITE) {
+    let allowed = security::authorize_token(token, &path, ACCESS_WRITE);
+    kdebug!(crate::log::LogSubsys::Cm, "create path='{}' allowed={}", path, allowed);
+    if !allowed {
         drop(cm);
         security::deny(&path, ACCESS_WRITE);
         return Err(CmError::Denied);
@@ -194,7 +196,9 @@ pub(crate) fn cm_set_value_as(
         let hm = cm.hives.get(hive_idx as usize).ok_or(CmError::NotFound)?;
         security::full_path(&hm.mount_path, &hm.hive, cell_idx).ok_or(CmError::NotFound)?
     };
-    if !security::authorize_token(token, &path, ACCESS_WRITE) {
+    let allowed = security::authorize_token(token, &path, ACCESS_WRITE);
+    kdebug!(crate::log::LogSubsys::Cm, "create path='{}' allowed={}", path, allowed);
+    if !allowed {
         drop(cm);
         security::deny(&path, ACCESS_WRITE);
         return Err(CmError::Denied);
@@ -221,7 +225,9 @@ pub(crate) fn cm_delete_value_as(
         let hm = cm.hives.get(hive_idx as usize).ok_or(CmError::NotFound)?;
         security::full_path(&hm.mount_path, &hm.hive, cell_idx).ok_or(CmError::NotFound)?
     };
-    if !security::authorize_token(token, &path, ACCESS_WRITE) {
+    let allowed = security::authorize_token(token, &path, ACCESS_WRITE);
+    kdebug!(crate::log::LogSubsys::Cm, "create path='{}' allowed={}", path, allowed);
+    if !allowed {
         drop(cm);
         security::deny(&path, ACCESS_WRITE);
         return Err(CmError::Denied);

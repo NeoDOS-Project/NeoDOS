@@ -117,6 +117,101 @@ const USERWIN_START: u64 = 0x023F_C000; // USER_LIMIT (0x2400000) - 16 KiB
 /// still authorize the parent directory.
 const PATHSLASH_ARG: &[u8] = b"PATHSLASH";
 
+/// Ring 3 probe for the trust store (#786): public read for everyone, writes
+/// only for administrators/SYSTEM, and a clean import/delete round-trip.
+const TRUST_USER_ARG: &[u8] = b"TRUSTAUTH-USER";
+const TRUST_ADMIN_ARG: &[u8] = b"TRUSTAUTH-ADMIN";
+const TRUST_PATH: &str = "\\Registry\\Machine\\Software\\NeoDOS\\Trust";
+
+fn run_trust_auth_probe(as_user: bool) -> u32 {
+    const SOFTWARE: &str = "\\Registry\\Machine\\Software";
+    const NEO_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS";
+    write_str(b"[TRUSTAUTH] start\r\n");
+
+    if !as_user {
+        // Seed the store: Software\NeoDOS\Trust, then an import-shaped child.
+        let Ok(fd) = syscall::sys_cm_open_key(SOFTWARE) else {
+            write_str(b"[TRUSTAUTH] FAIL cannot open Software\r\n");
+            return 1;
+        };
+        let neo = syscall::sys_cm_create_key(fd, "NeoDOS");
+        let _ = syscall::sys_close(fd);
+        if !matches!(neo, Ok(()) | Err(syscall::EEXIST)) {
+            write_str(b"[TRUSTAUTH] FAIL admin cannot create NeoDOS\r\n");
+            return 1;
+        }
+        let Ok(fd) = syscall::sys_cm_open_key(NEO_KEY) else {
+            write_str(b"[TRUSTAUTH] FAIL cannot open NeoDOS\r\n");
+            return 1;
+        };
+        let trust = syscall::sys_cm_create_key(fd, "Trust");
+        let _ = syscall::sys_close(fd);
+        if !matches!(trust, Ok(()) | Err(syscall::EEXIST)) {
+            write_str(b"[TRUSTAUTH] FAIL admin cannot create Trust\r\n");
+            return 1;
+        }
+        let Ok(root) = syscall::sys_cm_open_key(TRUST_PATH) else {
+            write_str(b"[TRUSTAUTH] FAIL cannot open created Trust\r\n");
+            return 1;
+        };
+        match syscall::sys_cm_create_key(root, "AuthProbe") {
+            Ok(()) | Err(syscall::EEXIST) => {}
+            _ => {
+                let _ = syscall::sys_close(root);
+                write_str(b"[TRUSTAUTH] FAIL admin cannot create probe\r\n");
+                return 1;
+            }
+        }
+        let mut path_buf = [0u8; 128];
+        let n = TRUST_PATH.len();
+        path_buf[..n].copy_from_slice(TRUST_PATH.as_bytes());
+        path_buf[n..n + 10].copy_from_slice(b"\\AuthProbe");
+        let path = core::str::from_utf8(&path_buf[..n + 10]).unwrap_or("");
+        let Ok(sub) = syscall::sys_cm_open_key(path) else {
+            let _ = syscall::sys_close(root);
+            write_str(b"[TRUSTAUTH] FAIL cannot open probe key\r\n");
+            return 1;
+        };
+        let set_ok = syscall::sys_cm_set_value(sub, "Probe", syscall::REG_DWORD, &1u32.to_le_bytes()).is_ok();
+        let flush_ok = syscall::sys_cm_flush_key(sub).is_ok();
+        let del_ok = syscall::sys_cm_delete_key(sub).is_ok();
+        let _ = syscall::sys_close(root);
+        if set_ok && flush_ok && del_ok {
+            write_str(b"[TRUSTAUTH] PASS admin import/flush/delete\r\n");
+            0
+        } else {
+            write_str(b"[TRUSTAUTH] FAIL admin operation failed\r\n");
+            1
+        }
+    } else {
+        // Public read: the store root must open for the unprivileged user.
+        let Ok(root) = syscall::sys_cm_open_key(TRUST_PATH) else {
+            write_str(b"[TRUSTAUTH] FAIL cannot open Trust for read\r\n");
+            return 1;
+        };
+        let create = syscall::sys_cm_create_key(root, "AuthProbe2");
+        let set = syscall::sys_cm_set_value(root, "Probe", syscall::REG_DWORD, &1u32.to_le_bytes());
+        let delete = syscall::sys_cm_delete_key(root);
+        write_str(b"[TRUSTAUTH] codes create=");
+        write_i64(create.err().unwrap_or(0));
+        write_str(b" set=");
+        write_i64(set.err().unwrap_or(0));
+        write_str(b" delete=");
+        write_i64(delete.err().unwrap_or(0));
+        write_str(b"\r\n");
+        if create == Err(syscall::EPERM)
+            && set == Err(syscall::EPERM)
+            && delete == Err(syscall::EPERM)
+        {
+            write_str(b"[TRUSTAUTH] PASS non-admin denied with EPERM\r\n");
+            0
+        } else {
+            write_str(b"[TRUSTAUTH] FAIL non-admin was allowed to write\r\n");
+            1
+        }
+    }
+}
+
 fn run_pathslash_probe() -> u32 {
     write_str(b"[PATHSLASH] start\r\n");
     let mut ok = true;
@@ -444,6 +539,12 @@ pub extern "C" fn _start() -> ! {
     }
     if libneodos::args::trim_ascii(&raw_args) == PATHSLASH_ARG {
         syscall::sys_exit(run_pathslash_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == TRUST_USER_ARG {
+        syscall::sys_exit(run_trust_auth_probe(true));
+    }
+    if libneodos::args::trim_ascii(&raw_args) == TRUST_ADMIN_ARG {
+        syscall::sys_exit(run_trust_auth_probe(false));
     }
 
     let mut passed = 0u32;

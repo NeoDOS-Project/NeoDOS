@@ -164,6 +164,29 @@ pub fn register_sync_tests() {
         test_true!(crate::syscall::copy_to_user(0, &[]).is_ok());
     });
 
+    test_case!("cm_split_mount_path_prefers_the_longest_prefix", {
+        use crate::syscall::cm::split_mount_path;
+        let mounts = alloc::vec![
+            alloc::string::String::from("\\Registry\\Machine"),
+            alloc::string::String::from("\\Registry\\Machine\\Software"),
+        ];
+        let (mount, sub) = split_mount_path(
+            "\\Registry\\Machine\\Software\\NeoDOS\\Trust",
+            &mounts,
+        )
+        .expect("split");
+        test_eq!(mount.as_str(), "\\Registry\\Machine\\Software");
+        test_eq!(sub.as_str(), "NeoDOS\\Trust");
+        test_eq!(
+            split_mount_path("\\Registry\\Machine\\System", &mounts)
+                .map(|(m, s)| (m, s)),
+            Some((
+                alloc::string::String::from("\\Registry\\Machine"),
+                alloc::string::String::from("System")
+            ))
+        );
+    });
+
 }
 
 // ── DOS path canonicalization tests (cd/chdir resolution) ──────────────
