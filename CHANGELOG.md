@@ -70,6 +70,12 @@
 
 ### Fixed
 
+- **Estrés SMP de la autorización Cm (#786).** Test que usa `IPI call_function`
+  para ejecutar en todas las CPUs, a la vez, mutaciones permitidas (admin) y
+  denegadas (usuario) bajo `CM_MANAGER`; verifica contadores exactos y que no
+  hay corrupción. Resultados: 1 vCPU 64/64, 2 vCPU 128/128, 4 vCPU 256/256
+  (ok/denied). Kernel suite **1125**.
+
 - **`certctl repair` verificado en huésped (#786).** NeoInit crea una clave de
   usuario corrupta bajo `Trust\UserCAs`, ejecuta `certctl repair` como SYSTEM y
   comprueba que desaparece: `claves incompletas eliminadas: 1`,

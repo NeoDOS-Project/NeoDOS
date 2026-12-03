@@ -855,6 +855,101 @@ pub fn register_cm_tests() {
         test_true!(crate::cm::cm_delete_key_as(&admin, user_cas).is_ok());
     });
 
+    test_case!("cm_trust_smp_authorization_stress", {
+        use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        use crate::cm::{cm_create_key_as, CmError};
+        use crate::security::token::Token;
+
+        static ROOT: AtomicU64 = AtomicU64::new(0);
+        static OK: AtomicU32 = AtomicU32::new(0);
+        static DENIED: AtomicU32 = AtomicU32::new(0);
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+        unsafe extern "C" fn worker(loops: u64) {
+            let cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
+            let user = Token::new_user();
+            let admin = Token::new_admin();
+            let root = ROOT.load(Ordering::Relaxed);
+            for i in 0..loops {
+                // Denied mutation: authorization and the (non-)mutation share
+                // the CM_MANAGER critical section.
+                if matches!(cm_create_key_as(&user, root, "denied"), Err(CmError::Denied)) {
+                    DENIED.fetch_add(1, Ordering::Relaxed);
+                }
+                // Allowed mutation with a unique name per CPU/iteration.
+                let _ = i;
+                let _ = cpu;
+                let mut name = [0u8; 24];
+                let n = {
+                    let mut w = 0usize;
+                    name[..2].copy_from_slice(b"ok");
+                    w += 2;
+                    let mut v = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                    let mut digits = [0u8; 8];
+                    let mut d = 0;
+                    if v == 0 { digits[0] = b'0'; d = 1; }
+                    while v > 0 {
+                        digits[d] = b'0' + (v % 10) as u8;
+                        v /= 10;
+                        d += 1;
+                    }
+                    for j in 0..d { name[w + j] = digits[d - 1 - j]; }
+                    w + d
+                };
+                let name = core::str::from_utf8(&name[..n]).unwrap_or("ok");
+                if cm_create_key_as(&admin, root, name).is_ok() {
+                    OK.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        struct TestMount;
+        impl Drop for TestMount {
+            fn drop(&mut self) {
+                let mut cm = crate::cm::CM_MANAGER.lock();
+                let _ = cm.unmount(crate::cm::security::TRUST_STORE_KEY);
+            }
+        }
+        struct TestMode;
+        impl Drop for TestMode {
+            fn drop(&mut self) {
+                crate::scheduler::SCHED_TEST_MODE.store(false, Ordering::Relaxed);
+            }
+        }
+
+        let hive_idx = {
+            let mut cm = crate::cm::CM_MANAGER.lock();
+            let idx = cm.hives.len() as u32;
+            crate::test_true!(cm
+                .mount("TrustSmp", crate::cm::security::TRUST_STORE_KEY, Hive::new("TrustSmp"), 0)
+                .is_some());
+            idx
+        };
+        let _mount = TestMount;
+        ROOT.store(crate::cm::encode_cell(hive_idx, 0), Ordering::Relaxed);
+        OK.store(0, Ordering::Relaxed);
+        DENIED.store(0, Ordering::Relaxed);
+
+        let cpus = crate::arch::x64::cpu_local::cpu_count().max(1) as u64;
+        crate::test_true!(cpus <= 16);
+        let mask = (1u64 << cpus) - 1;
+        let loops = 64u64;
+        crate::scheduler::SCHED_TEST_MODE.store(true, Ordering::Relaxed);
+        let _mode = TestMode;
+        // IPIs need interrupts enabled; SCHED_TEST_MODE keeps the timer from
+        // switching this test thread away.
+        x86_64::instructions::interrupts::enable();
+        let ipi = crate::arch::x64::ipi::call_function_all(worker, loops, mask);
+        unsafe { worker(loops) }; // BSP participates too
+        x86_64::instructions::interrupts::disable();
+
+        crate::test_eq!(ipi, Ok(()));
+        crate::serial_println!("[CM_SMP] cpus={} loops={} ok={} denied={}",
+            cpus, loops, OK.load(Ordering::Relaxed), DENIED.load(Ordering::Relaxed));
+        crate::test_eq!(DENIED.load(Ordering::Relaxed), (loops * cpus) as u32);
+        crate::test_eq!(OK.load(Ordering::Relaxed), (loops * cpus) as u32);
+    });
+
     test_case!("cm_cell_reuse_resolves_new_path", {
         use crate::cm::security::{self, TRUST_STORE_KEY};
         use crate::security::acl::ACCESS_WRITE;
