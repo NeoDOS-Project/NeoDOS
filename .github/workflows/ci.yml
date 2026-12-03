@@ -39,7 +39,7 @@ jobs:
       # is written out and must be kept in sync with KERNEL_TOOLCHAIN above.
       RUSTUP_TOOLCHAIN: nightly-2026-07-14
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -69,13 +69,13 @@ jobs:
     name: check-deps
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # NeoDev is an external tool (NeoDOS-Project/NeoDev) with no published
       # release, so it is built from a pinned revision and cached by that rev.
       - name: Cache neodev
         id: cache-neodev
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/neodev
@@ -93,7 +93,7 @@ jobs:
     name: Host tests (X.509 / trust store)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
 
       # Deterministic fixtures under tests/fixtures/x509; no network, no
@@ -107,7 +107,7 @@ jobs:
     name: Static guards
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: scripts/check-skills.sh
         run: ./scripts/check-skills.sh
       - name: scripts/check-version.sh
@@ -119,7 +119,7 @@ jobs:
     name: ABI manifest
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Verify abi/kernel-abi.json is current
         run: cargo run --quiet --manifest-path tools/abi-manifest/Cargo.toml -- --check
@@ -128,7 +128,7 @@ jobs:
     name: Keyboard layouts
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # xkbcompile is a host-side std tool; the layouts come from xkb-data.
       - uses: dtolnay/rust-toolchain@stable
@@ -143,8 +143,8 @@ jobs:
     name: Markdown lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
       - name: npx markdownlint '**/*.md'
