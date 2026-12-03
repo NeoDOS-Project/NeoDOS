@@ -29,6 +29,17 @@
 
     Classification follows technical and functional impact, not the number of changed lines. Docs-, test- or CI-only changes never bump a version. An NXL `AbiTable.version` is the ABI contract, not the binary version: bump it only when the contract itself changes.
 
+16. **Parallel agents (golden rule).** When a feature, fix or investigation has
+    independent parts — code, security review, tests, docs, cross-repo changes
+    (NeoDev, dev server) — split them across separate agents instead of doing
+    everything serially. Agents are a throughput tool, **not** a shortcut: every
+    change they produce must still satisfy rules 2, 3, 13 and 14 (tests, docs,
+    acceptance criteria, IRQ/scheduler safety), pass the `skills/review`
+    checklist, be reviewed against the code and be verified with the
+    repository's tooling before it is committed. Give each agent a single
+    read-only investigation or an isolated branch/worktree when its work could
+    collide with another agent's edits.
+
 ## Quick Reference
 
 NeoDev is now an [independent project](https://github.com/NeoDOS-Project/NeoDev).
