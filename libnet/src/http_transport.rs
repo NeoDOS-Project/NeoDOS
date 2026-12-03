@@ -125,7 +125,7 @@ fn touch_pages(buf: &mut [u8]) {
 impl Read for TcpConn {
     fn read(&mut self, buf: &mut [u8], dl: Deadline) -> Result<usize, HttpError> {
         let now = now_ms()?;
-        let idle = Deadline::after(now, self.limits.read_timeout_ms);
+        let idle = libhttp::io_deadline(now, dl, self.limits.read_timeout_ms);
         touch_pages(buf);
 
         loop {
@@ -146,7 +146,7 @@ impl Read for TcpConn {
             if dl.expired_at(now) || idle.expired_at(now) {
                 return Err(HttpError::Timeout);
             }
-            let rem = dl.remaining_ms(now).min(idle.remaining_ms(now));
+            let rem = libhttp::remaining_min(now, dl, idle);
             if rem == 0 {
                 return Err(HttpError::Timeout);
             }
@@ -158,7 +158,7 @@ impl Read for TcpConn {
 impl Write for TcpConn {
     fn write_all(&mut self, buf: &[u8], dl: Deadline) -> Result<(), HttpError> {
         let now = now_ms()?;
-        let idle = Deadline::after(now, self.limits.write_timeout_ms);
+        let idle = libhttp::io_deadline(now, dl, self.limits.write_timeout_ms);
 
         let mut off = 0usize;
         while off < buf.len() {
@@ -178,7 +178,7 @@ impl Write for TcpConn {
             if dl.expired_at(now) || idle.expired_at(now) {
                 return Err(HttpError::Timeout);
             }
-            let rem = dl.remaining_ms(now).min(idle.remaining_ms(now));
+            let rem = libhttp::remaining_min(now, dl, idle);
             if rem == 0 {
                 return Err(HttpError::Timeout);
             }

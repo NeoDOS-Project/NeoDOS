@@ -1303,3 +1303,26 @@ fn execute_notifies_sink_before_body() {
     assert_eq!(sink.status, Some(201));
     assert_eq!(sink.body, b"hi");
 }
+
+// ── Transport deadline arithmetic (#867) ──
+
+#[test]
+fn io_deadline_caps_the_idle_timeout_at_the_total_deadline() {
+    use crate::transport::{io_deadline, Deadline};
+
+    let total = Deadline { at_ms: 15_000 };
+    assert_eq!(io_deadline(1_000, total, 5_000), Deadline { at_ms: 6_000 });
+    assert_eq!(io_deadline(1_000, total, 20_000), Deadline { at_ms: 15_000 });
+    assert_eq!(io_deadline(20_000, total, 5_000), Deadline { at_ms: 15_000 });
+}
+
+#[test]
+fn remaining_min_uses_the_earliest_deadline() {
+    use crate::transport::{remaining_min, Deadline};
+
+    let a = Deadline { at_ms: 5_000 };
+    let b = Deadline { at_ms: 3_000 };
+    assert_eq!(remaining_min(1_000, a, b), 2_000);
+    assert_eq!(remaining_min(3_000, a, b), 0);
+    assert_eq!(remaining_min(9_000, a, b), 0);
+}

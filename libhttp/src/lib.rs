@@ -38,7 +38,7 @@ pub use error::HttpError;
 pub use headers::{is_valid_name, is_valid_value, HeaderMap};
 pub use limits::Limits;
 pub use parse::{parse_header_line, parse_status_line, HeadScanner, HttpVersion, ResponseHead};
-pub use transport::{Close, Deadline, Read, Transport, Write};
+pub use transport::{io_deadline, remaining_min, Close, Deadline, Read, Transport, Write};
 pub use url::{Scheme, Url, HTTPS_PORT, HTTP_PORT};
 
 use alloc::vec::Vec;

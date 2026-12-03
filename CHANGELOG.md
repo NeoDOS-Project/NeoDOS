@@ -49,6 +49,11 @@
 
 ### Fixed
 
+- **Aritmética de deadlines compartida y testeada (#867).** `libhttp` expone
+  `io_deadline`/`remaining_min`, que combinan el timeout de inactividad con el
+  plazo total; `libnet` las usa en cada lectura/escritura. Tests host en
+  `libhttp` para el tope del total y el mínimo de dos deadlines.
+
 - **Reciclaje de stacks de hilos terminados (#765).** `terminate_current`
   encola el TID en `reap_pending`; el siguiente `schedule()` ejecuta
   `reap_terminated`, que libera el slot y los 16 KB de stack solo cuando
