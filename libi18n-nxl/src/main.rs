@@ -535,6 +535,46 @@ unsafe extern "C" fn format_date(
     }
 }
 
+unsafe extern "C" fn format_date_weekday(
+    cat: *const I18nCatalog,
+    year: i32,
+    month: u8,
+    day: u8,
+    weekday: u8,
+    style: u8,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i64 {
+    if cat.is_null() || out.is_null() {
+        return I18N_MALFORMED;
+    }
+    let c = unsafe { &*cat };
+    let Some(region) = region_of(c) else {
+        return I18N_UNSUPPORTED;
+    };
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    match engine_core::format_date_weekday(
+        year,
+        month,
+        day,
+        weekday,
+        style != 0,
+        &region,
+        out_slice,
+    ) {
+        Ok(len) => {
+            if !out_len.is_null() {
+                unsafe {
+                    *out_len = len;
+                }
+            }
+            I18N_OK
+        }
+        Err(err) => core_status(err, out_len),
+    }
+}
+
 unsafe extern "C" fn format_time(
     cat: *const I18nCatalog,
     hour: u8,
@@ -635,6 +675,7 @@ pub static I18N_EXPORT_TABLE: I18nAbiTable = I18nAbiTable {
     format_currency,
     format_percent,
     format_date,
+    format_date_weekday,
     format_time,
     format_unit,
     _reserved: [0; 8],

@@ -52,6 +52,14 @@ struct RegionSource {
     currency_before: bool,
     #[serde(default = "default_true")]
     group_thousands: bool,
+    #[serde(default)]
+    months_long: Vec<String>,
+    #[serde(default)]
+    months_short: Vec<String>,
+    #[serde(default)]
+    weekdays_long: Vec<String>,
+    #[serde(default)]
+    weekdays_short: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -61,8 +69,14 @@ fn default_true() -> bool {
 // ── Compilation ────────────────────────────────────────────────────────
 
 enum CompiledEntry {
-    Single { id: u32, value: String },
-    Plural { id: u32, forms: [String; PLURAL_CATEGORIES] },
+    Single {
+        id: u32,
+        value: String,
+    },
+    Plural {
+        id: u32,
+        forms: [String; PLURAL_CATEGORIES],
+    },
 }
 
 impl CompiledEntry {
@@ -218,20 +232,59 @@ fn build_payload(entries: &[CompiledEntry], utf16: bool) -> Result<(Vec<u8>, u32
     Ok((out, count))
 }
 
+fn names12(values: &[String]) -> [&str; 12] {
+    let mut out = [""; 12];
+    for (slot, value) in out.iter_mut().zip(values.iter()) {
+        *slot = value.as_str();
+    }
+    out
+}
+
+fn names7(values: &[String]) -> [&str; 7] {
+    let mut out = [""; 7];
+    for (slot, value) in out.iter_mut().zip(values.iter()) {
+        *slot = value.as_str();
+    }
+    out
+}
+
 fn build_region(src: &RegionSource) -> Vec<u8> {
-    let mut buf = [0u8; 512];
-    let n = region::encode(
-        &src.decimal_separator,
-        &src.thousands_separator,
-        &src.currency_symbol,
-        &src.date_short,
-        &src.date_long,
-        &src.time_pattern,
-        src.time_24h,
-        src.currency_before,
-        src.group_thousands,
-        &mut buf,
-    )
+    let mut buf = [0u8; 2048];
+    let has_names = !src.months_long.is_empty()
+        || !src.months_short.is_empty()
+        || !src.weekdays_long.is_empty()
+        || !src.weekdays_short.is_empty();
+    let n = if has_names {
+        region::encode_v2(
+            &src.decimal_separator,
+            &src.thousands_separator,
+            &src.currency_symbol,
+            &src.date_short,
+            &src.date_long,
+            &src.time_pattern,
+            src.time_24h,
+            src.currency_before,
+            src.group_thousands,
+            &names12(&src.months_long),
+            &names12(&src.months_short),
+            &names7(&src.weekdays_long),
+            &names7(&src.weekdays_short),
+            &mut buf,
+        )
+    } else {
+        region::encode(
+            &src.decimal_separator,
+            &src.thousands_separator,
+            &src.currency_symbol,
+            &src.date_short,
+            &src.date_long,
+            &src.time_pattern,
+            src.time_24h,
+            src.currency_before,
+            src.group_thousands,
+            &mut buf,
+        )
+    }
     .unwrap_or(0);
     buf[..n].to_vec()
 }
@@ -318,7 +371,10 @@ fn build_nlt(source: &NltSource, opts: &BuildOptions, verbose: bool) -> Result<V
 
     if verbose {
         eprintln!("  entries:    {count}");
-        eprintln!("  payload:    {payload_size} bytes (stored {})", stored.len());
+        eprintln!(
+            "  payload:    {payload_size} bytes (stored {})",
+            stored.len()
+        );
         eprintln!("  compressed: {compressed}");
         eprintln!("  utf16:      {}", opts.utf16);
         eprintln!("  region:     {} bytes", region_block.len());
@@ -444,7 +500,10 @@ fn cmd_verify_bindings(rust: &Path, catalog: &Path) {
                 problems += 1;
             }
             None => {
-                eprintln!("MISSING  {name} (rust id {id}) not found in catalog {}", catalog.display());
+                eprintln!(
+                    "MISSING  {name} (rust id {id}) not found in catalog {}",
+                    catalog.display()
+                );
                 problems += 1;
             }
         }
@@ -611,7 +670,10 @@ fn cmd_check_coverage(locale_dir: &Path, base_lang: &str) -> i32 {
         match all.keys().next() {
             Some(k) => k.clone(),
             None => {
-                eprintln!("ERROR: no locale directories under '{}'", locale_dir.display());
+                eprintln!(
+                    "ERROR: no locale directories under '{}'",
+                    locale_dir.display()
+                );
                 return 2;
             }
         }
@@ -812,7 +874,12 @@ fn cmd_compile(input: &Path, output: &Path, opts: &BuildOptions) {
     }
     match build_nlt(&source, opts, true) {
         Ok(nlt) => match std::fs::write(output, &nlt) {
-            Ok(_) => eprintln!("OK  {} -> {} ({} bytes)", input.display(), output.display(), nlt.len()),
+            Ok(_) => eprintln!(
+                "OK  {} -> {} ({} bytes)",
+                input.display(),
+                output.display(),
+                nlt.len()
+            ),
             Err(e) => {
                 eprintln!("ERROR: cannot write '{}': {e}", output.display());
                 std::process::exit(1);
@@ -978,7 +1045,8 @@ fn cmd_info(path: &Path) {
     println!("  AppID:      {}", header.application_id);
     println!("  Entries:    {}", header.entry_count);
     println!("  Flags:      0x{:08X}", header.flags);
-    println!("    compressed={} utf16={} rtl={} signed={} region={} plural={}",
+    println!(
+        "    compressed={} utf16={} rtl={} signed={} region={} plural={}",
         header.is_compressed(),
         header.is_utf16(),
         header.is_rtl(),
@@ -986,7 +1054,10 @@ fn cmd_info(path: &Path) {
         header.has_region(),
         header.flags & libnlt::FLAG_PLURAL != 0,
     );
-    println!("  Payload:    {} bytes (stored {})", header.payload_size, header.payload_stored);
+    println!(
+        "  Payload:    {} bytes (stored {})",
+        header.payload_size, header.payload_stored
+    );
     println!("  Region:     {} bytes", header.region_size);
     println!("  Signature:  {} bytes", header.signature_size);
 
@@ -998,8 +1069,7 @@ fn cmd_info(path: &Path) {
         let show = (header.entry_count as usize).min(16);
         println!("  Entries (first {show}):");
         for i in 0..show {
-            if let Some((id, off, eflags)) =
-                libnlt::read_index(decoded.payload, header.version, i)
+            if let Some((id, off, eflags)) = libnlt::read_index(decoded.payload, header.version, i)
             {
                 if eflags & ENTRY_FLAG_PLURAL != 0 {
                     println!("    {id:6}: <plural group>");

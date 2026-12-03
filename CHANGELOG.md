@@ -6,6 +6,15 @@
 
 ### Added
 
+- **i18n: perfil regional v2 con nombres de mes/día (#886).** El bloque
+  regional admite la variante TLV v2 (bloques Number/Currency/Date/Time con
+  CRC32) manteniendo la lectura v1. Los perfiles en-US/es-ES/ca-ES incluyen
+  nombres largos y cortos de mes y día; los patrones respetan literales entre
+  comillas (`'de'`) y `format_date_weekday` renderiza `EEE`/`EEEE`. La sonda
+  Ring 3 valida fecha larga (`Thursday, December 3, 2026`, `jueves, 3 de
+  diciembre de 2026`, `dijous, 3 de desembre de 2026`) además del perfil
+  numérico. Tests host de v2 (parseo, corrupción por CRC, vectores CLDR).
+
 - **i18n: firma, reparto y desinstalación de packs (#887).** El manifiesto
   admite `signature` Ed25519 sobre los campos canónicos (tag, versión, ABI y
   path/size/crc de cada catálogo); `neolocale verify/install` exigen clave

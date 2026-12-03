@@ -192,6 +192,18 @@ pub struct I18nAbiTable {
     /// Format a civil time.
     pub format_time:
         unsafe extern "C" fn(*const I18nCatalog, u8, u8, u8, *mut u8, usize, *mut usize) -> i64,
+    /// Format a date with weekday names; `weekday` 1 = Monday … 7 = Sunday.
+    pub format_date_weekday: unsafe extern "C" fn(
+        *const I18nCatalog,
+        i32,
+        u8,
+        u8,
+        u8,
+        u8,
+        *mut u8,
+        usize,
+        *mut usize,
+    ) -> i64,
     /// Format a measurement unit (`I18N_UNIT_*`).
     pub format_unit:
         unsafe extern "C" fn(*const I18nCatalog, i64, u32, u8, *mut u8, usize, *mut usize) -> i64,

@@ -371,6 +371,23 @@ pub fn format_date(
     )
 }
 
+/// Format a date with weekday names (`E`/`EEEE`); 1 = Monday … 7 = Sunday.
+#[allow(clippy::too_many_arguments)]
+pub fn format_date_weekday(
+    year: i32,
+    month: u8,
+    day: u8,
+    weekday: u8,
+    long: bool,
+    region: &libnlt::region::Region<'_>,
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    render(
+        |buf| libnlt::region::format_date_weekday(year, month, day, weekday, long, region, buf),
+        out,
+    )
+}
+
 /// Format a civil time using the region's pattern.
 pub fn format_time(
     hour: u8,
@@ -539,11 +556,38 @@ mod tests {
             thousands_separator: ",",
             currency_symbol: "$",
             date_short: "MM/dd/yyyy",
-            date_long: "MMMM d, yyyy",
+            date_long: "EEEE, MMMM d, yyyy",
             time_pattern: "hh:mm:ss A",
             time_24h: false,
             currency_before: true,
             group_thousands: true,
+            months_long: [
+                "January",
+                "February",
+                "March",
+                "April",
+                "May",
+                "June",
+                "July",
+                "August",
+                "September",
+                "October",
+                "November",
+                "December",
+            ],
+            months_short: [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ],
+            weekdays_long: [
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+                "Sunday",
+            ],
+            weekdays_short: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
         }
     }
 
@@ -553,11 +597,38 @@ mod tests {
             thousands_separator: ".",
             currency_symbol: "€",
             date_short: "dd/MM/yyyy",
-            date_long: "d 'de' MMMM 'de' yyyy",
+            date_long: "EEEE, d 'de' MMMM 'de' yyyy",
             time_pattern: "HH:mm:ss",
             time_24h: true,
             currency_before: false,
             group_thousands: true,
+            months_long: [
+                "enero",
+                "febrero",
+                "marzo",
+                "abril",
+                "mayo",
+                "junio",
+                "julio",
+                "agosto",
+                "septiembre",
+                "octubre",
+                "noviembre",
+                "diciembre",
+            ],
+            months_short: [
+                "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic",
+            ],
+            weekdays_long: [
+                "lunes",
+                "martes",
+                "miércoles",
+                "jueves",
+                "viernes",
+                "sábado",
+                "domingo",
+            ],
+            weekdays_short: ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"],
         }
     }
 
@@ -593,6 +664,16 @@ mod tests {
         assert_eq!(&out[..n], b"12/03/2026");
         let n = format_date(2026, 12, 3, false, &es, &mut out).unwrap();
         assert_eq!(&out[..n], b"03/12/2026");
+        let n = format_date_weekday(2026, 12, 3, 4, true, &en, &mut out).unwrap();
+        assert_eq!(
+            core::str::from_utf8(&out[..n]),
+            Ok("Thursday, December 3, 2026")
+        );
+        let n = format_date_weekday(2026, 12, 3, 4, true, &es, &mut out).unwrap();
+        assert_eq!(
+            core::str::from_utf8(&out[..n]),
+            Ok("jueves, 3 de diciembre de 2026")
+        );
         let n = format_time(13, 5, 9, &en, &mut out).unwrap();
         assert_eq!(&out[..n], b"01:05:09 PM");
         let n = format_time(13, 5, 9, &es, &mut out).unwrap();
