@@ -210,6 +210,8 @@ pub extern "C" fn _start() -> ! {
         // #885 pilot: ver translates through libi18n directly.
         try_spawn_test_with_args("C:\\System\\Tools\\ver.nxe", "VER-I18N", true, b"/?");
         try_spawn_test("C:\\Programs\\cmdtest.nxe", "CMDTEST");
+        // #92: per-user locale preference (SID-scoped registry).
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "USERLOCALE", true, b"USERLOCALE");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "PACKTEST", false, b"PACKTEST");
         try_spawn_test("C:\\System\\Tools\\tcptest.nxe", "TCPTEST");
         try_spawn_test("C:\\System\\Tools\\netcli.nxe", "NETCLI");

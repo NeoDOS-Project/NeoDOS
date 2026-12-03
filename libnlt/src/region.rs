@@ -229,7 +229,7 @@ fn eval_plural(program: &[u8], n: u64) -> Option<bool> {
     let mut stack = [0u64; 8];
     let mut sp = 0usize;
     let mut i = 0usize;
-    let mut push = |v: u64, stack: &mut [u64; 8], sp: &mut usize| -> Option<()> {
+    let push = |v: u64, stack: &mut [u64; 8], sp: &mut usize| -> Option<()> {
         if *sp >= stack.len() {
             return None;
         }

@@ -833,6 +833,28 @@ pub fn register_cm_tests() {
         ));
     });
 
+    test_case!("cm_user_hive_acl_scopes_by_sid", {
+        use crate::cm::security::{authorize_delete_token, authorize_token, USER_ROOT};
+        use crate::security::acl::{ACCESS_READ, ACCESS_WRITE};
+        use crate::security::token::Token;
+
+        let user = Token::new_user();
+        let admin = Token::new_admin();
+        let own_sid = user.sid.format_string();
+        let own = alloc::format!("{}\\{}\\Control Panel\\International", USER_ROOT, own_sid);
+        let other = alloc::format!("{}\\S-1-5-21-999-999-999-1001\\Control Panel\\International", USER_ROOT);
+
+        test_true!(authorize_token(&user, USER_ROOT, ACCESS_READ));
+        test_true!(!authorize_token(&user, USER_ROOT, ACCESS_WRITE));
+        test_true!(authorize_token(&user, &own, ACCESS_WRITE));
+        test_true!(!authorize_token(&user, &other, ACCESS_WRITE));
+        test_true!(authorize_token(&admin, &other, ACCESS_WRITE));
+        test_true!(authorize_delete_token(&user, &own));
+        test_true!(!authorize_delete_token(&user, &other));
+        test_true!(!authorize_delete_token(&user, USER_ROOT));
+        test_true!(authorize_delete_token(&admin, USER_ROOT));
+    });
+
     // ── Atomic authorization + cell reuse (#787 follow-up) ──
 
     test_case!("cm_trust_mutation_atomic_authorization", {
@@ -1041,9 +1063,10 @@ pub fn register_cm_tests() {
         test_true!(hive.alloc_cell(hive::Cell::Free).is_none());
     });
     test_case!("cm_software_hive_flush_applies_default_dacl", {
-        // #786: SOFTWARE.hiv does not exist in the image, so the first flush
-        // creates it through VFS. A created entry carries security_id = 0,
-        // which maps to the safe default DACL (Everyone read, admins write).
+        // #786: the image now ships SOFTWARE.hiv (gen-hiv, like SYSTEM.hiv),
+        // and a flush rewrites it through VFS. The entry carries security_id =
+        // 0, which maps to the safe default DACL (Everyone read, admins write).
+        // The pre-image fallback still created it on first flush.
         use crate::object::{ob_close_object, ob_open_path, ObError};
         use crate::security::acl::ACCESS_READ;
         use crate::security::acl::ACCESS_WRITE;

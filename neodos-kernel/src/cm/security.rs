@@ -25,6 +25,9 @@ use super::hive::Hive;
 /// Registry subtree that owns the system trust store.
 pub const TRUST_STORE_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS\\Trust";
 
+/// Per-user preferences root (#92).
+pub const USER_ROOT: &str = "\\Registry\\User";
+
 /// Registry key that owns the machine-wide locale (#883).
 pub const LOCALE_KEY: &str =
     "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Locale";
@@ -102,9 +105,53 @@ pub fn path_contains_locale(path: &str) -> bool {
     path_is_locale(path)
 }
 
+fn user_relative(path: &str) -> Option<&str> {
+    let bytes = path.as_bytes();
+    let root = USER_ROOT.as_bytes();
+    if bytes.len() < root.len() || !bytes[..root.len()].eq_ignore_ascii_case(root) {
+        return None;
+    }
+    if bytes.len() == root.len() {
+        return Some("");
+    }
+    if bytes[root.len()] != b'\\' {
+        return None;
+    }
+    Some(&path[root.len() + 1..])
+}
+
+/// True when `path` is the user root, an ancestor, or a descendant.
+pub fn path_contains_user(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let root = USER_ROOT.as_bytes();
+    if bytes.len() <= root.len() {
+        return bytes.eq_ignore_ascii_case(&root[..bytes.len()])
+            && (bytes.len() == root.len() || root[bytes.len()] == b'\\');
+    }
+    user_relative(path).is_some()
+}
+
+fn user_key_allowed(token: &Token, path: &str) -> bool {
+    let Some(rest) = user_relative(path) else {
+        return token.is_admin;
+    };
+    let first = rest.split('\\').next().unwrap_or("");
+    if first.is_empty() {
+        return token.is_admin;
+    }
+    token.is_admin || first.eq_ignore_ascii_case(&token.sid.format_string())
+}
+
 /// Check an open/write against the protected DACLs (trust store and locale).
 /// Paths outside both subtrees are unprotected (as before).
 pub fn authorize_token(token: &Token, path: &str, access: u32) -> bool {
+    if let Some(rest) = user_relative(path) {
+        if rest.is_empty() {
+            // Listing the per-user root is public; mutations stay admin-only.
+            return token.is_admin || access == ACCESS_READ;
+        }
+        return user_key_allowed(token, path);
+    }
     if path_is_protected(path) {
         return se_access_check(token, Some(&TRUST_SD), access);
     }
@@ -117,6 +164,9 @@ pub fn authorize_token(token: &Token, path: &str, access: u32) -> bool {
 /// Check a key deletion. Ancestors of the trust root are protected too,
 /// because deleting them deletes the store.
 pub fn authorize_delete_token(token: &Token, path: &str) -> bool {
+    if path_contains_user(path) {
+        return user_key_allowed(token, path);
+    }
     if path_contains_trust(path) {
         return se_access_check(token, Some(&TRUST_SD), ACCESS_DELETE);
     }

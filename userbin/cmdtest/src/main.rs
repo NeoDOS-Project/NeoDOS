@@ -165,6 +165,8 @@ const I18N_VER: &[u8] = include_bytes!("../../../data/locale/en-US/ver.nlt");
 const I18N_REGION_EN: &[u8] = include_bytes!("../../../libi18n/testdata/region-en.nlt");
 const I18N_REGION_ES: &[u8] = include_bytes!("../../../libi18n/testdata/region-es.nlt");
 const I18N_REGION_CA: &[u8] = include_bytes!("../../../libi18n/testdata/region-ca.nlt");
+/// #92: per-user locale preference under the caller's SID.
+const USER_LOCALE_ARG: &[u8] = b"USERLOCALE";
 /// Phase 5b: pre-signed manifest (Ed25519 verification stays host-side so the
 /// Ring 3 binary does not pay the crypto size cost).
 const I18N_PACK_SIGNED: &[u8] = include_bytes!("../../../libi18n/testdata/pack-signed.toml");
@@ -835,6 +837,38 @@ fn run_pack_probe() -> u32 {
     0
 }
 
+fn run_user_locale_probe() -> u32 {
+    let current = i18n::i18n_language();
+    if i18n::set_user_locale(current).is_err() {
+        write_str(b"[USERLOCALE] FAIL cannot store preference\r\n");
+        return 1;
+    }
+    if !i18n::load_user_locale() {
+        write_str(b"[USERLOCALE] FAIL cannot reload preference\r\n");
+        return 1;
+    }
+    // Creating another SID's subtree is denied by the Cm ACL.
+    let root = match syscall::sys_cm_open_key("\\Registry\\User") {
+        Ok(fd) => fd,
+        Err(_) => {
+            write_str(b"[USERLOCALE] FAIL cannot open user root\r\n");
+            return 1;
+        }
+    };
+    let denied = matches!(
+        syscall::sys_cm_create_key(root, "S-1-5-21-999-999-999-1001"),
+        Err(e) if e == syscall::EPERM
+    );
+    let _ = syscall::sys_close(root);
+    if denied {
+        write_str(b"[USERLOCALE] PASS store/reload/scoped\r\n");
+        0
+    } else {
+        write_str(b"[USERLOCALE] FAIL other SID writable\r\n");
+        1
+    }
+}
+
 /// #883: a non-admin must get EPERM when writing the system locale, while an
 /// administrator can rewrite the current value (a no-op for the running boot).
 fn run_locale_auth_probe(as_user: bool) -> u32 {
@@ -1191,6 +1225,9 @@ pub extern "C" fn _start() -> ! {
     }
     if libneodos::args::trim_ascii(&raw_args) == I18N_ARG {
         syscall::sys_exit(run_i18n_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == USER_LOCALE_ARG {
+        syscall::sys_exit(run_user_locale_probe());
     }
     if libneodos::args::trim_ascii(&raw_args) == PACK_ARG {
         syscall::sys_exit(run_pack_probe());

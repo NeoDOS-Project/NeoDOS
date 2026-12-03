@@ -19,6 +19,7 @@ pub mod usermode;
 pub mod permission;
 mod handlers;
 mod ob;
+pub(crate) use ob::set::fs::revalidate_path;
 mod cm;
 mod tests;
 pub mod util;

@@ -309,6 +309,131 @@ fn build_nlt_path(app: &str, locale: &str) -> Result<([u8; 256], usize), ()> {
 
 // ── Public API ─────────────────────────────────────────────────────────
 
+fn format_sid(bytes: &[u8], len: usize, out: &mut [u8; 48]) -> usize {
+    if len < 8 {
+        return 0;
+    }
+    let mut p = 0usize;
+    let mut push = |src: &[u8], out: &mut [u8; 48], p: &mut usize| {
+        for &b in src {
+            if *p < out.len() {
+                out[*p] = b;
+                *p += 1;
+            }
+        }
+    };
+    push(b"S-", out, &mut p);
+    let mut num = [0u8; 20];
+    let mut n = num.len();
+    let mut v = bytes[0] as u64;
+    if v == 0 {
+        n -= 1;
+        num[n] = b'0';
+    }
+    while v > 0 {
+        n -= 1;
+        num[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    push(&num[n..], out, &mut p);
+    push(b"-", out, &mut p);
+    let authority = u64::from_be_bytes([0, 0, bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
+    n = num.len();
+    v = authority;
+    if v == 0 {
+        n -= 1;
+        num[n] = b'0';
+    }
+    while v > 0 {
+        n -= 1;
+        num[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    push(&num[n..], out, &mut p);
+    let count = (bytes[1] as usize).min((len.saturating_sub(8)) / 4);
+    for i in 0..count {
+        push(b"-", out, &mut p);
+        let sub = u32::from_le_bytes([
+            bytes[8 + i * 4],
+            bytes[9 + i * 4],
+            bytes[10 + i * 4],
+            bytes[11 + i * 4],
+        ]);
+        n = num.len();
+        v = sub as u64;
+        if v == 0 {
+            n -= 1;
+            num[n] = b'0';
+        }
+        while v > 0 {
+            n -= 1;
+            num[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        push(&num[n..], out, &mut p);
+    }
+    p
+}
+
+fn user_locale_path(buf: &mut [u8; 192]) -> Option<&str> {
+    let info = syscall::ob_query_token_info().ok()?;
+    let mut sid = [0u8; 48];
+    let sid_len = format_sid(&info.sid, info.sid_len as usize, &mut sid);
+    if sid_len == 0 {
+        return None;
+    }
+    let prefix = b"\\Registry\\User\\";
+    let suffix = b"\\Control Panel\\International";
+    let total = prefix.len() + sid_len + suffix.len();
+    if total > buf.len() {
+        return None;
+    }
+    buf[..prefix.len()].copy_from_slice(prefix);
+    buf[prefix.len()..prefix.len() + sid_len].copy_from_slice(&sid[..sid_len]);
+    buf[prefix.len() + sid_len..total].copy_from_slice(suffix);
+    str::from_utf8(&buf[..total]).ok()
+}
+
+/// Apply the current user's `Locale` preference, falling back to the system
+/// locale when the value is absent. Returns `true` when a user value applied.
+pub fn load_user_locale() -> bool {
+    let mut path_buf = [0u8; 192];
+    let Some(path) = user_locale_path(&mut path_buf) else {
+        return false;
+    };
+    let Ok(key) = crate::registry::RegistryKey::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; MAX_LANG];
+    let n = key.query_string("Locale", &mut buf);
+    if n == 0 {
+        return false;
+    }
+    let Ok(tag) = str::from_utf8(&buf[..n]) else {
+        return false;
+    };
+    if tag.is_empty() {
+        return false;
+    }
+    set_lang(tag);
+    i18n_reload_all();
+    true
+}
+
+/// Persist the current user's locale and apply it to this process.
+pub fn set_user_locale(tag: &str) -> Result<(), i64> {
+    if tag.is_empty() {
+        return Err(-1);
+    }
+    let mut path_buf = [0u8; 192];
+    let path = user_locale_path(&mut path_buf).ok_or(-1)?;
+    let key = crate::registry::RegistryKey::create_tree(path)?;
+    key.set_string("Locale", tag.as_bytes())?;
+    set_lang(tag);
+    i18n_reload_all();
+    Ok(())
+}
+
 /// Loader handed to `libi18n`: resolve `i18n.nxl` and return its export table.
 fn load_i18n_nxl(name: &str, path_buf: &mut [u8]) -> Option<u64> {
     let n = crate::nxl::library_path(name, path_buf)?;
@@ -343,6 +468,9 @@ pub fn i18n_init() {
             set_lang(DEFAULT_LANG);
         }
     }
+    // #92: a per-user preference wins over the system locale; absence keeps
+    // the system value already loaded above.
+    let _ = load_user_locale();
 }
 
 /// Current language tag, e.g. `"es-ES"`.
@@ -635,66 +763,34 @@ pub fn i18n_plural_format(id: u32, n: u64, args: &[&str]) -> &'static str {
 
 // ── Regional formatting (#579) ─────────────────────────────────────────
 
-fn write_i64(value: i64, out: &mut [u8]) -> usize {
-    let neg = value < 0;
-    let mut mag = if neg {
-        (value as i128).unsigned_abs() as u64
-    } else {
-        value as u64
-    };
-    let mut tmp = [0u8; 24];
-    let mut n = 0usize;
-    if mag == 0 {
-        tmp[0] = b'0';
-        n = 1;
-    } else {
-        while mag > 0 {
-            tmp[n] = b'0' + (mag % 10) as u8;
-            mag /= 10;
-            n += 1;
-        }
+/// Neutral profile used when the active catalog has no region block.
+///
+/// It keeps the historical ISO-like date/time output while funnelling all
+/// formatting through `libi18n-core` (no local formatter duplicates).
+fn default_region() -> region::Region<'static> {
+    region::Region {
+        decimal_separator: ".",
+        thousands_separator: ",",
+        currency_symbol: "",
+        date_short: "yyyy-MM-dd",
+        date_long: "yyyy-MM-dd",
+        time_pattern: "HH:mm:ss",
+        time_24h: true,
+        currency_before: true,
+        group_thousands: true,
+        months_long: [""; 12],
+        months_short: [""; 12],
+        weekdays_long: [""; 7],
+        weekdays_short: [""; 7],
+        plural_raw: None,
     }
-    let mut pos = 0usize;
-    if neg && pos < out.len() {
-        out[pos] = b'-';
-        pos += 1;
-    }
-    let mut i = n;
-    while i > 0 {
-        i -= 1;
-        if pos < out.len() {
-            out[pos] = tmp[i];
-            pos += 1;
-        }
-    }
-    pos
 }
 
-fn put_str(out: &mut [u8], pos: usize, s: &str) -> usize {
-    let mut p = pos;
-    for &b in s.as_bytes() {
-        if p < out.len() {
-            out[p] = b;
-            p += 1;
-        }
+fn fallback_str(out: &[u8], len: Result<usize, libi18n_core::Error>) -> &str {
+    match len {
+        Ok(n) => str::from_utf8(&out[..n]).unwrap_or("?"),
+        Err(_) => "?",
     }
-    p
-}
-
-fn put_u8_pad2(out: &mut [u8], pos: usize, v: u8) -> usize {
-    let b = [b'0' + (v / 10) % 10, b'0' + v % 10];
-    put_str(out, pos, str::from_utf8(&b).unwrap_or("00"))
-}
-
-fn put_i32_pad4(out: &mut [u8], pos: usize, v: i32) -> usize {
-    let v = if v < 0 { 0u32 } else { v as u32 };
-    let digits = [
-        b'0' + ((v / 1000) % 10) as u8,
-        b'0' + ((v / 100) % 10) as u8,
-        b'0' + ((v / 10) % 10) as u8,
-        b'0' + (v % 10) as u8,
-    ];
-    put_str(out, pos, core::str::from_utf8(&digits).unwrap_or("0000"))
 }
 
 /// Format an integer with the active region's grouping (#579).
@@ -706,8 +802,8 @@ pub fn i18n_format_number(value: i64, out: &mut [u8]) -> &str {
             return str::from_utf8(&out[..n]).unwrap_or("?");
         }
     }
-    let n = write_i64(value, out);
-    str::from_utf8(&out[..n]).unwrap_or("?")
+    let result = libi18n_core::format_number(value, &default_region(), out);
+    fallback_str(out, result)
 }
 
 /// Format a currency amount (in minor units) using the active region (#579).
@@ -717,10 +813,8 @@ pub fn i18n_format_currency(minor_units: i64, out: &mut [u8]) -> &str {
             return str::from_utf8(&out[..n]).unwrap_or("?");
         }
     }
-    let mut pos = write_i64(minor_units / 100, out);
-    pos = put_str(out, pos, ".");
-    pos = put_u8_pad2(out, pos, (minor_units.abs() % 100) as u8);
-    str::from_utf8(&out[..pos]).unwrap_or("?")
+    let result = libi18n_core::format_currency(minor_units, 2, &default_region(), out);
+    fallback_str(out, result)
 }
 
 /// Format a date using the active region's short/long pattern (#579).
@@ -730,12 +824,8 @@ pub fn i18n_format_date(year: i32, month: u8, day: u8, long: bool, out: &mut [u8
             return str::from_utf8(&out[..n]).unwrap_or("?");
         }
     }
-    let mut pos = put_i32_pad4(out, 0, year);
-    pos = put_str(out, pos, "-");
-    pos = put_u8_pad2(out, pos, month);
-    pos = put_str(out, pos, "-");
-    pos = put_u8_pad2(out, pos, day);
-    str::from_utf8(&out[..pos]).unwrap_or("?")
+    let result = libi18n_core::format_date(year, month, day, long, &default_region(), out);
+    fallback_str(out, result)
 }
 
 /// Format a time using the active region's time pattern (#579).
@@ -745,12 +835,8 @@ pub fn i18n_format_time(hour: u8, minute: u8, second: u8, out: &mut [u8]) -> &st
             return str::from_utf8(&out[..n]).unwrap_or("?");
         }
     }
-    let mut pos = put_u8_pad2(out, 0, hour);
-    pos = put_str(out, pos, ":");
-    pos = put_u8_pad2(out, pos, minute);
-    pos = put_str(out, pos, ":");
-    pos = put_u8_pad2(out, pos, second);
-    str::from_utf8(&out[..pos]).unwrap_or("?")
+    let result = libi18n_core::format_time(hour, minute, second, &default_region(), out);
+    fallback_str(out, result)
 }
 
 /// Reorder a logical line into visual order for the active locale.

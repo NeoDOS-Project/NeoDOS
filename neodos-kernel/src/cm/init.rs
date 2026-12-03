@@ -31,6 +31,23 @@ pub fn init_cm() {
     // aplicaciones (el almacén de CAs de usuario vive aquí). El SYSTEM hive
     // solo sirve rutas bajo su punto de montaje.
     mount_software_hive();
+    // `\Registry\User`: preferencias por SID (#92).
+    mount_user_hive();
+}
+
+fn mount_user_hive() {
+    let name = "USER";
+    let mount_path = "\\Registry\\User";
+
+    let hive = load_hive_from_vfs(name).unwrap_or_else(|| Hive::new(name));
+    let hive_idx = CM_MANAGER.lock().hive_count() as u32;
+    let encoded = encode_cell(hive_idx, 0);
+    if let Ok(ob_id) = object::ob_create_object(ObType::Key, "User", encoded, 0, None) {
+        let _ = namespace::ob_create_directory(mount_path);
+        let _ = namespace::ob_insert_object(mount_path, ob_id);
+        let mut cm = CM_MANAGER.lock();
+        cm.mount(name, mount_path, hive, ob_id);
+    }
 }
 
 fn mount_software_hive() {

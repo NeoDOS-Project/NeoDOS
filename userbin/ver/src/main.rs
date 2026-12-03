@@ -20,9 +20,10 @@ fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
 }
 
-const IDS_USAGE: u32 = 1001;
-const IDS_USAGE_LINE2: u32 = 1002;
-const IDS_FALLBACK: u32 = 1003;
+// Migrated app: symbolic dotted keys (keymap) with stable numeric ids.
+const IDS_USAGE: u32 = libneodos::i18n::key_id("ver.usage.line1");
+const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("ver.usage.line2");
+const IDS_FALLBACK: u32 = libneodos::i18n::key_id("ver.fallback");
 
 fn load_context() -> Context<'static> {
     let mut context = Context::new();
