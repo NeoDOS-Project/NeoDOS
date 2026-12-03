@@ -119,9 +119,8 @@ impl BTreeIO for NeoDosFsV2 {
         })
     }
 
-    fn write_node(&mut self, node: &BTreeNode) -> u64 {
-        let block_lba = self.freelist.alloc_blocks(1).unwrap_or(0);
-        if block_lba == 0 { return 0; }
+    fn write_node(&mut self, node: &BTreeNode) -> Option<u64> {
+        let block_lba = self.freelist.alloc_blocks(1)?;
         let sector_lba = block_lba * 8;
         let abs_sector = self.io_stack.translate_lba(sector_lba);
         let dev_id = self.io_stack.device_id;
@@ -148,7 +147,7 @@ impl BTreeIO for NeoDosFsV2 {
                 true
             })
         });
-        if ok { block_lba } else { 0 }
+        if ok { Some(block_lba) } else { None }
     }
 }
 
@@ -191,10 +190,7 @@ impl NeoDosFsV2 {
         let mut table_root = self.sb.security_lba();
         if table_root == 0 {
             let empty = BTreeNode::new(NodeType::Leaf);
-            table_root = self.write_node(&empty);
-            if table_root == 0 {
-                return Err(VfsError::IOError);
-            }
+            table_root = self.write_node(&empty).ok_or(VfsError::NoSpace)?;
             self.sb.set_security_lba(table_root);
         }
 
@@ -206,7 +202,7 @@ impl NeoDosFsV2 {
             bytes,
             &mut garbage,
         )
-        .ok_or(VfsError::IOError)?;
+        .ok_or_else(|| self.cow_error())?;
         self.sb.set_security_lba(new_root);
 
         // Publish security_id in the parent directory entry. The root has no
@@ -239,7 +235,7 @@ impl NeoDosFsV2 {
             &tmp,
             &mut dir_garbage,
         )
-        .ok_or(VfsError::IOError)?;
+        .ok_or_else(|| self.cow_error())?;
         // Only free the replaced nodes once the new root is published all the
         // way to the volume root; otherwise the parent still references them.
         if !self.propagate_dir_root(parent, new_dir_root) {
@@ -785,6 +781,12 @@ impl NeoDosFsV2 {
         self.propagate_dir_root_inner(parent, new_parent_root, garbage)
     }
 
+    /// Classify a failed COW B-tree operation (#760): a full volume is
+    /// `NoSpace`; anything else is an I/O or corruption error.
+    fn cow_error(&self) -> VfsError {
+        if self.freelist.total_free() == 0 { VfsError::NoSpace } else { VfsError::IOError }
+    }
+
     /// Publish the root returned by a delete: `None` means the directory became
     /// empty. Update the cached root and the parent entry (0 = empty dir) so a
     /// later insert does not use the freed node (#844). The volume root keeps
@@ -794,9 +796,7 @@ impl NeoDosFsV2 {
             Some(root) => root,
             None if dir_inode == 0 => {
                 let empty = BTreeNode::new(NodeType::Leaf);
-                let root = self.write_node(&empty);
-                if root == 0 { return Err(VfsError::IOError); }
-                root
+                self.write_node(&empty).ok_or(VfsError::NoSpace)?
             }
             None => 0,
         };
@@ -959,7 +959,7 @@ impl FileSystem for NeoDosFsV2 {
         let mut garbage = Vec::new();
         let new_root = BTree::insert_tracked(self, insert_root, &new_entry.name, &{
             let mut tmp = [0u8; DIRENTRY_SIZE]; new_entry.serialize(&mut tmp); tmp.to_vec()
-        }, &mut garbage).ok_or(VfsError::IOError)?;
+        }, &mut garbage).ok_or_else(|| self.cow_error())?;
 
         if let Some(p) = parent {
             if !self.propagate_dir_root(p, new_root) {
@@ -1028,8 +1028,7 @@ impl FileSystem for NeoDosFsV2 {
     fn mkdir(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {
         let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         let empty = BTreeNode::new(NodeType::Leaf);
-        let subdir_root = self.write_node(&empty);
-        if subdir_root == 0 { return Err(VfsError::IOError); }
+        let subdir_root = self.write_node(&empty).ok_or(VfsError::NoSpace)?;
 
         let mut entry = DirEntryV2::new_dir(name);
         entry.extent_lba = subdir_root;
@@ -1038,7 +1037,7 @@ impl FileSystem for NeoDosFsV2 {
         let mut garbage = Vec::new();
         let new_root = BTree::insert_tracked(self, btree_root, name.as_bytes(), &{
             let mut tmp = [0u8; DIRENTRY_SIZE]; entry.serialize(&mut tmp); tmp.to_vec()
-        }, &mut garbage).ok_or(VfsError::IOError)?;
+        }, &mut garbage).ok_or_else(|| self.cow_error())?;
         if !self.propagate_dir_root(dir_inode, new_root) {
             return Err(VfsError::IOError);
         }
@@ -1055,7 +1054,7 @@ impl FileSystem for NeoDosFsV2 {
         let mut garbage = Vec::new();
         let new_root = BTree::insert_tracked(self, btree_root, name.as_bytes(), &{
             let mut tmp = [0u8; DIRENTRY_SIZE]; entry.serialize(&mut tmp); tmp.to_vec()
-        }, &mut garbage).ok_or(VfsError::IOError)?;
+        }, &mut garbage).ok_or_else(|| self.cow_error())?;
         if !self.propagate_dir_root(dir_inode, new_root) {
             return Err(VfsError::IOError);
         }
@@ -1099,7 +1098,7 @@ impl FileSystem for NeoDosFsV2 {
             .filter(|e| e.extent_lba != 0 && e.extent_count > 0)
             .map(|e| (e.extent_lba, e.extent_count));
         let mut garbage = Vec::new();
-        let nr = BTree::delete_tracked(self, btree_root, name.as_bytes(), &mut garbage).ok_or(VfsError::IOError)?;
+        let nr = BTree::delete_tracked(self, btree_root, name.as_bytes(), &mut garbage).ok_or_else(|| self.cow_error())?;
         self.publish_dir_root(dir_inode, nr)?;
         if let Some(extent) = removed_extent { self.cow_garbage.push(extent); }
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
@@ -1121,7 +1120,7 @@ impl FileSystem for NeoDosFsV2 {
             }
         }
         let mut garbage = Vec::new();
-        let nr = BTree::delete_tracked(self, btree_root, name.as_bytes(), &mut garbage).ok_or(VfsError::IOError)?;
+        let nr = BTree::delete_tracked(self, btree_root, name.as_bytes(), &mut garbage).ok_or_else(|| self.cow_error())?;
         self.publish_dir_root(dir_inode, nr)?;
         if let Some(extent) = removed_extent { self.cow_garbage.push(extent); }
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
@@ -1137,12 +1136,12 @@ impl FileSystem for NeoDosFsV2 {
         let entry_clone = entry.clone();
         let is_dir = entry_clone.is_dir();
         let mut garbage = Vec::new();
-        let ad = BTree::delete_tracked(self, btree_root, old.as_bytes(), &mut garbage).ok_or(VfsError::IOError)?;
+        let ad = BTree::delete_tracked(self, btree_root, old.as_bytes(), &mut garbage).ok_or_else(|| self.cow_error())?;
         let ad = ad.unwrap_or(0);
         let mut renamed = entry_clone; renamed.name = new.as_bytes().to_vec();
         let nr = BTree::insert_tracked(self, ad, new.as_bytes(), &{
             let mut tmp = [0u8; DIRENTRY_SIZE]; renamed.serialize(&mut tmp); tmp.to_vec()
-        }, &mut garbage).ok_or(VfsError::IOError)?;
+        }, &mut garbage).ok_or_else(|| self.cow_error())?;
         if !self.propagate_dir_root(dir_inode, nr) {
             return Err(VfsError::IOError);
         }
@@ -2350,6 +2349,58 @@ pub fn register_neodos_v2_tests() {
             let u = fs.lookup(users, user).expect("profile resolves").inode;
             crate::test_true!(fs.security_bytes(u).is_some());
         }
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_empty_dir_root_does_not_alias_parent", {
+        // #760: an empty directory has extent_lba = 0. Creating inside it must
+        // build its own tree, never insert into (or copy) the parent's.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.mkdir(0, "Empty").unwrap();
+        let empty = fs.lookup(0, "Empty").unwrap().inode;
+        fs.create(empty, "tmp").unwrap();
+        fs.remove_file(empty, "tmp").unwrap();
+        crate::test_eq!(fs.inode_cache[empty as usize].as_ref().unwrap().root, 0);
+
+        fs.create(empty, "child").unwrap();
+        crate::test_true!(fs.lookup(empty, "child").is_ok());
+        crate::test_true!(fs.lookup(0, "child").is_err());
+        crate::test_true!(fs.lookup(0, "Empty").is_ok());
+        // The parent's own tree is intact and independent.
+        fs.create(0, "sibling").unwrap();
+        crate::test_true!(fs.lookup(0, "sibling").is_ok());
+        crate::test_true!(fs.lookup(empty, "sibling").is_err());
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_full_volume_reports_no_space", {
+        // #760: exhausting the volume must surface NoSpace and never publish
+        // root 0 (which looked like an empty filesystem).
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 24, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        let mut last_ok = None;
+        let mut saw_nospace = false;
+        for i in 0..400usize {
+            let name = alloc::format!("F{:03}", i);
+            match fs.create(0, &name) {
+                Ok(node) => last_ok = Some(node.inode),
+                Err(crate::fs::vfs::VfsError::NoSpace) => { saw_nospace = true; break }
+                Err(_) => break,
+            }
+        }
+        crate::test_true!(saw_nospace);
+        crate::test_ne!(fs.sb.root_btree_lba, 0);
+        if let Some(ino) = last_ok {
+            crate::test_true!(fs.stat(ino).is_ok());
+        }
+        crate::test_true!(fs.lookup(0, "F000").is_ok());
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 

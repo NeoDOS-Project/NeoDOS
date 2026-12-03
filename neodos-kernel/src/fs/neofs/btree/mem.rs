@@ -20,11 +20,11 @@ impl BTreeIO for MemBTreeIO {
         BTreeNode::deserialize(&data)
     }
 
-    fn write_node(&mut self, node: &BTreeNode) -> u64 {
+    fn write_node(&mut self, node: &BTreeNode) -> Option<u64> {
         let lba = self.next_lba; self.next_lba += 1;
         let mut buf = [0u8; NODE_SIZE];
         node.serialize(&mut buf);
         self.nodes.push((lba, buf));
-        lba
+        Some(lba)
     }
 }
