@@ -1599,8 +1599,11 @@ empieza la siguiente sin revisar la anterior.
   cambiarlo (una vez aplicada la ACL); `Format` se respeta.
 - **Tests:** unitarios de tags/fallback; QEMU de `nxlocale`; negativo de
   permisos.
-- **Bloqueo parcial:** la ACL es un cambio de Cm; si no está, la fase puede
-  entregar lectura y dejar la escritura como “no aplicada”.
+- **Estado:** implementado (#883). `libi18n::locale` (Tag/Locale, cadena de
+  fallback), `libi18n::system` (lectura/escritura de `Language`/`Format`),
+  `nxlocale current/list/region/set` sobre el cliente y ACL de Cm: lectura
+  pública, escritura solo SYSTEM/Administrators. QEMU: usuario denegado con
+  `EPERM`, admin escribe y relee, kernel suite 1127.
 
 ### Fase 2b — Locale por usuario
 

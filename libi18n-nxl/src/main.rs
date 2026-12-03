@@ -52,6 +52,7 @@ unsafe extern "C" fn tag_parse(input: *const u8, len: usize, out: *mut I18nTag) 
     };
     let mut w = 0usize;
     let mut seg = 0usize;
+    let mut singleton = false;
     for part in src.split(|&b| b == b'-') {
         if part.is_empty() {
             return I18N_MALFORMED;
@@ -60,10 +61,11 @@ unsafe extern "C" fn tag_parse(input: *const u8, len: usize, out: *mut I18nTag) 
             if !(2..=8).contains(&part.len()) || !part.iter().all(|&b| is_alpha(b)) {
                 return I18N_MALFORMED;
             }
-        } else if part.len() == 4 && part.iter().all(|&b| is_alpha(b)) {
+        } else if !singleton && part.len() == 4 && part.iter().all(|&b| is_alpha(b)) {
             // script: Titlecase
-        } else if (part.len() == 2 && part.iter().all(|&b| is_alpha(b)))
-            || (part.len() == 3 && part.iter().all(|&b| b.is_ascii_digit()))
+        } else if !singleton
+            && ((part.len() == 2 && part.iter().all(|&b| is_alpha(b)))
+                || (part.len() == 3 && part.iter().all(|&b| b.is_ascii_digit())))
         {
             // region: UPPER
         } else if (1..=8).contains(&part.len()) && part.iter().all(|&b| is_alnum(b)) {
@@ -94,6 +96,9 @@ unsafe extern "C" fn tag_parse(input: *const u8, len: usize, out: *mut I18nTag) 
         if w < I18N_TAG_MAX {
             tag.bytes[w] = b'-';
             w += 1;
+        }
+        if part.len() == 1 {
+            singleton = true;
         }
         seg += 1;
     }

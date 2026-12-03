@@ -199,6 +199,11 @@ pub extern "C" fn _start() -> ! {
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTAUTH-USER", true, b"TRUSTAUTH-USER");
         // #882 phase 1: Ring 3 load + translate through i18n.nxl.
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "I18NTEST", false, b"I18NTEST");
+        // #883 phase 2a: system locale is readable but user-write denied.
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "LOCALEAUTH-USER", true, b"LOCALEAUTH-USER");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "LOCALEAUTH-ADMIN", false, b"LOCALEAUTH-ADMIN");
+        try_spawn_test_with_args("C:\\Programs\\nxlocale.nxe", "NXLOCALE", true, b"/SELFTEST");
+        try_spawn_test_with_args("C:\\Programs\\nxlocale.nxe", "NXLOCALE-ADMIN", false, b"/SELFTEST:ADMIN");
         try_spawn_test("C:\\Programs\\cmdtest.nxe", "CMDTEST");
         try_spawn_test("C:\\System\\Tools\\tcptest.nxe", "TCPTEST");
         try_spawn_test("C:\\System\\Tools\\netcli.nxe", "NETCLI");

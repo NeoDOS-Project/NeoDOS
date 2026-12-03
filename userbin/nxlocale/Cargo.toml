@@ -12,6 +12,7 @@ test = false
 [dependencies]
 libntargs = { path = "../../libntargs" }
 libneodos = { path = "../../libneodos" }
+libi18n = { path = "../../libi18n" }
 
 [profile.release]
 panic = "abort"

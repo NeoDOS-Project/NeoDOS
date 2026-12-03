@@ -44,12 +44,15 @@ pub fn canonicalize(input: &str, out: &mut [u8; I18N_TAG_MAX]) -> Result<usize, 
     }
 
     let mut w = 0usize;
+    let mut singleton = false;
     for (index, part) in input.as_bytes().split(|&b| b == b'-').enumerate() {
         if part.is_empty() {
             return Err(TagError::Empty);
         }
-        let script = index > 0 && part.len() == 4 && part.iter().all(|&b| is_alpha(b));
-        let region = index > 0
+        let script =
+            !singleton && index > 0 && part.len() == 4 && part.iter().all(|&b| is_alpha(b));
+        let region = !singleton
+            && index > 0
             && ((part.len() == 2 && part.iter().all(|&b| is_alpha(b)))
                 || (part.len() == 3 && part.iter().all(|&b| is_digit(b))));
 
@@ -90,6 +93,10 @@ pub fn canonicalize(input: &str, out: &mut [u8; I18N_TAG_MAX]) -> Result<usize, 
             out[w] = b'-';
             w += 1;
         }
+        if part.len() == 1 {
+            // Extension singleton: later subtags keep their spelling.
+            singleton = true;
+        }
     }
     Ok(w)
 }
@@ -116,6 +123,11 @@ mod tests {
         assert_eq!(canon("zh-hant-tw").unwrap().0, "zh-Hant-TW");
         assert_eq!(canon("es-419").unwrap().0, "es-419");
         assert_eq!(canon("ca-ES-valencia").unwrap().0, "ca-ES-valencia");
+        // Extensions keep their spelling: `u`/`ca` are not re-cased.
+        assert_eq!(
+            canon("en-US-u-ca-buddhist").unwrap().0,
+            "en-US-u-ca-buddhist"
+        );
     }
 
     #[test]
