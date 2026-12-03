@@ -678,7 +678,7 @@ fn test_del() -> bool {
 }
 
 /// Phase 4: check the five regional renderings plus a shared unit format.
-fn region_matches(catalog: &libi18n::Catalog, expected: &[&[u8]; 6]) -> bool {
+fn region_matches(catalog: &libi18n::Catalog, expected: &[&[u8]; 7]) -> bool {
     macro_rules! expect {
         ($call:expr, $want:expr) => {{
             let mut buf = [0u8; 64];
@@ -694,13 +694,12 @@ fn region_matches(catalog: &libi18n::Catalog, expected: &[&[u8]; 6]) -> bool {
     expect!(|b| catalog.format_date(2026, 12, 3, false, b), expected[3]);
     expect!(|b| catalog.format_time(13, 5, 9, b), expected[4]);
     expect!(
-        |b| catalog.format_unit(
-            5,
-            libi18n::abi::I18N_UNIT_KILOMETER,
-            0,
-            b
-        ),
+        |b| catalog.format_unit(5, libi18n::abi::I18N_UNIT_KILOMETER, 0, b),
         expected[5]
+    );
+    expect!(
+        |b| catalog.format_date_weekday(2026, 12, 3, 4, true, b),
+        expected[6]
     );
     true
 }
@@ -1071,7 +1070,7 @@ fn run_i18n_probe() -> u32 {
         write_str(b"[I18N] FAIL region-less format accepted\r\n");
         return 1;
     }
-    let profiles: [(&[u8], [&[u8]; 6], &[u8]); 3] = [
+    let profiles: [(&[u8], [&[u8]; 7], &[u8]); 3] = [
         (
             I18N_REGION_EN,
             [
@@ -1081,6 +1080,7 @@ fn run_i18n_probe() -> u32 {
                 b"12/03/2026",
                 b"01:05:09 PM",
                 b"5 km",
+                b"Thursday, December 3, 2026",
             ],
             b"en",
         ),
@@ -1093,6 +1093,7 @@ fn run_i18n_probe() -> u32 {
                 b"03/12/2026",
                 b"13:05:09",
                 b"5 km",
+                b"jueves, 3 de diciembre de 2026",
             ],
             b"es",
         ),
@@ -1105,6 +1106,7 @@ fn run_i18n_probe() -> u32 {
                 b"03/12/2026",
                 b"13:05:09",
                 b"5 km",
+                b"dijous, 3 de desembre de 2026",
             ],
             b"ca",
         ),
@@ -1139,7 +1141,7 @@ fn run_i18n_probe() -> u32 {
         }
     }
 
-    write_str(b"[I18N] PASS tag/caps/catalog/context/decode/plural/format/region/facade/per-app\r\n");
+    write_str(b"[I18N] PASS tag/caps/catalog/context/decode/plural/format/region-v2/facade/per-app\r\n");
     0
 }
 

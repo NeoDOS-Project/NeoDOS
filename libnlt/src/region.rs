@@ -1,6 +1,9 @@
 //! Regional formats: dates, numbers and currencies (`I18N-P10`).
 //!
-//! A regional-format block in NLTv3 is:
+//! A regional-format block in NLTv3 is v1 (flat) or v2 (TLV):
+//!
+//! v2 adds Number/Currency/Date/Time blocks with CRC32 and month/weekday
+//! names; v1 remains readable for older images.
 //!
 //! ```text
 //! u8  version = 1
@@ -30,20 +33,48 @@ pub struct Region<'a> {
     pub time_24h: bool,
     pub currency_before: bool,
     pub group_thousands: bool,
+    /// Long/short month names (v2 profiles; empty in v1).
+    pub months_long: [&'a str; 12],
+    pub months_short: [&'a str; 12],
+    /// Long/short weekday names, Monday first (v2 profiles).
+    pub weekdays_long: [&'a str; 7],
+    pub weekdays_short: [&'a str; 7],
 }
 
 /// Field order used by [`encode`].
 const FIELDS: usize = 6;
 
-/// Parse a regional-format block.
+fn empty_region() -> Region<'static> {
+    Region {
+        decimal_separator: "",
+        thousands_separator: "",
+        currency_symbol: "",
+        date_short: "",
+        date_long: "",
+        time_pattern: "",
+        time_24h: false,
+        currency_before: false,
+        group_thousands: false,
+        months_long: [""; 12],
+        months_short: [""; 12],
+        weekdays_long: [""; 7],
+        weekdays_short: [""; 7],
+    }
+}
+
+/// Parse a regional-format block (v1 flat fields or v2 TLV).
 pub fn parse(data: &[u8]) -> Option<Region<'_>> {
     if data.len() < 2 {
         return None;
     }
-    let version = data[0];
-    if version != 1 {
-        return None;
+    match data[0] {
+        1 => parse_v1(data),
+        2 => parse_v2(data),
+        _ => None,
     }
+}
+
+fn parse_v1(data: &[u8]) -> Option<Region<'_>> {
     let flags = data[1];
     let mut fields: [&str; FIELDS] = [""; FIELDS];
     let mut i = 2usize;
@@ -62,7 +93,71 @@ pub fn parse(data: &[u8]) -> Option<Region<'_>> {
         time_24h: flags & 0x01 != 0,
         currency_before: flags & 0x02 != 0,
         group_thousands: flags & 0x04 != 0,
+        ..empty_region()
     })
+}
+
+fn read_cstr<'a>(data: &'a [u8], i: &mut usize) -> Option<&'a str> {
+    let end = data[*i..].iter().position(|&b| b == 0)?;
+    let s = core::str::from_utf8(&data[*i..*i + end]).ok()?;
+    *i += end + 1;
+    Some(s)
+}
+
+fn parse_v2(data: &[u8]) -> Option<Region<'_>> {
+    let flags = data[1];
+    let count = u16::from_le_bytes([data[2], data[3]]) as usize;
+    let mut region = Region {
+        time_24h: flags & 0x01 != 0,
+        currency_before: flags & 0x02 != 0,
+        group_thousands: flags & 0x04 != 0,
+        ..empty_region()
+    };
+    let mut pos = 4usize;
+    for _ in 0..count {
+        if pos + 12 > data.len() {
+            return None;
+        }
+        let block_type = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        let len = u16::from_le_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        if data[pos + 4] != 1 {
+            return None;
+        }
+        let crc =
+            u32::from_le_bytes([data[pos + 8], data[pos + 9], data[pos + 10], data[pos + 11]]);
+        let payload = data.get(pos + 12..pos + 12 + len)?;
+        if crate::crc32(payload) != crc {
+            return None;
+        }
+        let mut i = 0usize;
+        match block_type {
+            1 => {
+                region.decimal_separator = read_cstr(payload, &mut i)?;
+                region.thousands_separator = read_cstr(payload, &mut i)?;
+            }
+            2 => region.currency_symbol = read_cstr(payload, &mut i)?,
+            3 => {
+                region.date_short = read_cstr(payload, &mut i)?;
+                region.date_long = read_cstr(payload, &mut i)?;
+                for name in region.months_long.iter_mut() {
+                    *name = read_cstr(payload, &mut i)?;
+                }
+                for name in region.months_short.iter_mut() {
+                    *name = read_cstr(payload, &mut i)?;
+                }
+                for name in region.weekdays_long.iter_mut() {
+                    *name = read_cstr(payload, &mut i)?;
+                }
+                for name in region.weekdays_short.iter_mut() {
+                    *name = read_cstr(payload, &mut i)?;
+                }
+            }
+            4 => region.time_pattern = read_cstr(payload, &mut i)?,
+            _ => {}
+        }
+        pos += 12 + len;
+    }
+    Some(region)
 }
 
 /// Encode a regional-format block into `out`; returns bytes written.
@@ -102,6 +197,105 @@ pub fn encode(
         pos = put(out, pos, f.as_bytes());
         pos = put(out, pos, &[0]);
     }
+    Some(pos)
+}
+
+fn put_cstr(buf: &mut [u8], pos: &mut usize, text: &str) -> Option<()> {
+    if *pos + text.len() + 1 > buf.len() {
+        return None;
+    }
+    buf[*pos..*pos + text.len()].copy_from_slice(text.as_bytes());
+    *pos += text.len();
+    buf[*pos] = 0;
+    *pos += 1;
+    Some(())
+}
+
+fn write_block(out: &mut [u8], pos: &mut usize, block_type: u16, payload: &[u8]) -> Option<()> {
+    let len = payload.len();
+    if len > u16::MAX as usize || *pos + 12 + len > out.len() {
+        return None;
+    }
+    out[*pos..*pos + 2].copy_from_slice(&block_type.to_le_bytes());
+    out[*pos + 2..*pos + 4].copy_from_slice(&(len as u16).to_le_bytes());
+    out[*pos + 4] = 1;
+    out[*pos + 5..*pos + 8].fill(0);
+    out[*pos + 8..*pos + 12].copy_from_slice(&crate::crc32(payload).to_le_bytes());
+    out[*pos + 12..*pos + 12 + len].copy_from_slice(payload);
+    *pos += 12 + len;
+    Some(())
+}
+
+/// Encode a v2 regional profile (Number, Currency, Date, Time TLV blocks).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_v2(
+    decimal_separator: &str,
+    thousands_separator: &str,
+    currency_symbol: &str,
+    date_short: &str,
+    date_long: &str,
+    time_pattern: &str,
+    time_24h: bool,
+    currency_before: bool,
+    group_thousands: bool,
+    months_long: &[&str; 12],
+    months_short: &[&str; 12],
+    weekdays_long: &[&str; 7],
+    weekdays_short: &[&str; 7],
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut flags = 0u8;
+    if time_24h {
+        flags |= 0x01;
+    }
+    if currency_before {
+        flags |= 0x02;
+    }
+    if group_thousands {
+        flags |= 0x04;
+    }
+    let mut pos = 0usize;
+    if out.len() < 4 {
+        return None;
+    }
+    out[0] = 2;
+    out[1] = flags;
+    out[2..4].copy_from_slice(&4u16.to_le_bytes());
+    pos += 4;
+
+    let mut number = [0u8; 256];
+    let mut n = 0usize;
+    put_cstr(&mut number, &mut n, decimal_separator)?;
+    put_cstr(&mut number, &mut n, thousands_separator)?;
+    write_block(out, &mut pos, 1, &number[..n])?;
+
+    let mut currency = [0u8; 128];
+    let mut n = 0usize;
+    put_cstr(&mut currency, &mut n, currency_symbol)?;
+    write_block(out, &mut pos, 2, &currency[..n])?;
+
+    let mut date = [0u8; 1024];
+    let mut n = 0usize;
+    put_cstr(&mut date, &mut n, date_short)?;
+    put_cstr(&mut date, &mut n, date_long)?;
+    for name in months_long {
+        put_cstr(&mut date, &mut n, name)?;
+    }
+    for name in months_short {
+        put_cstr(&mut date, &mut n, name)?;
+    }
+    for name in weekdays_long {
+        put_cstr(&mut date, &mut n, name)?;
+    }
+    for name in weekdays_short {
+        put_cstr(&mut date, &mut n, name)?;
+    }
+    write_block(out, &mut pos, 3, &date[..n])?;
+
+    let mut time = [0u8; 128];
+    let mut n = 0usize;
+    put_cstr(&mut time, &mut n, time_pattern)?;
+    write_block(out, &mut pos, 4, &time[..n])?;
     Some(pos)
 }
 
@@ -215,13 +409,33 @@ pub fn format_date(
     } else {
         region.date_short
     };
-    render_pattern(pattern, year, month, day, 0, 0, 0, region, out)
+    render_pattern(pattern, year, month, day, 0, 0, 0, 0, region, out)
+}
+
+/// Format a date with weekday names (`E`/`EEEE` patterns); `weekday` is
+/// 1 = Monday … 7 = Sunday, 0 = unknown.
+pub fn format_date_weekday(
+    year: i32,
+    month: u8,
+    day: u8,
+    weekday: u8,
+    long: bool,
+    region: &Region<'_>,
+    out: &mut [u8],
+) -> usize {
+    let pattern = if long {
+        region.date_long
+    } else {
+        region.date_short
+    };
+    render_pattern(pattern, year, month, day, weekday, 0, 0, 0, region, out)
 }
 
 /// Format a time using `region.time_pattern`.
 pub fn format_time(hour: u8, minute: u8, second: u8, region: &Region<'_>, out: &mut [u8]) -> usize {
     render_pattern(
         region.time_pattern,
+        0,
         0,
         0,
         0,
@@ -239,6 +453,7 @@ fn render_pattern(
     year: i32,
     month: u8,
     day: u8,
+    weekday: u8,
     hour: u8,
     minute: u8,
     second: u8,
@@ -251,6 +466,18 @@ fn render_pattern(
     while i < p.len() {
         let c = p[i];
         let run = p[i..].iter().take_while(|&&b| b == c).count();
+        if c == b'\'' {
+            // Quoted literal (`'de'`): copy everything up to the next quote.
+            i += 1;
+            while i < p.len() && p[i] != b'\'' {
+                pos = put(out, pos, &[p[i]]);
+                i += 1;
+            }
+            if i < p.len() {
+                i += 1;
+            }
+            continue;
+        }
         match c {
             b'y' => {
                 if run >= 4 {
@@ -262,10 +489,35 @@ fn render_pattern(
                 }
             }
             b'M' => {
-                if run >= 2 {
+                let idx = (month as usize).saturating_sub(1);
+                let name = if run >= 4 {
+                    region.months_long.get(idx).copied().unwrap_or("")
+                } else if run == 3 {
+                    region.months_short.get(idx).copied().unwrap_or("")
+                } else {
+                    ""
+                };
+                if !name.is_empty() {
+                    pos = put(out, pos, name.as_bytes());
+                } else if run >= 2 {
                     pos = put_num(out, pos, month as i64, 2);
                 } else {
                     pos = put_num(out, pos, month as i64, 0);
+                }
+            }
+            b'E' => {
+                let idx = weekday.saturating_sub(1) as usize % 7;
+                let name = if run >= 4 {
+                    region.weekdays_long.get(idx).copied().unwrap_or("")
+                } else if run == 3 {
+                    region.weekdays_short.get(idx).copied().unwrap_or("")
+                } else {
+                    ""
+                };
+                if !name.is_empty() {
+                    pos = put(out, pos, name.as_bytes());
+                } else {
+                    pos = put_num(out, pos, weekday as i64, 0);
                 }
             }
             b'd' => {
@@ -414,6 +666,86 @@ mod tests {
         let mut out = [0u8; 32];
         let n = format_currency(123456, 2, &r, &mut out);
         assert_eq!(core::str::from_utf8(&out[..n]).unwrap(), "1.234,56 €");
+    }
+
+    const MONTHS_LONG_EN: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const MONTHS_SHORT_EN: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const WEEKDAYS_LONG_EN: [&str; 7] = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    const WEEKDAYS_SHORT_EN: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+    fn en_v2() -> [u8; 1024] {
+        let mut buf = [0u8; 1024];
+        let n = encode_v2(
+            ".",
+            ",",
+            "$",
+            "MM/dd/yyyy",
+            "EEEE, MMMM d, yyyy",
+            "hh:mm:ss A",
+            false,
+            true,
+            true,
+            &MONTHS_LONG_EN,
+            &MONTHS_SHORT_EN,
+            &WEEKDAYS_LONG_EN,
+            &WEEKDAYS_SHORT_EN,
+            &mut buf,
+        )
+        .unwrap();
+        let mut out = [0u8; 1024];
+        out[..n].copy_from_slice(&buf[..n]);
+        out
+    }
+
+    #[test]
+    fn v2_profile_parses_names_and_formats_them() {
+        let raw = en_v2();
+        let r = parse(&raw).unwrap();
+        assert_eq!(r.decimal_separator, ".");
+        assert_eq!(r.months_long[11], "December");
+        assert_eq!(r.weekdays_long[3], "Thursday");
+        let mut out = [0u8; 64];
+        let n = format_date(2026, 12, 3, false, &r, &mut out);
+        assert_eq!(core::str::from_utf8(&out[..n]).unwrap(), "12/03/2026");
+        let n = format_date_weekday(2026, 12, 3, 4, true, &r, &mut out);
+        assert_eq!(
+            core::str::from_utf8(&out[..n]).unwrap(),
+            "Thursday, December 3, 2026"
+        );
+        let n = format_currency(123456, 2, &r, &mut out);
+        assert_eq!(core::str::from_utf8(&out[..n]).unwrap(), "$1,234.56");
+    }
+
+    #[test]
+    fn v2_rejects_a_corrupt_block() {
+        let mut raw = en_v2();
+        // Flip a byte inside the Number payload (after the 4-byte header and
+        // the 12-byte block header).
+        raw[16] ^= 1;
+        assert!(parse(&raw).is_none());
     }
 
     #[test]

@@ -330,6 +330,39 @@ impl<'a> Catalog<'a> {
         Ok(needed)
     }
 
+    /// Format a civil date with weekday names; 1 = Monday … 7 = Sunday.
+    #[allow(clippy::too_many_arguments)]
+    pub fn format_date_weekday(
+        &self,
+        year: i32,
+        month: u8,
+        day: u8,
+        weekday: u8,
+        long: bool,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let table = engine::table().ok_or(Error::Unavailable)?;
+        let mut needed = 0usize;
+        let status = unsafe {
+            (table.format_date_weekday)(
+                &self.view,
+                year,
+                month,
+                day,
+                weekday,
+                long as u8,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut needed,
+            )
+        };
+        if status == I18N_BUFFER_SMALL {
+            return Err(Error::BufferSmall { needed });
+        }
+        from_status(status)?;
+        Ok(needed)
+    }
+
     /// Format a civil time using the region's pattern.
     pub fn format_time(
         &self,

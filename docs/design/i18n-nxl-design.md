@@ -1648,9 +1648,11 @@ empieza la siguiente sin revisar la anterior.
   patrones y 12/24h) con `libi18n-core` y tests host en/es/ca. `datetime` usa
   el perfil regional de su catálogo (`/SELFTEST` en QEMU) y `nxlocale region`
   muestra número/fecha reales. Perfiles en-US/es-ES/ca-ES añadidos a
-  `datetime.toml`/`nxlocale.toml`. Pendiente: bloque v2 TLV, nombres de
-  mes/día, moneda con decimales por ISO 4217 y migrar `datetime` al motor
-  `i18n.nxl` (hoy usa la fachada `libneodos::i18n`, mismo `libnlt`).
+  `datetime.toml`/`nxlocale.toml`. Añadido el **bloque v2 TLV** (Number,
+  Currency, Date, Time con CRC32 por bloque) con nombres largos/cortos de mes
+  y día, comillas en patrones (`'de'`) y `format_date_weekday`; v1 sigue
+  leyéndose. `datetime` usa el motor a través de la fachada. Pendiente:
+  decimales por moneda ISO 4217 y nombres de era/otros calendarios.
 - **Riesgo:** alcance de unidades; limitar a un conjunto acordado.
 
 ### Fase 5 — Packs de idioma independientes
