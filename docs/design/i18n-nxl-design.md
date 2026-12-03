@@ -1669,8 +1669,9 @@ empieza la siguiente sin revisar la anterior.
   header NLT. `neolocale pack/verify/install` empaqueta un directorio,
   verifica CRCs e instala en `<root>/NeoDOS/System/Globalization`. Sonda Ring 3
   `PACKTEST`: round-trip de dos catálogos, instalación y relectura, corrupción
-  y traversal. Pendiente: firma del pack, reparto explícito `<locale>/<lang>`
-  en el manifiesto y `uninstall`.
+  y traversal. Firma Ed25519 opcional del manifiesto (verificada por el
+  instalador/host; Ring 3 valida el formato y rechaza firmas mal formadas),
+  rutas `<locale>/` y `<lang>/` en el mismo pack, e `uninstall` en `neolocale`.
 - **Tests:** host de manifiesto; QEMU de instalación; corrupción.
 - **Riesgo:** atomicidad del VFS; documentar y no prometer de más.
 

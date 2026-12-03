@@ -51,6 +51,10 @@ pub enum Error {
     BadSize,
     /// The pack needs a newer i18n ABI than this client.
     UnsupportedAbi,
+    /// A signature is required but the manifest is unsigned.
+    MissingSignature,
+    /// The Ed25519 signature does not match the manifest fields.
+    BadSignature,
     /// File bytes do not match size/CRC, or are not a valid NLT.
     BadFile,
 }
@@ -70,6 +74,8 @@ pub struct Manifest<'a> {
     pub version: &'a str,
     pub min_i18n_abi: u32,
     pub files: &'a [FileEntry<'a>],
+    /// Optional Ed25519 signature over [`canonical_manifest`].
+    pub signature: Option<[u8; 64]>,
 }
 
 fn trim(mut s: &[u8]) -> &[u8] {
@@ -115,6 +121,28 @@ fn parse_u32(value: &[u8]) -> Option<u32> {
     Some(n)
 }
 
+fn parse_hex_byte(value: &[u8]) -> Option<u8> {
+    if value.len() != 2 {
+        return None;
+    }
+    let hi = (value[0] as char).to_digit(16)? as u8;
+    let lo = (value[1] as char).to_digit(16)? as u8;
+    Some((hi << 4) | lo)
+}
+
+fn hex_crc(value: u32) -> [u8; 8] {
+    let mut hex = [0u8; 8];
+    for (i, slot) in hex.iter_mut().enumerate() {
+        let nibble = (value >> (28 - i * 4)) & 0xF;
+        *slot = if nibble < 10 {
+            b'0' + nibble as u8
+        } else {
+            b'a' + (nibble - 10) as u8
+        };
+    }
+    hex
+}
+
 fn parse_hex_crc(value: &[u8]) -> Option<u32> {
     let text = parse_quoted(value)?;
     if text.len() != 8 {
@@ -146,9 +174,12 @@ fn valid_path(path: &str, tag: &str) -> bool {
     if path.contains('\\') || path.contains("//") || !path.is_ascii() {
         return false;
     }
+    let language = tag.split('-').next().unwrap_or(tag);
     let mut parts = path.split('/');
-    if parts.next() != Some(tag) {
-        return false;
+    // The runtime resolves both `<locale>/` and `<lang>/` (design §7.7).
+    match parts.next() {
+        Some(dir) if dir.eq_ignore_ascii_case(tag) || dir.eq_ignore_ascii_case(language) => {}
+        _ => return false,
     }
     let rest: heapless_rest::Components = heapless_rest::Components::new(parts);
     if rest.count() == 0 {
@@ -198,6 +229,7 @@ pub fn parse<'a>(text: &'a [u8], storage: &'a mut [FileEntry<'a>]) -> Result<Man
     let mut tag: Option<&str> = None;
     let mut version: Option<&str> = None;
     let mut min_abi = 0u32;
+    let mut signature = None;
     let mut count = 0usize;
     let mut current = FileEntry {
         path: "",
@@ -287,6 +319,21 @@ pub fn parse<'a>(text: &'a [u8], storage: &'a mut [FileEntry<'a>]) -> Result<Man
                 b"min_i18n_abi" => {
                     min_abi = parse_u32(value).ok_or(Error::BadSyntax)?;
                 }
+                b"signature" => {
+                    let text = parse_quoted(value).ok_or(Error::BadSyntax)?;
+                    if text.len() != 128 {
+                        return Err(Error::BadSignature);
+                    }
+                    let mut sig = [0u8; 64];
+                    for (i, slot) in sig.iter_mut().enumerate() {
+                        *slot = parse_hex_byte(&text.as_bytes()[i * 2..i * 2 + 2])
+                            .ok_or(Error::BadSignature)?;
+                    }
+                    if signature.is_some() {
+                        return Err(Error::Duplicate);
+                    }
+                    signature = Some(sig);
+                }
                 _ => {}
             },
             Section::File => match key {
@@ -347,6 +394,7 @@ pub fn parse<'a>(text: &'a [u8], storage: &'a mut [FileEntry<'a>]) -> Result<Man
         version,
         min_i18n_abi: min_abi,
         files: &storage[..count],
+        signature,
     })
 }
 
@@ -377,42 +425,121 @@ pub fn write_manifest(
     files: &[(&str, &[u8])],
     out: &mut [u8],
 ) -> Result<usize, Error> {
+    write_manifest_inner(tag, version, files, None, out)
+}
+
+/// Write a manifest signed with an Ed25519 seed (64-byte signature).
+#[cfg(feature = "signatures")]
+pub fn write_manifest_signed(
+    tag: &str,
+    version: &str,
+    files: &[(&str, &[u8])],
+    seed: &[u8; 32],
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    write_manifest_inner(tag, version, files, Some(seed), out)
+}
+
+fn push(out: &mut [u8], pos: &mut usize, bytes: &[u8]) -> Result<(), Error> {
+    if *pos + bytes.len() > out.len() {
+        return Err(Error::BadSyntax);
+    }
+    out[*pos..*pos + bytes.len()].copy_from_slice(bytes);
+    *pos += bytes.len();
+    Ok(())
+}
+
+fn push_u32(out: &mut [u8], pos: &mut usize, value: u32) -> Result<(), Error> {
+    push(out, pos, &value.to_le_bytes())
+}
+
+fn canonical_manifest(
+    tag: &str,
+    version: &str,
+    min_i18n_abi: u32,
+    files: &[(&str, u32, u32)],
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    let mut pos = 0usize;
+    push(out, &mut pos, b"NeoDOS-LP1\0")?;
+    push(out, &mut pos, tag.as_bytes())?;
+    push(out, &mut pos, b"\0")?;
+    push(out, &mut pos, version.as_bytes())?;
+    push(out, &mut pos, b"\0")?;
+    push_u32(out, &mut pos, min_i18n_abi)?;
+    for (path, size, crc) in files {
+        push(out, &mut pos, path.as_bytes())?;
+        push(out, &mut pos, b"\0")?;
+        push_u32(out, &mut pos, *size)?;
+        push_u32(out, &mut pos, *crc)?;
+    }
+    Ok(pos)
+}
+
+fn write_manifest_inner(
+    tag: &str,
+    version: &str,
+    files: &[(&str, &[u8])],
+    seed: Option<&[u8; 32]>,
+    out: &mut [u8],
+) -> Result<usize, Error> {
     if !valid_tag(tag) || files.is_empty() || files.len() > MAX_FILES {
         return Err(Error::BadTag);
     }
     let mut pos = 0usize;
-    let mut push = |out: &mut [u8], bytes: &[u8]| -> Result<(), Error> {
-        if pos + bytes.len() > out.len() {
-            return Err(Error::BadSyntax);
+    push(out, &mut pos, b"[pack]\ntag = \"")?;
+    push(out, &mut pos, tag.as_bytes())?;
+    push(out, &mut pos, b"\"\nversion = \"")?;
+    push(out, &mut pos, version.as_bytes())?;
+    push(out, &mut pos, b"\"\nmin_i18n_abi = 1\n")?;
+
+    if let Some(seed) = seed {
+        #[cfg(not(feature = "signatures"))]
+        {
+            let _ = seed;
+            return Err(Error::BadSignature);
         }
-        out[pos..pos + bytes.len()].copy_from_slice(bytes);
-        pos += bytes.len();
-        Ok(())
-    };
-    push(out, b"[pack]\ntag = \"")?;
-    push(out, tag.as_bytes())?;
-    push(out, b"\"\nversion = \"")?;
-    push(out, version.as_bytes())?;
-    push(out, b"\"\nmin_i18n_abi = 1\n")?;
+        #[cfg(feature = "signatures")]
+        {
+            let mut triplets = [("", 0u32, 0u32); MAX_FILES];
+            for (slot, (path, data)) in triplets.iter_mut().zip(files.iter()) {
+                if !valid_path(path, tag) {
+                    return Err(Error::BadPath);
+                }
+                *slot = (*path, data.len() as u32, libnlt::crc32(data));
+            }
+            let mut message = [0u8; 4096];
+            let n = canonical_manifest(tag, version, 1, &triplets[..files.len()], &mut message)?;
+            let mut sig = [0u8; 64];
+            if !libnlt::signature::sign(seed, &message[..n], &mut sig) {
+                return Err(Error::BadSignature);
+            }
+            push(out, &mut pos, b"signature = \"")?;
+            let mut hex = [0u8; 128];
+            for (i, byte) in sig.iter().enumerate() {
+                hex[i * 2] = if byte >> 4 < 10 {
+                    b'0' + (byte >> 4)
+                } else {
+                    b'a' + (byte >> 4) - 10
+                };
+                let lo = byte & 0xF;
+                hex[i * 2 + 1] = if lo < 10 { b'0' + lo } else { b'a' + lo - 10 };
+            }
+            push(out, &mut pos, &hex)?;
+            push(out, &mut pos, b"\"\n")?;
+        }
+    }
+
     for (path, data) in files {
         if !valid_path(path, tag) {
             return Err(Error::BadPath);
         }
-        push(out, b"\n[[files]]\npath = \"")?;
-        push(out, path.as_bytes())?;
-        push(out, b"\"\ncrc32 = \"")?;
+        push(out, &mut pos, b"\n[[files]]\npath = \"")?;
+        push(out, &mut pos, path.as_bytes())?;
+        push(out, &mut pos, b"\"\ncrc32 = \"")?;
         let crc = libnlt::crc32(data);
-        let mut hex = [0u8; 8];
-        for (i, slot) in hex.iter_mut().enumerate() {
-            let nibble = (crc >> (28 - i * 4)) & 0xF;
-            *slot = if nibble < 10 {
-                b'0' + nibble as u8
-            } else {
-                b'a' + (nibble - 10) as u8
-            };
-        }
-        push(out, &hex)?;
-        push(out, b"\"\nsize = ")?;
+        push(out, &mut pos, &hex_crc(crc))?;
+        push(out, &mut pos, b"\"\nsize = ")?;
         let mut digits = [0u8; 10];
         let mut value = data.len() as u32;
         let mut len = 0usize;
@@ -425,12 +552,48 @@ pub fn write_manifest(
             }
         }
         for i in (0..len).rev() {
-            push(out, &[digits[i]])?;
+            push(out, &mut pos, &[digits[i]])?;
         }
-        push(out, b"\n")?;
+        push(out, &mut pos, b"\n")?;
     }
     Ok(pos)
 }
+
+/// Verify the manifest's Ed25519 signature against `public_key`.
+#[cfg(feature = "signatures")]
+pub fn verify_signature(manifest: &Manifest<'_>, public_key: &[u8; 32]) -> Result<(), Error> {
+    let sig = manifest.signature.ok_or(Error::MissingSignature)?;
+    let mut triplets = [("", 0u32, 0u32); MAX_FILES];
+    if manifest.files.len() > MAX_FILES {
+        return Err(Error::TooManyFiles);
+    }
+    for (slot, entry) in triplets.iter_mut().zip(manifest.files.iter()) {
+        *slot = (entry.path, entry.size, entry.crc32);
+    }
+    let mut message = [0u8; 4096];
+    let n = canonical_manifest(
+        manifest.tag,
+        manifest.version,
+        manifest.min_i18n_abi,
+        &triplets[..manifest.files.len()],
+        &mut message,
+    )?;
+    if libnlt::signature::verify(public_key, &message[..n], &sig) {
+        Ok(())
+    } else {
+        Err(Error::BadSignature)
+    }
+}
+
+/// Public key for a signing seed (host tools and probes).
+#[cfg(feature = "signatures")]
+pub fn public_key_for_seed(seed: &[u8; 32]) -> Option<[u8; 32]> {
+    libnlt::signature::public_from_seed(seed)
+}
+
+/// Development signing seed (never for production packs).
+#[cfg(feature = "signatures")]
+pub const DEV_SEED: [u8; 32] = libnlt::signature::DEV_SEED;
 
 #[cfg(test)]
 mod tests {
@@ -501,6 +664,77 @@ mod tests {
                 path
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "signatures")]
+    fn signed_manifest_verifies_and_detects_tampering() {
+        let data = nlt_fixture();
+        let mut text = [0u8; 1024];
+        let n = write_manifest_signed(
+            "es-ES",
+            "1.0.0",
+            &[("es-ES/a.nlt", &data)],
+            &DEV_SEED,
+            &mut text,
+        )
+        .unwrap();
+        let mut storage = [FileEntry {
+            path: "",
+            crc32: 0,
+            size: 0,
+        }; MAX_FILES];
+        let manifest = parse(&text[..n], &mut storage).unwrap();
+        let pk = public_key_for_seed(&DEV_SEED).unwrap();
+        assert_eq!(verify_signature(&manifest, &pk), Ok(()));
+
+        // A changed CRC invalidates the signature over the manifest fields.
+        let mut tampered = [FileEntry {
+            path: "",
+            crc32: 0,
+            size: 0,
+        }; MAX_FILES];
+        let mut text2 = [0u8; 1024];
+        text2[..n].copy_from_slice(&text[..n]);
+        let pos = text2[..n].windows(5).position(|w| w == b"crc32").unwrap();
+        let hex_at = pos + 9;
+        text2[hex_at] = if text2[hex_at] == b'0' { b'1' } else { b'0' };
+        let manifest2 = parse(&text2[..n], &mut tampered).unwrap();
+        assert_eq!(verify_signature(&manifest2, &pk), Err(Error::BadSignature));
+    }
+
+    #[test]
+    #[cfg(feature = "signatures")]
+    fn unsigned_manifest_reports_missing_signature() {
+        let data = nlt_fixture();
+        let mut text = [0u8; 1024];
+        let n = write_manifest("es-ES", "1", &[("es-ES/a.nlt", &data)], &mut text).unwrap();
+        let mut storage = [FileEntry {
+            path: "",
+            crc32: 0,
+            size: 0,
+        }; MAX_FILES];
+        let manifest = parse(&text[..n], &mut storage).unwrap();
+        let pk = public_key_for_seed(&DEV_SEED).unwrap();
+        assert_eq!(
+            verify_signature(&manifest, &pk),
+            Err(Error::MissingSignature)
+        );
+    }
+
+    #[test]
+    fn language_directory_is_accepted_for_split_locales() {
+        let data = nlt_fixture();
+        let mut text = [0u8; 1024];
+        let n = write_manifest("es-ES", "1", &[("es/a.nlt", &data)], &mut text).unwrap();
+        let mut storage = [FileEntry {
+            path: "",
+            crc32: 0,
+            size: 0,
+        }; MAX_FILES];
+        let manifest = parse(&text[..n], &mut storage).unwrap();
+        assert_eq!(manifest.files[0].path, "es/a.nlt");
+        assert_eq!(verify_file(&manifest.files[0], &data), Ok(()));
     }
 
     #[test]

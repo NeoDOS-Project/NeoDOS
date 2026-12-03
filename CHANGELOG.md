@@ -6,6 +6,15 @@
 
 ### Added
 
+- **i18n: firma, reparto y desinstalación de packs (#887).** El manifiesto
+  admite `signature` Ed25519 sobre los campos canónicos (tag, versión, ABI y
+  path/size/crc de cada catálogo); `neolocale verify/install` exigen clave
+  pública si el pack está firmado y `pack` acepta una semilla. Las rutas
+  pueden usar `<locale>/` o `<lang>/` (reparto del runtime) y `neolocale
+  uninstall` elimina los archivos instalados y los directorios vacíos. La
+  sonda Ring 3 parsea un manifiesto firmado, rechaza firmas mal formadas y
+  mantiene instalación/corrupción/traversal sin pagar el coste de Ed25519.
+
 - **i18n: `libneodos::i18n` como fachada de `libi18n` (#888).** El facade
   registra el loader de `i18n.nxl` (sin dependencia circular), guarda cada
   catálogo como NLTv3 canónico y enruta lookups, plurales y región por el

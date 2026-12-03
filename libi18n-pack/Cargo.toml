@@ -10,3 +10,9 @@ path = "src/lib.rs"
 
 [dependencies]
 libnlt = { path = "../libnlt" }
+
+[features]
+default = []
+# Ed25519 pack signing/verification (host tools). Ring 3 probes parse signed
+# manifests but skip crypto to stay small.
+signatures = ["libnlt/signatures"]

@@ -165,6 +165,9 @@ const I18N_VER: &[u8] = include_bytes!("../../../data/locale/en-US/ver.nlt");
 const I18N_REGION_EN: &[u8] = include_bytes!("../../../libi18n/testdata/region-en.nlt");
 const I18N_REGION_ES: &[u8] = include_bytes!("../../../libi18n/testdata/region-es.nlt");
 const I18N_REGION_CA: &[u8] = include_bytes!("../../../libi18n/testdata/region-ca.nlt");
+/// Phase 5b: pre-signed manifest (Ed25519 verification stays host-side so the
+/// Ring 3 binary does not pay the crypto size cost).
+const I18N_PACK_SIGNED: &[u8] = include_bytes!("../../../libi18n/testdata/pack-signed.toml");
 const TRUST_STATE_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS\\TestTrust";
 const TRUST_CA_FILE: &str = "C:\\NeoDOS\\System\\config\\TESTCA.der";
 const TRUST_CORRUPT_ARG: &[u8] = b"TRUSTCORRUPT";
@@ -747,6 +750,7 @@ fn run_pack_probe() -> u32 {
         }
     }
 
+
     // Install both catalogs into the real Globalization tree, then read back.
     for (entry, (_, data)) in manifest.files.iter().zip(files.iter()) {
         let path = alloc::format!("C:\\NeoDOS\\System\\Globalization\\{}", entry.path);
@@ -791,6 +795,35 @@ fn run_pack_probe() -> u32 {
         return 1;
     }
 
+    // A signed manifest is parsed and its signature hex validated in Ring 3;
+    // the Ed25519 math is verified by the host tool.
+    let mut signed_storage = [FileEntry { path: "", crc32: 0, size: 0 }; MAX_FILES];
+    let signed = match parse(I18N_PACK_SIGNED, &mut signed_storage) {
+        Ok(manifest) if manifest.signature.is_some() => manifest,
+        _ => {
+            write_str(b"[PACK] FAIL signed manifest parse\r\n");
+            return 1;
+        }
+    };
+    let _ = signed;
+    let sig_at = match I18N_PACK_SIGNED.windows(13).position(|w| w == b"signature = \"") {
+        Some(pos) => pos + 13,
+        None => {
+            write_str(b"[PACK] FAIL signature field missing\r\n");
+            return 1;
+        }
+    };
+    let mut bad_sig = [0u8; 1024];
+    bad_sig[..I18N_PACK_SIGNED.len()].copy_from_slice(I18N_PACK_SIGNED);
+    bad_sig[sig_at] = b'x';
+    let mut bad_sig_storage = [FileEntry { path: "", crc32: 0, size: 0 }; MAX_FILES];
+    if parse(&bad_sig[..I18N_PACK_SIGNED.len()], &mut bad_sig_storage).err()
+        != Some(Error::BadSignature)
+    {
+        write_str(b"[PACK] FAIL bad signature accepted\r\n");
+        return 1;
+    }
+
     // Traversal and duplicate entries never reach verification.
     let bad = b"[pack]\ntag = \"es-ES\"\nversion = \"1\"\n\n[[files]]\npath = \"es-ES/../evil.nlt\"\ncrc32 = \"00000000\"\nsize = 1\n";
     let mut bad_storage = [FileEntry { path: "", crc32: 0, size: 0 }; MAX_FILES];
@@ -799,7 +832,7 @@ fn run_pack_probe() -> u32 {
         return 1;
     }
 
-    write_str(b"[PACK] PASS manifest/verify/install/corrupt/traversal\r\n");
+    write_str(b"[PACK] PASS manifest/signature/install/corrupt/traversal\r\n");
     0
 }
 
