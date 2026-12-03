@@ -51,11 +51,7 @@ pub fn write_args(args: &[u8]) {
 /// Tokens are matched individually, so `DIR /W /?` prints help. GNU aliases
 /// (`-h`, `--help`) are intentionally not accepted (AGENTS.md rule 17).
 pub fn is_help_flag(args: &[u8]) -> bool {
-    let trimmed = trim_ascii(args);
-    match core::str::from_utf8(trimmed) {
-        Ok(s) => s.split_ascii_whitespace().any(|token| token == "/?"),
-        Err(_) => false,
-    }
+    libntargs::has_help(trim_ascii(args))
 }
 
 /// Trim leading/trailing whitespace and null bytes from a byte slice.

@@ -115,7 +115,7 @@ pub extern "C" fn _start() -> ! {
                 write_str(b"\r\n");
             }
         }
-    } else if rest.eq_ignore_ascii_case(b"/LOCALES") {
+    } else if libntargs::eq_switch(rest, b"/LOCALES") {
         let mut locale_buf = [0u8; 512];
         let lprefix = b"\\Global\\FileSystem\\C:\\Programs\\";
         let total_l = lprefix.len() + app_name.len() + 16;

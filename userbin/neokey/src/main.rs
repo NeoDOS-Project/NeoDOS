@@ -71,7 +71,7 @@ pub extern "C" fn _start() -> ! {
 
     let code = if cmd.eq_ignore_ascii_case("show") {
         commands::show_state()
-    } else if cmd.eq_ignore_ascii_case("layouts") || cmd.eq_ignore_ascii_case("/LIST") {
+    } else if cmd.eq_ignore_ascii_case("layouts") || libntargs::eq_switch(cmd.as_bytes(), b"/LIST") {
         commands::list_layouts()
     } else if cmd.eq_ignore_ascii_case("layout") {
         match value {

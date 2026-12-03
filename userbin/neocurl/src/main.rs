@@ -441,13 +441,13 @@ fn parse_args(raw: &[u8]) -> Result<Options<'_>, ParseError> {
         let token = tokens[i];
         if token == b"/?" {
             return Err(ParseError::Help);
-        } else if token.eq_ignore_ascii_case(b"/HEAD") {
+        } else if libntargs::eq_switch(token, b"/HEAD") {
             opts.head = true;
-        } else if token.eq_ignore_ascii_case(b"/INCLUDE") {
+        } else if libntargs::eq_switch(token, b"/INCLUDE") {
             opts.include = true;
-        } else if token.eq_ignore_ascii_case(b"/SILENT") {
+        } else if libntargs::eq_switch(token, b"/SILENT") {
             opts.silent = true;
-        } else if token.eq_ignore_ascii_case(b"/DATA") {
+        } else if libntargs::eq_switch(token, b"/DATA") {
             i += 1;
             let value = *tokens
                 .get(i)
@@ -457,49 +457,49 @@ fn parse_args(raw: &[u8]) -> Result<Options<'_>, ParseError> {
             } else {
                 opts.data = Some(value);
             }
-        } else if let Some(value) = flag_value(token, b"/DATA") {
+        } else if let Some(value) = libntargs::switch_value(token, b"/DATA") {
             if value == b"@-" {
                 opts.data_stdin = true;
             } else {
                 opts.data = Some(value);
             }
-        } else if token.eq_ignore_ascii_case(b"/OUT") {
+        } else if libntargs::eq_switch(token, b"/OUT") {
             i += 1;
             let value = *tokens
                 .get(i)
                 .ok_or(ParseError::Message("/OUT needs a file"))?;
             opts.out = Some(value);
-        } else if let Some(value) = flag_value(token, b"/OUT") {
+        } else if let Some(value) = libntargs::switch_value(token, b"/OUT") {
             opts.out = Some(value);
-        } else if token.eq_ignore_ascii_case(b"/MAX-TIME") {
+        } else if libntargs::eq_switch(token, b"/MAX-TIME") {
             i += 1;
             let value = tokens
                 .get(i)
                 .ok_or(ParseError::Message("/MAX-TIME needs milliseconds"))?;
             opts.max_time_ms =
                 Some(parse_u32(value).ok_or(ParseError::Message("invalid /MAX-TIME"))?);
-        } else if let Some(value) = flag_value(token, b"/MAX-TIME") {
+        } else if let Some(value) = libntargs::switch_value(token, b"/MAX-TIME") {
             opts.max_time_ms =
                 Some(parse_u32(value).ok_or(ParseError::Message("invalid /MAX-TIME"))?);
-        } else if token.eq_ignore_ascii_case(b"/CA") {
+        } else if libntargs::eq_switch(token, b"/CA") {
             i += 1;
             let value = *tokens
                 .get(i)
                 .ok_or(ParseError::Message("/CA needs a certificate file"))?;
             opts.ca = Some(value);
-        } else if let Some(value) = flag_value(token, b"/CA") {
+        } else if let Some(value) = libntargs::switch_value(token, b"/CA") {
             opts.ca = Some(value);
-        } else if token.eq_ignore_ascii_case(b"/MAX-BYTES") {
+        } else if libntargs::eq_switch(token, b"/MAX-BYTES") {
             i += 1;
             let value = tokens
                 .get(i)
                 .ok_or(ParseError::Message("/MAX-BYTES needs a number"))?;
             opts.max_bytes =
                 Some(parse_u64(value).ok_or(ParseError::Message("invalid /MAX-BYTES"))?);
-        } else if let Some(value) = flag_value(token, b"/MAX-BYTES") {
+        } else if let Some(value) = libntargs::switch_value(token, b"/MAX-BYTES") {
             opts.max_bytes =
                 Some(parse_u64(value).ok_or(ParseError::Message("invalid /MAX-BYTES"))?);
-        } else if token.first() == Some(&b'/') || token.first() == Some(&b'-') {
+        } else if libntargs::is_switch(token) || libntargs::is_gnu_flag(token) {
             return Err(ParseError::Message("unknown option"));
         } else if opts.url.is_some() {
             return Err(ParseError::Message("only one URL is supported"));
@@ -510,18 +510,6 @@ fn parse_args(raw: &[u8]) -> Result<Options<'_>, ParseError> {
     }
 
     Ok(opts)
-}
-
-/// Value of a `/FLAG:value` token, case-insensitive on the flag name.
-fn flag_value<'a>(token: &'a [u8], flag: &[u8]) -> Option<&'a [u8]> {
-    if token.len() > flag.len()
-        && token[flag.len()] == b':'
-        && token[..flag.len()].eq_ignore_ascii_case(flag)
-    {
-        Some(&token[flag.len() + 1..])
-    } else {
-        None
-    }
 }
 
 fn parse_u32(bytes: &[u8]) -> Option<u32> {

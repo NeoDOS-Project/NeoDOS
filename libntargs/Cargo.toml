@@ -1,0 +1,9 @@
+[package]
+name = "libntargs"
+version = "0.1.0"
+edition = "2021"
+description = "NT-style command switch parsing shared by NeoDOS userland"
+
+[lib]
+name = "libntargs"
+path = "src/lib.rs"

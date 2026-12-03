@@ -47,6 +47,14 @@
   `neokey /LIST`, `uptime /RAW|/VERBOSE`. `certctl`, `neologon` y `httptest`
   añaden `/?`. Versiones de los `.NXE` afectados incrementadas.
 
+### Changed
+
+- **Flags NT compartidas y testeadas (#862).** Nuevo crate `libntargs`
+  (`is_switch`, `is_gnu_flag`, `eq_switch`, `switch_value`, `has_help`) usado
+  por `libneodos` y por neocurl, uptime, ntpd, nxlocale, nxres, nxverify y
+  neokey. Tests host por comando (positivo NT y negativo GNU) ejecutados en CI,
+  sin depender de `userbin` (`test = false`).
+
 ### Fixed
 
 - **Aritmética de deadlines compartida y testeada (#867).** `libhttp` expone
