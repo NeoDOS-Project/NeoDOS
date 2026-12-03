@@ -1689,6 +1689,14 @@ empieza la siguiente sin revisar la anterior.
   usuario funciona.
 - **Tests:** suite completa + QEMU 1/2/4 vCPU para concurrencia de contextos.
 - **Rollback:** la fachada legacy sigue disponible durante la migración.
+- **Estado (parcial, #888):** `libi18n` ya no depende de `libneodos`; el
+  facade registra el loader NXL y guarda cada catálogo como NLTv3 canónico
+  (sin arrays duplicados de versión/entradas/idioma/región). Lookups,
+  plurales y región pasan por el motor, con fallback local si la NXL falta.
+  `libneodos::i18n::system` asume las preferencias del sistema. QEMU: apps y
+  shell siguen traduciendo y el motor se carga por proceso. Pendiente:
+  eliminar la búsqueda global por ID, el cache `Context` por app, los
+  formateadores locales de fallback y la migración de `neocfg`/usuario.
 
 ### Dependencias entre fases
 

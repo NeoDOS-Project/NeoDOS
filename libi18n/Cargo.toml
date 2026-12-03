@@ -8,11 +8,9 @@ description = "NeoDOS i18n client — loads i18n.nxl and falls back to legacy li
 name = "libi18n"
 path = "src/lib.rs"
 
-[target.'cfg(target_os = "none")'.dependencies]
-libneodos = { path = "../libneodos" }
-
 [dependencies]
 libi18n-abi = { path = "../libi18n-abi" }
+libnlt = { path = "../libnlt" }
 
 [dev-dependencies]
 libnlt = { path = "../libnlt" }

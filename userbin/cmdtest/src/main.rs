@@ -911,8 +911,8 @@ fn run_i18n_probe() -> u32 {
             return 1;
         }
     }
-    if libi18n::legacy_message(IDS_HEADER).is_none() {
-        write_str(b"[I18N] FAIL legacy fallback\r\n");
+    if i18n::i18n_try_get_id(IDS_HEADER).is_none() {
+        write_str(b"[I18N] FAIL facade translation\r\n");
         return 1;
     }
 
@@ -930,11 +930,6 @@ fn run_i18n_probe() -> u32 {
     }
     if !matches!(ctx.tr(2), Err(libi18n::Error::NotFound)) {
         write_str(b"[I18N] FAIL context missing id\r\n");
-        return 1;
-    }
-    let mut legacy = libi18n::Context::new();
-    if legacy.tr(IDS_HEADER).is_err() {
-        write_str(b"[I18N] FAIL context legacy tr\r\n");
         return 1;
     }
 
@@ -1094,7 +1089,7 @@ fn run_i18n_probe() -> u32 {
         }
     }
 
-    write_str(b"[I18N] PASS tag/caps/catalog/context/decode/plural/format/region/legacy\r\n");
+    write_str(b"[I18N] PASS tag/caps/catalog/context/decode/plural/format/region/facade\r\n");
     0
 }
 
