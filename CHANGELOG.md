@@ -70,6 +70,13 @@
 
 ### Fixed
 
+- **certctl lee ficheros por la VFS/NXL, no por ObQueryInfo (#786).**
+  `ReadContent` no es el camino de lectura masiva (`EINVAL`), así que
+  `certctl import <fichero>` fallaba con "no puedo leer". Ahora usa
+  `libneodos::fs::File` (con troceo de 4 KiB) y el import llega a la validación.
+  Verificado en huésped: `certctl import C:\README.TXT` → lee y rechaza por
+  formato. Versión: `certctl` 0.1.4.
+
 - **Trust store: resolución de hives y prueba Ring 3 (#786).** El objeto de
   montaje de `SOFTWARE` codificaba el índice de hive 0 (SYSTEM), así que
   `\Registry\Machine\Software\...` resolvía contra el hive equivocado y la

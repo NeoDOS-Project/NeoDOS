@@ -133,32 +133,22 @@ fn print_entry(index: usize, e: &Entry) {
 }
 
 fn read_file(path: &str) -> Result<alloc::vec::Vec<u8>, ()> {
-    let mut ob = [0u8; 256];
-    let mut len = 0usize;
-    if !path.starts_with('\\') {
-        let prefix = b"\\Global\\FileSystem\\";
-        ob[..prefix.len()].copy_from_slice(prefix);
-        len = prefix.len();
+    // Use the VFS/NXL file API (same as every other tool), not
+    // ObQueryInfo(ReadContent), which is not the supported bulk-read path.
+    let mut file = libneodos::fs::File::open(path).map_err(|_| ())?;
+    let mut out = alloc::vec::Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = file.read(&mut chunk).map_err(|_| ())?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n]);
+        if out.len() > MAX_IMPORT_FILE {
+            return Err(());
+        }
     }
-    let bytes = path.as_bytes();
-    if len + bytes.len() > ob.len() {
-        return Err(());
-    }
-    ob[len..len + bytes.len()].copy_from_slice(bytes);
-    len += bytes.len();
-    let Ok(p) = core::str::from_utf8(&ob[..len]) else {
-        return Err(());
-    };
-    let fd = syscall::sys_ob_open(p, syscall::ob_access::READ).map_err(|_| ())?;
-    let mut buf = alloc::vec![0u8; MAX_IMPORT_FILE + 1];
-    let n = syscall::sys_ob_query_info(fd, syscall::ObInfoClass::ReadContent, &mut buf);
-    let _ = syscall::sys_close(fd);
-    let n = n.map_err(|_| ())? as usize;
-    if n > MAX_IMPORT_FILE {
-        return Err(());
-    }
-    buf.truncate(n);
-    Ok(buf)
+    Ok(out)
 }
 
 fn now_or_fail() -> i64 {
