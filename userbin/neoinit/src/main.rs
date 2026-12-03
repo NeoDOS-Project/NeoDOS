@@ -182,13 +182,6 @@ pub extern "C" fn _start() -> ! {
 
     // ── Run user-mode test binaries (if enabled) ──
     if enable_tests != 0 {
-        try_spawn_test("C:\\Programs\\cmdtest.nxe", "CMDTEST");
-        try_spawn_test("C:\\System\\Tools\\tcptest.nxe", "TCPTEST");
-        try_spawn_test("C:\\System\\Tools\\netcli.nxe", "NETCLI");
-        try_spawn_test("C:\\System\\Tools\\netsrv.nxe", "NETSRV");
-        try_spawn_test("C:\\System\\Tools\\stresscmd.nxe", "STRESSCMD");
-        try_spawn_test("C:\\System\\Tools\\shtest.nxe", "SHTEST");
-
         // AUDIT-001 / #809 end-to-end probe: cmdtest runs once with the
         // unprivileged account (must be denied) and once as SYSTEM (must not be
         // blocked by the authorization gate).
@@ -198,6 +191,15 @@ pub extern "C" fn _start() -> ! {
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "USERWIN", true, b"USERWIN");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "PRIVSET", true, b"PRIVSET");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "PATHSLASH", true, b"PATHSLASH");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTAUTH-ADMIN", false, b"TRUSTAUTH-ADMIN");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTAUTH-USER", true, b"TRUSTAUTH-USER");
+        try_spawn_test("C:\\Programs\\cmdtest.nxe", "CMDTEST");
+        try_spawn_test("C:\\System\\Tools\\tcptest.nxe", "TCPTEST");
+        try_spawn_test("C:\\System\\Tools\\netcli.nxe", "NETCLI");
+        try_spawn_test("C:\\System\\Tools\\netsrv.nxe", "NETSRV");
+        try_spawn_test("C:\\System\\Tools\\stresscmd.nxe", "STRESSCMD");
+        try_spawn_test("C:\\System\\Tools\\shtest.nxe", "SHTEST");
+
     }
 
     // ── Run network test if enabled (requires bridged networking) ──

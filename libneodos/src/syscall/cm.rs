@@ -77,6 +77,16 @@ pub fn sys_cm_enum_value(fd: u8, index: u32, buf: &mut [u8]) -> Result<usize, i6
     ret(r).map(|v| v as usize)
 }
 
+/// Delete an open registry key (and its subtree) via
+/// `ObSetInfo(RegistryDeleteKey)` with an empty payload.
+pub fn sys_cm_delete_key(fd: u8) -> Result<(), i64> {
+    super::ob::sys_ob_set_info(
+        fd,
+        super::ob::ObSetInfoClass::RegistryDeleteKey,
+        &[],
+    )
+}
+
 /// sys_cm_flush_key (RAX=57): persist a registry key's hive to disk.
 /// Serializes the hive containing `fd` to `C:\System\Registry\<name>.hiv` if it
 /// has pending changes, so values set via `sys_cm_set_value` survive a reboot.

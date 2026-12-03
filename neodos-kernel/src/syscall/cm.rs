@@ -13,6 +13,27 @@ use alloc::string::ToString;
 // RAX 50-59
 // ═══════════════════════════════════════════════════════════════════════
 
+/// Split a registry path into `(mount, subkey)` using the longest matching
+/// mount prefix with a component boundary. Pure so it can be tested.
+pub(super) fn split_mount_path(
+    path: &str,
+    mounts: &[alloc::string::String],
+) -> Option<(alloc::string::String, alloc::string::String)> {
+    let mut best: Option<(alloc::string::String, alloc::string::String)> = None;
+    for mp in mounts {
+        if path.len() > mp.len() + 1
+            && path.starts_with(mp.as_str())
+            && path.as_bytes().get(mp.len()) == Some(&b'\\')
+        {
+            let better = best.as_ref().map_or(true, |(p, _)| mp.len() > p.len());
+            if better {
+                best = Some((mp.clone(), path[mp.len() + 1..].to_string()));
+            }
+        }
+    }
+    best
+}
+
 /// RAX 50: cm_open_key(path_ptr) -> handle
 /// Open a registry key by path under \Registry.
 /// First tries direct Ob namespace lookup (for mount points).
@@ -35,7 +56,46 @@ pub(super) fn handler_cm_open_key(regs: Registers) -> u64 {
             .unwrap_or(crate::security::DEFAULT_SYSTEM_TOKEN.clone())
     });
 
-    // Try direct Ob namespace lookup first (handles mount points exactly).
+    // Mount points can also exist as namespace directories created while
+    // mounting (`ob_create_directory_tree`), whose native_id is 0. Open the
+    // mount object registered in Cm instead, or sub-operations would resolve
+    // against the wrong hive.
+    let exact_mount = {
+        let cm_locked = cm::CM_MANAGER.lock();
+        cm_locked
+            .hives
+            .iter()
+            .find(|hm| hm.mount_path.eq_ignore_ascii_case(&path))
+            .and_then(|hm| crate::object::ob_lookup(hm.ob_id))
+            .map(|o| o.native_id)
+    };
+    if let Some(native_id) = exact_mount {
+        let leaf = path.rsplit('\\').next().unwrap_or(&path);
+        if let Ok(ob_id) = crate::object::ob_create_object(
+            crate::object::ObType::Key,
+            leaf,
+            native_id,
+            0,
+            None,
+        ) {
+            let entry = HandleEntry::ob_object(ob_id, 1);
+            let fd = hal::without_interrupts(|| {
+                let s = scheduler::current_scheduler();
+                let mut lock = s.lock();
+                if let Some(ep) = lock.current_eprocess_mut() {
+                    alloc_handle(&mut ep.handle_table, entry)
+                } else {
+                    None
+                }
+            });
+            return match fd {
+                Some(f) => f as u64,
+                None => err_to_u64(SyscallError::NoMem),
+            };
+        }
+    }
+
+    // Try direct Ob namespace lookup first (handles other mount points exactly).
     if let Ok(ob_id) = crate::object::ob_open_path(&path, &token, 1) {
         let entry = HandleEntry::ob_object(ob_id, 1);
         let fd = hal::without_interrupts(|| {
@@ -54,23 +114,14 @@ pub(super) fn handler_cm_open_key(regs: Registers) -> u64 {
     }
 
     // Not found as a direct namespace entry — resolve through hive mount points.
-    // Find the hive whose mount_path is a prefix of the requested path.
+    // Several mounts can be prefixes of the same path (`\Registry\Machine` and
+    // `\Registry\Machine\Software`); the **longest** one owns the key.
     let (mount_path, subkey_path) = {
         let cm_locked = cm::CM_MANAGER.lock();
-        let mut found = None;
-        for hm in cm_locked.hives.iter() {
-            let mp = &hm.mount_path;
-            if path.starts_with(mp.as_str())
-                && path.len() > mp.len() + 1
-                && path.as_bytes().get(mp.len()) == Some(&b'\\')
-            {
-                let sk = path[mp.len() + 1..].to_string();
-                found = Some((mp.clone(), sk));
-                break;
-            }
-        }
+        let mounts: alloc::vec::Vec<alloc::string::String> =
+            cm_locked.hives.iter().map(|h| h.mount_path.clone()).collect();
         drop(cm_locked);
-        match found {
+        match split_mount_path(&path, &mounts) {
             Some(pair) => {
                 kdebug!(LogSubsys::Cm, "mount='{}' subkey='{}'", pair.0, pair.1);
                 pair

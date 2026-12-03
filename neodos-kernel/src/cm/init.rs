@@ -38,7 +38,8 @@ fn mount_software_hive() {
     let mount_path = "\\Registry\\Machine\\Software";
 
     let hive = load_hive_from_vfs(name).unwrap_or_else(|| Hive::new(name));
-    let encoded = encode_cell(0, 0);
+    let hive_idx = CM_MANAGER.lock().hive_count() as u32;
+    let encoded = encode_cell(hive_idx, 0);
     if let Ok(ob_id) = object::ob_create_object(ObType::Key, "Software", encoded, 0, None) {
         let _ = namespace::ob_create_directory(mount_path);
         let _ = namespace::ob_insert_object(mount_path, ob_id);
@@ -52,8 +53,8 @@ fn mount_system_hive() {
     let mount_path = "\\Registry\\Machine\\System";
 
     let hive = load_hive_from_vfs(name).unwrap_or_else(|| Hive::new(name));
-
-    let encoded = encode_cell(0, 0);
+    let hive_idx = CM_MANAGER.lock().hive_count() as u32;
+    let encoded = encode_cell(hive_idx, 0);
     if let Ok(ob_id) = object::ob_create_object(
         ObType::Key,
         "System",
