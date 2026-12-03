@@ -37,3 +37,14 @@ IDS_USAGE_LINE7 = "         ej. datetime /S 03/10/26 14:30:00"
 IDS_ERR_SET_FAIL = "No se pudo ajustar la fecha/hora"
 IDS_USAGE_LINE8 = "  (sin flags = muestra fecha y hora local)"
 IDS_UTC_SUFFIX = " (UTC)"
+
+[region]
+decimal_separator = ","
+thousands_separator = "."
+currency_symbol = "€"
+date_short = "dd/MM/yyyy"
+date_long = "d 'de' MMMM 'de' yyyy"
+time_pattern = "HH:mm:ss"
+time_24h = true
+currency_before = false
+group_thousands = true

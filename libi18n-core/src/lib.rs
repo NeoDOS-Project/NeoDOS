@@ -255,6 +255,183 @@ fn write_hex(out: &mut [u8], value: u64, upper: bool) -> usize {
     len
 }
 
+/// Render `f` into a stack buffer, then copy it with exact buffer accounting.
+fn render<F: FnOnce(&mut [u8]) -> usize>(f: F, out: &mut [u8]) -> Result<usize, Error> {
+    let mut tmp = [0u8; 512];
+    let n = f(&mut tmp);
+    if n == 0 || n >= tmp.len() {
+        return Err(Error::Malformed);
+    }
+    let mut sink = Sink::new(out);
+    sink.push(&tmp[..n]);
+    sink.finish()
+}
+
+/// Format an integer with the region's grouping.
+pub fn format_number(
+    value: i64,
+    region: &libnlt::region::Region<'_>,
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    render(|buf| libnlt::region::format_number(value, region, buf), out)
+}
+
+/// Format a currency amount in minor units (`10^decimals`).
+pub fn format_currency(
+    value: i64,
+    decimals: u8,
+    region: &libnlt::region::Region<'_>,
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    if decimals > 6 {
+        return Err(Error::Malformed);
+    }
+    render(
+        |buf| libnlt::region::format_currency(value, decimals, region, buf),
+        out,
+    )
+}
+
+/// Format `value` scaled by `10^decimals` followed by `%`.
+pub fn format_percent(
+    value: i64,
+    decimals: u8,
+    region: &libnlt::region::Region<'_>,
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    render(
+        |buf| {
+            let n = write_scaled(value, decimals, region, buf);
+            let mut sink = Sink::new(&mut buf[n..]);
+            sink.push(b"%");
+            n + sink.finish().unwrap_or(0)
+        },
+        out,
+    )
+}
+
+fn write_scaled(
+    value: i64,
+    decimals: u8,
+    region: &libnlt::region::Region<'_>,
+    out: &mut [u8],
+) -> usize {
+    if decimals == 0 {
+        return libnlt::region::format_number(value, region, out);
+    }
+    let negative = value < 0;
+    let mut magnitude = if negative {
+        (value as i128).unsigned_abs() as u64
+    } else {
+        value as u64
+    };
+    let scale = 10u64.pow(decimals as u32);
+    let integer = magnitude / scale;
+    magnitude %= scale;
+    let mut pos = 0usize;
+    if negative {
+        out[0] = b'-';
+        pos = 1;
+    }
+    pos += libnlt::region::format_number(integer as i64, region, &mut out[pos..]);
+    for &b in region.decimal_separator.as_bytes() {
+        if pos < out.len() {
+            out[pos] = b;
+            pos += 1;
+        }
+    }
+    let mut fraction = [b'0'; 6];
+    let mut i = decimals as usize;
+    while i > 0 {
+        fraction[i - 1] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        i -= 1;
+    }
+    for &b in &fraction[..decimals as usize] {
+        if pos < out.len() {
+            out[pos] = b;
+            pos += 1;
+        }
+    }
+    pos
+}
+
+/// Format a civil date; `long` selects the long pattern.
+pub fn format_date(
+    year: i32,
+    month: u8,
+    day: u8,
+    long: bool,
+    region: &libnlt::region::Region<'_>,
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    render(
+        |buf| libnlt::region::format_date(year, month, day, long, region, buf),
+        out,
+    )
+}
+
+/// Format a civil time using the region's pattern.
+pub fn format_time(
+    hour: u8,
+    minute: u8,
+    second: u8,
+    region: &libnlt::region::Region<'_>,
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    render(
+        |buf| libnlt::region::format_time(hour, minute, second, region, buf),
+        out,
+    )
+}
+
+fn unit_symbol(unit: u32) -> Option<&'static str> {
+    Some(match unit {
+        libi18n_abi::I18N_UNIT_METER => "m",
+        libi18n_abi::I18N_UNIT_KILOMETER => "km",
+        libi18n_abi::I18N_UNIT_KILOGRAM => "kg",
+        libi18n_abi::I18N_UNIT_GRAM => "g",
+        libi18n_abi::I18N_UNIT_SECOND => "s",
+        libi18n_abi::I18N_UNIT_MINUTE => "min",
+        libi18n_abi::I18N_UNIT_HOUR => "h",
+        libi18n_abi::I18N_UNIT_CELSIUS => "°C",
+        libi18n_abi::I18N_UNIT_BYTE => "B",
+        libi18n_abi::I18N_UNIT_KILOBYTE => "kB",
+        _ => return None,
+    })
+}
+
+/// Format a measurement as `<number> <symbol>`; `style` is reserved (short).
+pub fn format_unit(
+    value: i64,
+    unit: u32,
+    _style: u8,
+    region: &libnlt::region::Region<'_>,
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    let symbol = unit_symbol(unit).ok_or(Error::Malformed)?;
+    render(
+        |buf| {
+            let mut pos = libnlt::region::format_number(value, region, buf);
+            if pos >= buf.len() {
+                return buf.len();
+            }
+            buf[pos] = b' ';
+            pos += 1;
+            for &b in symbol.as_bytes() {
+                if pos < buf.len() {
+                    buf[pos] = b;
+                    pos += 1;
+                } else {
+                    return buf.len();
+                }
+            }
+            pos
+        },
+        out,
+    )
+}
+
 /// Number of plural categories in an NLTv3 group (contract constant).
 pub const CATEGORIES: usize = PLURAL_CATEGORIES;
 
@@ -354,6 +531,75 @@ mod tests {
         let mut out = [0u8; 32];
         let n = format_template("{0:d}/{1:x}", &args, &mut out).unwrap();
         assert_eq!(&out[..n], b"-12/beef");
+    }
+
+    fn region_en() -> libnlt::region::Region<'static> {
+        libnlt::region::Region {
+            decimal_separator: ".",
+            thousands_separator: ",",
+            currency_symbol: "$",
+            date_short: "MM/dd/yyyy",
+            date_long: "MMMM d, yyyy",
+            time_pattern: "hh:mm:ss A",
+            time_24h: false,
+            currency_before: true,
+            group_thousands: true,
+        }
+    }
+
+    fn region_es() -> libnlt::region::Region<'static> {
+        libnlt::region::Region {
+            decimal_separator: ",",
+            thousands_separator: ".",
+            currency_symbol: "€",
+            date_short: "dd/MM/yyyy",
+            date_long: "d 'de' MMMM 'de' yyyy",
+            time_pattern: "HH:mm:ss",
+            time_24h: true,
+            currency_before: false,
+            group_thousands: true,
+        }
+    }
+
+    #[test]
+    fn regional_number_currency_and_percent_vectors() {
+        let mut out = [0u8; 64];
+        let en = region_en();
+        let es = region_es();
+        let n = format_number(1_234_567, &en, &mut out).unwrap();
+        assert_eq!(&out[..n], b"1,234,567");
+        let n = format_number(1_234_567, &es, &mut out).unwrap();
+        assert_eq!(&out[..n], b"1.234.567");
+        let n = format_currency(123_456, 2, &en, &mut out).unwrap();
+        assert_eq!(&out[..n], b"$1,234.56");
+        let n = format_currency(123_456, 2, &es, &mut out).unwrap();
+        assert_eq!(core::str::from_utf8(&out[..n]), Ok("1.234,56 €"));
+        let n = format_percent(125, 1, &en, &mut out).unwrap();
+        assert_eq!(&out[..n], b"12.5%");
+        let n = format_percent(125, 1, &es, &mut out).unwrap();
+        assert_eq!(&out[..n], b"12,5%");
+        assert_eq!(
+            format_number(7, &en, &mut out[..0]),
+            Err(Error::BufferSmall { needed: 1 })
+        );
+    }
+
+    #[test]
+    fn regional_date_time_and_unit_vectors() {
+        let en = region_en();
+        let es = region_es();
+        let mut out = [0u8; 64];
+        let n = format_date(2026, 12, 3, false, &en, &mut out).unwrap();
+        assert_eq!(&out[..n], b"12/03/2026");
+        let n = format_date(2026, 12, 3, false, &es, &mut out).unwrap();
+        assert_eq!(&out[..n], b"03/12/2026");
+        let n = format_time(13, 5, 9, &en, &mut out).unwrap();
+        assert_eq!(&out[..n], b"01:05:09 PM");
+        let n = format_time(13, 5, 9, &es, &mut out).unwrap();
+        assert_eq!(&out[..n], b"13:05:09");
+        let n = format_unit(5, libi18n_abi::I18N_UNIT_KILOMETER, 0, &es, &mut out).unwrap();
+        assert_eq!(&out[..n], b"5 km");
+        assert_eq!(format_unit(5, 99, 0, &en, &mut out), Err(Error::Malformed));
     }
 
     #[test]

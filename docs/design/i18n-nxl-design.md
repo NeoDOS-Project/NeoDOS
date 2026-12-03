@@ -1643,6 +1643,14 @@ empieza la siguiente sin revisar la anterior.
 - **Aceptación:** `datetime` respeta `Format`; moneda y porcentajes correctos;
   fechas con nombres de mes/día y comillas; no se duplica TZ.
 - **Tests:** vectores CLDR; QEMU de `datetime`/`nxlocale region`.
+- **Estado (parcial, #886):** `format_number/currency/percent/date/time/unit`
+  sobre el bloque regional v1 (separadores, agrupación, símbolo/posición,
+  patrones y 12/24h) con `libi18n-core` y tests host en/es/ca. `datetime` usa
+  el perfil regional de su catálogo (`/SELFTEST` en QEMU) y `nxlocale region`
+  muestra número/fecha reales. Perfiles en-US/es-ES/ca-ES añadidos a
+  `datetime.toml`/`nxlocale.toml`. Pendiente: bloque v2 TLV, nombres de
+  mes/día, moneda con decimales por ISO 4217 y migrar `datetime` al motor
+  `i18n.nxl` (hoy usa la fachada `libneodos::i18n`, mismo `libnlt`).
 - **Riesgo:** alcance de unidades; limitar a un conjunto acordado.
 
 ### Fase 5 — Packs de idioma independientes

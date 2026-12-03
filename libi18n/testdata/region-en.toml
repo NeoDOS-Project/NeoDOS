@@ -1,0 +1,21 @@
+# Phase 4 fixture (#886): en-US regional profile.
+[meta]
+app = "i18nregion"
+language = "en-US"
+
+[ids]
+HELLO = 1
+
+[strings]
+HELLO = "region"
+
+[region]
+decimal_separator = "."
+thousands_separator = ","
+currency_symbol = "$"
+date_short = "MM/dd/yyyy"
+date_long = "MMMM d, yyyy"
+time_pattern = "hh:mm:ss A"
+time_24h = false
+currency_before = true
+group_thousands = true

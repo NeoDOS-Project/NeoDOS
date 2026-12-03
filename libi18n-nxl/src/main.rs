@@ -146,6 +146,12 @@ unsafe extern "C" fn catalog_open(
         flags: header.flags,
         language_id: header.language_id,
         _pad0: 0,
+        region: if header.region_size > 0 {
+            unsafe { data.add(header.region_offset as usize) }
+        } else {
+            core::ptr::null()
+        },
+        region_len: header.region_size as usize,
         payload,
         payload_len: header.payload_size as usize,
         _reserved: [0; 4],
@@ -404,6 +410,191 @@ unsafe extern "C" fn message_format(
     }
 }
 
+fn region_of(c: &I18nCatalog) -> Option<libnlt::region::Region<'_>> {
+    if c.region.is_null() || c.region_len < 2 {
+        return None;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(c.region, c.region_len) };
+    libnlt::region::parse(bytes)
+}
+
+unsafe extern "C" fn format_number(
+    cat: *const I18nCatalog,
+    value: i64,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i64 {
+    if cat.is_null() || out.is_null() {
+        return I18N_MALFORMED;
+    }
+    let c = unsafe { &*cat };
+    let Some(region) = region_of(c) else {
+        return I18N_UNSUPPORTED;
+    };
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    match engine_core::format_number(value, &region, out_slice) {
+        Ok(len) => {
+            if !out_len.is_null() {
+                unsafe {
+                    *out_len = len;
+                }
+            }
+            I18N_OK
+        }
+        Err(err) => core_status(err, out_len),
+    }
+}
+
+unsafe extern "C" fn format_currency(
+    cat: *const I18nCatalog,
+    value: i64,
+    decimals: u8,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i64 {
+    if cat.is_null() || out.is_null() {
+        return I18N_MALFORMED;
+    }
+    let c = unsafe { &*cat };
+    let Some(region) = region_of(c) else {
+        return I18N_UNSUPPORTED;
+    };
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    match engine_core::format_currency(value, decimals, &region, out_slice) {
+        Ok(len) => {
+            if !out_len.is_null() {
+                unsafe {
+                    *out_len = len;
+                }
+            }
+            I18N_OK
+        }
+        Err(err) => core_status(err, out_len),
+    }
+}
+
+unsafe extern "C" fn format_percent(
+    cat: *const I18nCatalog,
+    value: i64,
+    decimals: u8,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i64 {
+    if cat.is_null() || out.is_null() {
+        return I18N_MALFORMED;
+    }
+    let c = unsafe { &*cat };
+    let Some(region) = region_of(c) else {
+        return I18N_UNSUPPORTED;
+    };
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    match engine_core::format_percent(value, decimals, &region, out_slice) {
+        Ok(len) => {
+            if !out_len.is_null() {
+                unsafe {
+                    *out_len = len;
+                }
+            }
+            I18N_OK
+        }
+        Err(err) => core_status(err, out_len),
+    }
+}
+
+unsafe extern "C" fn format_date(
+    cat: *const I18nCatalog,
+    year: i32,
+    month: u8,
+    day: u8,
+    style: u8,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i64 {
+    if cat.is_null() || out.is_null() {
+        return I18N_MALFORMED;
+    }
+    let c = unsafe { &*cat };
+    let Some(region) = region_of(c) else {
+        return I18N_UNSUPPORTED;
+    };
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    match engine_core::format_date(year, month, day, style != 0, &region, out_slice) {
+        Ok(len) => {
+            if !out_len.is_null() {
+                unsafe {
+                    *out_len = len;
+                }
+            }
+            I18N_OK
+        }
+        Err(err) => core_status(err, out_len),
+    }
+}
+
+unsafe extern "C" fn format_time(
+    cat: *const I18nCatalog,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i64 {
+    if cat.is_null() || out.is_null() {
+        return I18N_MALFORMED;
+    }
+    let c = unsafe { &*cat };
+    let Some(region) = region_of(c) else {
+        return I18N_UNSUPPORTED;
+    };
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    match engine_core::format_time(hour, minute, second, &region, out_slice) {
+        Ok(len) => {
+            if !out_len.is_null() {
+                unsafe {
+                    *out_len = len;
+                }
+            }
+            I18N_OK
+        }
+        Err(err) => core_status(err, out_len),
+    }
+}
+
+unsafe extern "C" fn format_unit(
+    cat: *const I18nCatalog,
+    value: i64,
+    unit: u32,
+    style: u8,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i64 {
+    if cat.is_null() || out.is_null() {
+        return I18N_MALFORMED;
+    }
+    let c = unsafe { &*cat };
+    let Some(region) = region_of(c) else {
+        return I18N_UNSUPPORTED;
+    };
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    match engine_core::format_unit(value, unit, style, &region, out_slice) {
+        Ok(len) => {
+            if !out_len.is_null() {
+                unsafe {
+                    *out_len = len;
+                }
+            }
+            I18N_OK
+        }
+        Err(err) => core_status(err, out_len),
+    }
+}
+
 unsafe extern "C" fn capabilities(out: *mut I18nCapabilities) -> i64 {
     if out.is_null() {
         return I18N_MALFORMED;
@@ -416,7 +607,10 @@ unsafe extern "C" fn capabilities(out: *mut I18nCapabilities) -> i64 {
                 | I18N_FEATURE_CATALOG
                 | I18N_FEATURE_PLURAL
                 | I18N_FEATURE_MESSAGE_FORMAT
-                | I18N_FEATURE_DECODE,
+                | I18N_FEATURE_DECODE
+                | I18N_FEATURE_FORMAT_NUMBER_IMPL
+                | I18N_FEATURE_FORMAT_DATE_IMPL
+                | I18N_FEATURE_FORMAT_UNIT_IMPL,
         }
     };
     I18N_OK
@@ -437,5 +631,11 @@ pub static I18N_EXPORT_TABLE: I18nAbiTable = I18nAbiTable {
     catalog_decode,
     catalog_get_plural,
     message_format,
+    format_number,
+    format_currency,
+    format_percent,
+    format_date,
+    format_time,
+    format_unit,
     _reserved: [0; 8],
 };

@@ -233,6 +233,153 @@ impl<'a> Catalog<'a> {
         Ok(needed)
     }
 
+    /// Format an integer with the region's grouping.
+    pub fn format_number(&self, value: i64, out: &mut [u8]) -> Result<usize, Error> {
+        let table = engine::table().ok_or(Error::Unavailable)?;
+        let mut needed = 0usize;
+        let status = unsafe {
+            (table.format_number)(&self.view, value, out.as_mut_ptr(), out.len(), &mut needed)
+        };
+        if status == I18N_BUFFER_SMALL {
+            return Err(Error::BufferSmall { needed });
+        }
+        from_status(status)?;
+        Ok(needed)
+    }
+
+    /// Format a currency amount in minor units (`10^decimals`).
+    pub fn format_currency(
+        &self,
+        value: i64,
+        decimals: u8,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let table = engine::table().ok_or(Error::Unavailable)?;
+        let mut needed = 0usize;
+        let status = unsafe {
+            (table.format_currency)(
+                &self.view,
+                value,
+                decimals,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut needed,
+            )
+        };
+        if status == I18N_BUFFER_SMALL {
+            return Err(Error::BufferSmall { needed });
+        }
+        from_status(status)?;
+        Ok(needed)
+    }
+
+    /// Format a percentage value scaled by `10^decimals`.
+    pub fn format_percent(&self, value: i64, decimals: u8, out: &mut [u8]) -> Result<usize, Error> {
+        let table = engine::table().ok_or(Error::Unavailable)?;
+        let mut needed = 0usize;
+        let status = unsafe {
+            (table.format_percent)(
+                &self.view,
+                value,
+                decimals,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut needed,
+            )
+        };
+        if status == I18N_BUFFER_SMALL {
+            return Err(Error::BufferSmall { needed });
+        }
+        from_status(status)?;
+        Ok(needed)
+    }
+
+    /// Format a civil date; `long` selects the long pattern.
+    pub fn format_date(
+        &self,
+        year: i32,
+        month: u8,
+        day: u8,
+        long: bool,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let table = engine::table().ok_or(Error::Unavailable)?;
+        let mut needed = 0usize;
+        let status = unsafe {
+            (table.format_date)(
+                &self.view,
+                year,
+                month,
+                day,
+                long as u8,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut needed,
+            )
+        };
+        if status == I18N_BUFFER_SMALL {
+            return Err(Error::BufferSmall { needed });
+        }
+        from_status(status)?;
+        Ok(needed)
+    }
+
+    /// Format a civil time using the region's pattern.
+    pub fn format_time(
+        &self,
+        hour: u8,
+        minute: u8,
+        second: u8,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let table = engine::table().ok_or(Error::Unavailable)?;
+        let mut needed = 0usize;
+        let status = unsafe {
+            (table.format_time)(
+                &self.view,
+                hour,
+                minute,
+                second,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut needed,
+            )
+        };
+        if status == I18N_BUFFER_SMALL {
+            return Err(Error::BufferSmall { needed });
+        }
+        from_status(status)?;
+        Ok(needed)
+    }
+
+    /// Format a measurement unit; `style` is reserved (short).
+    pub fn format_unit(
+        &self,
+        value: i64,
+        unit: u32,
+        style: u8,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let table = engine::table().ok_or(Error::Unavailable)?;
+        let mut needed = 0usize;
+        let status = unsafe {
+            (table.format_unit)(
+                &self.view,
+                value,
+                unit,
+                style,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut needed,
+            )
+        };
+        if status == I18N_BUFFER_SMALL {
+            return Err(Error::BufferSmall { needed });
+        }
+        from_status(status)?;
+        Ok(needed)
+    }
+
     /// Copy the message for `id` into `out`, returning its byte length.
     pub fn get(&self, id: u32, out: &mut [u8]) -> Result<usize, Error> {
         let table = engine::table().ok_or(Error::Unavailable)?;

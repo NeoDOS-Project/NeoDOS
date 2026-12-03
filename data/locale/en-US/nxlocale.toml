@@ -39,3 +39,14 @@ IDS_REGION = "Regional formats:"
 IDS_REGION_NONE = "No regional formats loaded"
 IDS_RTL_ON = "Text direction: right-to-left"
 IDS_RTL_OFF = "Text direction: left-to-right"
+
+[region]
+decimal_separator = "."
+thousands_separator = ","
+currency_symbol = "$"
+date_short = "MM/dd/yyyy"
+date_long = "MMMM d, yyyy"
+time_pattern = "hh:mm:ss A"
+time_24h = false
+currency_before = true
+group_thousands = true

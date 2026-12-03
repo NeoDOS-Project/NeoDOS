@@ -159,6 +159,10 @@ const I18N_HELLO: &[u8] = include_bytes!("../../../libi18n/testdata/hello.nlt");
 const I18N_PLURAL: &[u8] = include_bytes!("../../../libi18n/testdata/plural.nlt");
 /// Real image catalog stored compressed (phase 3 decode path).
 const I18N_VER: &[u8] = include_bytes!("../../../data/locale/en-US/ver.nlt");
+/// Phase 4 regional profiles (#886).
+const I18N_REGION_EN: &[u8] = include_bytes!("../../../libi18n/testdata/region-en.nlt");
+const I18N_REGION_ES: &[u8] = include_bytes!("../../../libi18n/testdata/region-es.nlt");
+const I18N_REGION_CA: &[u8] = include_bytes!("../../../libi18n/testdata/region-ca.nlt");
 const TRUST_STATE_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS\\TestTrust";
 const TRUST_CA_FILE: &str = "C:\\NeoDOS\\System\\config\\TESTCA.der";
 const TRUST_CORRUPT_ARG: &[u8] = b"TRUSTCORRUPT";
@@ -668,6 +672,34 @@ fn test_del() -> bool {
     }
 }
 
+/// Phase 4: check the five regional renderings plus a shared unit format.
+fn region_matches(catalog: &libi18n::Catalog, expected: &[&[u8]; 6]) -> bool {
+    macro_rules! expect {
+        ($call:expr, $want:expr) => {{
+            let mut buf = [0u8; 64];
+            match $call(&mut buf) {
+                Ok(n) if &buf[..n] == $want => {}
+                _ => return false,
+            }
+        }};
+    }
+    expect!(|b| catalog.format_number(1_234_567, b), expected[0]);
+    expect!(|b| catalog.format_currency(123_456, 2, b), expected[1]);
+    expect!(|b| catalog.format_percent(125, 1, b), expected[2]);
+    expect!(|b| catalog.format_date(2026, 12, 3, false, b), expected[3]);
+    expect!(|b| catalog.format_time(13, 5, 9, b), expected[4]);
+    expect!(
+        |b| catalog.format_unit(
+            5,
+            libi18n::abi::I18N_UNIT_KILOMETER,
+            0,
+            b
+        ),
+        expected[5]
+    );
+    true
+}
+
 /// #883: a non-admin must get EPERM when writing the system locale, while an
 /// administrator can rewrite the current value (a no-op for the running boot).
 fn run_locale_auth_probe(as_user: bool) -> u32 {
@@ -883,7 +915,83 @@ fn run_i18n_probe() -> u32 {
         }
     }
 
-    write_str(b"[I18N] PASS tag/caps/catalog/context/decode/plural/format/legacy\r\n");
+    // Phase 4: regional formats from the NLT region block.
+    if !matches!(
+        catalog.format_number(1_234_567, &mut fallback),
+        Err(Error::Unsupported)
+    ) {
+        write_str(b"[I18N] FAIL region-less format accepted\r\n");
+        return 1;
+    }
+    let profiles: [(&[u8], [&[u8]; 6], &[u8]); 3] = [
+        (
+            I18N_REGION_EN,
+            [
+                b"1,234,567",
+                b"$1,234.56",
+                b"12.5%",
+                b"12/03/2026",
+                b"01:05:09 PM",
+                b"5 km",
+            ],
+            b"en",
+        ),
+        (
+            I18N_REGION_ES,
+            [
+                b"1.234.567",
+                b"1.234,56 \xe2\x82\xac",
+                b"12,5%",
+                b"03/12/2026",
+                b"13:05:09",
+                b"5 km",
+            ],
+            b"es",
+        ),
+        (
+            I18N_REGION_CA,
+            [
+                b"1.234.567",
+                b"1.234,56 \xe2\x82\xac",
+                b"12,5%",
+                b"03/12/2026",
+                b"13:05:09",
+                b"5 km",
+            ],
+            b"ca",
+        ),
+    ];
+    for (bytes, expected, label) in profiles {
+        let mut scratch3 = alloc::vec![0u8; 4096];
+        let mut decoded3 = alloc::vec![0u8; 4096];
+        let profile = match libi18n::Catalog::decode(bytes, "i18nregion", &mut scratch3, &mut decoded3) {
+            Ok(catalog) => catalog,
+            Err(_) => {
+                write_str(b"[I18N] FAIL region decode ");
+                write_str(label);
+                write_str(b"\r\n");
+                return 1;
+            }
+        };
+        if !region_matches(&profile, &expected) {
+            write_str(b"[I18N] FAIL region format ");
+            write_str(label);
+            write_str(b"\r\n");
+            return 1;
+        }
+        let mut tiny = [0u8; 2];
+        if !matches!(
+            profile.format_number(1_234_567, &mut tiny),
+            Err(Error::BufferSmall { .. })
+        ) {
+            write_str(b"[I18N] FAIL region buffer-small ");
+            write_str(label);
+            write_str(b"\r\n");
+            return 1;
+        }
+    }
+
+    write_str(b"[I18N] PASS tag/caps/catalog/context/decode/plural/format/region/legacy\r\n");
     0
 }
 
