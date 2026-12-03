@@ -736,6 +736,19 @@ pub fn register_syscall_table_tests() {
         test_eq!(hz1, hz);
     });
 
+    test_case!("vfs_revalidate_runtime_dacl", {
+        use crate::security::acl::{ACCESS_READ, ACCESS_WRITE};
+        use crate::security::token::Token;
+
+        let path = "C:\\NeoDOS\\System\\config\\roots.der";
+        let user = Token::new_user();
+        let admin = Token::new_admin();
+        test_eq!(crate::syscall::revalidate_path(&user, path, ACCESS_READ), Some(true));
+        test_eq!(crate::syscall::revalidate_path(&user, path, ACCESS_WRITE), Some(false));
+        test_eq!(crate::syscall::revalidate_path(&admin, path, ACCESS_WRITE), Some(true));
+        test_eq!(crate::syscall::revalidate_path(&user, "C:\\does\\not\\exist", ACCESS_WRITE), None);
+    });
+
     test_case!("sys_highres_time_advances", {
         // #467: TSC-based high-resolution time is non-zero with a sane kHz.
         let (t0, khz) = crate::net::tcp::tcp_high_res_time();

@@ -6,6 +6,16 @@
 
 ### Added
 
+- **i18n: locale por usuario (#92).** Hive `USER.hiv` montado en
+  `\Registry\User` (generado por `gen-hiv --user` y empaquetado como
+  `USER.hiv`). La preferencia vive en
+  `\Registry\User\<SID>\Control Panel\International\Locale`; la ACL de Cm deja
+  al usuario su propio SID (lectura del listado raíz, escritura solo propia o
+  admin). `libneodos::i18n::{load_user_locale,set_user_locale}` leen/escriben y
+  `i18n_init` aplica la preferencia del token con fallback al locale de
+  sistema; la sonda `USERLOCALE` valida almacenamiento, recarga y aislamiento
+  entre SIDs.
+
 - **neocfg: módulo Locale real (#888).** Lista los locales del runtime,
   resalta el activo y aplica el seleccionado vía `LocaleOps`; degrada a “no
   disponible” sin locale ops. El ámbito de usuario sigue pendiente del hive

@@ -833,6 +833,28 @@ pub fn register_cm_tests() {
         ));
     });
 
+    test_case!("cm_user_hive_acl_scopes_by_sid", {
+        use crate::cm::security::{authorize_delete_token, authorize_token, USER_ROOT};
+        use crate::security::acl::{ACCESS_READ, ACCESS_WRITE};
+        use crate::security::token::Token;
+
+        let user = Token::new_user();
+        let admin = Token::new_admin();
+        let own_sid = user.sid.format_string();
+        let own = alloc::format!("{}\\{}\\Control Panel\\International", USER_ROOT, own_sid);
+        let other = alloc::format!("{}\\S-1-5-21-999-999-999-1001\\Control Panel\\International", USER_ROOT);
+
+        test_true!(authorize_token(&user, USER_ROOT, ACCESS_READ));
+        test_true!(!authorize_token(&user, USER_ROOT, ACCESS_WRITE));
+        test_true!(authorize_token(&user, &own, ACCESS_WRITE));
+        test_true!(!authorize_token(&user, &other, ACCESS_WRITE));
+        test_true!(authorize_token(&admin, &other, ACCESS_WRITE));
+        test_true!(authorize_delete_token(&user, &own));
+        test_true!(!authorize_delete_token(&user, &other));
+        test_true!(!authorize_delete_token(&user, USER_ROOT));
+        test_true!(authorize_delete_token(&admin, USER_ROOT));
+    });
+
     // ── Atomic authorization + cell reuse (#787 follow-up) ──
 
     test_case!("cm_trust_mutation_atomic_authorization", {

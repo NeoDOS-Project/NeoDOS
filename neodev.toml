@@ -11,7 +11,7 @@ bootloader_target = "x86_64-unknown-uefi"
 [vm]
 backend = "virtualbox"
 memory = 512
-cpus = 2
+cpus = 4
 network = "user"
 
 [qemu]

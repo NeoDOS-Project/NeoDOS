@@ -309,6 +309,131 @@ fn build_nlt_path(app: &str, locale: &str) -> Result<([u8; 256], usize), ()> {
 
 // ── Public API ─────────────────────────────────────────────────────────
 
+fn format_sid(bytes: &[u8], len: usize, out: &mut [u8; 48]) -> usize {
+    if len < 8 {
+        return 0;
+    }
+    let mut p = 0usize;
+    let mut push = |src: &[u8], out: &mut [u8; 48], p: &mut usize| {
+        for &b in src {
+            if *p < out.len() {
+                out[*p] = b;
+                *p += 1;
+            }
+        }
+    };
+    push(b"S-", out, &mut p);
+    let mut num = [0u8; 20];
+    let mut n = num.len();
+    let mut v = bytes[0] as u64;
+    if v == 0 {
+        n -= 1;
+        num[n] = b'0';
+    }
+    while v > 0 {
+        n -= 1;
+        num[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    push(&num[n..], out, &mut p);
+    push(b"-", out, &mut p);
+    let authority = u64::from_be_bytes([0, 0, bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
+    n = num.len();
+    v = authority;
+    if v == 0 {
+        n -= 1;
+        num[n] = b'0';
+    }
+    while v > 0 {
+        n -= 1;
+        num[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    push(&num[n..], out, &mut p);
+    let count = (bytes[1] as usize).min((len.saturating_sub(8)) / 4);
+    for i in 0..count {
+        push(b"-", out, &mut p);
+        let sub = u32::from_le_bytes([
+            bytes[8 + i * 4],
+            bytes[9 + i * 4],
+            bytes[10 + i * 4],
+            bytes[11 + i * 4],
+        ]);
+        n = num.len();
+        v = sub as u64;
+        if v == 0 {
+            n -= 1;
+            num[n] = b'0';
+        }
+        while v > 0 {
+            n -= 1;
+            num[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        push(&num[n..], out, &mut p);
+    }
+    p
+}
+
+fn user_locale_path(buf: &mut [u8; 192]) -> Option<&str> {
+    let info = syscall::ob_query_token_info().ok()?;
+    let mut sid = [0u8; 48];
+    let sid_len = format_sid(&info.sid, info.sid_len as usize, &mut sid);
+    if sid_len == 0 {
+        return None;
+    }
+    let prefix = b"\\Registry\\User\\";
+    let suffix = b"\\Control Panel\\International";
+    let total = prefix.len() + sid_len + suffix.len();
+    if total > buf.len() {
+        return None;
+    }
+    buf[..prefix.len()].copy_from_slice(prefix);
+    buf[prefix.len()..prefix.len() + sid_len].copy_from_slice(&sid[..sid_len]);
+    buf[prefix.len() + sid_len..total].copy_from_slice(suffix);
+    str::from_utf8(&buf[..total]).ok()
+}
+
+/// Apply the current user's `Locale` preference, falling back to the system
+/// locale when the value is absent. Returns `true` when a user value applied.
+pub fn load_user_locale() -> bool {
+    let mut path_buf = [0u8; 192];
+    let Some(path) = user_locale_path(&mut path_buf) else {
+        return false;
+    };
+    let Ok(key) = crate::registry::RegistryKey::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; MAX_LANG];
+    let n = key.query_string("Locale", &mut buf);
+    if n == 0 {
+        return false;
+    }
+    let Ok(tag) = str::from_utf8(&buf[..n]) else {
+        return false;
+    };
+    if tag.is_empty() {
+        return false;
+    }
+    set_lang(tag);
+    i18n_reload_all();
+    true
+}
+
+/// Persist the current user's locale and apply it to this process.
+pub fn set_user_locale(tag: &str) -> Result<(), i64> {
+    if tag.is_empty() {
+        return Err(-1);
+    }
+    let mut path_buf = [0u8; 192];
+    let path = user_locale_path(&mut path_buf).ok_or(-1)?;
+    let key = crate::registry::RegistryKey::create_tree(path)?;
+    key.set_string("Locale", tag.as_bytes())?;
+    set_lang(tag);
+    i18n_reload_all();
+    Ok(())
+}
+
 /// Loader handed to `libi18n`: resolve `i18n.nxl` and return its export table.
 fn load_i18n_nxl(name: &str, path_buf: &mut [u8]) -> Option<u64> {
     let n = crate::nxl::library_path(name, path_buf)?;
@@ -343,6 +468,9 @@ pub fn i18n_init() {
             set_lang(DEFAULT_LANG);
         }
     }
+    // #92: a per-user preference wins over the system locale; absence keeps
+    // the system value already loaded above.
+    let _ = load_user_locale();
 }
 
 /// Current language tag, e.g. `"es-ES"`.

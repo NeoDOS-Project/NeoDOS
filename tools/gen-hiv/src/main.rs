@@ -406,19 +406,36 @@ fn build_default_software_hive() -> HiveResult {
     }
 }
 
+/// Empty USER hive; per-SID preferences are created at runtime.
+fn build_default_user_hive() -> HiveResult {
+    let mut b = HiveBuilder::new();
+    const ROOT: u32 = 0;
+    b.add_key(ROOT, "USER", NULL_CELL, NULL_CELL, NULL_CELL, NULL_CELL, NULL_CELL, 0);
+    let cell_count = b.cells.len();
+    HiveResult {
+        data: b.serialize(),
+        cell_count,
+        keys: b.keys,
+        values: b.values,
+        key_values: b.key_values,
+    }
+}
+
 fn print_usage() {
     eprintln!("Usage: gen-hiv [options] [output_path]");
     eprintln!("Options:");
     eprintln!("  --enable-tests         Set EnableTests=1 (boot-time tests)");
     eprintln!("  --enable-network-test  Set EnableNetworkTest=1");
     eprintln!("  --software             Build the SOFTWARE hive instead of SYSTEM");
-    eprintln!("Default output: data/system.hiv or data/software.hiv");
+    eprintln!("  --user                 Build the USER hive (per-SID preferences)");
+    eprintln!("Default output: data/{{system,software,user}}.hiv");
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut output: Option<PathBuf> = None;
     let mut software = false;
+    let mut user = false;
     let mut enable_tests = false;
     let mut enable_network_test = false;
     let mut i = 1;
@@ -429,6 +446,7 @@ fn main() {
             "--enable-tests" => enable_tests = true,
             "--enable-network-test" => enable_network_test = true,
             "--software" => software = true,
+            "--user" => user = true,
             _ => {
                 if !args[i].starts_with("--") {
                     output = Some(PathBuf::from(&args[i]));
@@ -443,7 +461,9 @@ fn main() {
     }
 
     let output = output.unwrap_or_else(|| {
-        PathBuf::from(if software {
+        PathBuf::from(if user {
+            "data/user.hiv"
+        } else if software {
             "data/software.hiv"
         } else {
             "data/system.hiv"
@@ -453,7 +473,9 @@ fn main() {
         fs::create_dir_all(parent).ok();
     }
 
-    let result = if software {
+    let result = if user {
+        build_default_user_hive()
+    } else if software {
         build_default_software_hive()
     } else {
         build_default_system_hive(enable_tests, enable_network_test)
@@ -465,7 +487,16 @@ fn main() {
 
     println!("Generated {} ({} bytes, NEOHv1)", output.display(), result.data.len());
     println!("  Cells: {}", result.cell_count);
-    println!("  Root key: {}", if software { "SOFTWARE" } else { "SYSTEM" });
+    println!(
+        "  Root key: {}",
+        if user {
+            "USER"
+        } else if software {
+            "SOFTWARE"
+        } else {
+            "SYSTEM"
+        }
+    );
 
     // Build path cache
     fn build_path(idx: u32, keys: &BTreeMap<u32, KeyMeta>, cache: &mut BTreeMap<u32, String>) -> String {
