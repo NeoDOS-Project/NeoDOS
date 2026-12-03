@@ -635,66 +635,34 @@ pub fn i18n_plural_format(id: u32, n: u64, args: &[&str]) -> &'static str {
 
 // ── Regional formatting (#579) ─────────────────────────────────────────
 
-fn write_i64(value: i64, out: &mut [u8]) -> usize {
-    let neg = value < 0;
-    let mut mag = if neg {
-        (value as i128).unsigned_abs() as u64
-    } else {
-        value as u64
-    };
-    let mut tmp = [0u8; 24];
-    let mut n = 0usize;
-    if mag == 0 {
-        tmp[0] = b'0';
-        n = 1;
-    } else {
-        while mag > 0 {
-            tmp[n] = b'0' + (mag % 10) as u8;
-            mag /= 10;
-            n += 1;
-        }
+/// Neutral profile used when the active catalog has no region block.
+///
+/// It keeps the historical ISO-like date/time output while funnelling all
+/// formatting through `libi18n-core` (no local formatter duplicates).
+fn default_region() -> region::Region<'static> {
+    region::Region {
+        decimal_separator: ".",
+        thousands_separator: ",",
+        currency_symbol: "",
+        date_short: "yyyy-MM-dd",
+        date_long: "yyyy-MM-dd",
+        time_pattern: "HH:mm:ss",
+        time_24h: true,
+        currency_before: true,
+        group_thousands: true,
+        months_long: [""; 12],
+        months_short: [""; 12],
+        weekdays_long: [""; 7],
+        weekdays_short: [""; 7],
+        plural_raw: None,
     }
-    let mut pos = 0usize;
-    if neg && pos < out.len() {
-        out[pos] = b'-';
-        pos += 1;
-    }
-    let mut i = n;
-    while i > 0 {
-        i -= 1;
-        if pos < out.len() {
-            out[pos] = tmp[i];
-            pos += 1;
-        }
-    }
-    pos
 }
 
-fn put_str(out: &mut [u8], pos: usize, s: &str) -> usize {
-    let mut p = pos;
-    for &b in s.as_bytes() {
-        if p < out.len() {
-            out[p] = b;
-            p += 1;
-        }
+fn fallback_str(out: &[u8], len: Result<usize, libi18n_core::Error>) -> &str {
+    match len {
+        Ok(n) => str::from_utf8(&out[..n]).unwrap_or("?"),
+        Err(_) => "?",
     }
-    p
-}
-
-fn put_u8_pad2(out: &mut [u8], pos: usize, v: u8) -> usize {
-    let b = [b'0' + (v / 10) % 10, b'0' + v % 10];
-    put_str(out, pos, str::from_utf8(&b).unwrap_or("00"))
-}
-
-fn put_i32_pad4(out: &mut [u8], pos: usize, v: i32) -> usize {
-    let v = if v < 0 { 0u32 } else { v as u32 };
-    let digits = [
-        b'0' + ((v / 1000) % 10) as u8,
-        b'0' + ((v / 100) % 10) as u8,
-        b'0' + ((v / 10) % 10) as u8,
-        b'0' + (v % 10) as u8,
-    ];
-    put_str(out, pos, core::str::from_utf8(&digits).unwrap_or("0000"))
 }
 
 /// Format an integer with the active region's grouping (#579).
@@ -706,8 +674,8 @@ pub fn i18n_format_number(value: i64, out: &mut [u8]) -> &str {
             return str::from_utf8(&out[..n]).unwrap_or("?");
         }
     }
-    let n = write_i64(value, out);
-    str::from_utf8(&out[..n]).unwrap_or("?")
+    let result = libi18n_core::format_number(value, &default_region(), out);
+    fallback_str(out, result)
 }
 
 /// Format a currency amount (in minor units) using the active region (#579).
@@ -717,10 +685,8 @@ pub fn i18n_format_currency(minor_units: i64, out: &mut [u8]) -> &str {
             return str::from_utf8(&out[..n]).unwrap_or("?");
         }
     }
-    let mut pos = write_i64(minor_units / 100, out);
-    pos = put_str(out, pos, ".");
-    pos = put_u8_pad2(out, pos, (minor_units.abs() % 100) as u8);
-    str::from_utf8(&out[..pos]).unwrap_or("?")
+    let result = libi18n_core::format_currency(minor_units, 2, &default_region(), out);
+    fallback_str(out, result)
 }
 
 /// Format a date using the active region's short/long pattern (#579).
@@ -730,12 +696,8 @@ pub fn i18n_format_date(year: i32, month: u8, day: u8, long: bool, out: &mut [u8
             return str::from_utf8(&out[..n]).unwrap_or("?");
         }
     }
-    let mut pos = put_i32_pad4(out, 0, year);
-    pos = put_str(out, pos, "-");
-    pos = put_u8_pad2(out, pos, month);
-    pos = put_str(out, pos, "-");
-    pos = put_u8_pad2(out, pos, day);
-    str::from_utf8(&out[..pos]).unwrap_or("?")
+    let result = libi18n_core::format_date(year, month, day, long, &default_region(), out);
+    fallback_str(out, result)
 }
 
 /// Format a time using the active region's time pattern (#579).
@@ -745,12 +707,8 @@ pub fn i18n_format_time(hour: u8, minute: u8, second: u8, out: &mut [u8]) -> &st
             return str::from_utf8(&out[..n]).unwrap_or("?");
         }
     }
-    let mut pos = put_u8_pad2(out, 0, hour);
-    pos = put_str(out, pos, ":");
-    pos = put_u8_pad2(out, pos, minute);
-    pos = put_str(out, pos, ":");
-    pos = put_u8_pad2(out, pos, second);
-    str::from_utf8(&out[..pos]).unwrap_or("?")
+    let result = libi18n_core::format_time(hour, minute, second, &default_region(), out);
+    fallback_str(out, result)
 }
 
 /// Reorder a logical line into visual order for the active locale.

@@ -6,6 +6,12 @@
 
 ### Added
 
+- **neocfg: módulo Locale real (#888).** Lista los locales del runtime,
+  resalta el activo y aplica el seleccionado vía `LocaleOps`; degrada a “no
+  disponible” sin locale ops. El ámbito de usuario sigue pendiente del hive
+  por SID (#92). Los fallbacks de número/moneda/fecha/hora usan el perfil
+  neutro de `libi18n-core` en vez de formateadores locales duplicados.
+
 - **SOFTWARE.hiv generado externamente (#786).** `gen-hiv --software` crea el
   hive de configuración de aplicaciones (raíz `SOFTWARE`, `NeoDOS\Trust`) y
   NeoDev lo empaqueta como `/NeoDOS/System/config/SOFTWARE.hiv`, igual que

@@ -142,7 +142,7 @@ fn locale_stub_reports_not_available_without_i18n_runtime() {
 }
 
 #[test]
-fn locale_stub_switches_to_ready_path_when_runtime_exists() {
+fn locale_module_lists_locales_when_runtime_exists() {
     let tr = MockTranslator::new();
     let mut ui = MockUi::new(vec![Intent::Select(2), Intent::Char('x')]);
     let platform = MockPlatform::with_locale("es-ES", &["en-US", "es-ES"]);
@@ -150,9 +150,15 @@ fn locale_stub_switches_to_ready_path_when_runtime_exists() {
         let mut app = App::new(MODULES, &tr, &mut ui);
         app.run(&platform).unwrap();
     }
-    let body = message_body(&ui, 1);
-    assert!(!body.contains(&Text::Key(k::LOCALE_NOT_AVAILABLE)));
-    assert!(body.contains(&Text::Key(k::MODULE_PENDING)));
+    match &ui.views[1] {
+        View::Menu {
+            items, selected, ..
+        } => {
+            assert_eq!(items.len(), 2);
+            assert_eq!(*selected, 1);
+        }
+        other => panic!("expected locale menu, got {other:?}"),
+    }
 }
 
 #[test]
@@ -242,7 +248,10 @@ fn keyboard_layout_roundtrips_through_the_platform_seam() {
 fn version_error_is_propagated_by_the_mock() {
     let mut platform = MockPlatform::default();
     platform.version_error = Some(crate::CfgError::ModuleUnavailable);
-    assert_eq!(platform.version().unwrap_err(), crate::CfgError::ModuleUnavailable);
+    assert_eq!(
+        platform.version().unwrap_err(),
+        crate::CfgError::ModuleUnavailable
+    );
 }
 
 fn cert(fingerprint: &str, subject: &str, system: bool) -> CertEntry {
@@ -293,13 +302,14 @@ fn certificates_lists_and_deletes_only_user_cas() {
 #[test]
 fn certificates_import_reports_a_rejected_server_certificate() {
     let mut certs = MockCerts::new(vec![]);
-    certs.import_result = core::cell::RefCell::new(vec![CertImport::Rejected(CertRejection::NotCa)]);
+    certs.import_result =
+        core::cell::RefCell::new(vec![CertImport::Rejected(CertRejection::NotCa)]);
     let platform = MockPlatform::with_certs(certs);
 
     let tr = MockTranslator::new();
     let mut ui = MockUi::new(vec![
-        Intent::Select(4),                    // main menu -> Certificates
-        Intent::Select(2),                    // -> import
+        Intent::Select(4),                   // main menu -> Certificates
+        Intent::Select(2),                   // -> import
         Intent::Text("C:\\LEAF.PEM".into()), // path
         Intent::Back,
         Intent::Quit,
