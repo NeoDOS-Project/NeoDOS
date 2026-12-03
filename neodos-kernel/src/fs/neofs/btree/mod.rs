@@ -19,5 +19,7 @@ pub const MAX_ENTRIES: usize = 200;
 
 pub trait BTreeIO {
     fn read_node(&self, lba: u64) -> Option<BTreeNode>;
-    fn write_node(&mut self, node: &BTreeNode) -> u64;
+    /// Write a COW node. `None` means the volume is out of blocks: callers
+    /// must abort the operation instead of publishing LBA 0 as a root.
+    fn write_node(&mut self, node: &BTreeNode) -> Option<u64>;
 }

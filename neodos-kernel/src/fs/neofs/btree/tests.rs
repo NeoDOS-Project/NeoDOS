@@ -107,7 +107,7 @@ pub fn register_btree_tests() {
         // entries. Lookup and insert must fail cleanly instead of indexing
         // entries[0] and panicking (#844).
         let mut io = MemBTreeIO::new();
-        let root = io.write_node(&BTreeNode::new(NodeType::Internal));
+        let root = io.write_node(&BTreeNode::new(NodeType::Internal)).unwrap();
         crate::test_eq!(BTree::lookup(&io, root, b"k"), None);
         crate::test_eq!(BTree::insert(&mut io, root, b"k", b"v"), None);
     });

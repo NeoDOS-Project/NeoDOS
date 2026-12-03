@@ -17,6 +17,8 @@ pub enum VfsError {
     NotAFile,
     AlreadyExists,
     IOError,
+    /// The device has no free blocks left (ENOSPC).
+    NoSpace,
     InvalidPath,
     PermissionDenied,
     NotImplemented,

@@ -2,6 +2,18 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## Unreleased
+
+### Fixed
+
+- **ENOSPC explícito en NeoFS (#760).** `BTreeIO::write_node` devuelve
+  `Option<u64>`: cuando el volumen se queda sin bloques, `mkdir`/`create`/
+  `remove`/`rename`/`set_security_bytes` propagan `VfsError::NoSpace` en vez de
+  publicar `root_btree_lba = 0` (que dejaba el FS aparentemente vacío). Un
+  directorio con `extent_lba = 0` construye su propio árbol y no se aliasa al
+  padre. Tests: `neofs_v2_empty_dir_root_does_not_alias_parent`,
+  `neofs_v2_full_volume_reports_no_space`.
+
 ## v0.55.1 — 2026-12-03
 
 ### Security
