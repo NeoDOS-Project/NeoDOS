@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+### Added
+
+- **i18n: ABI compartida de `i18n.nxl` (#848/#882).** Nuevo crate
+  `libi18n-abi` con la tabla *version-first* (`version` + `struct_size`),
+  `I18N_ABI_MIN_SIZE`, tipos `#[repr(C)]` (tag, catálogo, capabilities) y tests
+  host de layout/compatibilidad. Diseño revisado y fases desglosadas en
+  #882–#888.
+
 ### Security
 
 - **TLS 1.3 conforme a RFC 8446 y timeouts reales (#773).**
