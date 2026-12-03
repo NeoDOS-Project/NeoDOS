@@ -134,6 +134,29 @@
 
 ### Fixed
 
+- **Raíces de directorio vivas y un inodo por entrada (#756).** Cada operación
+  (`create`, `mkdir`, `write`, `remove`, `rename`, `set_security_bytes`) parte
+  de la raíz **viva** del directorio padre (`live_dir_root`/`live_entry`) y de
+  la entrada actual, en vez de la copia cacheada que un COW anterior pudo
+  dejar obsoleta. Un fichero/directorio tiene un único inodo por
+  `(padre, nombre, tipo)`, así que dos handles comparten tamaño y extents; al
+  borrar se invalidan las entradas cacheadas para que un handle viejo no
+  resucite el nombre; al vaciar un directorio se publica `root = 0` y el
+  siguiente `mkdir` crea un árbol nuevo. Tests:
+  `neofs_v2_write_after_sibling_create_survives`,
+  `neofs_v2_two_handles_share_file_inode`,
+  `neofs_v2_interleaved_create_write_delete`,
+  `neofs_v2_remove_one_of_many_keeps_dir`,
+  `neofs_v2_directory_becomes_empty_then_grows`,
+  `neofs_v2_profiles_on_empty_users_container`.
+
+- **Reserva del bitmap del buddy y de la pila de arranque.** El bitmap se
+  coloca fuera de la pila de arranque y se reservan la memoria baja, la imagen
+  del kernel y la pila viva antes de inicializar el allocator; antes una
+  asignación temprana podía caer encima del bitmap o de la pila. La AP ya no
+  habilita interrupciones antes del `iretq` al frame idle (el frame ya pone
+  `IF=1`).
+
 - **Raíz B-tree obsoleta tras vaciar un directorio (#844).** Al borrar la última
   entrada, `delete_tracked` devolvía `None` y el FS dejaba la raíz cacheada
   apuntando al nodo liberado; el siguiente `insert` indexaba un nodo interno
