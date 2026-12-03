@@ -176,6 +176,7 @@
 | [NXP Packages, MSI Installation & Package Management](design/nxp-msi-package-management-design.md) | `.nxp` format, NeoDOS `.msi` bundles, libneopkg/neoget, trust, transactions |
 | [Raw Keyboard API](design/raw-keyboard-api-design.md) | Raw keyboard event API (#466) |
 | [Font Manager](design/font-manager-design.md) | Font manager design proposal |
+| [i18n NXL](design/i18n-nxl-design.md) | Centralized internationalization service (`i18n.nxl`) |
 | [NeoCfg](design/neocfg-design.md) | Configuration system design |
 | [NeoKBD](design/neokbd-design.md) | Keyboard system design |
 | [Registry Improvements](design/registry-improvements.md) | Registry improvements proposal |
