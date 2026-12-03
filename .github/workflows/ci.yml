@@ -106,6 +106,8 @@ jobs:
         run: cargo test --manifest-path libcrypto/Cargo.toml --lib
       - name: libntargs host tests
         run: cargo test --manifest-path libntargs/Cargo.toml --lib
+      - name: libnet-deadline host tests
+        run: cargo test --manifest-path libnet-deadline/Cargo.toml --lib
 
   guards:
     name: Static guards

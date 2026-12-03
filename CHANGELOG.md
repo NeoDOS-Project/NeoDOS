@@ -49,6 +49,13 @@
 
 ### Changed
 
+- **Drivers de deadlines de red testables (#870).** Nuevo crate
+  `libnet-deadline` con `connect`, `io_ready` y `write_all`, parametrizados por
+  reloj/poll/wait; `libnet` los usa para connect, read y write. Tests host:
+  connect que nunca establece, stream que entrega datos continuamente (corta en
+  el deadline total), idle menor que total, escritura parcial y timeout de
+  escritura.
+
 - **Flags NT compartidas y testeadas (#862).** Nuevo crate `libntargs`
   (`is_switch`, `is_gnu_flag`, `eq_switch`, `switch_value`, `has_help`) usado
   por `libneodos` y por neocurl, uptime, ntpd, nxlocale, nxres, nxverify y
