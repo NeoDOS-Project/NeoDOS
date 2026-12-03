@@ -2297,7 +2297,7 @@ pub fn register_neodos_v2_tests() {
         mkfs_ne2(&io, 256, "TEST").unwrap();
         let mut fs = NeoDosFsV2::new(io).unwrap();
         let mut live = alloc::vec::Vec::new();
-        for i in 0..40usize {
+        for i in 0..100usize {
             let name = alloc::format!("F{:03}.TXT", i);
             fs.create(0, &name).unwrap();
             let ino = fs.lookup(0, &name).unwrap().inode;
@@ -2311,7 +2311,7 @@ pub fn register_neodos_v2_tests() {
         }
         drop(fs);
         let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
-        for i in 0..40usize {
+        for i in 0..100usize {
             let name = alloc::format!("F{:03}.TXT", i);
             let found = fs2.lookup(0, &name);
             crate::test_eq!(found.is_ok(), live.contains(&i));
