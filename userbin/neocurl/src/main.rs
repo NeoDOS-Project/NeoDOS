@@ -8,15 +8,15 @@
 //!
 //! ```text
 //! neocurl URL                    GET; body to stdout
-//! neocurl -I URL                 HEAD; response headers to stdout
-//! neocurl -i URL                 include response headers before the body
-//! neocurl -d DATA URL            POST (application/x-www-form-urlencoded)
-//! neocurl -d @- URL              POST with the body read from stdin
-//! neocurl -o FILE URL            stream the body to a file
-//! neocurl --max-time MS URL      total deadline in milliseconds
-//! neocurl --max-bytes N URL      body limit (0 = unlimited)
-//! neocurl --ca FILE URL          HTTPS trust anchor (DER; test fixture only)
-//! neocurl -s URL                 silent: no status summary on stderr
+//! neocurl /HEAD URL              HEAD; response headers to stdout
+//! neocurl /INCLUDE URL           include response headers before the body
+//! neocurl /DATA:<data> URL       POST (application/x-www-form-urlencoded)
+//! neocurl /DATA:@- URL           POST with the body read from stdin
+//! neocurl /OUT:<file> URL        stream the body to a file
+//! neocurl /MAX-TIME:<ms> URL     total deadline in milliseconds
+//! neocurl /MAX-BYTES:<n> URL     body limit (0 = unlimited)
+//! neocurl /CA:<file> URL         HTTPS trust anchor (DER; test fixture only)
+//! neocurl /SILENT URL            no status summary on stderr
 //! ```
 //!
 //! Exit codes: `0` success, `1` transfer/parse error, `2` usage error.
@@ -133,7 +133,7 @@ unsafe impl GlobalAlloc for SbrkAlloc {
 #[global_allocator]
 static ALLOC: SbrkAlloc = SbrkAlloc;
 
-const USAGE: &[u8] = b"usage: neocurl [-I] [-i] [-s] [-d DATA | -d @-] [-o FILE] [--max-time MS] [--max-bytes N] URL\r\n";
+const USAGE: &[u8] = b"usage: neocurl [/HEAD] [/INCLUDE] [/SILENT] [/DATA:<data> | /DATA:@-] [/OUT:<file>] [/MAX-TIME:<ms>] [/MAX-BYTES:<n>] URL\r\n";
 const MAX_STDIN_BODY: usize = 256 * 1024;
 const WRITE_CHUNK: usize = 4096;
 
@@ -436,51 +436,67 @@ fn parse_args(raw: &[u8]) -> Result<Options<'_>, ParseError> {
     let mut i = 0usize;
     while i < count {
         let token = tokens[i];
-        if token == b"-h" || token == b"--help" {
+        if token == b"/?" {
             return Err(ParseError::Help);
-        } else if token == b"-I" || token == b"--head" {
+        } else if token.eq_ignore_ascii_case(b"/HEAD") {
             opts.head = true;
-        } else if token == b"-i" {
+        } else if token.eq_ignore_ascii_case(b"/INCLUDE") {
             opts.include = true;
-        } else if token == b"-s" || token == b"--silent" {
+        } else if token.eq_ignore_ascii_case(b"/SILENT") {
             opts.silent = true;
-        } else if token == b"-d" {
+        } else if token.eq_ignore_ascii_case(b"/DATA") {
             i += 1;
             let value = *tokens
                 .get(i)
-                .ok_or(ParseError::Message("-d needs a value"))?;
+                .ok_or(ParseError::Message("/DATA needs a value"))?;
             if value == b"@-" {
                 opts.data_stdin = true;
             } else {
                 opts.data = Some(value);
             }
-        } else if token == b"-o" {
+        } else if let Some(value) = flag_value(token, b"/DATA") {
+            if value == b"@-" {
+                opts.data_stdin = true;
+            } else {
+                opts.data = Some(value);
+            }
+        } else if token.eq_ignore_ascii_case(b"/OUT") {
             i += 1;
             let value = *tokens
                 .get(i)
-                .ok_or(ParseError::Message("-o needs a file"))?;
+                .ok_or(ParseError::Message("/OUT needs a file"))?;
             opts.out = Some(value);
-        } else if token == b"--max-time" {
+        } else if let Some(value) = flag_value(token, b"/OUT") {
+            opts.out = Some(value);
+        } else if token.eq_ignore_ascii_case(b"/MAX-TIME") {
             i += 1;
             let value = tokens
                 .get(i)
-                .ok_or(ParseError::Message("--max-time needs milliseconds"))?;
+                .ok_or(ParseError::Message("/MAX-TIME needs milliseconds"))?;
             opts.max_time_ms =
-                Some(parse_u32(value).ok_or(ParseError::Message("invalid --max-time"))?);
-        } else if token == b"--ca" {
+                Some(parse_u32(value).ok_or(ParseError::Message("invalid /MAX-TIME"))?);
+        } else if let Some(value) = flag_value(token, b"/MAX-TIME") {
+            opts.max_time_ms =
+                Some(parse_u32(value).ok_or(ParseError::Message("invalid /MAX-TIME"))?);
+        } else if token.eq_ignore_ascii_case(b"/CA") {
             i += 1;
             let value = *tokens
                 .get(i)
-                .ok_or(ParseError::Message("--ca needs a certificate file"))?;
+                .ok_or(ParseError::Message("/CA needs a certificate file"))?;
             opts.ca = Some(value);
-        } else if token == b"--max-bytes" {
+        } else if let Some(value) = flag_value(token, b"/CA") {
+            opts.ca = Some(value);
+        } else if token.eq_ignore_ascii_case(b"/MAX-BYTES") {
             i += 1;
             let value = tokens
                 .get(i)
-                .ok_or(ParseError::Message("--max-bytes needs a number"))?;
+                .ok_or(ParseError::Message("/MAX-BYTES needs a number"))?;
             opts.max_bytes =
-                Some(parse_u64(value).ok_or(ParseError::Message("invalid --max-bytes"))?);
-        } else if token.first() == Some(&b'-') {
+                Some(parse_u64(value).ok_or(ParseError::Message("invalid /MAX-BYTES"))?);
+        } else if let Some(value) = flag_value(token, b"/MAX-BYTES") {
+            opts.max_bytes =
+                Some(parse_u64(value).ok_or(ParseError::Message("invalid /MAX-BYTES"))?);
+        } else if token.first() == Some(&b'/') || token.first() == Some(&b'-') {
             return Err(ParseError::Message("unknown option"));
         } else if opts.url.is_some() {
             return Err(ParseError::Message("only one URL is supported"));
@@ -491,6 +507,18 @@ fn parse_args(raw: &[u8]) -> Result<Options<'_>, ParseError> {
     }
 
     Ok(opts)
+}
+
+/// Value of a `/FLAG:value` token, case-insensitive on the flag name.
+fn flag_value<'a>(token: &'a [u8], flag: &[u8]) -> Option<&'a [u8]> {
+    if token.len() > flag.len()
+        && token[flag.len()] == b':'
+        && token[..flag.len()].eq_ignore_ascii_case(flag)
+    {
+        Some(&token[flag.len() + 1..])
+    } else {
+        None
+    }
 }
 
 fn parse_u32(bytes: &[u8]) -> Option<u32> {

@@ -21,7 +21,11 @@
   `-h`/`--help`) y lo busca por token, así que `DIR /W /?` muestra la ayuda. Se
   eliminan las variantes `-W/-P/-D/-T/-U/-S/-n/-c/-t/-F/-ALL/-cmd` de
   `DIR`, `DATE`/`TIME`, `PING`, `IPCONFIG`, `NETCFG` y `FSCK`; `HELP` usa el
-  helper compartido. Versiones de los `.NXE` afectados incrementadas.
+  helper compartido. `neocurl` pasa a `/HEAD`, `/INCLUDE`, `/SILENT`,
+  `/DATA:`, `/OUT:`, `/MAX-TIME:`, `/MAX-BYTES:` y `/CA:`; `ntpd /ONCE`,
+  `nxlocale /LIST|/SET|/REGION`, `nxres /LOCALES`, `nxverify /ALL`,
+  `neokey /LIST`, `uptime /RAW|/VERBOSE`. `certctl`, `neologon` y `httptest`
+  añaden `/?`. Versiones de los `.NXE` afectados incrementadas.
 
 ### Fixed
 

@@ -42,8 +42,18 @@ fn write_dec(mut v: u64) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let args = libneodos::args::read_args();
-    let raw = args.windows(2).any(|w| w == b"-r");
-    let verbose = args.windows(2).any(|w| w == b"-v");
+    let mut raw = false;
+    let mut verbose = false;
+    for token in libneodos::args::trim_ascii(&args).split(|&b| b == b' ' || b == b'\t' || b == 0) {
+        if token.eq_ignore_ascii_case(b"/?") {
+            write_str(b"usage: uptime [/RAW] [/VERBOSE]\r\n");
+            syscall::sys_exit(0);
+        } else if token.eq_ignore_ascii_case(b"/RAW") {
+            raw = true;
+        } else if token.eq_ignore_ascii_case(b"/VERBOSE") {
+            verbose = true;
+        }
+    }
 
     let (ms, hz) = match syscall::ob_uptime() {
         Ok(v) => v,
