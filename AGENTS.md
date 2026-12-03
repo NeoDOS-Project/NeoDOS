@@ -47,6 +47,12 @@
     verification: build/test the affected project with its own tooling, and
     open a separate PR per repository when publishing.
 
+17. **NT-style command flags.** Every command exposed by NeoDOS userland
+    (`.NXE` binaries, shell built-ins, scripts) uses Windows NT switch syntax:
+    `/FLAG`, `/OPTION:value`, case-insensitive, with `/?` for help. Do not add
+    GNU `--long` / `-s` flags to guest commands; host tools (NeoDev, NeoTools,
+    dev server) keep their own CLI conventions.
+
 ## Quick Reference
 
 NeoDev is now an [independent project](https://github.com/NeoDOS-Project/NeoDev).
