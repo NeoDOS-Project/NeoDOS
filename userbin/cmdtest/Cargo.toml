@@ -1,6 +1,6 @@
 [package]
 name = "cmdtest"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 
 [[bin]]
@@ -9,6 +9,9 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+libcrypto = { path = "../../libcrypto" }
+libclock = { path = "../../libclock", features = ["sys"] }
+libtrust = { path = "../../libtrust", features = ["store"] }
 libneodos = { path = "../../libneodos" }
 
 [profile.release]
