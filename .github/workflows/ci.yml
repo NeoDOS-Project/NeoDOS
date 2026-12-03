@@ -138,3 +138,14 @@ jobs:
 
       - name: scripts/check-keyboard-layouts.sh (#702)
         run: ./scripts/check-keyboard-layouts.sh
+
+  docs:
+    name: Markdown lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: npx markdownlint '**/*.md'
+        run: npx --yes markdownlint-cli '**/*.md' --config .markdownlint.json

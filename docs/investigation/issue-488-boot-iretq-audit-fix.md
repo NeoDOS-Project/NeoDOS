@@ -16,7 +16,7 @@ frames during later execution sit **above** the recorded value.
 `ks_top == 0`, so the boot thread's legitimate dispatch frame was reported as
 `FRAME_OUTSIDE_KSTACK`. Observed ~1/14 (QEMU `smb4`, VBox SMP2 churn 3/12) as:
 
-```
+```text
 [IRETQ_BAD_FRAME] kind=FRAME_OUTSIDE_KSTACK site=timer_preempt cpu=0 tid=0
   pid=0 name=boot ... next_rsp=0x1fffcfd0 ks_top=0x1fffce40
 ```
@@ -32,9 +32,9 @@ kernel stack, so the invariant does not apply to it.
 
 ## Validation
 
-* `neodev build --quick --image`: OK; `neodev test`: **825/825**.
-* VBox SMP2 ×6: `IRETQ_BAD_FRAME = 0` (was 3/12 before the fix), `RSP_OWNER_MISMATCH = 0`, `RSP_FOREIGN = 0`, `panic = 0`.
-* QEMU SMP4 ×3 (the environment where the false positive was first seen): `IRETQ_BAD_FRAME = 0`, `panic = 0`.
+- `neodev build --quick --image`: OK; `neodev test`: **825/825**.
+- VBox SMP2 ×6: `IRETQ_BAD_FRAME = 0` (was 3/12 before the fix), `RSP_OWNER_MISMATCH = 0`, `RSP_FOREIGN = 0`, `panic = 0`.
+- QEMU SMP4 ×3 (the environment where the false positive was first seen): `IRETQ_BAD_FRAME = 0`, `panic = 0`.
 
 ## Verdict
 

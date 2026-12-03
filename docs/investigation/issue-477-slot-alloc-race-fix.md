@@ -7,9 +7,9 @@
 
 `neodos-kernel/src/arch/x64/paging.rs`:
 
-* `alloc_heap_slot()` did `if !HEAP_SLOT_USED[i].load()` then a `compare_exchange`
+- `alloc_heap_slot()` did `if !HEAP_SLOT_USED[i].load()` then a `compare_exchange`
   **but ignored the CAS result** and still returned the slot.
-* `alloc_user_slot()` did the same for the ASLR-picked `target_idx`.
+- `alloc_user_slot()` did the same for the ASLR-picked `target_idx`.
 
 So two CPUs racing could both observe a slot free and both be handed it; the
 slot is then shared (user code/stack window or a 2 MB heap) and freed twice on
@@ -24,13 +24,13 @@ Call sites run outside the scheduler lock (`usermode.rs::create_process_from_ob_
 
 Make the atomic claim authoritative and skip contended slots:
 
-* New helpers `claim_first_free(used) -> Option<usize>` and
+- New helpers `claim_first_free(used) -> Option<usize>` and
   `claim_at(used, idx) -> bool` (single `compare_exchange(false,true,AcqRel)`).
-* `alloc_heap_slot()` = `claim_first_free(&HEAP_SLOT_USED)?` + owner/allocated tags.
-* `alloc_user_slot()` claims the ASLR-picked slot and, on contention, falls back
+- `alloc_heap_slot()` = `claim_first_free(&HEAP_SLOT_USED)?` + owner/allocated tags.
+- `alloc_user_slot()` claims the ASLR-picked slot and, on contention, falls back
   to the first free slot (or `None`). A slot that another CPU claimed is never
   returned.
-* Owner tags (`*_SLOT_OWNER`) and the free-path `AlreadyFree` (`FREE_BAD`)
+- Owner tags (`*_SLOT_OWNER`) and the free-path `AlreadyFree` (`FREE_BAD`)
   detection are preserved.
 
 ## Regression
@@ -46,9 +46,9 @@ them); the race itself is exercised by SMP churn and monitored by the
 
 ## Validation
 
-* `neodev build --quick --image`: OK.
-* `neodev test`: **825/825** (824 + the new `paging_slot_claim_atomic`).
-* QEMU SMP1/2/4 ×2 each: `paging_*_slot_race = 0`, `FREE_BAD = 0`, `#PF/#GP/#UD = 0`, `panic = 0`, `ALL_TESTS_COMPLETE` in every run.
+- `neodev build --quick --image`: OK.
+- `neodev test`: **825/825** (824 + the new `paging_slot_claim_atomic`).
+- QEMU SMP1/2/4 ×2 each: `paging_*_slot_race = 0`, `FREE_BAD = 0`, `#PF/#GP/#UD = 0`, `panic = 0`, `ALL_TESTS_COMPLETE` in every run.
 
 The fix prevents the concurrent double-allocation; the free-path `AlreadyFree`
 detector stays quiet, confirming no shared slot is double-freed.

@@ -4,9 +4,7 @@
 **Branch:** `investigation/474-invalid-opcode-smp`
 **Base:** `develop` @ `d584664`
 **Environment:** QEMU 10.x, TCG, `q35`, SMP2/1/4, `-net user` (e1000 + SLiRP)
-**Related:** #338 (`Ring-0 Ready` frame publication), #293 (idle CPU ownership),
-#346 (stale `KPRCB` after rejected dispatch), #348 (idle stack canary),
-#376 (VFS lock-holder deadlock — independent, closed).
+**Related:** #338 (`Ring-0 Ready` frame publication), #293 (idle CPU ownership), #346 (stale `KPRCB` after rejected dispatch), #348 (idle stack canary), #376 (VFS lock-holder deadlock — independent, closed).
 
 ---
 
@@ -139,12 +137,12 @@ path and:
    `mov rsp,next_rsp; pop 15; iretq` treats the deep stack as a frame and jumps
    to a wild RIP.
 
-#338 explicitly recorded this gap:
+Issue #338 explicitly recorded this gap:
 
 > `idt.rs` kernel-preempt branch: **NO gate** — it serves kernel threads
 > (netd), which run in Ring 0 by design.
 
-#474 is the direct consequence of that gap.
+Issue #474 is the direct consequence of that gap.
 
 ### 4.3 Confirmation instrumentation
 
