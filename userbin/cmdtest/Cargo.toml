@@ -13,6 +13,7 @@ libcrypto = { path = "../../libcrypto" }
 libclock = { path = "../../libclock", features = ["sys"] }
 libtrust = { path = "../../libtrust", features = ["store"] }
 libneodos = { path = "../../libneodos" }
+libi18n = { path = "../../libi18n" }
 
 [profile.release]
 panic = "abort"

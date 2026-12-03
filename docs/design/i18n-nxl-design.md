@@ -1370,14 +1370,20 @@ ejemplo, mover unidades a datos).
 - Si en el futuro se quiere una caché compartida, requiere un mecanismo de
   sincronización seguro (futex/Ob) y un análisis de fugas; no se incluye en v1.
 
-### 11.6 Medidas a tomar en la fase 1
+### 11.6 Medidas de la fase 1
 
-- Tamaño real de `i18n.nxl`.
-- Slots libres tras cargar todas las apps de la imagen.
-- `.bss` de un binario con `libi18n` (objetivo < 64 KiB).
-- Tiempo de `catalog_open` y `tr` en QEMU/VBox.
-- Consumo con 1, 2 y 4 catálogos.
-- Comportamiento con un catálogo corrupto y con un pack incompleto.
+Medido en QEMU (kernel 1125 tests, un catálogo de prueba):
+
+| Medida | Valor |
+| --- | --- |
+| `i18n.nxl` (release, PIE) | 10 128 bytes |
+| Slots tras cargar apps + NXL | 1 slot para `i18n.nxl` (slot 5, `0x1e140000`) |
+| `.data` / `.bss` de la NXL | ninguna sección (motor sin estado) |
+| Catálogo corrupto | `catalog_open` devuelve `I18N_MALFORMED` |
+| `catalog_get` con buffer corto | `I18N_BUFFER_SMALL` + tamaño requerido |
+
+Pendiente de medir: tiempo de `catalog_open`/`tr` en VBox, consumo con 1–4
+catálogos y packs incompletos (fases 3 y 5).
 
 ---
 
@@ -1569,11 +1575,16 @@ empieza la siguiente sin revisar la anterior.
   - Carga vía `libneodos::loadlib`/`library_path("i18n")`.
   - Fallback a `libneodos::i18n` si la NXL no está.
 - **Archivos:** `libi18n-abi/`, `libi18n-nxl/`, `libi18n/`,
-  `libneodos/src/nxl.rs` (ruta), `neodev/src/image.rs` (empaquetar).
+  `libneodos/src/nxl.rs` (ruta), `neodev/src/build.rs` (nombre `i18n.nxl`).
 - **Aceptación:** un test Ring 3 carga `i18n.nxl`, valida la tabla y traduce un
   mensaje de prueba; ABI freeze; sin `.data`/`.bss` mutable.
 - **Tests:** host ABI + kernel load + QEMU mínimo.
 - **Riesgo:** tamaño de la NXL; medir antes de continuar.
+- **Estado:** implementado (#882). `libi18n-abi`, `libi18n-nxl`, `libi18n`
+  (carga perezosa, `Context`, `tr`, fallback) y sonda Ring 3 `I18NTEST`.
+  Limitación de la fase 1: `catalog_open` acepta NLTv3 sin comprimir y UTF-8;
+  las tablas comprimidas/UTF-16 necesitan los buffers de decodificación del
+  `Context` y se abordan en la fase 3.
 
 ### Fase 2a — Modelo de locale y preferencias del sistema (sin usuario)
 

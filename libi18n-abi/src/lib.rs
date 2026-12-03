@@ -62,6 +62,10 @@ pub struct I18nCatalog {
     pub locale: I18nTag,
     pub entry_count: u32,
     pub flags: u32,
+    /// NLT payload (index + string blob) inside the caller's bytes.
+    pub payload: *const u8,
+    pub payload_len: usize,
+    pub _reserved: [u64; 4],
 }
 
 /// Diagnostic view of a catalog (no pointers into the caller's bytes).
@@ -103,29 +107,18 @@ pub struct I18nAbiTable {
     pub flags: u32,
     pub reserved0: u32,
     pub tag_parse: unsafe extern "C" fn(*const u8, usize, *mut I18nTag) -> i64,
-    pub catalog_open: unsafe extern "C" fn(
-        *const u8,
-        usize,
-        *const u8,
-        usize,
-        *mut I18nCatalog,
-    ) -> i64,
+    pub catalog_open:
+        unsafe extern "C" fn(*const u8, usize, *const u8, usize, *mut I18nCatalog) -> i64,
     pub catalog_info: unsafe extern "C" fn(*const I18nCatalog, *mut I18nCatalogInfo) -> i64,
-    pub catalog_get: unsafe extern "C" fn(
-        *const I18nCatalog,
-        u32,
-        *mut u8,
-        usize,
-        *mut usize,
-    ) -> i64,
+    pub catalog_get:
+        unsafe extern "C" fn(*const I18nCatalog, u32, *mut u8, usize, *mut usize) -> i64,
     pub capabilities: unsafe extern "C" fn(*mut I18nCapabilities) -> i64,
     pub _reserved: [u64; 8],
 }
 
 /// Bytes of the table that every v1 client may rely on: everything up to the
 /// last mandatory function pointer.
-pub const I18N_ABI_MIN_SIZE: u32 =
-    core::mem::offset_of!(I18nAbiTable, _reserved) as u32;
+pub const I18N_ABI_MIN_SIZE: u32 = core::mem::offset_of!(I18nAbiTable, _reserved) as u32;
 
 /// True when a loaded table can be used by this client.
 pub const fn table_compatible(version: u32, struct_size: u32) -> bool {
@@ -158,16 +151,26 @@ mod tests {
     #[test]
     fn compatibility_checks_version_and_size() {
         assert!(table_compatible(I18N_ABI_VERSION, I18N_ABI_MIN_SIZE));
-        assert!(table_compatible(I18N_ABI_VERSION, size_of::<I18nAbiTable>() as u32));
-        assert!(!table_compatible(I18N_ABI_VERSION + 1, size_of::<I18nAbiTable>() as u32));
+        assert!(table_compatible(
+            I18N_ABI_VERSION,
+            size_of::<I18nAbiTable>() as u32
+        ));
+        assert!(!table_compatible(
+            I18N_ABI_VERSION + 1,
+            size_of::<I18nAbiTable>() as u32
+        ));
         assert!(!table_compatible(I18N_ABI_VERSION, I18N_ABI_MIN_SIZE - 1));
     }
 
     #[test]
     fn tag_and_catalog_views_have_fixed_layouts() {
         assert_eq!(size_of::<I18nTag>(), I18N_TAG_MAX + 4);
-        assert_eq!(size_of::<I18nCatalogInfo>(), I18N_DOMAIN_MAX + I18N_TAG_MAX + 4 + 8);
+        assert_eq!(
+            size_of::<I18nCatalogInfo>(),
+            I18N_DOMAIN_MAX + I18N_TAG_MAX + 4 + 8
+        );
         assert!(size_of::<I18nCatalog>() >= size_of::<I18nTag>());
-        assert_eq!(align_of::<I18nCatalog>(), 4);
+        assert_eq!(align_of::<I18nCatalog>(), 8);
+        assert_eq!(offset_of!(I18nCatalog, payload) % 8, 0);
     }
 }

@@ -145,6 +145,11 @@ const TRUST_PATH: &str = "\\Registry\\Machine\\Software\\NeoDOS\\Trust";
 /// registry state machine: import -> check survived reboot -> remove ->
 /// check removed after another reboot.
 const TRUST_PERSIST_ARG: &[u8] = b"TRUSTPERSIST";
+
+/// Phase 1 probe for `i18n.nxl` (#882): exercises the real Ring 3 client.
+const I18N_ARG: &[u8] = b"I18NTEST";
+/// Uncompressed NLTv3 fixture generated for the ABI test.
+const I18N_HELLO: &[u8] = include_bytes!("../../../libi18n/testdata/hello.nlt");
 const TRUST_STATE_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS\\TestTrust";
 const TRUST_CA_FILE: &str = "C:\\NeoDOS\\System\\config\\TESTCA.der";
 const TRUST_CORRUPT_ARG: &[u8] = b"TRUSTCORRUPT";
@@ -654,6 +659,103 @@ fn test_del() -> bool {
     }
 }
 
+/// #882 phase 1: load `i18n.nxl` from Ring 3 and validate the ABI end to end.
+fn run_i18n_probe() -> u32 {
+    use libi18n::Error;
+
+    let mut tag = [0u8; 64];
+    match libi18n::canonical_tag("es-419", &mut tag) {
+        Ok(n) if &tag[..n] == b"es-419" => {}
+        _ => {
+            write_str(b"[I18N] FAIL tag canonicalization\r\n");
+            return 1;
+        }
+    }
+
+    let caps = match libi18n::capabilities() {
+        Ok(c) => c,
+        Err(_) => {
+            write_str(b"[I18N] FAIL capabilities (engine not loaded)\r\n");
+            return 1;
+        }
+    };
+    let required = libi18n::abi::I18N_FEATURE_TAG_PARSE | libi18n::abi::I18N_FEATURE_CATALOG;
+    if caps.abi_version != libi18n::abi::I18N_ABI_VERSION
+        || caps.features & required != required
+    {
+        write_str(b"[I18N] FAIL capabilities mismatch\r\n");
+        return 1;
+    }
+
+    let catalog = match libi18n::Catalog::open(I18N_HELLO, "cmdtest") {
+        Ok(c) => c,
+        Err(_) => {
+            write_str(b"[I18N] FAIL catalog open\r\n");
+            return 1;
+        }
+    };
+    match catalog.info() {
+        Ok(info) if info.entry_count == 1 && &info.domain[..7] == b"cmdtest" => {}
+        _ => {
+            write_str(b"[I18N] FAIL catalog info\r\n");
+            return 1;
+        }
+    }
+
+    let mut buf = [0u8; 16];
+    match catalog.get(1, &mut buf) {
+        Ok(n) if &buf[..n] == b"i18n-ok" => {}
+        _ => {
+            write_str(b"[I18N] FAIL catalog get\r\n");
+            return 1;
+        }
+    }
+    let mut tiny = [0u8; 2];
+    match catalog.get(1, &mut tiny) {
+        Err(Error::BufferSmall { needed: 7 }) => {}
+        _ => {
+            write_str(b"[I18N] FAIL buffer-small contract\r\n");
+            return 1;
+        }
+    }
+    match libi18n::Catalog::open(&I18N_HELLO[..40], "cmdtest") {
+        Err(Error::Malformed) => {}
+        _ => {
+            write_str(b"[I18N] FAIL truncated catalog accepted\r\n");
+            return 1;
+        }
+    }
+    if libi18n::legacy_message(IDS_HEADER).is_none() {
+        write_str(b"[I18N] FAIL legacy fallback\r\n");
+        return 1;
+    }
+
+    let mut ctx = libi18n::Context::new();
+    if ctx.init("es-419", "cmdtest", I18N_HELLO).is_err() || ctx.locale() != "es-419" {
+        write_str(b"[I18N] FAIL context init\r\n");
+        return 1;
+    }
+    match ctx.tr(1) {
+        Ok(s) if s == "i18n-ok" => {}
+        _ => {
+            write_str(b"[I18N] FAIL context tr\r\n");
+            return 1;
+        }
+    }
+    if !matches!(ctx.tr(2), Err(libi18n::Error::NotFound)) {
+        write_str(b"[I18N] FAIL context missing id\r\n");
+        return 1;
+    }
+    let mut legacy = libi18n::Context::new();
+    if legacy.tr(IDS_HEADER).is_err() {
+        write_str(b"[I18N] FAIL context legacy tr\r\n");
+        return 1;
+    }
+
+    write_str(b"[I18N] PASS tag/caps/catalog/context/legacy\r\n");
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
@@ -690,6 +792,9 @@ pub extern "C" fn _start() -> ! {
     }
     if libneodos::args::trim_ascii(&raw_args) == TRUST_REPAIR_CHECK_ARG {
         syscall::sys_exit(run_trust_repair_check_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == I18N_ARG {
+        syscall::sys_exit(run_i18n_probe());
     }
 
     let mut passed = 0u32;

@@ -8,6 +8,7 @@ version = "0.1.11"
 dependencies = [
  "libclock",
  "libcrypto",
+ "libi18n",
  "libneodos",
  "libtrust",
 ]
@@ -27,6 +28,18 @@ version = "0.1.0"
 [[package]]
 name = "libcrypto"
 version = "0.1.1"
+
+[[package]]
+name = "libi18n"
+version = "0.1.0"
+dependencies = [
+ "libi18n-abi",
+ "libneodos",
+]
+
+[[package]]
+name = "libi18n-abi"
+version = "0.1.0"
 
 [[package]]
 name = "libneodos"

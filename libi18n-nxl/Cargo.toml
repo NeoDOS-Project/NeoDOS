@@ -1,0 +1,23 @@
+[package]
+name = "libi18n-nxl"
+version = "0.1.0"
+edition = "2021"
+description = "NeoDOS i18n engine (NXL, stateless PIE)"
+
+[[bin]]
+name = "libi18n-nxl"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+libi18n-abi = { path = "../libi18n-abi" }
+libnlt = { path = "../libnlt" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+debug = false
+
+[profile.dev]
+panic = "abort"
