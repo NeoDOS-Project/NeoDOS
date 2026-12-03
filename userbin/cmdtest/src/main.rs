@@ -25,9 +25,15 @@ fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
 }
 
-fn cmd_passed() {
+fn cmd_result(name: &[u8], ok: bool) {
     write_str(tr_id!(IDS_HEADER).as_bytes());
-    write_str(tr_id!(IDS_PASS).as_bytes());
+    write_str(name);
+    write_str(b" ");
+    write_str(if ok {
+        tr_id!(IDS_PASS).as_bytes()
+    } else {
+        tr_id!(IDS_FAIL).as_bytes()
+    });
     write_str(b"\r\n");
 }
 
@@ -393,32 +399,26 @@ fn test_md_rd() -> bool {
 
 #[inline(never)]
 fn test_del() -> bool {
-    let mut ob_buf = [0u8; 512];
-    let prefix = b"\\Global\\FileSystem\\";
-    let test_path = b"C:\\Users\\NeoDOS\\CMDTEST_DEL";
-    let total = prefix.len() + test_path.len();
-    let mut path_buf = [0u8; 512];
-    path_buf[..prefix.len()].copy_from_slice(prefix);
-    path_buf[prefix.len()..total].copy_from_slice(test_path);
-    let ob_path = unsafe { core::str::from_utf8_unchecked(&path_buf[..total]) };
-
-    match syscall::sys_ob_create(ob_path, 0, None, 0) {
-        Ok(fd) => {
-            match syscall::ob_file_delete(fd) {
-                Ok(_) => true,
-                Err(_) => false,
-            }
+    // ObCreate has no "file" object type (0 is invalid); files are created
+    // with ObSetInfo(FileCreate), which also registers the object by path.
+    // FileCreate takes a VFS path (the object path is resolved by the kernel).
+    let path = "C:\\Users\\NeoDOS\\CMDTEST_DEL";
+    let fd = match syscall::ob_file_create(path) {
+        Ok(fd) => fd,
+        Err(e) => {
+            write_str(b"[CMDTEST] CREATE_ERR ");
+            write_i64(e);
+            write_str(b"\r\n");
+            return false;
         }
-        Err(_) => {
-            match syscall::sys_ob_open(ob_path, libneodos::syscall::ob_access::READ | libneodos::syscall::ob_access::DELETE) {
-                Ok(fd) => {
-                    match syscall::ob_file_delete(fd) {
-                        Ok(_) => true,
-                        Err(_) => false,
-                    }
-                }
-                Err(_) => false,
-            }
+    };
+    match syscall::ob_file_delete(fd) {
+        Ok(()) => true,
+        Err(e) => {
+            write_str(b"[CMDTEST] DELETE_ERR ");
+            write_i64(e);
+            write_str(b"\r\n");
+            false
         }
     }
 }
@@ -449,10 +449,20 @@ pub extern "C" fn _start() -> ! {
     let mut passed = 0u32;
     let mut failed = 0u32;
 
-    if test_cd() { passed += 1; } else { failed += 1; cmd_passed(); }
-    if test_md_rd() { passed += 1; } else { failed += 1; }
-    if test_del() { passed += 1; } else { failed += 1; }
-    if test_ping_loopback() { passed += 1; } else { failed += 1; }
+    // One stable ASCII line per check, so a failed stage is identifiable even
+    // when userland processes interleave their console output.
+    let ok = test_cd();
+    if ok { passed += 1 } else { failed += 1 }
+    cmd_result(b"CD", ok);
+    let ok = test_md_rd();
+    if ok { passed += 1 } else { failed += 1 }
+    cmd_result(b"MD", ok);
+    let ok = test_del();
+    if ok { passed += 1 } else { failed += 1 }
+    cmd_result(b"DEL", ok);
+    let ok = test_ping_loopback();
+    if ok { passed += 1 } else { failed += 1 }
+    cmd_result(b"PING", ok);
 
     write_str(tr_id!(IDS_HEADER).as_bytes());
     if failed == 0 {

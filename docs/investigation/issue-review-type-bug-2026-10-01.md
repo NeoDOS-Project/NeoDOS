@@ -45,6 +45,7 @@ Alcance: solo lectura. No se modificó código, no se ejecutaron builds ni coman
 ## Detalle por issue
 
 ### #331 — SMP>1: hang intermitente — shell nunca vuelve / OB_WAIT no despierta
+
 - **Categoría:** FIXED.
 - **Firma 2** (parent en `OB_WAIT` tras exit del hijo): corregida por `15f9c11` (PR #344, en develop):
   `build_tlb_target_mask()` puro/sin SCHEDULER en `arch/x64/paging.rs:39`, y wake inline de
@@ -57,6 +58,7 @@ Alcance: solo lectura. No se modificó código, no se ejecutaron builds ni coman
   `gh issue close 331 --reason completed --comment "Firmas 1 y 2 resueltas en develop (#344 15f9c11, #355/#380 4b8a6fa). Flake DHCP residual en #340."`
 
 ### #302 — Child exit no despierta al padre (shell cuelga en OB_WAIT tras `tree`)
+
 - **Categoría:** FIXED (es la firma 2 de #331).
 - `15f9c11` elimina la re-adquisición recursiva de `SCHEDULER` en el TLB shootdown de salida;
   `tree C:` vuelve 7/7 en SMP2 (pre-fix 3/3 colgaba). `paging.rs`/`lifecycle.rs`/`handlers.rs`/`wait.rs`
@@ -65,6 +67,7 @@ Alcance: solo lectura. No se modificó código, no se ejecutaron builds ni coman
   `gh issue close 302 --reason completed --comment "Fixed by #344 / 15f9c11."`
 
 ### #383 — SMP2: spawn de servicio falla con NoMem pese a ~15.8 MB libres
+
 - **Categoría:** PARTIAL.
 - **develop:** sin corregir; `dealloc` aún enruta por `SLAB_MAGIC` del payload (`slab.rs:408-437`).
 - **rama:** `2170577` corrige el misroute por magic (routing por `HEAP_START..+HEAP_SIZE`), pero
@@ -75,6 +78,7 @@ Alcance: solo lectura. No se modificó código, no se ejecutaron builds ni coman
   y mergear `2170577` + fix residual a develop. No cerrar aún.
 
 ### #376 — Boot deadlock intermitente en auto-start (VFS lock)
+
 - **Categoría:** PARTIAL (título/framing STALE: no es deadlock de VFS sino inanición + locks no-IRQ-safe).
 - **develop:** el síntoma original persiste; lo único integrado es #355 (`4b8a6fa`) y #381.
   Ningún commit etiquetado `(#376)` está en develop.
@@ -84,6 +88,7 @@ Alcance: solo lectura. No se modificó código, no se ejecutaron builds ni coman
   tras merge, reconducir a residuales #383/#384.
 
 ### #384 — SMP2: user `#PF` de NeoInit en entry
+
 - **Categoría:** OPEN.
 - La ruta de mapeo `elf::load_elf → spawn_usermode → wait_for_process` es coherente:
   ventana user mapeada con huge pages 2 MB `USER_ACCESSIBLE` (`paging.rs:296-324`), entry dentro de
@@ -92,6 +97,7 @@ Alcance: solo lectura. No se modificó código, no se ejecutaron builds ni coman
 - **Acción:** mantener abierta como dependiente de #383; capturar `virt=`/error-code para desambiguar.
 
 ### #345 — SMP1: panic de allocación de kernel-heap en el loop de spawn de NeoInit
+
 - **Categoría:** OPEN.
 - `handler_ob_create(Process)` retorna error **después** de crear el hijo sin terminarlo
   (`syscall/ob/create.rs:266-269, 275-277, 294-296`); `add_ring3_process_with_stack` ignora el fallo de
@@ -101,6 +107,7 @@ Alcance: solo lectura. No se modificó código, no se ejecutaron builds ni coman
 - **Acción:** mergear #383, añadir rollback post-spawn y backoff; test de fallo post-spawn.
 
 ### #340 — netd no se planifica; `sys_yield` de dhcpd colapsa la ventana DHCP
+
 - **Categoría:** PARTIAL (premisa del título STALE).
 - `handler_yield` **sigue** drenando RX sync (`syscall/handlers.rs:112`) → la premisa "RX depende de netd" es falsa.
 - Síntoma DHCP inicial corregido en #341 (`8ee470a`); inanición Ring-0 corregida en #355 (`4b8a6fa`, en develop).
@@ -110,6 +117,7 @@ Alcance: solo lectura. No se modificó código, no se ejecutaron builds ni coman
 - **Acción:** reencauzar el título al timeout de `dhcpd` (o cerrar como superseded por #341+#355).
 
 ### #374 — El Service Manager nunca observa la salida del servicio
+
 - **Categoría:** OPEN (confirmado).
 - `on_process_exit()` solo lo llaman tests (`services/mod.rs:110,127,303,319`); `start_service`
   (`manager.rs:362-377`) no registra watcher `ChildExit` sobre el pid. El primitivo existe pero el SM no
@@ -118,24 +126,28 @@ Alcance: solo lectura. No se modificó código, no se ejecutaron builds ni coman
   bloquee en `kwait_block(ChildExit)`; respetar orden de locks de #343; test de integración.
 
 ### #317 — IPv4 next-hop usa solo el NIC por defecto
+
 - **Categoría:** OPEN.
 - `socket_send_udp_raw` usa `nic_default_id()` (`socket.rs:318-323`); el next-hop `nic_next_hop` usa
   `default_nic_id()` (`nic.rs:197-198`). `socket.nic_id` se escribe pero nunca se lee para enrutar.
 - **Acción:** seleccionar NIC/source/next-hop desde `socket.nic_id`; test multi-NIC.
 
 ### #316 — DHCP lease renewal no implementado
+
 - **Categoría:** OPEN.
 - `DhcpState::Renewing` nunca se asigna; `renew()` es `dead_code` sin llamadores (`dhcpd/src/main.rs:543-565`);
   tras DORA termina en `loop { sys_yield() }` (`:733-734`). Docs afirman renovación al 50% (`stack.md:197-204`).
 - **Acción:** implementar RENEW/REBIND (unicast, half-lease) o corregir docs.
 
 ### #315 — TCP bypassa next-hop/gateway
+
 - **Categoría:** OPEN.
 - `tcp_send_syn_ack` resuelve MAC con `arp_resolve(dst_ip)` directo (`tcp.rs:467`) en vez de
   `nic_next_hop`; `nic_default_id()` en `tcp.rs:428`.
 - **Acción:** usar `nic_next_hop(dst_ip)` en el path TCP.
 
 ### #311 — No perder el primer datagrama UDP durante ARP
+
 - **Categoría:** OPEN (existe fix local **no integrado**).
 - develop: `arp_resolve` fire-and-forget (`arp.rs:207-234`), `socket_send_udp_raw` descarta (`socket.rs:347`);
   workaround en `libnet/src/dns.rs:99-118`.
@@ -144,6 +156,7 @@ Alcance: solo lectura. No se modificó código, no se ejecutaron builds ni coman
 - **Acción:** rebasar/aplicar sobre #306, abrir PR y validar el test.
 
 ### #313 — POWEROFF poco fiable y puede no volcar hives
+
 - **Categoría:** PARTIAL.
 - El flush de hives **sí** está: `object/power.rs:34-45` llama `cm_flush_all_hives()` y
   `flush_cache_if_needed()` antes de `hal::poweroff()` (desde `415773e`, antes del issue).
@@ -155,6 +168,7 @@ Alcance: solo lectura. No se modificó código, no se ejecutaron builds ni coman
   borrar el duplicado; diagnóstico del hang S5.
 
 ### #22 — USR-P1d: SeAccessCheck DACL vacío + group SIDs
+
 - **Categoría:** PARTIAL (ruta del issue incorrecta).
 - El archivo citado `security/access_check.rs` **no existe**; el real es `security/access.rs`.
 - Empty DACL → allow (`access.rs:44-46`) y NULL DACL → full access (`:40-43`) ya implementados (desde

@@ -486,10 +486,10 @@ pub extern "sysv64" fn ap_entry(stack_top: u64) -> ! {
     if !apic_timer_hook() {
         loop { unsafe { crate::hal::raw::raw_hlt_once(); } }
     }
-    crate::hal::enable_interrupts();
-
-    // Enter the idle Kthread via its fabricated Ring0 frame (idle_task). From
-    // here every timer switch has a valid saved frame, exactly like CPU0.
+    // Do NOT enable interrupts here: `ap_enter_idle` installs the per-CPU
+    // current thread and iretqs into `idle_task` with RFLAGS.IF=1. Enabling
+    // them earlier let a timer IRQ run on the ap_entry stack with a null
+    // current_thread, corrupting the AP frame (rip into the stack) (#844).
     unsafe { ap_enter_idle(idle_ptr) }
 }
 

@@ -1,8 +1,7 @@
 # Investigation — #476 IRETQ frame audit (`IRETQ_BAD_FRAME`)
 
 **Date:** 2026-10-04
-**Branch:** `investigation/476-iretq-frame` (from `cac7cd8`, which already carries the
-#474/#476 diagnostics; #477 is kept separate).
+**Branch:** `investigation/476-iretq-frame` (from `cac7cd8`, which already carries the #474/#476 diagnostics; #477 is kept separate).
 **Related:** #476 (`#UD`/`#PF`/GPF frame family), #474, #477 (paging slots), #384, #383.
 
 ---
@@ -134,4 +133,3 @@ Two equivalent ways to close the window; the first is the least invasive:
    live bootstrap stack, as the `timer_preempt` hit shows).
 
 Not implemented here (delicate IF/`iretq` interaction); #476 stays OPEN.
-

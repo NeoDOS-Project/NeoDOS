@@ -1,6 +1,6 @@
 # NeoDOS — AI Agent Context
 
-**Version:** v0.55.0 | **Tests:** 1080 (kernel) | **ABI:** v8 | **SSDT:** RAX 0-99 (37 assigned) | **Dev Server:** [neodos-dev-server](https://github.com/NeoDOS-Project/neodos-dev-server) | **NeoTools:** [NeoTools](https://github.com/NeoDOS-Project/NeoTools)
+**Version:** v0.55.1 | **Tests:** 1114 (kernel) | **ABI:** v8 | **SSDT:** RAX 0-99 (37 assigned) | **Dev Server:** [neodos-dev-server](https://github.com/NeoDOS-Project/neodos-dev-server) | **NeoTools:** [NeoTools](https://github.com/NeoDOS-Project/NeoTools)
 
 ## Permanent Rules (MUST always follow)
 
@@ -28,6 +28,24 @@
     - **MAJOR**: reserved for future incompatible changes.
 
     Classification follows technical and functional impact, not the number of changed lines. Docs-, test- or CI-only changes never bump a version. An NXL `AbiTable.version` is the ABI contract, not the binary version: bump it only when the contract itself changes.
+
+16. **Parallel agents (golden rule).** When a feature, fix or investigation has
+    independent parts — code, security review, tests, docs, cross-repo changes
+    (NeoDev, dev server) — split them across separate agents instead of doing
+    everything serially. Agents are a throughput tool, **not** a shortcut: every
+    change they produce must still satisfy rules 2, 3, 13 and 14 (tests, docs,
+    acceptance criteria, IRQ/scheduler safety), pass the `skills/review`
+    checklist, be reviewed against the code and be verified with the
+    repository's tooling before it is committed. Give each agent a single
+    read-only investigation or an isolated branch/worktree when its work could
+    collide with another agent's edits.
+
+    **Cross-repo work is allowed and expected.** If a NeoDOS feature or fix
+    needs changes in another repository (NeoDev, `neodos-dev-server`, NeoTools),
+    the agent may edit that repository directly instead of only reporting the
+    need. Each repository keeps its own branch, versioning (rule 15) and
+    verification: build/test the affected project with its own tooling, and
+    open a separate PR per repository when publishing.
 
 ## Quick Reference
 

@@ -241,6 +241,15 @@ DEL INFORME.TXT
 
 `DEL` siempre libera los bloques de datos inmediatamente. Es O(log n + extents).
 
+Cuando se elimina la última entrada de un directorio, su B-tree queda vacío: la
+caché del inodo pasa a `root = 0` y la entrada del padre se republica con
+`extent_lba = 0` (directorio vacío). La raíz del volumen conserva una hoja vacía
+para no quedarse sin árbol. Los nodos reemplazados van a `cow_garbage`. La
+identidad de un directorio es `(padre, nombre)` también cuando está vacío, para
+que dos resoluciones no creen dos inodos sobre el mismo árbol (#844). Un nodo
+interno vacío (bloque liberado o a cero) se trata como árbol ausente en
+`lookup`/`insert`/`delete`, nunca como `entries[0]`.
+
 ### 3.5 Borrar directorio
 
 ```text
