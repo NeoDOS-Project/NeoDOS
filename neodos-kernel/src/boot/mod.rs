@@ -728,7 +728,9 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     // Loads NEOINIT.NXE as the init process. NeoInit spawns NEOSHELL.NXE
     // via sys_spawn (RAX=7). When the shell exits, sys_spawn restores
     // NeoInit's code and returns, and NeoInit respawns the shell.
-    crate::globals::LOCK_DIAG.store(true, core::sync::atomic::Ordering::Relaxed);
+    // Lock tracing stays off: enabling it per lock operation floods the serial
+    // port and starves userland at 1 vCPU (#888).
+    crate::globals::LOCK_DIAG.store(false, core::sync::atomic::Ordering::Relaxed);
     crate::serial_println!("[BOOT_PROGRESS] NEOINIT_LOAD_START");
     println!("[+] Loading NeoInit (PID 1, Ring 3)...");
 
