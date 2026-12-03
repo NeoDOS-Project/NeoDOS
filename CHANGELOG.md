@@ -11,8 +11,10 @@
   catálogo como NLTv3 canónico y enruta lookups, plurales y región por el
   motor, con fallback local. Se eliminan los arrays duplicados de
   versión/entradas/idioma/región y las preferencias del sistema pasan a
-  `libneodos::i18n::system`. QEMU: kernel 1127, command/shell PASS, traducciones
-  de apps y shell intactas, `[I18N] PASS ...facade`.
+  `libneodos::i18n::system`. Los IDs ya no se buscan globalmente: solo se
+  consulta el catálogo de la app cargada; número/moneda/fecha/hora usan
+  `Catalog::format_*`. QEMU: kernel 1127, command/shell PASS, traducciones de
+  apps y shell intactas, `[I18N] PASS ...facade/per-app`.
 
 - **i18n: packs de idioma (`locale-pack.toml`, #887).** Nuevo crate
   `libi18n-pack` con parser/builder del manifiesto, validación de rutas

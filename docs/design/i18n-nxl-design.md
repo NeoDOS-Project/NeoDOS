@@ -1693,10 +1693,14 @@ empieza la siguiente sin revisar la anterior.
   facade registra el loader NXL y guarda cada catálogo como NLTv3 canónico
   (sin arrays duplicados de versión/entradas/idioma/región). Lookups,
   plurales y región pasan por el motor, con fallback local si la NXL falta.
-  `libneodos::i18n::system` asume las preferencias del sistema. QEMU: apps y
-  shell siguen traduciendo y el motor se carga por proceso. Pendiente:
-  eliminar la búsqueda global por ID, el cache `Context` por app, los
-  formateadores locales de fallback y la migración de `neocfg`/usuario.
+  `libneodos::i18n::system` asume las preferencias del sistema. Los IDs dejan
+  de buscarse globalmente: `i18n_load(app)` fija el catálogo activo y
+  lookups/plurales/región solo consultan ese catálogo; número/moneda/fecha/hora
+  usan `Catalog::format_*` cuando hay perfil regional. QEMU: apps y shell
+  siguen traduciendo (`PRUEBA_CMDTEST_COMPLETADA`), el motor se carga por
+  proceso y la sonda comprueba el cambio de app y que un ID ajeno no es
+  visible. Pendiente: migrar `neocfg`/locale por usuario y retirar los
+  formateadores de fallback sin región.
 
 ### Dependencias entre fases
 
