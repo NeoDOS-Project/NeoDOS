@@ -10,6 +10,8 @@ pub const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
 pub const HS_CERTIFICATE: u8 = 11;
 pub const HS_CERTIFICATE_VERIFY: u8 = 15;
 pub const HS_FINISHED: u8 = 20;
+pub const HS_NEW_SESSION_TICKET: u8 = 4;
+pub const HS_KEY_UPDATE: u8 = 24;
 
 pub const GROUP_X25519: u16 = 0x001d;
 pub const SUITE_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
@@ -128,12 +130,11 @@ pub fn build_client_hello(
     push_ext(&mut ext, EXT_SUPPORTED_GROUPS, &groups);
 
     let mut sigs = Vec::new();
-    sigs.extend_from_slice(&8u16.to_be_bytes());
+    sigs.extend_from_slice(&6u16.to_be_bytes());
     for sig in [
         SIG_RSA_PSS_RSAE_SHA256,
         SIG_ECDSA_SECP256R1_SHA256,
         SIG_ECDSA_SECP384R1_SHA384,
-        SIG_RSA_PKCS1_SHA256,
     ] {
         sigs.extend_from_slice(&sig.to_be_bytes());
     }
@@ -179,6 +180,7 @@ fn read_u16(data: &[u8], pos: &mut usize) -> Result<u16, TlsError> {
 
 /// Parsed ServerHello.
 pub struct ServerHello {
+    pub session_id: Vec<u8>,
     pub random: [u8; 32],
     pub cipher_suite: u16,
     pub server_key_share: Option<[u8; 32]>,
@@ -197,6 +199,10 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello, TlsError> {
     random.copy_from_slice(&body[pos..pos + 32]);
     pos += 32;
     let sid_len = *body.get(pos).ok_or(TlsError::Protocol)? as usize;
+    if sid_len > 32 || pos + 1 + sid_len > body.len() {
+        return Err(TlsError::Protocol);
+    }
+    let session_id = body[pos + 1..pos + 1 + sid_len].to_vec();
     pos += 1 + sid_len;
     let cipher_suite = read_u16(body, &mut pos)?;
     let compression = *body.get(pos).ok_or(TlsError::Protocol)?;
@@ -247,6 +253,7 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello, TlsError> {
         return Err(TlsError::Protocol);
     }
     Ok(ServerHello {
+        session_id,
         random,
         cipher_suite,
         server_key_share,

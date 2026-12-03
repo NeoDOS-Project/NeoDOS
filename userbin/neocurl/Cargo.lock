@@ -24,7 +24,7 @@ version = "0.1.0"
 
 [[package]]
 name = "libhttp"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "libneodos"
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "libnet"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libclock",
  "libdns",
@@ -62,7 +62,7 @@ version = "0.1.0"
 
 [[package]]
 name = "libtls"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "libclock",
  "libcrypto",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "neocurl"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "libclock",
  "libhttp",

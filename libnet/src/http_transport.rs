@@ -129,6 +129,11 @@ impl Read for TcpConn {
         touch_pages(buf);
 
         loop {
+            // Enforce the whole-exchange deadline even when data keeps
+            // arriving (#773).
+            if dl.expired_at(now_ms()?) {
+                return Err(HttpError::Timeout);
+            }
             let n = crate::socket_recv(self.fd, buf);
             if n >= 0 {
                 return Ok(n as usize);
@@ -157,6 +162,9 @@ impl Write for TcpConn {
 
         let mut off = 0usize;
         while off < buf.len() {
+            if dl.expired_at(now_ms()?) {
+                return Err(HttpError::Timeout);
+            }
             let n = crate::socket_send(self.fd, &buf[off..]);
             if n > 0 {
                 off += n as usize;
