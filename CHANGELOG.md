@@ -29,6 +29,12 @@
 
 ### Fixed
 
+- **Alertas TLS fatales ya no son EOF (#771).** Solo `close_notify` (nivel 1,
+  descripción 0) termina el stream; cualquier alerta de nivel 2 devuelve
+  `TlsError::Alert`, el cliente responde con `close_notify` y `neocurl -o`
+  borra el fichero parcial. Tests con registros cifrados: alerta fatal,
+  `close_notify` y cuerpo parcial seguido de alerta.
+
 - **Escrituras TLS de más de 16 KiB (#770).** `TlsStream::write_all` fragmenta en
   registros de como máximo `MAX_PLAINTEXT` (16 KiB) en vez de fallar con
   `RecordLimit`; un POST/PUT HTTPS de 64 KiB funciona. Test unitario con
