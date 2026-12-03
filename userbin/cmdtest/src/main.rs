@@ -147,6 +147,38 @@ const TRUST_PATH: &str = "\\Registry\\Machine\\Software\\NeoDOS\\Trust";
 const TRUST_PERSIST_ARG: &[u8] = b"TRUSTPERSIST";
 const TRUST_STATE_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS\\TestTrust";
 const TRUST_CA_FILE: &str = "C:\\NeoDOS\\System\\config\\TESTCA.der";
+const TRUST_CORRUPT_ARG: &[u8] = b"TRUSTCORRUPT";
+const TRUST_REPAIR_CHECK_ARG: &[u8] = b"TRUSTREPAIRCHECK";
+const TRUST_CORRUPT_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS\\Trust\\UserCAs\\deadbeefdeadbeef";
+
+fn run_trust_corrupt_probe() -> u32 {
+    use libneodos::registry::RegistryKey;
+    let Ok(key) = RegistryKey::create_tree(TRUST_CORRUPT_KEY) else {
+        write_str(b"[TRUSTREPAIR] cannot create corrupt key\r\n");
+        return 1;
+    };
+    if key.set_binary("Der", b"not-a-certificate").is_ok() && key.flush().is_ok() {
+        write_str(b"[TRUSTREPAIR] corrupt key created\r\n");
+        0
+    } else {
+        write_str(b"[TRUSTREPAIR] cannot write corrupt key\r\n");
+        1
+    }
+}
+
+fn run_trust_repair_check_probe() -> u32 {
+    use libneodos::registry::RegistryKey;
+    match RegistryKey::open(TRUST_CORRUPT_KEY) {
+        Err(_) => {
+            write_str(b"[TRUSTREPAIR] PASS repair removed the corrupt key\r\n");
+            0
+        }
+        Ok(_) => {
+            write_str(b"[TRUSTREPAIR] FAIL corrupt key still present\r\n");
+            1
+        }
+    }
+}
 
 fn read_vfs(path: &str) -> Option<alloc::vec::Vec<u8>> {
     let mut file = libneodos::fs::File::open(path).ok()?;
@@ -652,6 +684,12 @@ pub extern "C" fn _start() -> ! {
     }
     if libneodos::args::trim_ascii(&raw_args) == TRUST_PERSIST_ARG {
         syscall::sys_exit(run_trust_persist_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == TRUST_CORRUPT_ARG {
+        syscall::sys_exit(run_trust_corrupt_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == TRUST_REPAIR_CHECK_ARG {
+        syscall::sys_exit(run_trust_repair_check_probe());
     }
 
     let mut passed = 0u32;

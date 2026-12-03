@@ -70,6 +70,12 @@
 
 ### Fixed
 
+- **`certctl repair` verificado en huésped (#786).** NeoInit crea una clave de
+  usuario corrupta bajo `Trust\UserCAs`, ejecuta `certctl repair` como SYSTEM y
+  comprueba que desaparece: `claves incompletas eliminadas: 1`,
+  `[TRUSTREPAIR] PASS repair removed the corrupt key`. Versiones: `cmdtest`
+  0.1.11, `neoinit` 0.4.7.
+
 - **Persistencia del trust store verificada entre reinicios (#786).** Nuevo
   probe SYSTEM `cmdtest TRUSTPERSIST` que avanza una máquina de estados en Cm:
   importa el CA de prueba, comprueba tras reiniciar, lo elimina y comprueba que
