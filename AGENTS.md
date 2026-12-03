@@ -53,6 +53,14 @@
     GNU `--long` / `-s` flags to guest commands; host tools (NeoDev, NeoTools,
     dev server) keep their own CLI conventions.
 
+18. **Userland goes through syscalls.** `.NXE`/NXL code reaches the kernel only
+    through `libneodos` syscall wrappers (the Ob/syscall ABI) and the NXL
+    library ABI built on top of them. Do not access hardware, kernel structures
+    or kernel-internal helpers directly from userland, and do not duplicate
+    kernel logic there. Kernel internals are allowed in kernel tests and in the
+    kernel itself; a new kernel operation is exposed as an `sys_ob_*` syscall
+    (rule 6), never by linking userland to kernel code.
+
 ## Quick Reference
 
 NeoDev is now an [independent project](https://github.com/NeoDOS-Project/NeoDev).
