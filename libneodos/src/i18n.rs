@@ -121,11 +121,25 @@ fn lang_str() -> &'static str {
 }
 
 fn set_lang(s: &str) {
+    // Locale tags come from the Registry (user-writable). Canonicalize and
+    // bound them so a crafted value cannot inject path separators into
+    // `Globalization\<tag>\<app>.nlt` or overflow the language buffer.
+    let tag = libi18n::locale::Tag::parse(s).unwrap_or_else(|_| {
+        libi18n::locale::Tag::parse(DEFAULT_LANG).expect("default locale")
+    });
+    let bytes = tag.as_bytes();
+    if bytes.len() >= MAX_LANG {
+        let fallback = libi18n::locale::Tag::parse(DEFAULT_LANG).expect("default locale");
+        let bytes = fallback.as_bytes();
+        unsafe {
+            LANG_BUF[..bytes.len()].copy_from_slice(bytes);
+            LANG_LEN = bytes.len();
+        }
+        return;
+    }
     unsafe {
-        let bytes = s.as_bytes();
-        let len = bytes.len().min(MAX_LANG - 1);
-        LANG_BUF[..len].copy_from_slice(&bytes[..len]);
-        LANG_LEN = len;
+        LANG_BUF[..bytes.len()].copy_from_slice(bytes);
+        LANG_LEN = bytes.len();
     }
 }
 
@@ -422,9 +436,8 @@ pub fn load_user_locale() -> bool {
 
 /// Persist the current user's locale and apply it to this process.
 pub fn set_user_locale(tag: &str) -> Result<(), i64> {
-    if tag.is_empty() {
-        return Err(-1);
-    }
+    let canonical = libi18n::locale::Tag::parse(tag).map_err(|_| -1)?;
+    let tag = canonical.as_str();
     let mut path_buf = [0u8; 192];
     let path = user_locale_path(&mut path_buf).ok_or(-1)?;
     let key = crate::registry::RegistryKey::create_tree(path)?;

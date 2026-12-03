@@ -833,6 +833,18 @@ pub fn register_cm_tests() {
         ));
     });
 
+    test_case!("cm_key_names_cannot_inject_paths", {
+        use crate::cm::security::valid_key_name;
+        test_true!(valid_key_name("NeoDOS"));
+        test_true!(valid_key_name("S-1-5-21-1"));
+        test_true!(!valid_key_name(""));
+        test_true!(!valid_key_name("."));
+        test_true!(!valid_key_name(".."));
+        test_true!(!valid_key_name("a\\b"));
+        test_true!(!valid_key_name("a/b"));
+        test_true!(!valid_key_name("bad\0name"));
+    });
+
     test_case!("cm_user_hive_acl_scopes_by_sid", {
         use crate::cm::security::{authorize_delete_token, authorize_token, USER_ROOT};
         use crate::security::acl::{ACCESS_READ, ACCESS_WRITE};

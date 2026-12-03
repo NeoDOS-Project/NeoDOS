@@ -122,6 +122,9 @@ pub(crate) fn cm_create_key_as(
     key_native_id: u64,
     name: &str,
 ) -> Result<u64, CmError> {
+    if !security::valid_key_name(name) {
+        return Err(CmError::NotFound);
+    }
     let (hive_idx, cell_idx) = decode_cell(key_native_id);
     let mut cm = CM_MANAGER.lock();
     let hm = cm.hives.get_mut(hive_idx as usize).ok_or(CmError::NotFound)?;

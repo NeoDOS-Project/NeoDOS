@@ -161,6 +161,17 @@ pub fn authorize_token(token: &Token, path: &str, access: u32) -> bool {
     true
 }
 
+/// Reject key names that could inject path components or control bytes.
+pub fn valid_key_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.contains('\\')
+        && !name.contains('/')
+        && name.bytes().all(|b| b >= 0x20 && b != 0x7f)
+}
+
 /// Check a key deletion. Ancestors of the trust root are protected too,
 /// because deleting them deletes the store.
 pub fn authorize_delete_token(token: &Token, path: &str) -> bool {
