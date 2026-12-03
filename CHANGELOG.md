@@ -15,6 +15,14 @@
   1 MB, 200 `EncryptedExtensions`, y límites del `HandshakeReader`; RSA-16384 y
   exponente de 65 bits en `libcrypto`.
 
+### Changed
+
+- **Flags NT en los comandos (#859).** `is_help_flag` solo acepta `/?` (ya no
+  `-h`/`--help`) y lo busca por token, así que `DIR /W /?` muestra la ayuda. Se
+  eliminan las variantes `-W/-P/-D/-T/-U/-S/-n/-c/-t/-F/-ALL/-cmd` de
+  `DIR`, `DATE`/`TIME`, `PING`, `IPCONFIG`, `NETCFG` y `FSCK`; `HELP` usa el
+  helper compartido. Versiones de los `.NXE` afectados incrementadas.
+
 ### Fixed
 
 - **Escrituras TLS de más de 16 KiB (#770).** `TlsStream::write_all` fragmenta en

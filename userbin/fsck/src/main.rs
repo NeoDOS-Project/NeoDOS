@@ -120,8 +120,9 @@ pub extern "C" fn _start() -> ! {
         current_drive()
     };
 
-    let repair = arg_str.iter().any(|&b| b == b'/' || b == b'-')
-        && arg_str.iter().any(|&b| b == b'F' || b == b'f');
+    let repair = core::str::from_utf8(arg_str)
+        .map(|s| s.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("/F")))
+        .unwrap_or(false);
 
     let drive_str = [drive, b':', b'\\'];
     let vfs_str = core::str::from_utf8(&drive_str).unwrap_or("C:\\");

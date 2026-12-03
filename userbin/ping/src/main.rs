@@ -120,13 +120,11 @@ fn parse_args(arg_str: &str) -> (&str, u32, bool) {
     let mut tokens = arg_str.split_ascii_whitespace();
     let mut positional_count_seen = false;
     while let Some(tok) = tokens.next() {
-        if tok.eq_ignore_ascii_case("/n") || tok.eq_ignore_ascii_case("/c")
-            || tok.eq_ignore_ascii_case("-n") || tok.eq_ignore_ascii_case("-c")
-        {
+        if tok.eq_ignore_ascii_case("/n") || tok.eq_ignore_ascii_case("/c") {
             if let Some(v) = tokens.next() {
                 count = v.parse().unwrap_or(count);
             }
-        } else if tok.eq_ignore_ascii_case("/t") || tok.eq_ignore_ascii_case("-t") {
+        } else if tok.eq_ignore_ascii_case("/t") {
             continuous = true;
         } else if host.is_empty() {
             host = tok;

@@ -109,9 +109,9 @@ fn parse_args() -> ([u8; 260], bool, bool) {
     for t in 0..tok_count {
         let (start, end) = tokens[t];
         let token = &arg_slice[start..end];
-        if token == b"/W" || token == b"/w" || token == b"-W" || token == b"-w" {
+        if token == b"/W" || token == b"/w" {
             wide = true;
-        } else if token == b"/P" || token == b"/p" || token == b"-P" || token == b"-p" {
+        } else if token == b"/P" || token == b"/p" {
             pause = true;
         } else {
             path_tokens[ptok_count] = (start, end);
