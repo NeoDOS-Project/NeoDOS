@@ -19,7 +19,10 @@ fn usage() {
     eprintln!("  neolocale diff <a.nlt> <b.nlt>     Compare two NLT files");
     eprintln!("  neolocale check <dir> [base]       Check translation coverage across locales");
     eprintln!("  neolocale create <app> <language>  Print a starter TOML source");
-    eprintln!("  neolocale info <file.nlt>          Alias of stats");
+    eprintln!("  neolocale info <file.nlt>          Alias of stats
+  neolocale pack <dir> <tag>         Write <dir>/locale-pack.toml from <dir>/<tag>
+  neolocale verify <pack-dir>        Verify a locale pack and its CRCs
+  neolocale install <pack-dir> <root> Install into <root>/NeoDOS/System/Globalization");
 }
 
 fn read(path: &Path) -> Option<Vec<u8>> {
@@ -298,6 +301,121 @@ language = "{language}"
     0
 }
 
+fn read_pack_manifest(dir: &Path) -> Option<(Vec<u8>, Vec<libi18n_pack::FileEntry<'static>>)> {
+    // Entries borrow the manifest text, so keep both alive via a leak-free
+    // two-step: parse inside a helper that owns the text and copies the entries.
+    let text = read(&dir.join("locale-pack.toml"))?;
+    let text: &'static [u8] = Box::leak(text.into_boxed_slice());
+    let storage: &'static mut [libi18n_pack::FileEntry<'static>] =
+        Box::leak(vec![libi18n_pack::FileEntry { path: "", crc32: 0, size: 0 };
+                      libi18n_pack::MAX_FILES].into_boxed_slice());
+    let manifest = match libi18n_pack::parse(text, storage) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("ERROR: bad manifest: {e:?}");
+            std::process::exit(1);
+        }
+    };
+    let mut files = Vec::new();
+    for entry in manifest.files {
+        files.push(*entry);
+    }
+    Some((text.to_vec(), files))
+}
+
+fn cmd_pack(dir: &Path, tag: &str) -> i32 {
+    let locale_dir = dir.join(tag);
+    let mut names: Vec<String> = match std::fs::read_dir(&locale_dir) {
+        Ok(entries) => entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                (name.ends_with(".nlt")).then_some(name)
+            })
+            .collect(),
+        Err(e) => {
+            eprintln!("ERROR: cannot list '{}': {e}", locale_dir.display());
+            return 1;
+        }
+    };
+    names.sort();
+    let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in names {
+        let data = match read(&locale_dir.join(&name)) {
+            Some(d) => d,
+            None => return 1,
+        };
+        owned.push((format!("{}/{}", tag, name), data));
+    }
+    let refs: Vec<(&str, &[u8])> = owned.iter().map(|(p, d)| (p.as_str(), d.as_slice())).collect();
+    let mut out = vec![0u8; 16 * 1024];
+    let n = match libi18n_pack::write_manifest(tag, "1.0.0", &refs, &mut out) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("ERROR: cannot build manifest: {e:?}");
+            return 1;
+        }
+    };
+    let path = dir.join("locale-pack.toml");
+    if let Err(e) = std::fs::write(&path, &out[..n]) {
+        eprintln!("ERROR: cannot write '{}': {e}", path.display());
+        return 1;
+    }
+    println!("packed {} file(s) -> {}", owned.len(), path.display());
+    0
+}
+
+fn cmd_verify(dir: &Path) -> i32 {
+    let (_, files) = match read_pack_manifest(dir) {
+        Some(v) => v,
+        None => return 1,
+    };
+    for entry in &files {
+        let data = match read(&dir.join(entry.path)) {
+            Some(d) => d,
+            None => return 1,
+        };
+        if let Err(e) = libi18n_pack::verify_file(entry, &data) {
+            eprintln!("FAIL {}: {e:?}", entry.path);
+            return 1;
+        }
+        println!("ok {} ({} bytes, crc32 {:08x})", entry.path, entry.size, entry.crc32);
+    }
+    println!("verified {} file(s)", files.len());
+    0
+}
+
+fn cmd_install(dir: &Path, root: &Path) -> i32 {
+    let (_, files) = match read_pack_manifest(dir) {
+        Some(v) => v,
+        None => return 1,
+    };
+    for entry in &files {
+        let data = match read(&dir.join(entry.path)) {
+            Some(d) => d,
+            None => return 1,
+        };
+        if let Err(e) = libi18n_pack::verify_file(entry, &data) {
+            eprintln!("FAIL {}: {e:?}", entry.path);
+            return 1;
+        }
+        let dst = root.join("NeoDOS/System/Globalization").join(entry.path);
+        if let Some(parent) = dst.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("ERROR: cannot create '{}': {e}", parent.display());
+                return 1;
+            }
+        }
+        if let Err(e) = std::fs::write(&dst, &data) {
+            eprintln!("ERROR: cannot write '{}': {e}", dst.display());
+            return 1;
+        }
+        println!("installed {}", entry.path);
+    }
+    println!("installed {} file(s) under {}", files.len(), root.display());
+    0
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
@@ -313,6 +431,9 @@ fn main() {
             cmd_check(Path::new(&args[2]), base)
         }
         "create" if args.len() >= 4 => cmd_create(&args[2], &args[3]),
+        "pack" if args.len() >= 4 => cmd_pack(Path::new(&args[2]), &args[3]),
+        "verify" if args.len() >= 3 => cmd_verify(Path::new(&args[2])),
+        "install" if args.len() >= 4 => cmd_install(Path::new(&args[2]), Path::new(&args[3])),
         _ => {
             usage();
             1

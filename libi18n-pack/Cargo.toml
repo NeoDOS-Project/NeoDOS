@@ -1,0 +1,12 @@
+[package]
+name = "libi18n-pack"
+version = "0.1.0"
+edition = "2021"
+description = "Locale pack manifest (locale-pack.toml) parser, builder and verifier"
+
+[lib]
+name = "libi18n_pack"
+path = "src/lib.rs"
+
+[dependencies]
+libnlt = { path = "../libnlt" }

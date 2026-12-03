@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 libnlt = { path = "../../libnlt", features = ["signatures"] }
+libi18n-pack = { path = "../../libi18n-pack" }
 
 [profile.release]
 panic = "abort"
