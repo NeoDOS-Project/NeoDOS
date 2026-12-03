@@ -70,6 +70,14 @@
 
 ### Fixed
 
+- **Persistencia del trust store verificada entre reinicios (#786).** Nuevo
+  probe SYSTEM `cmdtest TRUSTPERSIST` que avanza una máquina de estados en Cm:
+  importa el CA de prueba, comprueba tras reiniciar, lo elimina y comprueba que
+  no reaparece. Ciclo real sobre el mismo disco:
+  `imported` → `survived reboot` → `removed` → `removed after reboot`.
+  Sin `TESTCA.der` el probe se salta (no afecta a la suite normal).
+  Versiones: `cmdtest` 0.1.10, `neoinit` 0.4.6.
+
 - **certctl lee ficheros por la VFS/NXL, no por ObQueryInfo (#786).**
   `ReadContent` no es el camino de lectura masiva (`EINVAL`), así que
   `certctl import <fichero>` fallaba con "no puedo leer". Ahora usa

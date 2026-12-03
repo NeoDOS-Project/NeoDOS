@@ -9,8 +9,26 @@ fn noop_test_runner(_tests: &[&dyn Fn()]) {
     loop {}
 }
 
+extern crate alloc;
+
+use core::alloc::{GlobalAlloc, Layout};
 use libneodos::i18n;
+use libneodos::mem;
 use libneodos::syscall;
+
+struct SbrkAlloc;
+
+unsafe impl GlobalAlloc for SbrkAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let size = layout.size().max(8) as i64;
+        let ptr = mem::sbrk(size).ok().unwrap_or(0) as *mut u8;
+        if ptr.is_null() { core::ptr::null_mut() } else { ptr }
+    }
+    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+}
+
+#[global_allocator]
+static ALLOC: SbrkAlloc = SbrkAlloc;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "cmdtest";
@@ -122,6 +140,92 @@ const PATHSLASH_ARG: &[u8] = b"PATHSLASH";
 const TRUST_USER_ARG: &[u8] = b"TRUSTAUTH-USER";
 const TRUST_ADMIN_ARG: &[u8] = b"TRUSTAUTH-ADMIN";
 const TRUST_PATH: &str = "\\Registry\\Machine\\Software\\NeoDOS\\Trust";
+
+/// Persistence probe (#786), runs as SYSTEM once per boot and advances a
+/// registry state machine: import -> check survived reboot -> remove ->
+/// check removed after another reboot.
+const TRUST_PERSIST_ARG: &[u8] = b"TRUSTPERSIST";
+const TRUST_STATE_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS\\TestTrust";
+const TRUST_CA_FILE: &str = "C:\\NeoDOS\\System\\config\\TESTCA.der";
+
+fn read_vfs(path: &str) -> Option<alloc::vec::Vec<u8>> {
+    let mut file = libneodos::fs::File::open(path).ok()?;
+    let mut out = alloc::vec::Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = file.read(&mut chunk).ok()?;
+        if n == 0 { break; }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Some(out)
+}
+
+fn user_has(fp: &str) -> bool {
+    libtrust::store::user_fingerprints()
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case(fp))
+}
+
+fn run_trust_persist_probe() -> u32 {
+    use libneodos::registry::RegistryKey;
+    let Some(der) = read_vfs(TRUST_CA_FILE) else {
+        // The image only carries TESTCA.der when NEODOS_TEST_CA was set.
+        write_str(b"[TRUSTPERSIST] skipped (no TESTCA.der)\r\n");
+        return 0;
+    };
+    let fp = libtrust::hex(&libcrypto::Sha256::digest(&der));
+    let Ok(key) = RegistryKey::create_tree(TRUST_STATE_KEY) else {
+        write_str(b"[TRUSTPERSIST] cannot open state key\r\n");
+        return 1;
+    };
+    let state = key.query_dword("State").unwrap_or(0);
+    let now = match libclock::system::unix_seconds() {
+        Ok(now) => now,
+        Err(_) => {
+            write_str(b"[TRUSTPERSIST] clock unavailable\r\n");
+            return 1;
+        }
+    };
+    let ok = match state {
+        0 => {
+            let imported = libtrust::store::import_all(&der, now)
+                .into_iter()
+                .any(|r| matches!(r, Ok(libtrust::store::Imported::Installed(_))));
+            let ok = imported && user_has(&fp);
+            if ok {
+                let _ = key.set_dword("State", 1);
+                let _ = key.flush();
+            }
+            write_str(if ok { b"[TRUSTPERSIST] imported\r\n" } else { b"[TRUSTPERSIST] import FAILED\r\n" });
+            ok
+        }
+        1 => {
+            let ok = user_has(&fp);
+            if ok {
+                let _ = key.set_dword("State", 2);
+                let _ = key.flush();
+            }
+            write_str(if ok { b"[TRUSTPERSIST] survived reboot\r\n" } else { b"[TRUSTPERSIST] LOST after reboot\r\n" });
+            ok
+        }
+        2 => {
+            let removed = libtrust::store::remove(&fp).is_ok();
+            let ok = removed && !user_has(&fp);
+            if ok {
+                let _ = key.set_dword("State", 3);
+                let _ = key.flush();
+            }
+            write_str(if ok { b"[TRUSTPERSIST] removed\r\n" } else { b"[TRUSTPERSIST] remove FAILED\r\n" });
+            ok
+        }
+        _ => {
+            let ok = !user_has(&fp);
+            write_str(if ok { b"[TRUSTPERSIST] removed after reboot\r\n" } else { b"[TRUSTPERSIST] REAPPEARED\r\n" });
+            ok
+        }
+    };
+    if ok { 0 } else { 1 }
+}
 
 fn run_trust_auth_probe(as_user: bool) -> u32 {
     const SOFTWARE: &str = "\\Registry\\Machine\\Software";
@@ -545,6 +649,9 @@ pub extern "C" fn _start() -> ! {
     }
     if libneodos::args::trim_ascii(&raw_args) == TRUST_ADMIN_ARG {
         syscall::sys_exit(run_trust_auth_probe(false));
+    }
+    if libneodos::args::trim_ascii(&raw_args) == TRUST_PERSIST_ARG {
+        syscall::sys_exit(run_trust_persist_probe());
     }
 
     let mut passed = 0u32;
