@@ -329,6 +329,7 @@ fn run(raw: &[u8]) -> Result<(), u32> {
                 err(b" bytes\r\n");
             }
             if out_fd != 1 {
+                let _ = syscall::ob_flush_file(out_fd);
                 let _ = syscall::sys_close(out_fd);
             }
             Ok(())

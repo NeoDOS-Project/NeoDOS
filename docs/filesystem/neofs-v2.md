@@ -181,7 +181,8 @@ path = "C:\DOCS\INFORME.TXT"
 ```text
 1. Leer DirEntry existente (o crear uno nuevo en el B-tree)
 2. Alocar nuevos bloques de datos (de la freelist)
-3. Escribir datos en los nuevos bloques
+3. Escribir datos en los nuevos bloques y **volcarlos al dispositivo**
+   (`PageCache::flush_range` sobre el extent) antes de tocar metadatos
 4. Calcular CRC32 de los datos
 5. Crear nuevo DirEntry con nuevos extents (o inline)
 6. Insertar nuevo DirEntry en el B-tree (COW: nuevos nodos hasta la raíz)
@@ -191,7 +192,19 @@ path = "C:\DOCS\INFORME.TXT"
 10. Si version % 64 == 0 → crear snapshot automático
 ```
 
-**COW asegura consistencia:** Si el sistema se cae entre el paso 6 y 7, el superblock sigue apuntando a la raíz vieja. El archivo está intacto. No hay journal, no hay replay.
+**Orden datos → metadatos (#757):** los extents se escriben y se vacían del page
+cache antes de insertar el `DirEntry` y de publicar la nueva raíz. Si el sistema
+se cae entre los pasos 6 y 7, el superblock sigue apuntando a la raíz vieja y el
+archivo está intacto; si cae después del 7, los datos ya están en el
+dispositivo. `save_sb` propaga el error de escritura del sector 0 y de la tabla
+de snapshots (antes se descartaba). No hay journal ni replay.
+
+**Barrera explícita:** `ObSetInfoClass::FlushFile = 63` sobre un handle de
+fichero con permiso de escritura vuelca los extents sucios del inodo (NT
+`FlushFileBuffers`). `neocurl` lo llama antes de cerrar la salida y
+`cm_flush_key` sincroniza el hive tras escribirlo en sitio. Las páginas sucias
+restantes se vacían de forma acotada con `flush_cache_if_needed`, que se
+re-arma mientras quede trabajo.
 
 **Reclamación COW:** los nodos B-tree y extents de datos reemplazados se
 registran como basura y se devuelven a la free list al guardar

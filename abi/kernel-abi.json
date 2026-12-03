@@ -15,7 +15,7 @@
     "syscalls": 37,
     "ob_types": 24,
     "ob_info_classes": 54,
-    "ob_set_info_classes": 53
+    "ob_set_info_classes": 54
   },
   "syscalls": [
     { "rax": 0, "name": "exit", "handler": "handler_exit", "permission": "user" },
@@ -191,6 +191,7 @@
     { "value": 59, "name": "SessionUnlock" },
     { "value": 60, "name": "SamCreateUser" },
     { "value": 61, "name": "SamDeleteUser" },
-    { "value": 62, "name": "SamSetUser" }
+    { "value": 62, "name": "SamSetUser" },
+    { "value": 63, "name": "FlushFile" }
   ]
 }

@@ -56,6 +56,10 @@ pub struct DirEntry {
 pub trait FileSystem: Send {
     fn read(&mut self, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError>;
     fn write(&mut self, inode: u32, offset: u64, buf: &[u8]) -> Result<usize, VfsError>;
+    /// Commit any buffered data for `inode` to the device (fsync).
+    fn flush(&mut self, _inode: u32) -> Result<(), VfsError> {
+        Ok(())
+    }
     fn lookup(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError>;
     fn readdir(&mut self, dir_inode: u32, index: usize) -> Result<Option<DirEntry>, VfsError>;
     fn mkdir(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError>;
@@ -349,6 +353,16 @@ impl Vfs {
             .and_then(|d| d.as_mut())
             .ok_or(VfsError::NotFound)?;
         fs.write(inode, offset, buf)
+    }
+
+    /// Commit a file's dirty data to the device (NT `FlushFileBuffers`).
+    pub fn sync(&mut self, drive_idx: usize, inode: u32) -> Result<(), VfsError> {
+        let fs = self
+            .drives
+            .get_mut(drive_idx)
+            .and_then(|d| d.as_mut())
+            .ok_or(VfsError::NotFound)?;
+        fs.flush(inode)
     }
 
     pub fn readdir(&mut self, drive_idx: usize, inode: u32, index: usize) -> Result<Option<DirEntry>, VfsError> {

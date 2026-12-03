@@ -272,13 +272,15 @@ pub enum ObSetInfoClass {
     /// Unlock a locked session by re-authenticating its user (#38).
     SessionUnlock = 59,
     /// Create a SAM account (`ObSamUser` payload). Admin-only; targets the
-    /// `\Global\Security\Sam` object.
+    /// `\Security\Sam` object.
     SamCreateUser = 60,
     /// Delete a SAM account (`ObSamUser` payload, username only). Admin-only.
     SamDeleteUser = 61,
     /// Modify a SAM account: password and/or administrator bit (`ObSamUser`
     /// payload). Admin-only.
     SamSetUser = 62,
+    /// Flush a file handle's dirty data to the device (NT `FlushFileBuffers`).
+    FlushFile = 63,
 }
 
 // ═══════════════════════════════════════════════════════════════════════
