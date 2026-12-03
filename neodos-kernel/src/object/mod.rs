@@ -408,6 +408,20 @@ pub fn register_object_tests() {
         }
     });
 
+    test_case!("vfs_revalidate_runtime_dacl", {
+        use crate::security::acl::{ACCESS_READ, ACCESS_WRITE};
+        use crate::security::token::Token;
+        use crate::syscall::revalidate_path;
+
+        let path = "C:\\NeoDOS\\System\\config\\roots.der";
+        let user = Token::new_user();
+        let admin = Token::new_admin();
+        test_eq!(revalidate_path(&user, path, ACCESS_READ), Some(true));
+        test_eq!(revalidate_path(&user, path, ACCESS_WRITE), Some(false));
+        test_eq!(revalidate_path(&admin, path, ACCESS_WRITE), Some(true));
+        test_eq!(revalidate_path(&user, "C:\\does\\not\\exist", ACCESS_WRITE), None);
+    });
+
     test_case!("ob_open_path_non_existent_object_in_namespace", {
         // Path exists in namespace but ObId doesn't match any ObObject
         let admin_token = crate::security::token::Token::new_admin();

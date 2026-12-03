@@ -10,7 +10,7 @@ use crate::syscall::util::is_user_ptr_valid;
 
 mod process;
 mod keyboard;
-mod fs;
+pub(crate) mod fs;
 mod ipc;
 mod net;
 mod registry;
