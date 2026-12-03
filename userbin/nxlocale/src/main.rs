@@ -49,7 +49,7 @@ fn is_cmd(a: &[u8], b: &[u8]) -> bool {
 /// chain and list catalogs. A user run also proves writes are denied; an admin
 /// run rewrites the same language/format and reads it back.
 fn run_selftest(admin: bool) -> u32 {
-    let locale = libi18n::system::locale();
+    let locale = i18n::system::locale();
     let mut chain = [*locale.language(); MAX_CHAIN];
     let chain_len = fallback_chain(locale.language(), &mut chain);
     if chain_len == 0 || !chain[..chain_len].contains(locale.language()) {
@@ -66,11 +66,11 @@ fn run_selftest(admin: bool) -> u32 {
     }
     if admin {
         let language = *locale.language();
-        if libi18n::system::write_system(&language, Some(&language)).is_err() {
+        if i18n::system::write_system(&language, Some(&language)).is_err() {
             write_str(b"[NXLOCALE] FAIL admin set\r\n");
             return 1;
         }
-        let after = libi18n::system::locale();
+        let after = i18n::system::locale();
         if after.language() != &language || after.format() != &language {
             write_str(b"[NXLOCALE] FAIL admin read-back\r\n");
             return 1;
@@ -83,11 +83,11 @@ fn run_selftest(admin: bool) -> u32 {
         return 0;
     }
 
-    let denied = match syscall::sys_cm_open_key(libi18n::system::LOCALE_KEY) {
+    let denied = match syscall::sys_cm_open_key(i18n::system::LOCALE_KEY) {
         Ok(fd) => {
             let result = syscall::sys_cm_set_value(
                 fd,
-                libi18n::system::LANGUAGE_VALUE,
+                i18n::system::LANGUAGE_VALUE,
                 syscall::REG_SZ,
                 locale.language().as_bytes(),
             );
@@ -138,7 +138,7 @@ pub extern "C" fn _start() -> ! {
             syscall::sys_exit(0);
         }
 
-        let locale = libi18n::system::locale();
+        let locale = i18n::system::locale();
         write_str(b"\r\n");
         write_str(tr_id!(IDS_CURRENT).as_bytes());
         write_str(locale.language().as_str().as_bytes());
@@ -220,7 +220,7 @@ pub extern "C" fn _start() -> ! {
             }
         }
 
-        match libi18n::system::write_system(&language, format.as_ref()) {
+        match i18n::system::write_system(&language, format.as_ref()) {
             Ok(()) => {
                 i18n::i18n_reload_all();
                 write_str(b"\r\n");
@@ -238,7 +238,7 @@ pub extern "C" fn _start() -> ! {
     }
 
     if is_cmd(cmd, b"region") || libntargs::eq_switch(cmd, b"/REGION") {
-        let locale = libi18n::system::locale();
+        let locale = i18n::system::locale();
         write_str(b"\r\n");
         write_str(tr_id!(IDS_REGION).as_bytes());
         write_str(b"\r\n");

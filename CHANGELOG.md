@@ -6,6 +6,14 @@
 
 ### Added
 
+- **i18n: `libneodos::i18n` como fachada de `libi18n` (#888).** El facade
+  registra el loader de `i18n.nxl` (sin dependencia circular), guarda cada
+  catálogo como NLTv3 canónico y enruta lookups, plurales y región por el
+  motor, con fallback local. Se eliminan los arrays duplicados de
+  versión/entradas/idioma/región y las preferencias del sistema pasan a
+  `libneodos::i18n::system`. QEMU: kernel 1127, command/shell PASS, traducciones
+  de apps y shell intactas, `[I18N] PASS ...facade`.
+
 - **i18n: packs de idioma (`locale-pack.toml`, #887).** Nuevo crate
   `libi18n-pack` con parser/builder del manifiesto, validación de rutas
   (`<tag>/<app>.nlt`, sin `..` ni rutas absolutas), CRC32 por archivo y

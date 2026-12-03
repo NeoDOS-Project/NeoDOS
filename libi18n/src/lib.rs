@@ -8,18 +8,15 @@
 //! # Fallback
 //!
 //! When `i18n.nxl` is missing or its table is not ABI-compatible,
-//! [`canonical_tag`] falls back to the local [`tag`] parser and messages fall
-//! back to [`legacy_message`], which delegates to `libneodos::i18n`. This keeps
-//! existing binaries working during the migration described in #848.
+//! [`canonical_tag`] falls back to the local [`tag`] parser. The compatibility
+//! facade lives in `libneodos::i18n`, which registers the NXL loader and keeps
+//! the per-process catalog cache.
 
 #![no_std]
 
 pub mod engine;
 pub mod locale;
 pub mod tag;
-
-#[cfg(target_os = "none")]
-pub mod system;
 
 pub use libi18n_abi as abi;
 
@@ -125,6 +122,15 @@ impl<'a> Catalog<'a> {
     /// Domain recorded by `catalog_open`.
     pub fn domain(&self) -> &[u8] {
         &self.view.domain
+    }
+
+    /// Regional-format block, when the catalog carries one.
+    pub fn region(&self) -> Option<libnlt::region::Region<'a>> {
+        if self.view.region.is_null() || self.view.region_len < 2 {
+            return None;
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(self.view.region, self.view.region_len) };
+        libnlt::region::parse(bytes)
     }
 
     /// Diagnostic metadata.
@@ -465,7 +471,7 @@ impl<'a> Context<'a> {
             let len = catalog.get(id, &mut self.scratch)?;
             return core::str::from_utf8(&self.scratch[..len]).map_err(|_| Error::Malformed);
         }
-        legacy_message(id).ok_or(Error::NotFound)
+        Err(Error::Unavailable)
     }
 }
 
@@ -517,19 +523,6 @@ impl<'a> Arg<'a> {
     }
 }
 
-/// Legacy lookup used while `i18n.nxl` is unavailable: the table loaded by
-/// `libneodos::i18n::i18n_load` in this process.
-#[cfg(target_os = "none")]
-pub fn legacy_message(id: u32) -> Option<&'static str> {
-    libneodos::i18n::i18n_try_get_id(id)
-}
-
-/// Host builds have no legacy loader.
-#[cfg(not(target_os = "none"))]
-pub fn legacy_message(_id: u32) -> Option<&'static str> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,10 +547,9 @@ mod tests {
             Catalog::open(b"NLT3", "app").err(),
             Some(Error::Unavailable)
         );
-        assert_eq!(legacy_message(1), None);
         let mut ctx = Context::new();
         assert_eq!(ctx.locale(), "");
-        assert_eq!(ctx.tr(1), Err(Error::NotFound));
+        assert_eq!(ctx.tr(1), Err(Error::Unavailable));
         assert_eq!(
             ctx.init("en-us", "app", b"NLT3").err(),
             Some(Error::Unavailable)
