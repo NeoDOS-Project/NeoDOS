@@ -312,6 +312,12 @@ version 8, version-first.
 Fixed-base (legacy) libraries occupy their designated slot; PIE libraries take
 the first free slot at load time.
 
+An already-loaded PIE is reused by a stable key: a 192-bit hash of its
+**canonicalized, case-insensitive path**. The legacy and canonical spellings
+(`C:\System\Libraries\math.nxl` and `C:\NeoDOS\Libraries\math.nxl`) map to
+the same key and return the same base; two files whose names only differ after
+the old 23-byte prefix get different keys (#777).
+
 ### NXL path resolution
 
 Userland thin clients (`libmath`, `libnet`, `libneodos::console`) resolve the
