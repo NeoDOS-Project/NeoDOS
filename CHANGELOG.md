@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
-## v0.55.0-dev — Unreleased
+## v0.55.1 — Unreleased
 
 ### Security
 
@@ -24,113 +24,20 @@
   `max_entries` a 4096 (`MAX_OB_ENUM_ENTRIES`) y deja de leer el directorio
   completo cuando ya tiene las entradas pedidas. Tests de frontera en
   `register_ob_boundary_tests`.
+
 - **Endurecimiento de ObSetInfo (#812/#813/#817).** `ObjectName` rechaza
   renombrar objetos del namespace y convertir un nombre en ruta (evita fabricar
   rutas VFS para `FileDelete`/`VfsRename`); la DACL solo la cambia el propietario
   o un administrador; fsck, etiqueta de volumen, IP/gateway y control de
   servicios exigen administrador (y `ACCESS_WRITE` en el FS). `label` y `fsck`
   abren con escritura cuando mutan.
+
 - **Hardening del loader NEM (#809/#810/#811).** `ObCreate(Driver)` exige
   administrador y una ruta bajo `C:\System\Drivers` (legacy o canónica); el
   parser rechaza secciones que no caben en `total_mem_size`; las relocaciones
   validan sección, offset y valor de símbolo antes de escribir, y un rechazo
   libera el slot aislado o el fallback de heap. Cobertura end-to-end en
   `cmdtest` (`NEMAUTH-USER`, `NEMAUTH-ADMIN`, `NEMLOAD`).
-- **Cierre del arco de identidad (#38/#65/#67).** `SessionUnlock` (59)
-  re-autentica la contraseña de la sesión y la devuelve a `Active` conservando
-  el token. El spawn dentro de una sesión exige ser su creador, administrador o
-  tener `SE_IMPERSONATE_PRIVILEGE`. `who.nxe` enumera `\Session` con
-  `SessionInfo` y `logoff.nxe` cierra la sesión del shell (que termina al quedar
-  su token invalidado). `RUNAS /user:<cuenta> <comando>` ejecuta un `.NXE` con
-  argumentos en la sesión autenticada; sin comando abre un shell.
-- **Sesiones de login y elevación (#37/#39/#40/#67).** `SessionManager` con
-  objetos `\Session\{id}` (`ObType::Session`, estados Active/Locked/LoggedOff),
-  autenticación de contraseñas SAM (`SHA-256(salt || password)`) y tokens ligados
-  a la sesión: `ObSetInfo(SessionLogon/Lock/Logoff)`, `ObInfoClass::SessionInfo`
-  (52). `SeAccessCheck` deniega tokens de una sesión cerrada. `ObCreate(Process)`
-  bit 33 + fd de sesión en los bits 40..47 lanza un proceso con la identidad
-  autenticada; `neologon.nxe` implementa `LOGON` (cualquier cuenta) y `RUNAS`
-  (solo administradores), que abren un shell en la nueva sesión. Credenciales de
-  desarrollo: `amartinper`/`neodos` (no admin, `-1001`) y
-  `Administrator`/`neodos`; SAM sigue siendo RAM-only.
-- **Identidad no privilegiada real (#767/#768).** SIDs canónicos de
-  `Users` (`S-1-5-32-545`) y `Administrators` (`S-1-5-32-544`); SYSTEM
-  (`S-1-5-18`) y Administrator (`-500`) separados. `Token::from_sam` emite el
-  token desde SAM con grupos; NeoInit lanza el shell como la cuenta no-admin
-  `NeoDOS` mediante el flag de identidad de `ObCreate(Process)`, mientras
-  servicios/NeoInit siguen SYSTEM. `TokenInfo` expone SID/grupos/sesión y los
-  perfiles reciben DACL de propietario. La elevación (`runas`/login) queda en
-  fase 2 (#37/#39/#40).
-- **`dir` muestra el owner NT.** `ObInfoClass::FileSecurity` (50) devuelve
-  `security_id`, owner y group SID; `coredir` consulta cada entrada y añade la
-  columna `OWNER` (por ejemplo `S-1-5-18`). Las entradas con `security_id = 0`
-  reportan el owner del descriptor por defecto. La estructura es aditiva y no
-  cambia `ObEnumEntry`.
-- **Atomicidad de autorización y mutación en Cm (#787).** La ruta, la DACL y la
-  mutación se ejecutan bajo el mismo `CM_MANAGER`; se elimina la ventana en la
-  que una celda podía borrarse y reutilizarse entre autorizar y escribir. Las
-  variantes internas `cm_*_as(token, ...)` permiten probar SYSTEM,
-  Administrators y usuario. Tests de mutación permitida/denegada, reutilización
-  de celda y `native_id` obsoleto; el harness es secuencial y no reproduce SMP.
-- **DACL NT por fichero en NeoFS (#42/#43).** `DirEntryV2` guarda un
-  `security_id` en el padding (sin cambiar el tamaño de 128 bytes) que referencia
-  una tabla persistente de `SecurityDescriptor` (owner, group y DACL con ACEs).
-  `SeAccessCheck` se aplica en `ObOpen`, lectura/escritura, creación, borrado,
-  renombrado y recorrido de directorios; los handles conservan el acceso
-  concedido. Las entradas antiguas (`security_id = 0`) usan un descriptor por
-  defecto: Everyone lee/ejecuta y solo SYSTEM/Administrators escriben. No se
-  usan bits rwx de estilo UNIX. La prueba de aislamiento Ring 3 ya es posible
-  con la identidad no privilegiada de #767.
-- **Autorización real del almacén de confianza.** Las mutaciones del Registry
-  sobre `\Registry\Machine\Software\NeoDOS\Trust` pasan por una DACL en Cm
-  (`cm/security.rs`): `Everyone` puede leer las CAs públicas; crear, escribir o
-  borrar exige administrador. También se protege el borrado de un ancestro
-  (borrado recursivo). Los rechazos devuelven `EPERM`. La aplicación
-  end-to-end sigue dependiendo de identidades no privilegiadas (#767) y de ACLs
-  de VFS (#42/#43).
-- **Límite y revalidación del almacén de CAs.** `MAX_CERTIFICATE_DER` (8 KiB) se
-  aplica al importar y al leer; la consulta tipada del Registry detecta tipo
-  incorrecto, truncamiento y valores sobredimensionados. `anchor_report(now)`
-  vuelve a validar DER, huella SHA-256, `basicConstraints`, `keyUsage.keyCertSign`
-  y fechas, omite las entradas inválidas y las reporta. `certctl status` muestra
-  las ignoradas; `repair` solo limpia corrupción estructural.
-- **Validación de anclas en TLS.** `verify_chain` exige que la raíz sea CA, tenga
-  `keyCertSign` y esté dentro de validez; `pathLenConstraint` se parsea como
-  entero real y el DER debe consumirse completo (sin bytes trailing).
-- **PKI X.509 determinista en tests.** Los tests host generan los certificados
-  en runtime con OpenSSL y fechas fijas (`tools/x509-fixtures`); no se commitea
-  ningún certificado y un fallo de generación nunca se convierte en un test
-  omitido. Cubre RSA PKCS#1/PSS, ECDSA P-256/P-384, CA sin `keyUsage`,
-  `pathLen` 0/1/300, caducados, no-CA, hostname y cadena incorrecta.
-- **SID `Everyone`.** `sid_world()` (`S-1-1-0`) para DACLs de solo lectura.
-
-### Added
-
-- **Importación de CAs de terceros.** `certctl import|list|show|remove|status|
-  repair` guarda CAs en `\Registry\Machine\Software\NeoDOS\Trust\UserCAs\<sha256>`
-  (una clave por certificado; el árbol vive en un hive `SOFTWARE` propio,
-  `C:\NeoDOS\System\config\SOFTWARE.hiv`) y TLS confía en la unión con el
-  bundle de la imagen. Acepta PEM (varios por fichero; ignora bloques de clave) y DER,
-  valida `basicConstraints.cA`/`keyUsage.keyCertSign`/validez, deduplica por
-  SHA-256 y **rechaza certificados de servidor**. Borrar una CA importada no
-  toca las raíces del sistema. Detalles en `docs/security/trust-store.md`.
-- **Trust store versionado y frescura (D8).** El bundle lleva cabecera
-  (`NDTB` + versión + fecha de build + número de certificados); un bundle
-  truncado o editado se rechaza en vez de confiar en un subconjunto. `neocurl`
-  avisa si el bundle está fechado en el futuro o tiene más de dos años (aviso,
-  no fallo).
-- **NeoCfg · Certificados.** Nuevo módulo en la lista principal: muestra las
-  anclas del sistema (solo lectura, con su recuento), lista las CAs de usuario
-  con detalle (sujeto, emisor, validez, huella) y permite importar desde un
-  fichero (PEM/DER) o eliminar solo las importadas, con confirmación. Consume
-  el trust store a través de `CfgPlatform::certificates()`; claves nuevas en
-  `data/locale/{en-US,es-ES,ca-ES}/neocfg.toml` (`i18n_keys.rs` y
-  `libneodos/src/i18n_keymap.rs` regenerados).
-- **System trust store (D8).** La imagen incluye un bundle DER concatenado en
-  `\NeoDOS\System\config\roots.der`, empaquetado por NeoDev desde el store de
-  la máquina anfitriona (`NEODOS_TRUST_BUNDLE` lo sustituye). `libnet` lo lee
-  y lo trocea con `libtls::der::split_certificates`; `neocurl https://…`
-  funciona sin `--ca` y falla cerrado si no hay anclas.
 
 ### Fixed
 
@@ -231,78 +138,33 @@
   file-backed derivan `WRITABLE` del VMA y llevan NX cuando la CPU lo soporta;
   un mapping `PROT_READ` ya no es escribible. Test
   `mmap_page_flags_follow_prot`.
+
 - **Cota del buffer de recepción UDP (#818).** `udp_dispatch` limita cada
   socket a `UDP_RECV_BUF` (16 KiB); un flood remoto ya no puede agotar el heap
   del kernel. Test `net_udp_recv_buffer_capped`.
+
 - **Referencias en duplicación/herencia de handles (#815).** `HandleEntry::duplicate`
   adquiere la referencia Ob y del extremo de pipe; `dup2` y la herencia de
   stdio del hijo la usan, y `close` libera ambos. Cerrar un fd ya no invalida
   el duplicado ni libera el pipe que el hijo sigue usando.
+
 - **Bypass de ACL del padre con `/` o ruta relativa (#816).** `FileCreate` y
   `mkdir` usan `paths::parent_dir`, que acepta `\` y `/` y resuelve la raíz del
   volumen cuando no hay separador. Antes `C:/…` y `C:x` se saltaban la DACL del
   directorio padre. Probe Ring 3 `[PATHSLASH] PASS`.
+
 - **Ventana de usuario 4–36 MB reservada en el buddy (#761).** El kernel ya no
   puede asignar marcos en el rango identity-mapped accesible desde Ring 3, así
   que ninguna page table, heap o buffer del kernel queda aliasado por userland.
   Guard con contador y panic, test de reserva, walk de todas las page tables y
   probe Ring 3 (`USERWIN`) que escribe 16 KiB en la ventana sin corromper el
   kernel. Documentado en `docs/memory/memory.md`.
+
 - **TCP malformado: panic remoto por `data_offset` fuera del segmento (#814).**
   `parse_tcp_segment` comprobaba `data_offset >= 20` pero no que el offset
   cupiera en el segmento; un paquete de 20–39 B con offset 15 hacía
   `&data[60..]` y panicaba el kernel. Ahora se descarta antes de la slice, con
   tests del parser y de `tcp_dispatch`.
-- **Escritura con dos ficheros abiertos en el mismo directorio (#753).** La
-  entrada cacheada de un fichero guardaba la raíz del B-tree del directorio en
-  el momento del `lookup`. Si otro fichero del mismo directorio crecía el árbol
-  después, la segunda escritura insertaba contra una raíz obsoleta y fallaba con
-  `IOError`. `write` usa ahora la raíz actual del directorio padre. Cubierto por
-  `neofs_v2_chunked_write_in_multi_entry_dir` y
-  `neofs_v2_no_shared_blocks_between_files`.
-- **TUI en blanco: EFAULT en las escrituras de `console.nxl`.** Las envolturas
-  de syscall de los NXL (`libconsole-nxl`, `libneodos-nxl`, `libnet-nxl`)
-  dejaban que el compilador asignara los argumentos a `rbx`/`rcx`/`rdx`/`r8`,
-  que el propio bloque escribía: `mov eax, 20` podía borrar `buf` (asignado a
-  `rax`) y el kernel recibía un puntero basura, devolviendo EFAULT. Ahora se
-  copian primero a registros declarados como clobbered y solo después al ABI.
-  `neocfg` (y cualquier TUI que escriba por `console.nxl`) vuelve a dibujar.
-- **Escritura inline parcial (#755).** `file_write` copiaba `new_size` bytes
-  desde un buffer de otra longitud y hacía panic en Ring 0 con cualquier append
-  o sobrescritura parcial de un fichero de hasta 16 B. Ahora preserva el prefijo
-  no sobrescrito, rellena los huecos con ceros y conserva el contenido al pasar
-  de inline a extents.
-- **Carga de imágenes ELF fuera del slot (#762).** `elf::load_elf` ahora recibe
-  una `LoadRegion` obligatoria y valida todos los `PT_LOAD` (dirección dentro de
-  la región, sin solapes, `filesz <= memsz`) **antes** de copiar nada. La ruta de
-  producción de procesos y la de NXL pasaban `addr_space = None`, así que un
-  `.NXE`/`.nxl` con un `p_vaddr` arbitrario escribía en memoria del kernel; las
-  relocalizaciones `R_X86_64_RELATIVE` también comprueban que su destino cae en
-  un segmento de la propia imagen. Nuevos tests cubren el rechazo, que el slot
-  se libera y que los binarios reales de `userbin/` siguen cargando.
-- **Escrituras de fichero en varios trozos (#748, #751).** `file_write` leía el
-  prefijo no sobrescrito con el LBA de bloques en vez de sectores: cualquier
-  fichero escrito en más de un `sys_write` guardaba basura con el tamaño
-  correcto (era el `--ca` con `malformed DER`).
-- **Corrupción de ficheros escritos en varios trozos (#753).** Dos causas
-  encadenadas: (1) un directorio sin árbol propio (`extent_lba == 0`, como
-  `\Users`, `\Program Files` o `\ProgramData` en las imágenes) heredaba la
-  raíz del directorio padre, así que crear una entrada dentro insertaba en el
-  árbol del padre y dejaba a ambos apuntando al mismo árbol: las entradas se
-  duplicaban, un bloque liberado por uno rompía al otro y, en cascada, los datos
-  de un fichero acababan siendo un nodo del B-tree; (2) los datos se quedaban
-  sucios en el page cache mientras el superbloque ya publicaba el nuevo extent,
-  de modo que si la página se descartaba el fichero conservaba el tamaño pero
-  apuntaba al contenido anterior del bloque. Un directorio vacío tiene ahora
-  raíz vacía y `file_write` escribe los bloques al dispositivo antes de
-  publicarlos. `FreeList::free` ignora un rango ya libre (ningún bloque se
-  entrega dos veces) y al montar se reconstruye la free list si la persistida
-  da por libre un bloque que el árbol referencia.
-- **Caché de páginas al liberar bloques COW (#754).** Un bloque liberado
-  conservaba su página cacheada; una entrada sucia podía volcarse después,
-  encima de los datos del fichero que lo reutilizara.
-- **Rutas legacy con doble separador (#750)** y **test del heap-break desde
-  hilos de kernel (#752).**
 
 ### Changed
 
@@ -345,6 +207,189 @@
   #767; `scripts/check-version.sh` vigila la deriva en CI; overview y NEM spec
   describen las capacidades como aislamiento de fallos, no sandbox, con el
   roadmap Ring 3/IOMMU.
+
+## v0.55.0 — 2026-11-25
+
+### Security
+
+- **Cierre del arco de identidad (#38/#65/#67).** `SessionUnlock` (59)
+  re-autentica la contraseña de la sesión y la devuelve a `Active` conservando
+  el token. El spawn dentro de una sesión exige ser su creador, administrador o
+  tener `SE_IMPERSONATE_PRIVILEGE`. `who.nxe` enumera `\Session` con
+  `SessionInfo` y `logoff.nxe` cierra la sesión del shell (que termina al quedar
+  su token invalidado). `RUNAS /user:<cuenta> <comando>` ejecuta un `.NXE` con
+  argumentos en la sesión autenticada; sin comando abre un shell.
+
+## v0.54.0 — 2026-11-25
+
+### Security
+
+- **Sesiones de login y elevación (#37/#39/#40/#67).** `SessionManager` con
+  objetos `\Session\{id}` (`ObType::Session`, estados Active/Locked/LoggedOff),
+  autenticación de contraseñas SAM (`SHA-256(salt || password)`) y tokens ligados
+  a la sesión: `ObSetInfo(SessionLogon/Lock/Logoff)`, `ObInfoClass::SessionInfo`
+  (52). `SeAccessCheck` deniega tokens de una sesión cerrada. `ObCreate(Process)`
+  bit 33 + fd de sesión en los bits 40..47 lanza un proceso con la identidad
+  autenticada; `neologon.nxe` implementa `LOGON` (cualquier cuenta) y `RUNAS`
+  (solo administradores), que abren un shell en la nueva sesión. Credenciales de
+  desarrollo: `amartinper`/`neodos` (no admin, `-1001`) y
+  `Administrator`/`neodos`; SAM sigue siendo RAM-only.
+
+## v0.53.0 — 2026-11-18
+
+### Security
+
+- **Identidad no privilegiada real (#767/#768).** SIDs canónicos de
+  `Users` (`S-1-5-32-545`) y `Administrators` (`S-1-5-32-544`); SYSTEM
+  (`S-1-5-18`) y Administrator (`-500`) separados. `Token::from_sam` emite el
+  token desde SAM con grupos; NeoInit lanza el shell como la cuenta no-admin
+  `NeoDOS` mediante el flag de identidad de `ObCreate(Process)`, mientras
+  servicios/NeoInit siguen SYSTEM. `TokenInfo` expone SID/grupos/sesión y los
+  perfiles reciben DACL de propietario. La elevación (`runas`/login) queda en
+  fase 2 (#37/#39/#40).
+
+- **`dir` muestra el owner NT.** `ObInfoClass::FileSecurity` (50) devuelve
+  `security_id`, owner y group SID; `coredir` consulta cada entrada y añade la
+  columna `OWNER` (por ejemplo `S-1-5-18`). Las entradas con `security_id = 0`
+  reportan el owner del descriptor por defecto. La estructura es aditiva y no
+  cambia `ObEnumEntry`.
+
+- **Atomicidad de autorización y mutación en Cm (#787).** La ruta, la DACL y la
+  mutación se ejecutan bajo el mismo `CM_MANAGER`; se elimina la ventana en la
+  que una celda podía borrarse y reutilizarse entre autorizar y escribir. Las
+  variantes internas `cm_*_as(token, ...)` permiten probar SYSTEM,
+  Administrators y usuario. Tests de mutación permitida/denegada, reutilización
+  de celda y `native_id` obsoleto; el harness es secuencial y no reproduce SMP.
+
+- **DACL NT por fichero en NeoFS (#42/#43).** `DirEntryV2` guarda un
+  `security_id` en el padding (sin cambiar el tamaño de 128 bytes) que referencia
+  una tabla persistente de `SecurityDescriptor` (owner, group y DACL con ACEs).
+  `SeAccessCheck` se aplica en `ObOpen`, lectura/escritura, creación, borrado,
+  renombrado y recorrido de directorios; los handles conservan el acceso
+  concedido. Las entradas antiguas (`security_id = 0`) usan un descriptor por
+  defecto: Everyone lee/ejecuta y solo SYSTEM/Administrators escriben. No se
+  usan bits rwx de estilo UNIX. La prueba de aislamiento Ring 3 ya es posible
+  con la identidad no privilegiada de #767.
+
+- **Autorización real del almacén de confianza.** Las mutaciones del Registry
+  sobre `\Registry\Machine\Software\NeoDOS\Trust` pasan por una DACL en Cm
+  (`cm/security.rs`): `Everyone` puede leer las CAs públicas; crear, escribir o
+  borrar exige administrador. También se protege el borrado de un ancestro
+  (borrado recursivo). Los rechazos devuelven `EPERM`. La aplicación
+  end-to-end sigue dependiendo de identidades no privilegiadas (#767) y de ACLs
+  de VFS (#42/#43).
+
+- **Límite y revalidación del almacén de CAs.** `MAX_CERTIFICATE_DER` (8 KiB) se
+  aplica al importar y al leer; la consulta tipada del Registry detecta tipo
+  incorrecto, truncamiento y valores sobredimensionados. `anchor_report(now)`
+  vuelve a validar DER, huella SHA-256, `basicConstraints`, `keyUsage.keyCertSign`
+  y fechas, omite las entradas inválidas y las reporta. `certctl status` muestra
+  las ignoradas; `repair` solo limpia corrupción estructural.
+
+- **Validación de anclas en TLS.** `verify_chain` exige que la raíz sea CA, tenga
+  `keyCertSign` y esté dentro de validez; `pathLenConstraint` se parsea como
+  entero real y el DER debe consumirse completo (sin bytes trailing).
+
+- **PKI X.509 determinista en tests.** Los tests host generan los certificados
+  en runtime con OpenSSL y fechas fijas (`tools/x509-fixtures`); no se commitea
+  ningún certificado y un fallo de generación nunca se convierte en un test
+  omitido. Cubre RSA PKCS#1/PSS, ECDSA P-256/P-384, CA sin `keyUsage`,
+  `pathLen` 0/1/300, caducados, no-CA, hostname y cadena incorrecta.
+
+- **SID `Everyone`.** `sid_world()` (`S-1-1-0`) para DACLs de solo lectura.
+
+### Added
+
+- **Importación de CAs de terceros.** `certctl import|list|show|remove|status|
+  repair` guarda CAs en `\Registry\Machine\Software\NeoDOS\Trust\UserCAs\<sha256>`
+  (una clave por certificado; el árbol vive en un hive `SOFTWARE` propio,
+  `C:\NeoDOS\System\config\SOFTWARE.hiv`) y TLS confía en la unión con el
+  bundle de la imagen. Acepta PEM (varios por fichero; ignora bloques de clave) y DER,
+  valida `basicConstraints.cA`/`keyUsage.keyCertSign`/validez, deduplica por
+  SHA-256 y **rechaza certificados de servidor**. Borrar una CA importada no
+  toca las raíces del sistema. Detalles en `docs/security/trust-store.md`.
+
+- **Trust store versionado y frescura (D8).** El bundle lleva cabecera
+  (`NDTB` + versión + fecha de build + número de certificados); un bundle
+  truncado o editado se rechaza en vez de confiar en un subconjunto. `neocurl`
+  avisa si el bundle está fechado en el futuro o tiene más de dos años (aviso,
+  no fallo).
+
+- **NeoCfg · Certificados.** Nuevo módulo en la lista principal: muestra las
+  anclas del sistema (solo lectura, con su recuento), lista las CAs de usuario
+  con detalle (sujeto, emisor, validez, huella) y permite importar desde un
+  fichero (PEM/DER) o eliminar solo las importadas, con confirmación. Consume
+  el trust store a través de `CfgPlatform::certificates()`; claves nuevas en
+  `data/locale/{en-US,es-ES,ca-ES}/neocfg.toml` (`i18n_keys.rs` y
+  `libneodos/src/i18n_keymap.rs` regenerados).
+
+- **System trust store (D8).** La imagen incluye un bundle DER concatenado en
+  `\NeoDOS\System\config\roots.der`, empaquetado por NeoDev desde el store de
+  la máquina anfitriona (`NEODOS_TRUST_BUNDLE` lo sustituye). `libnet` lo lee
+  y lo trocea con `libtls::der::split_certificates`; `neocurl https://…`
+  funciona sin `--ca` y falla cerrado si no hay anclas.
+
+### Fixed
+
+- **Escritura con dos ficheros abiertos en el mismo directorio (#753).** La
+  entrada cacheada de un fichero guardaba la raíz del B-tree del directorio en
+  el momento del `lookup`. Si otro fichero del mismo directorio crecía el árbol
+  después, la segunda escritura insertaba contra una raíz obsoleta y fallaba con
+  `IOError`. `write` usa ahora la raíz actual del directorio padre. Cubierto por
+  `neofs_v2_chunked_write_in_multi_entry_dir` y
+  `neofs_v2_no_shared_blocks_between_files`.
+
+- **TUI en blanco: EFAULT en las escrituras de `console.nxl`.** Las envolturas
+  de syscall de los NXL (`libconsole-nxl`, `libneodos-nxl`, `libnet-nxl`)
+  dejaban que el compilador asignara los argumentos a `rbx`/`rcx`/`rdx`/`r8`,
+  que el propio bloque escribía: `mov eax, 20` podía borrar `buf` (asignado a
+  `rax`) y el kernel recibía un puntero basura, devolviendo EFAULT. Ahora se
+  copian primero a registros declarados como clobbered y solo después al ABI.
+  `neocfg` (y cualquier TUI que escriba por `console.nxl`) vuelve a dibujar.
+
+- **Escritura inline parcial (#755).** `file_write` copiaba `new_size` bytes
+  desde un buffer de otra longitud y hacía panic en Ring 0 con cualquier append
+  o sobrescritura parcial de un fichero de hasta 16 B. Ahora preserva el prefijo
+  no sobrescrito, rellena los huecos con ceros y conserva el contenido al pasar
+  de inline a extents.
+
+- **Carga de imágenes ELF fuera del slot (#762).** `elf::load_elf` ahora recibe
+  una `LoadRegion` obligatoria y valida todos los `PT_LOAD` (dirección dentro de
+  la región, sin solapes, `filesz <= memsz`) **antes** de copiar nada. La ruta de
+  producción de procesos y la de NXL pasaban `addr_space = None`, así que un
+  `.NXE`/`.nxl` con un `p_vaddr` arbitrario escribía en memoria del kernel; las
+  relocalizaciones `R_X86_64_RELATIVE` también comprueban que su destino cae en
+  un segmento de la propia imagen. Nuevos tests cubren el rechazo, que el slot
+  se libera y que los binarios reales de `userbin/` siguen cargando.
+
+- **Escrituras de fichero en varios trozos (#748, #751).** `file_write` leía el
+  prefijo no sobrescrito con el LBA de bloques en vez de sectores: cualquier
+  fichero escrito en más de un `sys_write` guardaba basura con el tamaño
+  correcto (era el `--ca` con `malformed DER`).
+
+- **Corrupción de ficheros escritos en varios trozos (#753).** Dos causas
+  encadenadas: (1) un directorio sin árbol propio (`extent_lba == 0`, como
+  `\Users`, `\Program Files` o `\ProgramData` en las imágenes) heredaba la
+  raíz del directorio padre, así que crear una entrada dentro insertaba en el
+  árbol del padre y dejaba a ambos apuntando al mismo árbol: las entradas se
+  duplicaban, un bloque liberado por uno rompía al otro y, en cascada, los datos
+  de un fichero acababan siendo un nodo del B-tree; (2) los datos se quedaban
+  sucios en el page cache mientras el superbloque ya publicaba el nuevo extent,
+  de modo que si la página se descartaba el fichero conservaba el tamaño pero
+  apuntaba al contenido anterior del bloque. Un directorio vacío tiene ahora
+  raíz vacía y `file_write` escribe los bloques al dispositivo antes de
+  publicarlos. `FreeList::free` ignora un rango ya libre (ningún bloque se
+  entrega dos veces) y al montar se reconstruye la free list si la persistida
+  da por libre un bloque que el árbol referencia.
+
+- **Caché de páginas al liberar bloques COW (#754).** Un bloque liberado
+  conservaba su página cacheada; una entrada sucia podía volcarse después,
+  encima de los datos del fichero que lo reutilizara.
+
+- **Rutas legacy con doble separador (#750)** y **test del heap-break desde
+  hilos de kernel (#752).**
+
+### Changed
 
 - **ABI de `console.nxl` declarado una sola vez (#594).** `libconsole-nxl` y
   `libneodos::console` mantenían copias byte a byte de `ConsoleAbiTable`; ahora

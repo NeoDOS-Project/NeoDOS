@@ -44,7 +44,7 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         kwarn!(LogSubsys::Kernel, "Version mismatch: bootloader v{:x}, kernel v{:x}",
             bootloader_version, KERNEL_VERSION_CODE);
     } else {
-        kinfo!(LogSubsys::Kernel, "Bootloader version: v0.10.1 (compatible)");
+        kinfo!(LogSubsys::Kernel, "Bootloader version: v{} (compatible)", env!("CARGO_PKG_VERSION"));
     }
 
     kinfo!(LogSubsys::Kernel, "Graphics initialized: {}x{}", boot_info.fb_info.width, boot_info.fb_info.height);
