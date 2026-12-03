@@ -2256,6 +2256,40 @@ pub fn register_neodos_v2_tests() {
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 
+    crate::test_case!("neofs_v2_profiles_on_empty_users_container", {
+        use crate::security::access::descriptor_for_token;
+        use crate::security::acl::serialize_security_descriptor;
+        use crate::security::token::Token;
+
+        let sectors = alloc::vec![[0u8; 512]; 4096];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        // The builder leaves \Users as an empty directory (root lba 0).
+        fs.mkdir(0, "Users").unwrap();
+        let users = fs.lookup(0, "Users").unwrap().inode;
+        fs.create(users, ".empty").unwrap();
+        fs.remove_file(users, ".empty").unwrap();
+        crate::test_eq!(fs.inode_cache[users as usize].as_ref().unwrap().root, 0);
+
+        let sd = descriptor_for_token(&Token::new_admin());
+        let bytes = serialize_security_descriptor(&sd).unwrap();
+        for user in ["NeoDOS", "Guest"] {
+            fs.mkdir(users, user).unwrap();
+            let u = fs.lookup(users, user).unwrap().inode;
+            for sub in ["Desktop", "Documents", "AppData"] {
+                fs.mkdir(u, sub).unwrap();
+            }
+            fs.set_security_bytes(u, &bytes).unwrap();
+        }
+        for user in ["NeoDOS", "Guest"] {
+            let u = fs.lookup(users, user).expect("profile resolves").inode;
+            crate::test_true!(fs.security_bytes(u).is_some());
+        }
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
     crate::test_case!("neofs_v2_directory_becomes_empty_then_grows", {
         let sectors = alloc::vec![[0u8; 512]; 2048];
         let dev_id = crate::fs::fsck::register_test_device(sectors);
