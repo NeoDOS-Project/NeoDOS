@@ -53,31 +53,20 @@ fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
 }
 
-fn as_utc(dt: &DateTime) -> libntp::UtcDateTime {
-    libntp::UtcDateTime {
-        second: dt.second,
-        minute: dt.minute,
-        hour: dt.hour,
-        day: dt.day,
-        month: dt.month,
-        year: dt.year,
-    }
-}
-
 fn show_date(dt: &DateTime) {
-    let utc = as_utc(dt);
-    let mut buf = [0u8; 16];
-    let n = libntp::format_date(&utc, &mut buf);
+    // #886: the catalog's regional profile decides the date pattern; without
+    // a region block this falls back to ISO `YYYY-MM-DD`.
+    let mut buf = [0u8; 32];
+    let text = i18n::i18n_format_date(dt.year as i32, dt.month, dt.day, false, &mut buf);
     write_str(tr_id!(IDS_CUR_DATE).as_bytes());
-    write_str(&buf[..n]);
+    write_str(text.as_bytes());
 }
 
 fn show_time(dt: &DateTime) {
-    let utc = as_utc(dt);
-    let mut buf = [0u8; 16];
-    let n = libntp::format_time(&utc, &mut buf);
+    let mut buf = [0u8; 32];
+    let text = i18n::i18n_format_time(dt.hour, dt.minute, dt.second, &mut buf);
     write_str(tr_id!(IDS_CUR_TIME).as_bytes());
-    write_str(&buf[..n]);
+    write_str(text.as_bytes());
 }
 
 fn get_datetime_via_ob(dt: &mut DateTime, class: ObInfoClass) -> Result<(), i64> {
@@ -232,6 +221,24 @@ pub extern "C" fn _start() -> ! {
     }
     let arglen = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     let trimmed = core::str::from_utf8(libneodos::args::trim_ascii(&raw[..arglen])).unwrap_or("");
+
+    // #886: prove the regional profile is used without depending on the RTC.
+    if trimmed.eq_ignore_ascii_case("/SELFTEST") {
+        let mut date_buf = [0u8; 32];
+        let date = i18n::i18n_format_date(2026, 12, 3, false, &mut date_buf);
+        let mut time_buf = [0u8; 32];
+        let time = i18n::i18n_format_time(13, 5, 9, &mut time_buf);
+        if date == "2026-12-03" || !time.contains(':') {
+            write_str(b"[DATETIME] FAIL regional format not applied\r\n");
+            syscall::sys_exit(1);
+        }
+        write_str(b"[DATETIME] PASS date=");
+        write_str(date.as_bytes());
+        write_str(b" time=");
+        write_str(time.as_bytes());
+        write_str(b"\r\n");
+        syscall::sys_exit(0);
+    }
 
     let mut show_d = false;
     let mut show_t = false;

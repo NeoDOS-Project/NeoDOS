@@ -39,3 +39,14 @@ IDS_REGION = "Formats regionals:"
 IDS_REGION_NONE = "No hi ha formats regionals carregats"
 IDS_RTL_ON = "Direcció del text: de dreta a esquerra"
 IDS_RTL_OFF = "Direcció del text: d'esquerra a dreta"
+
+[region]
+decimal_separator = ","
+thousands_separator = "."
+currency_symbol = "€"
+date_short = "dd/MM/yyyy"
+date_long = "d 'de' MMMM 'de' yyyy"
+time_pattern = "HH:mm:ss"
+time_24h = true
+currency_before = false
+group_thousands = true

@@ -6,6 +6,17 @@
 
 ### Added
 
+- **i18n: formatos regionales en `i18n.nxl` (#886).** `format_number`,
+  `format_currency`, `format_percent`, `format_date`, `format_time` y
+  `format_unit` usan el bloque regional del catálogo (separadores, agrupación,
+  símbolo y posición de moneda, patrones de fecha/hora, 12/24h y unidades
+  acotadas). `libi18n` expone los métodos, `libi18n-core` concentra el
+  formateo con vectores CLDR en/es/ca, y la sonda Ring 3 decodifica perfiles
+  en-US/es-ES/ca-ES y valida número/moneda/porcentaje/fecha/hora/unidad.
+  `datetime` y `nxlocale region` usan el perfil real de su catálogo
+  (`[DATETIME] PASS date=03/12/2026 time=13:05:09`, `sample number:
+  1.234.567`).
+
 - **i18n: decodificación, plurales y formato de mensajes (#885).**
   `catalog_decode` materializa NLTv3 comprimido y UTF-16LE como NLTv3 UTF-8
   canónico en buffers del llamante (sin estado en la NXL); `catalog_get_plural`
@@ -113,6 +124,10 @@
   sin depender de `userbin` (`test = false`).
 
 ### Fixed
+
+- **Moneda sin espacio en locales con símbolo delante (#886).** `en-US`
+  renderiza `$1,234.56` en vez de `$ 1,234.56`; los locales con símbolo
+  detrás (`es-ES`, `ca-ES`) conservan `1.234,56 €`.
 
 - **DACL de `SOFTWARE.hiv` en el primer flush (#786).** Test de kernel que
   crea la clave de sonda, fuerza el primer flush real a VFS y comprueba sobre

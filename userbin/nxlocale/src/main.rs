@@ -60,6 +60,10 @@ fn run_selftest(admin: bool) -> u32 {
         write_str(b"[NXLOCALE] FAIL no locales\r\n");
         return 1;
     }
+    if i18n::i18n_region().is_none() {
+        write_str(b"[NXLOCALE] FAIL no regional profile\r\n");
+        return 1;
+    }
     if admin {
         let language = *locale.language();
         if libi18n::system::write_system(&language, Some(&language)).is_err() {
@@ -103,7 +107,7 @@ fn run_selftest(admin: bool) -> u32 {
     write_str(locale.format().as_str().as_bytes());
     write_str(b" chain=");
     write_str(chain[0].as_str().as_bytes());
-    write_str(b" acl=denied\r\n");
+    write_str(b" region=ok acl=denied\r\n");
     0
 }
 
@@ -240,6 +244,14 @@ pub extern "C" fn _start() -> ! {
         write_str(b"\r\n");
         write_str(b"  format: ");
         write_str(locale.format().as_str().as_bytes());
+        write_str(b"\r\n");
+        let mut number = [0u8; 32];
+        write_str(b"  sample number: ");
+        write_str(i18n::i18n_format_number(1_234_567, &mut number).as_bytes());
+        write_str(b"\r\n");
+        let mut date = [0u8; 32];
+        write_str(b"  sample date: ");
+        write_str(i18n::i18n_format_date(2026, 12, 3, false, &mut date).as_bytes());
         write_str(b"\r\n");
         match i18n::i18n_region() {
             Some(r) => {

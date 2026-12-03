@@ -204,6 +204,9 @@ pub extern "C" fn _start() -> ! {
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "LOCALEAUTH-ADMIN", false, b"LOCALEAUTH-ADMIN");
         try_spawn_test_with_args("C:\\Programs\\nxlocale.nxe", "NXLOCALE", true, b"/SELFTEST");
         try_spawn_test_with_args("C:\\Programs\\nxlocale.nxe", "NXLOCALE-ADMIN", false, b"/SELFTEST:ADMIN");
+        // #886: graphical-free regional data and datetime integration.
+        try_spawn_test_with_args("C:\\Programs\\nxlocale.nxe", "NXLOCALE-REGION", true, b"region");
+        try_spawn_test_with_args("C:\\Programs\\datetime.nxe", "DATETIME", true, b"/SELFTEST");
         try_spawn_test("C:\\Programs\\cmdtest.nxe", "CMDTEST");
         try_spawn_test("C:\\System\\Tools\\tcptest.nxe", "TCPTEST");
         try_spawn_test("C:\\System\\Tools\\netcli.nxe", "NETCLI");

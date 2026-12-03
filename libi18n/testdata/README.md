@@ -17,3 +17,7 @@ nltc libi18n/testdata/plural.toml libi18n/testdata/plural.nlt --utf16
 
 It stores the payload compressed and UTF-16LE (plus a signature the engine
 ignores), so it exercises the decode path, plural selection and formatting.
+
+`region-en.nlt`, `region-es.nlt` and `region-ca.nlt` are compiled from
+`region-*.toml` (default compression) and carry the phase 4 regional profile
+used by the Ring 3 formatting probe.

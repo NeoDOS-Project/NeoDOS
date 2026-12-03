@@ -65,6 +65,9 @@ pub struct I18nCatalog {
     /// NLT language id, needed by CLDR plural selection.
     pub language_id: u32,
     pub _pad0: u32,
+    /// Optional regional-format block inside the caller's bytes.
+    pub region: *const u8,
+    pub region_len: usize,
     /// NLT payload (index + string blob) inside the caller's bytes.
     pub payload: *const u8,
     pub payload_len: usize,
@@ -81,6 +84,18 @@ pub struct I18nArg {
     pub text: *const u8,
     pub text_len: usize,
 }
+
+/// Measurement units accepted by `format_unit`.
+pub const I18N_UNIT_METER: u32 = 0;
+pub const I18N_UNIT_KILOMETER: u32 = 1;
+pub const I18N_UNIT_KILOGRAM: u32 = 2;
+pub const I18N_UNIT_GRAM: u32 = 3;
+pub const I18N_UNIT_SECOND: u32 = 4;
+pub const I18N_UNIT_MINUTE: u32 = 5;
+pub const I18N_UNIT_HOUR: u32 = 6;
+pub const I18N_UNIT_CELSIUS: u32 = 7;
+pub const I18N_UNIT_BYTE: u32 = 8;
+pub const I18N_UNIT_KILOBYTE: u32 = 9;
 
 /// Argument kinds for [`I18nArg::kind`].
 pub const I18N_ARG_STR: u32 = 0;
@@ -116,6 +131,9 @@ pub const I18N_FEATURE_FORMAT_DATE: u64 = 1 << 4;
 pub const I18N_FEATURE_FORMAT_UNIT: u64 = 1 << 5;
 pub const I18N_FEATURE_DECODE: u64 = 1 << 6;
 pub const I18N_FEATURE_MESSAGE_FORMAT: u64 = 1 << 7;
+pub const I18N_FEATURE_FORMAT_NUMBER_IMPL: u64 = 1 << 8;
+pub const I18N_FEATURE_FORMAT_DATE_IMPL: u64 = 1 << 9;
+pub const I18N_FEATURE_FORMAT_UNIT_IMPL: u64 = 1 << 10;
 
 /// Export table published by `i18n.nxl` at its image base.
 ///
@@ -151,6 +169,32 @@ pub struct I18nAbiTable {
         usize,
         *mut usize,
     ) -> i64,
+    /// Format an integer using the catalog's regional profile.
+    pub format_number:
+        unsafe extern "C" fn(*const I18nCatalog, i64, *mut u8, usize, *mut usize) -> i64,
+    /// Format a currency amount in minor units (`10^decimals`).
+    pub format_currency:
+        unsafe extern "C" fn(*const I18nCatalog, i64, u8, *mut u8, usize, *mut usize) -> i64,
+    /// Format a percentage value scaled by `10^decimals`.
+    pub format_percent:
+        unsafe extern "C" fn(*const I18nCatalog, i64, u8, *mut u8, usize, *mut usize) -> i64,
+    /// Format a civil date; `style` 0 = short, 1 = long.
+    pub format_date: unsafe extern "C" fn(
+        *const I18nCatalog,
+        i32,
+        u8,
+        u8,
+        u8,
+        *mut u8,
+        usize,
+        *mut usize,
+    ) -> i64,
+    /// Format a civil time.
+    pub format_time:
+        unsafe extern "C" fn(*const I18nCatalog, u8, u8, u8, *mut u8, usize, *mut usize) -> i64,
+    /// Format a measurement unit (`I18N_UNIT_*`).
+    pub format_unit:
+        unsafe extern "C" fn(*const I18nCatalog, i64, u32, u8, *mut u8, usize, *mut usize) -> i64,
     pub _reserved: [u64; 8],
 }
 
@@ -184,6 +228,7 @@ mod tests {
         assert!(I18N_ABI_MIN_SIZE as usize <= size_of::<I18nAbiTable>());
         assert!(I18N_ABI_MIN_SIZE >= offset_of!(I18nAbiTable, capabilities) as u32 + 8);
         assert!(I18N_ABI_MIN_SIZE >= offset_of!(I18nAbiTable, message_format) as u32 + 8);
+        assert!(I18N_ABI_MIN_SIZE >= offset_of!(I18nAbiTable, format_unit) as u32 + 8);
         assert!(I18N_ABI_MIN_SIZE < size_of::<I18nAbiTable>() as u32);
         assert_eq!(I18N_ABI_MIN_SIZE % 8, 0);
     }

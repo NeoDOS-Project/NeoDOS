@@ -1,0 +1,21 @@
+# Phase 4 fixture (#886): es-ES regional profile.
+[meta]
+app = "i18nregion"
+language = "es-ES"
+
+[ids]
+HELLO = 1
+
+[strings]
+HELLO = "region"
+
+[region]
+decimal_separator = ","
+thousands_separator = "."
+currency_symbol = "€"
+date_short = "dd/MM/yyyy"
+date_long = "d 'de' MMMM 'de' yyyy"
+time_pattern = "HH:mm:ss"
+time_24h = true
+currency_before = false
+group_thousands = true

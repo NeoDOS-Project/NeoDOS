@@ -120,7 +120,11 @@ fn put(out: &mut [u8], pos: usize, bytes: &[u8]) -> usize {
 pub fn format_number(value: i64, region: &Region<'_>, out: &mut [u8]) -> usize {
     let mut digits = [0u8; 24];
     let neg = value < 0;
-    let mut mag = if neg { (value as i128).unsigned_abs() as u64 } else { value as u64 };
+    let mut mag = if neg {
+        (value as i128).unsigned_abs() as u64
+    } else {
+        value as u64
+    };
     let mut n = 0usize;
     if mag == 0 {
         digits[0] = b'0';
@@ -152,19 +156,15 @@ pub fn format_number(value: i64, region: &Region<'_>, out: &mut [u8]) -> usize {
 }
 
 /// Format a currency amount. `value` is in minor units scaled by `10^decimals`.
-pub fn format_currency(
-    value: i64,
-    decimals: u8,
-    region: &Region<'_>,
-    out: &mut [u8],
-) -> usize {
+pub fn format_currency(value: i64, decimals: u8, region: &Region<'_>, out: &mut [u8]) -> usize {
     let mut pos = 0usize;
     if region.currency_before {
+        // Symbol-first locales (en-US) write `$1,234.56` without a space.
         pos = put(out, pos, region.currency_symbol.as_bytes());
-        pos = put(out, pos, b" ");
     }
     pos = put_scaled(value, decimals, region, out, pos);
     if !region.currency_before {
+        // Symbol-after locales (es-ES, ca-ES) separate with a space.
         pos = put(out, pos, b" ");
         pos = put(out, pos, region.currency_symbol.as_bytes());
     }
@@ -176,7 +176,11 @@ fn put_scaled(value: i64, decimals: u8, region: &Region<'_>, out: &mut [u8], pos
         return format_number(value, region, &mut out[pos..]) + pos;
     }
     let neg = value < 0;
-    let mut mag = if neg { (value as i128).unsigned_abs() as u64 } else { value as u64 };
+    let mut mag = if neg {
+        (value as i128).unsigned_abs() as u64
+    } else {
+        value as u64
+    };
     let scale = 10u64.pow(decimals as u32);
     let int_part = mag / scale;
     mag %= scale;
@@ -206,18 +210,16 @@ pub fn format_date(
     region: &Region<'_>,
     out: &mut [u8],
 ) -> usize {
-    let pattern = if long { region.date_long } else { region.date_short };
+    let pattern = if long {
+        region.date_long
+    } else {
+        region.date_short
+    };
     render_pattern(pattern, year, month, day, 0, 0, 0, region, out)
 }
 
 /// Format a time using `region.time_pattern`.
-pub fn format_time(
-    hour: u8,
-    minute: u8,
-    second: u8,
-    region: &Region<'_>,
-    out: &mut [u8],
-) -> usize {
+pub fn format_time(hour: u8, minute: u8, second: u8, region: &Region<'_>, out: &mut [u8]) -> usize {
     render_pattern(
         region.time_pattern,
         0,
@@ -369,7 +371,15 @@ mod tests {
     fn es_region() -> [u8; 64] {
         let mut buf = [0u8; 64];
         let n = encode(
-            ",", ".", "€", "dd/MM/yyyy", "d 'de' MMMM 'de' yyyy", "HH:mm:ss", true, false, true,
+            ",",
+            ".",
+            "€",
+            "dd/MM/yyyy",
+            "d 'de' MMMM 'de' yyyy",
+            "HH:mm:ss",
+            true,
+            false,
+            true,
             &mut buf,
         )
         .unwrap();
@@ -404,6 +414,19 @@ mod tests {
         let mut out = [0u8; 32];
         let n = format_currency(123456, 2, &r, &mut out);
         assert_eq!(core::str::from_utf8(&out[..n]).unwrap(), "1.234,56 €");
+    }
+
+    #[test]
+    fn currency_before_has_no_space() {
+        let raw = [
+            1u8, 0x06, b'.', 0, b',', 0, b'$', 0, b'M', b'M', b'/', b'd', b'd', b'/', b'y', b'y',
+            b'y', b'y', 0, b'M', b'M', b'M', b'M', b' ', b'd', b',', b' ', b'y', b'y', b'y', b'y',
+            0, b'h', b'h', b':', b'm', b'm', 0,
+        ];
+        let r = parse(&raw).unwrap();
+        let mut out = [0u8; 32];
+        let n = format_currency(123456, 2, &r, &mut out);
+        assert_eq!(core::str::from_utf8(&out[..n]).unwrap(), "$1,234.56");
     }
 
     #[test]

@@ -37,3 +37,14 @@ IDS_USAGE_LINE7 = "         e.g. datetime /S 03/10/26 14:30:00"
 IDS_ERR_SET_FAIL = "Failed to set date/time"
 IDS_USAGE_LINE8 = "  (no flags = show both date and time)"
 IDS_UTC_SUFFIX = " (UTC)"
+
+[region]
+decimal_separator = "."
+thousands_separator = ","
+currency_symbol = "$"
+date_short = "MM/dd/yyyy"
+date_long = "MMMM d, yyyy"
+time_pattern = "hh:mm:ss A"
+time_24h = false
+currency_before = true
+group_thousands = true
