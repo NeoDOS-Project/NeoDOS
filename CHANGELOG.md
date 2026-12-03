@@ -134,6 +134,16 @@
 
 ### Fixed
 
+- **Orden datos → metadatos y `FlushFileBuffers` (#757).** NeoFS vuelca el
+  rango de extents escrito (`PageCache::flush_range`) antes de insertar el
+  `DirEntry` y publicar la raíz; `save_sb` propaga los errores de escritura del
+  superblock y de la tabla de snapshots en vez de descartarlos. Nueva clase
+  `ObSetInfoClass::FlushFile = 63` y wrapper `ob_flush_file` (solo handles con
+  escritura); `neocurl` y `cm_flush_key` la usan antes de cerrar/marcar limpio.
+  Tests: `page_cache_flush_range_only_range`,
+  `neofs_v2_write_survives_unordered_reset`,
+  `flush_file_requires_write_access`.
+
 - **Un DACL ya no repunta la raíz de un directorio (#792).** Al publicar el
   `security_id` de un directorio, `set_security_bytes` reescribía su `c.root`
   con el árbol del padre. Los `mkdir`/`create` posteriores (perfiles de

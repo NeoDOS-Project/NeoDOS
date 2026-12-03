@@ -15,6 +15,12 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::FileCreate as u32
         || info_class == ObSetInfoClass::FileDelete as u32
         || info_class == ObSetInfoClass::FsckRepair as u32
+        || info_class == ObSetInfoClass::FlushFile as u32
+}
+
+/// `FlushFileBuffers` needs a writable handle.
+pub(crate) fn flush_access_allowed(access: u32) -> bool {
+    access & crate::security::acl::ACCESS_WRITE != 0
 }
 
 /// Dispatch the `fs` info classes.
@@ -93,8 +99,7 @@ pub(super) fn dispatch(
                 Err(_) => err_to_u64(SyscallError::Io),
             }
         }
-        _ if info_class == ObSetInfoClass::WriteContent as u32 => {
-            if entry.obj_type() == Some(crate::object::ObType::Filesystem)
+        _ if info_class == ObSetInfoClass::WriteContent as u32 => {            if entry.obj_type() == Some(crate::object::ObType::Filesystem)
                 && entry.access & crate::security::acl::ACCESS_WRITE == 0
             {
                 return err_to_u64(SyscallError::Perm);
@@ -140,6 +145,23 @@ pub(super) fn dispatch(
                     });
                     bytes_written as u64
                 }
+                Err(_) => err_to_u64(SyscallError::Io),
+            }
+        }
+        _ if info_class == ObSetInfoClass::FlushFile as u32 => {
+            if entry.obj_type() != Some(crate::object::ObType::Filesystem) {
+                return err_to_u64(SyscallError::Inval);
+            }
+            if !flush_access_allowed(entry.access) {
+                return err_to_u64(SyscallError::Perm);
+            }
+            let drive = entry.drive().unwrap_or(0xFF);
+            if drive == 0xFF {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let inode = entry.native_id().unwrap_or(0) as u32;
+            match crate::globals::with_vfs(|vfs| vfs.sync(drive as usize, inode)) {
+                Ok(()) => 0,
                 Err(_) => err_to_u64(SyscallError::Io),
             }
         }

@@ -377,6 +377,12 @@ Built-in and seeded accounts (RID < 1002, plus `SYSTEM`) cannot be deleted or
 demoted. The plaintext password never leaves the handler: SAM stores a salted
 SHA-256 hash and the kernel copy is zeroed. `NET USER` is the userland command.
 
+File durability: `ObSetInfoClass::FlushFile = 63` on a `Filesystem` handle with
+write access flushes the inode's dirty extent pages (NT `FlushFileBuffers`).
+NeoFS already commits data before publishing the root/superblock and `save_sb`
+returns write errors (#757). `neocurl` and the Configuration Manager call it
+before reporting success/clean.
+
 ### Registry (RAX 50-59)
 
 | RAX | Syscall | Purpose |

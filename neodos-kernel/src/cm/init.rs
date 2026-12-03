@@ -106,6 +106,9 @@ pub fn flush_hive_to_vfs(hive: &Hive) -> Result<(), ()> {
             }
         };
         vfs.write(drive_idx, node.inode, 0, &data).map_err(|_| ())?;
+        // The hive is written in place: make the data durable before the
+        // caller marks the hive clean (#757).
+        vfs.sync(drive_idx, node.inode).map_err(|_| ())?;
         Ok(())
     });
     ktrace!(crate::log::LogSubsys::Power, "flush_hive_to_vfs: '{}' done ok={}", hive.name, res.is_ok());

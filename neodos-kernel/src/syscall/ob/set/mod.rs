@@ -61,6 +61,7 @@ pub fn set_info_allows_empty_payload(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::SocketClose as u32
         || info_class == ObSetInfoClass::SessionLock as u32
         || info_class == ObSetInfoClass::SessionLogoff as u32
+        || info_class == ObSetInfoClass::FlushFile as u32
 }
 
 pub fn handler_ob_set_info(regs: crate::syscall::Registers) -> u64 {
@@ -228,10 +229,15 @@ pub fn register_ob_set_tests() {
         for c in [
             0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
             22, 23, 24, 25, 26, 27, 28, 29, 33, 34, 35, 36, 37, 38, 39, 43, 44, 45, 46, 47,
-            49, 50, 51, 55, 56, 57, 58, 59, 60, 61, 62,
+            49, 50, 51, 55, 56, 57, 58, 59, 60, 61, 62, 63,
         ] {
             test_true!(set_class_handled(c));
         }
+    });
+
+    test_case!("flush_file_requires_write_access", {
+        test_true!(fs::flush_access_allowed(crate::security::acl::ACCESS_WRITE));
+        test_true!(!fs::flush_access_allowed(crate::security::acl::ACCESS_READ));
     });
 
     sam::register_tests();

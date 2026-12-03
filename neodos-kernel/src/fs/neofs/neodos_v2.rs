@@ -439,10 +439,10 @@ impl NeoDosFsV2 {
     /// Persistir la tabla de snapshots (nodo tipo 4, una sola página) y
     /// actualizar `sb.snapshot_table_lba`. La tabla vacía se representa con
     /// `snapshot_table_lba = 0` (no ocupa bloque).
-    fn save_snapshot_table(&mut self) {
+    fn save_snapshot_table(&mut self) -> Result<(), ()> {
         // Sin cambios desde la última persistencia → nada que hacer.
         if !self.snapshot_dirty {
-            return;
+            return Ok(());
         }
         if self.snapshot_table.snapshot_count() == 0 {
             if self.sb.snapshot_table_lba != 0 {
@@ -450,7 +450,7 @@ impl NeoDosFsV2 {
                 self.sb.snapshot_table_lba = 0;
             }
             self.snapshot_dirty = false;
-            return;
+            return Ok(());
         }
         // Reutilizar el bloque actual (in-place) si ya existe.
         let lba = if self.sb.snapshot_table_lba != 0 {
@@ -458,18 +458,18 @@ impl NeoDosFsV2 {
         } else {
             match self.freelist.alloc(1) {
                 Some((lba, _)) => lba,
-                None => {
-                    self.snapshot_dirty = false;
-                    return;
-                }
+                // Keep the dirty flag: the table is retried by the next save.
+                None => return Err(()),
             }
         };
         let mut buf = [0u8; NODE_SIZE];
         self.snapshot_table.serialize(&mut buf);
-        if self.write_block_raw(lba, &buf) {
-            self.sb.snapshot_table_lba = lba;
+        if !self.write_block_raw(lba, &buf) {
+            return Err(());
         }
+        self.sb.snapshot_table_lba = lba;
         self.snapshot_dirty = false;
+        Ok(())
     }
 
 
@@ -716,7 +716,7 @@ impl NeoDosFsV2 {
         self.sb.root_timestamp = crate::hal::get_ticks();
         // La tabla de snapshots se persiste antes que la free list: así el
         // bloque que ocupa queda excluido de la lista serializada.
-        self.save_snapshot_table();
+        self.save_snapshot_table()?;
         // Reclamar nodos COW reemplazados (solo si no hay snapshots).
         self.reclaim_cow_garbage();
         // Persistir la free list: actualiza `sb.freelist_lba`.
@@ -728,7 +728,9 @@ impl NeoDosFsV2 {
         let raw = unsafe { core::slice::from_raw_parts(&self.sb as *const _ as *const u8, 512) };
         let mut sector = [0u8; 512];
         sector.copy_from_slice(raw);
-        self.io_stack.write_sector(0, &sector).ok();
+        // A failed superblock write must reach the caller: reporting success
+        // would claim a commit that never hit the device (#757).
+        self.io_stack.write_sector(0, &sector).map_err(|_| ())?;
         invalidate_cache(&self.io_stack, 0, 1);
         Ok(())
     }
@@ -830,8 +832,29 @@ impl FileSystem for NeoDosFsV2 {
         Ok(buf.len())
     }
 
-    fn lookup(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {
-        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
+    fn flush(&mut self, inode: u32) -> Result<(), VfsError> {
+        let entry = self
+            .inode_cache
+            .get(inode as usize)
+            .and_then(|c| c.as_ref())
+            .map(|c| c.entry.clone())
+            .ok_or(VfsError::NotFound)?;
+        if entry.extent_lba == 0 || entry.extent_count == 0 {
+            return Ok(());
+        }
+        let start = self.io_stack.translate_lba(entry.extent_lba * 8);
+        let end = start + entry.extent_count as u64 * 8;
+        let dev_id = self.io_stack.device_id;
+        crate::globals::with_page_cache(|pc| {
+            crate::globals::with_block_devices(|bdevs| {
+                let dev = bdevs.get(dev_id).ok_or(VfsError::IOError)?;
+                pc.flush_range(dev_id as u64, start, end, dev)
+                    .map_err(|_| VfsError::IOError)
+            })
+        })
+    }
+
+    fn lookup(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
         let entry = dir_lookup(self, btree_root, name).ok_or(VfsError::NotFound)?;
         let size = if entry.inline_len > 0 { entry.inline_len as u32 } else { entry.size as u32 };
         let mode = entry.mode;
@@ -1990,6 +2013,34 @@ pub fn register_neodos_v2_tests() {
         drop(fs);
         let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
         crate::test_true!(fs2.security_bytes(0).is_some());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_write_survives_unordered_reset", {
+        // #757: data must reach the device before the superblock publishes the
+        // extents. Simulate a reset by dropping every cached page without a
+        // flush, then remount from the same device.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "CRASH.BIN").unwrap();
+        let ino = fs.lookup(0, "CRASH.BIN").unwrap().inode;
+        let data = [0xA5u8; 5000];
+        crate::test_eq!(fs.write(ino, 0, &data).unwrap(), data.len());
+
+        crate::globals::with_page_cache(|pc| pc.invalidate_device(dev_id as u64));
+        drop(fs);
+
+        let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
+        let ino2 = fs2.lookup(0, "CRASH.BIN").unwrap().inode;
+        let mut buf = [0u8; 5000];
+        let n = fs2.read(ino2, 0, &mut buf).unwrap();
+        crate::test_eq!(n, data.len());
+        crate::test_true!(buf.iter().all(|b| *b == 0xA5));
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });

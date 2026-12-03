@@ -189,6 +189,8 @@ pub enum ObSetInfoClass {
     /// Modify a SAM account: password and/or administrator bit (`ObSamUser`
     /// payload, admin only).
     SamSetUser = 62,
+    /// Flush a file handle's dirty data to the device (NT `FlushFileBuffers`).
+    FlushFile = 63,
 }
 
 /// Backward-compatible constants for `ObSetInfoClass`.
@@ -665,6 +667,12 @@ pub fn ob_sam_list_users(out: &mut [ObSamUserInfo]) -> Result<usize, i64> {
     let result = sys_ob_query_info(fd, ObInfoClass::SamUsers, bytes);
     let _ = sys_close(fd);
     result.map(|written| written / core::mem::size_of::<ObSamUserInfo>())
+}
+
+/// Flush a file handle's dirty data to the device (NT `FlushFileBuffers`).
+/// The handle must have write access.
+pub fn ob_flush_file(fd: u8) -> Result<(), i64> {
+    sys_ob_set_info(fd, ObSetInfoClass::FlushFile, &[])
 }
 
 /// Query session metadata (state, identity, process count).

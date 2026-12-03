@@ -176,18 +176,18 @@ pub fn file_write(
             }
         }
 
-        // Write-through (#753): el superbloque se guarda de forma síncrona y
-        // publica el nuevo extent, así que los datos tienen que estar ya en el
-        // dispositivo. Dejarlos sucios en el page cache hacía que, si la
-        // página se descartaba (invalidación de un bloque liberado, reciclado
-        // del cache), el fichero quedase con su tamaño correcto pero apuntando
-        // al contenido anterior del bloque: datos de otro fichero o un nodo
-        // del árbol.
-        for s in 0..8usize {
-            let mut sector = [0u8; 512];
-            sector.copy_from_slice(&page[s * 512..(s + 1) * 512]);
-            dev.write_sector(sector_lba + s as u64, &sector)?;
-        }
+        // Write-through (#753, #757): commit the data pages before the caller
+        // publishes the new root + directory entry + superblock. Data must be
+        // on the device before metadata points at it; leaving the pages dirty
+        // made an unordered reset expose zeroed/stale extents.
+        cache
+            .flush_range(
+                dev_tag,
+                start_sector,
+                start_sector + total_blocks as u64 * 8,
+                dev,
+            )
+            .map_err(|_| ())?;
     }
 
     new_entry.extent_lba = start_block;
