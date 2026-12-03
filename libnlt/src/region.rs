@@ -39,6 +39,8 @@ pub struct Region<'a> {
     /// Long/short weekday names, Monday first (v2 profiles).
     pub weekdays_long: [&'a str; 7],
     pub weekdays_short: [&'a str; 7],
+    /// v2 Plural block payload (compact RPN rules), when present.
+    pub plural_raw: Option<&'a [u8]>,
 }
 
 /// Field order used by [`encode`].
@@ -59,6 +61,7 @@ fn empty_region() -> Region<'static> {
         months_short: [""; 12],
         weekdays_long: [""; 7],
         weekdays_short: [""; 7],
+        plural_raw: None,
     }
 }
 
@@ -153,6 +156,7 @@ fn parse_v2(data: &[u8]) -> Option<Region<'_>> {
                 }
             }
             4 => region.time_pattern = read_cstr(payload, &mut i)?,
+            6 => region.plural_raw = Some(payload),
             _ => {}
         }
         pos += 12 + len;
@@ -200,6 +204,88 @@ pub fn encode(
     Some(pos)
 }
 
+impl<'a> Region<'a> {
+    /// CLDR category index selected by this profile's Plural block, or `None`
+    /// when the profile has no rules (callers fall back to the language id).
+    pub fn plural_index(&self, n: u64) -> Option<usize> {
+        let raw = self.plural_raw?;
+        let count = *raw.first()? as usize;
+        let mut pos = 1usize;
+        for _ in 0..count {
+            let category = *raw.get(pos)? as usize;
+            let len = *raw.get(pos + 1)? as usize;
+            let program = raw.get(pos + 2..pos + 2 + len)?;
+            pos += 2 + len;
+            if eval_plural(program, n)? {
+                return Some(category.min(5));
+            }
+        }
+        Some(5)
+    }
+}
+
+/// Evaluate a compact RPN plural program, returning `None` on bad bytecode.
+fn eval_plural(program: &[u8], n: u64) -> Option<bool> {
+    let mut stack = [0u64; 8];
+    let mut sp = 0usize;
+    let mut i = 0usize;
+    let mut push = |v: u64, stack: &mut [u64; 8], sp: &mut usize| -> Option<()> {
+        if *sp >= stack.len() {
+            return None;
+        }
+        stack[*sp] = v;
+        *sp += 1;
+        Some(())
+    };
+    while i < program.len() {
+        let op = program[i];
+        i += 1;
+        match op {
+            0 => push(n, &mut stack, &mut sp)?,
+            1 => {
+                let k = *program.get(i)? as u64;
+                i += 1;
+                let v = *stack.get(sp.checked_sub(1)?)?;
+                stack[sp - 1] = v.checked_rem(k.max(1))?;
+            }
+            2 | 3 | 4 => {
+                let a = *program.get(i)? as u64;
+                i += 1;
+                let v = *stack.get(sp.checked_sub(1)?)?;
+                let value = if op == 2 {
+                    v == a
+                } else if op == 3 {
+                    v != a
+                } else {
+                    let b = *program.get(i)? as u64;
+                    i += 1;
+                    v >= a && v <= b
+                };
+                stack[sp - 1] = value as u64;
+            }
+            5 | 6 => {
+                if sp < 2 {
+                    return None;
+                }
+                let b = stack[sp - 1] != 0;
+                let a = stack[sp - 2] != 0;
+                sp -= 1;
+                stack[sp - 1] = (if op == 5 { a && b } else { a || b }) as u64;
+            }
+            7 => {
+                let v = *stack.get(sp.checked_sub(1)?)?;
+                stack[sp - 1] = (v == 0) as u64;
+            }
+            8 => push(1, &mut stack, &mut sp)?,
+            _ => return None,
+        }
+    }
+    if sp != 1 {
+        return None;
+    }
+    Some(stack[0] != 0)
+}
+
 fn put_cstr(buf: &mut [u8], pos: &mut usize, text: &str) -> Option<()> {
     if *pos + text.len() + 1 > buf.len() {
         return None;
@@ -242,6 +328,7 @@ pub fn encode_v2(
     months_short: &[&str; 12],
     weekdays_long: &[&str; 7],
     weekdays_short: &[&str; 7],
+    plural_rules: Option<&[u8]>,
     out: &mut [u8],
 ) -> Option<usize> {
     let mut flags = 0u8;
@@ -260,7 +347,8 @@ pub fn encode_v2(
     }
     out[0] = 2;
     out[1] = flags;
-    out[2..4].copy_from_slice(&4u16.to_le_bytes());
+    let block_count = if plural_rules.is_some() { 5u16 } else { 4 };
+    out[2..4].copy_from_slice(&block_count.to_le_bytes());
     pos += 4;
 
     let mut number = [0u8; 256];
@@ -296,6 +384,9 @@ pub fn encode_v2(
     let mut n = 0usize;
     put_cstr(&mut time, &mut n, time_pattern)?;
     write_block(out, &mut pos, 4, &time[..n])?;
+    if let Some(rules) = plural_rules {
+        write_block(out, &mut pos, 6, rules)?;
+    }
     Some(pos)
 }
 
@@ -712,6 +803,7 @@ mod tests {
             &MONTHS_SHORT_EN,
             &WEEKDAYS_LONG_EN,
             &WEEKDAYS_SHORT_EN,
+            None,
             &mut buf,
         )
         .unwrap();
@@ -737,6 +829,55 @@ mod tests {
         );
         let n = format_currency(123456, 2, &r, &mut out);
         assert_eq!(core::str::from_utf8(&out[..n]).unwrap(), "$1,234.56");
+    }
+
+    #[test]
+    fn v2_plural_rules_are_evaluated_from_data() {
+        let mut rules = [0u8; 128];
+        let mut pos = 0usize;
+        rules[0] = 3;
+        pos = 1;
+        let programs: [(u8, &[u8]); 3] = [
+            (1, &[0, 1, 10, 2, 1, 0, 1, 100, 3, 11, 5]),
+            (3, &[0, 1, 10, 4, 2, 4, 0, 1, 100, 4, 12, 14, 7, 5]),
+            (
+                4,
+                &[
+                    0, 1, 10, 2, 0, 0, 1, 10, 4, 5, 9, 6, 0, 1, 100, 4, 11, 14, 6,
+                ],
+            ),
+        ];
+        for (cat, program) in programs {
+            rules[pos] = cat;
+            rules[pos + 1] = program.len() as u8;
+            rules[pos + 2..pos + 2 + program.len()].copy_from_slice(program);
+            pos += 2 + program.len();
+        }
+        let mut buf = [0u8; 1024];
+        let n = encode_v2(
+            ".",
+            ",",
+            "$",
+            "MM/dd/yyyy",
+            "MMMM d, yyyy",
+            "hh:mm:ss A",
+            false,
+            true,
+            true,
+            &MONTHS_LONG_EN,
+            &MONTHS_SHORT_EN,
+            &WEEKDAYS_LONG_EN,
+            &WEEKDAYS_SHORT_EN,
+            Some(&rules[..pos]),
+            &mut buf,
+        )
+        .unwrap();
+        let r = parse(&buf[..n]).unwrap();
+        assert_eq!(r.plural_index(1), Some(1));
+        assert_eq!(r.plural_index(2), Some(3));
+        assert_eq!(r.plural_index(5), Some(4));
+        assert_eq!(r.plural_index(21), Some(1));
+        assert_eq!(r.plural_index(100), Some(4));
     }
 
     #[test]

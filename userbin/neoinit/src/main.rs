@@ -207,6 +207,8 @@ pub extern "C" fn _start() -> ! {
         // #886: graphical-free regional data and datetime integration.
         try_spawn_test_with_args("C:\\Programs\\nxlocale.nxe", "NXLOCALE-REGION", true, b"region");
         try_spawn_test_with_args("C:\\Programs\\datetime.nxe", "DATETIME", true, b"/SELFTEST");
+        // #885 pilot: ver translates through libi18n directly.
+        try_spawn_test_with_args("C:\\System\\Tools\\ver.nxe", "VER-I18N", true, b"/?");
         try_spawn_test("C:\\Programs\\cmdtest.nxe", "CMDTEST");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "PACKTEST", false, b"PACKTEST");
         try_spawn_test("C:\\System\\Tools\\tcptest.nxe", "TCPTEST");

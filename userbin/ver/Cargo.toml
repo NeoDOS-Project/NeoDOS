@@ -10,6 +10,7 @@ test = false
 
 [dependencies]
 libneodos = { path = "../../libneodos" }
+libi18n = { path = "../../libi18n" }
 
 [profile.release]
 panic = "abort"

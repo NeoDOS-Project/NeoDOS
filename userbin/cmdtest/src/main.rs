@@ -1021,9 +1021,16 @@ fn run_i18n_probe() -> u32 {
         }
     }
     match plural.get_plural(1, 3, &mut one) {
-        Ok(n) if &one[..n] == b"{0:d} items" => {}
+        Ok(n) if &one[..n] == b"few items {0:d}" => {}
         _ => {
-            write_str(b"[I18N] FAIL plural other\r\n");
+            write_str(b"[I18N] FAIL plural rules few\r\n");
+            return 1;
+        }
+    }
+    match plural.get_plural(1, 5, &mut one) {
+        Ok(n) if &one[..n] == b"many items {0:d}" => {}
+        _ => {
+            write_str(b"[I18N] FAIL plural rules many\r\n");
             return 1;
         }
     }
@@ -1141,7 +1148,7 @@ fn run_i18n_probe() -> u32 {
         }
     }
 
-    write_str(b"[I18N] PASS tag/caps/catalog/context/decode/plural/format/region-v2/facade/per-app\r\n");
+    write_str(b"[I18N] PASS tag/caps/catalog/context/decode/plural-data/format/region-v2/facade/per-app\r\n");
     0
 }
 

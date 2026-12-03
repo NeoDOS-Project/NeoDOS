@@ -828,6 +828,12 @@ pub fn i18n_loaded_count() -> usize {
     unsafe { NLT_COUNT }
 }
 
+/// Canonical NLTv3 bytes for a loaded app, for direct `libi18n` use.
+pub fn i18n_catalog_nlt(app: &str) -> Option<&'static [u8]> {
+    let idx = find_table_idx(app)?;
+    Some(unsafe { table_nlt(idx) })
+}
+
 /// Whether `app` has a loaded table.
 pub fn i18n_is_loaded(app: &str) -> bool {
     find_table_idx(app).is_some()
