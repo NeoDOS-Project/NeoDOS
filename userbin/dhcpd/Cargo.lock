@@ -45,13 +45,14 @@ dependencies = [
 
 [[package]]
 name = "libnet"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libclock",
  "libdns",
  "libhttp",
  "libneodos",
  "libnet-config",
+ "libnet-deadline",
  "libntp",
  "libtls",
  "libtrust",
@@ -60,6 +61,13 @@ dependencies = [
 [[package]]
 name = "libnet-config"
 version = "0.1.0"
+
+[[package]]
+name = "libnet-deadline"
+version = "0.1.0"
+dependencies = [
+ "libhttp",
+]
 
 [[package]]
 name = "libnlt"

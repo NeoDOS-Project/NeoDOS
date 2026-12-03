@@ -66,33 +66,28 @@ impl Transport for TcpTransport {
             return Err(HttpError::Connect);
         }
 
-        loop {
-            match tcp_state(fd) {
-                Ok(TCP_ESTABLISHED) => return Ok(conn),
-                Ok(TCP_CLOSED) => {
-                    conn.close();
-                    return Err(HttpError::Connect);
-                }
-                Ok(_) => {}
+        let mut poll_err: Option<HttpError> = None;
+        let result = libnet_deadline::connect(
+            dl,
+            now_ms,
+            || match tcp_state(fd) {
+                Ok(TCP_ESTABLISHED) => libnet_deadline::Poll::Ready(()),
+                Ok(TCP_CLOSED) => libnet_deadline::Poll::Closed,
+                Ok(_) => libnet_deadline::Poll::Pending,
                 Err(err) => {
-                    conn.close();
-                    return Err(err);
+                    poll_err = Some(err);
+                    libnet_deadline::Poll::Closed
                 }
-            }
-
-            let now = match now_ms() {
-                Ok(now) => now,
-                Err(err) => {
-                    conn.close();
-                    return Err(err);
-                }
-            };
-            if dl.expired_at(now) {
-                conn.close();
-                return Err(HttpError::Timeout);
-            }
-            let _ = syscall::sys_ob_wait_timeout(fd as u8, dl.remaining_ms(now) as u64);
+            },
+            |ms| {
+                let _ = syscall::sys_ob_wait_timeout(fd as u8, ms as u64);
+            },
+        );
+        if let Err(err) = result {
+            conn.close();
+            return Err(poll_err.unwrap_or(err));
         }
+        Ok(conn)
     }
 }
 
@@ -124,67 +119,51 @@ fn touch_pages(buf: &mut [u8]) {
 
 impl Read for TcpConn {
     fn read(&mut self, buf: &mut [u8], dl: Deadline) -> Result<usize, HttpError> {
-        let now = now_ms()?;
-        let idle = libhttp::io_deadline(now, dl, self.limits.read_timeout_ms);
         touch_pages(buf);
-
-        loop {
-            // Enforce the whole-exchange deadline even when data keeps
-            // arriving (#773).
-            if dl.expired_at(now_ms()?) {
-                return Err(HttpError::Timeout);
-            }
-            let n = crate::socket_recv(self.fd, buf);
-            if n >= 0 {
-                return Ok(n as usize);
-            }
-            if n != syscall::EAGAIN as i32 {
-                return Err(HttpError::Io);
-            }
-
-            let now = now_ms()?;
-            if dl.expired_at(now) || idle.expired_at(now) {
-                return Err(HttpError::Timeout);
-            }
-            let rem = libhttp::remaining_min(now, dl, idle);
-            if rem == 0 {
-                return Err(HttpError::Timeout);
-            }
-            let _ = syscall::sys_ob_wait_timeout(self.fd as u8, rem as u64);
-        }
+        let fd = self.fd;
+        libnet_deadline::io_ready(
+            dl,
+            self.limits.read_timeout_ms,
+            now_ms,
+            || {
+                let n = crate::socket_recv(fd, buf);
+                if n >= 0 {
+                    Ok(libnet_deadline::Poll::Ready(n as usize))
+                } else if n == syscall::EAGAIN as i32 {
+                    Ok(libnet_deadline::Poll::Pending)
+                } else {
+                    Err(HttpError::Io)
+                }
+            },
+            |ms| {
+                let _ = syscall::sys_ob_wait_timeout(fd as u8, ms as u64);
+            },
+        )
     }
 }
 
 impl Write for TcpConn {
     fn write_all(&mut self, buf: &[u8], dl: Deadline) -> Result<(), HttpError> {
-        let now = now_ms()?;
-        let idle = libhttp::io_deadline(now, dl, self.limits.write_timeout_ms);
-
-        let mut off = 0usize;
-        while off < buf.len() {
-            if dl.expired_at(now_ms()?) {
-                return Err(HttpError::Timeout);
-            }
-            let n = crate::socket_send(self.fd, &buf[off..]);
-            if n > 0 {
-                off += n as usize;
-                continue;
-            }
-            if n != syscall::EAGAIN as i32 {
-                return Err(HttpError::Io);
-            }
-
-            let now = now_ms()?;
-            if dl.expired_at(now) || idle.expired_at(now) {
-                return Err(HttpError::Timeout);
-            }
-            let rem = libhttp::remaining_min(now, dl, idle);
-            if rem == 0 {
-                return Err(HttpError::Timeout);
-            }
-            let _ = syscall::sys_ob_wait_write_timeout(self.fd as u8, rem as u64);
-        }
-        Ok(())
+        let fd = self.fd;
+        libnet_deadline::write_all(
+            buf,
+            dl,
+            self.limits.write_timeout_ms,
+            now_ms,
+            |chunk| {
+                let n = crate::socket_send(fd, chunk);
+                if n > 0 {
+                    Ok(libnet_deadline::Poll::Ready(n as usize))
+                } else if n == syscall::EAGAIN as i32 {
+                    Ok(libnet_deadline::Poll::Pending)
+                } else {
+                    Err(HttpError::Io)
+                }
+            },
+            |ms| {
+                let _ = syscall::sys_ob_wait_write_timeout(fd as u8, ms as u64);
+            },
+        )
     }
 }
 
