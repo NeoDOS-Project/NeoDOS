@@ -200,6 +200,10 @@ Writes a buffer to a file descriptor (stdout, stderr, pipe writer, Filesystem ha
 
 - **Args**: `RBX`=fd, `RCX`=buf, `RDX`=len.
 - **Returns**: Bytes written, or error code.
+- **Contract**: at most 4096 bytes per call (4 KiB kernel bounce buffer).
+  A larger `len` is a **partial write** of 4096 bytes; `libneodos`
+  (`File::write`, `Stdout`/`Stderr`) loops until the buffer is consumed.
+  `len == 0` is valid with `buf == 0`.
 
 #### 21 — `sys_read`
 
@@ -207,6 +211,8 @@ Reads data from a file descriptor (stdin, pipe reader). Blocks if pipe empty.
 
 - **Args**: `RBX`=fd, `RCX`=buf, `RDX`=count.
 - **Returns**: Bytes read, or error.
+- **Contract**: at most 4096 bytes per call; larger `count` returns up to 4096
+  (partial read) and `libneodos` loops. `count == 0` is valid with `buf == 0`.
 
 #### 22 — `sys_dup2`
 

@@ -37,6 +37,12 @@
 
 ### Changed
 
+- **`sys_read`/`sys_write` con buffers >4 KiB (#774).** El kernel ya no
+  devuelve `EFAULT` por tamaño: copia hasta 4096 bytes y devuelve una lectura/
+  escritura **parcial**; `libneodos` (`File`, `Stdout`, `Stderr`, `Stdin`) trocea
+  automáticamente. `len == 0` con `ptr == 0` se acepta en ambos sentidos.
+  Documentado en `docs/kernel/syscalls.md`. Test de contrato 0/4096/4097+.
+
 - **Flags NT en los comandos (#859).** `is_help_flag` solo acepta `/?` (ya no
   `-h`/`--help`) y lo busca por token, así que `DIR /W /?` muestra la ayuda. Se
   eliminan las variantes `-W/-P/-D/-T/-U/-S/-n/-c/-t/-F/-ALL/-cmd` de

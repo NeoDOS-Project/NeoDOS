@@ -184,6 +184,11 @@ pub(crate) fn user_addr(base: u64, offset: usize) -> Result<u64, ()> {
 /// Returns `Ok(dst.len())` on success, `Err(())` (EFAULT) if any byte is not
 /// accessible user memory or the locks are contended. Never faults in Ring 0.
 pub(crate) fn copy_from_user(dst: &mut [u8], src: u64) -> Result<usize, ()> {
+    // A zero-length copy is valid even with a null pointer; only a non-empty
+    // range needs a user address (#774).
+    if dst.is_empty() {
+        return Ok(0);
+    }
     if src == 0 {
         return Err(());
     }

@@ -9,12 +9,22 @@ pub struct Stdout;
 pub struct Stdin;
 pub struct Stderr;
 
+const MAX_IO_BYTES: usize = 4096;
+
 impl Stdout {
     pub fn write(&self, buf: &[u8]) -> Result<usize, i64> {
-        let ptr = buf.as_ptr();
-        let len = buf.len();
-        let ret = (export::get_table().stdout_write)(ptr, len);
-        if ret < 0 { Err(ret) } else { Ok(ret as usize) }
+        let mut total = 0usize;
+        while total < buf.len() {
+            let end = (total + MAX_IO_BYTES).min(buf.len());
+            let ret = (export::get_table().stdout_write)(buf[total..end].as_ptr(), end - total);
+            if ret < 0 {
+                return if total > 0 { Ok(total) } else { Err(ret) };
+            }
+            let n = ret as usize;
+            total += n;
+            if n == 0 { break; }
+        }
+        Ok(total)
     }
 
     pub fn write_str(&self, s: &str) -> Result<usize, i64> {
@@ -26,19 +36,36 @@ impl Stdout {
 
 impl Stdin {
     pub fn read(&self, buf: &mut [u8]) -> Result<usize, i64> {
-        let ptr = buf.as_mut_ptr();
-        let len = buf.len();
-        let ret = (export::get_table().stdin_read)(ptr, len);
-        if ret < 0 { Err(ret) } else { Ok(ret as usize) }
+        let mut total = 0usize;
+        while total < buf.len() {
+            let end = (total + MAX_IO_BYTES).min(buf.len());
+            let want = end - total;
+            let ret = (export::get_table().stdin_read)(buf[total..end].as_mut_ptr(), want);
+            if ret < 0 {
+                return if total > 0 { Ok(total) } else { Err(ret) };
+            }
+            let n = ret as usize;
+            total += n;
+            if n < want { break; }
+        }
+        Ok(total)
     }
 }
 
 impl Stderr {
     pub fn write(&self, buf: &[u8]) -> Result<usize, i64> {
-        let ptr = buf.as_ptr();
-        let len = buf.len();
-        let ret = (export::get_table().stderr_write)(ptr, len);
-        if ret < 0 { Err(ret) } else { Ok(ret as usize) }
+        let mut total = 0usize;
+        while total < buf.len() {
+            let end = (total + MAX_IO_BYTES).min(buf.len());
+            let ret = (export::get_table().stderr_write)(buf[total..end].as_ptr(), end - total);
+            if ret < 0 {
+                return if total > 0 { Ok(total) } else { Err(ret) };
+            }
+            let n = ret as usize;
+            total += n;
+            if n == 0 { break; }
+        }
+        Ok(total)
     }
 
     pub fn write_str(&self, s: &str) -> Result<usize, i64> {
