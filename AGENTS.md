@@ -40,6 +40,13 @@
     read-only investigation or an isolated branch/worktree when its work could
     collide with another agent's edits.
 
+    **Cross-repo work is allowed and expected.** If a NeoDOS feature or fix
+    needs changes in another repository (NeoDev, `neodos-dev-server`, NeoTools),
+    the agent may edit that repository directly instead of only reporting the
+    need. Each repository keeps its own branch, versioning (rule 15) and
+    verification: build/test the affected project with its own tooling, and
+    open a separate PR per repository when publishing.
+
 ## Quick Reference
 
 NeoDev is now an [independent project](https://github.com/NeoDOS-Project/NeoDev).
