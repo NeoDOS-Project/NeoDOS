@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
-## v0.55.1 — Unreleased
+## v0.55.1 — 2026-12-03
 
 ### Security
 
