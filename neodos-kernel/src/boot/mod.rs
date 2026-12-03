@@ -6,7 +6,7 @@
 
 pub mod abi_freeze;
 use crate::*;
-use crate::{BootInfo, BOOTINFO_MAGIC, KERNEL_VERSION, KERNEL_VERSION_CODE};
+use crate::{BootInfo, BOOTINFO_MAGIC, KERNEL_CODENAME, KERNEL_GIT_REV, KERNEL_VERSION, KERNEL_VERSION_CODE};
 use crate::fs::fat32::Fat32Driver;
 use crate::fs::vfs::gpt;
 use crate::fs::neodos_v2::NeoDosFsV2;
@@ -54,7 +54,10 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     drivers::ps2::set_leds(0b110); // Caps Lock + Num Lock ON = console ready
 
     println!("========================================");
-    println!("{}", KERNEL_VERSION);
+    println!(
+        "NeoDOS Kernel v{} (git {}) - {}",
+        KERNEL_VERSION, KERNEL_GIT_REV, KERNEL_CODENAME
+    );
     println!("========================================");
 
     // ============================================

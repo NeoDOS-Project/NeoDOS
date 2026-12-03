@@ -81,13 +81,10 @@ pub use arch::x64::idt::panic_classification;
 
 use graphics::FramebufferInfo;
 
-pub const KERNEL_VERSION: &str = concat!(
-    "NeoDOS Kernel v",
-    env!("CARGO_PKG_VERSION"),
-    " (git ",
-    env!("NEODOS_GIT_REV"),
-    ") - The Rusty DOS Revival"
-);
+pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const KERNEL_GIT_REV: &str = env!("NEODOS_GIT_REV");
+/// Product codename, kept separate from the exported version string.
+pub const KERNEL_CODENAME: &str = "The Rusty DOS Revival";
 
 const BOOTINFO_MAGIC: u32 = 0x4E444F53; // "NDOS" in ASCII
 const KERNEL_VERSION_CODE: u32 = (55) << 8 | 1; // v0.55.1
