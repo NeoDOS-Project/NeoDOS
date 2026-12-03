@@ -72,6 +72,11 @@ test. The `Host tests` CI job runs the same two commands.
 
   Expected result is all tests passing (e.g. `1,114/1,114 PASS`); any failure
   is a regression.
+- **1 vCPU / TCG timeout.** With a single vCPU under TCG the userland suites
+  (cmdtest, the network probes and shtest) can take longer than 150 s. Use
+  `neodev test --timeout 300`; otherwise the harness reaches the deadline while
+  shtest is still starting and reports the shell suite as not run. A 2-vCPU run
+  finishes in well under a minute.
 - **Serial log growth.** `neodev test` writes `qemu_output.log` (gitignored). Very
   large logs (hundreds of MB) can destabilise the run; rotate/delete it if a run
   exits early.
