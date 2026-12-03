@@ -87,6 +87,12 @@
 
 ### Fixed
 
+- **DACL de `SOFTWARE.hiv` en el primer flush (#786).** Test de kernel que
+  crea la clave de sonda, fuerza el primer flush real a VFS y comprueba sobre
+  el archivo creado: lectura de usuario, escritura denegada al usuario y
+  permitida a admin. Limpia la sonda y deja el hive limpio. Kernel suite
+  **1126**.
+
 - **Estrés SMP de la autorización Cm (#786).** Test que usa `IPI call_function`
   para ejecutar en todas las CPUs, a la vez, mutaciones permitidas (admin) y
   denegadas (usuario) bajo `CM_MANAGER`; verifica contadores exactos y que no
