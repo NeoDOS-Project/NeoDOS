@@ -6,6 +6,15 @@
 
 ### Added
 
+- **i18n: motor `i18n.nxl` y cliente `libi18n` (#882).** Fase 1 completa:
+  motor sin estado (`.data`/`.bss` vacíos) con `tag_parse`, `catalog_open`,
+  `catalog_info`, `catalog_get` y `capabilities`; cliente con carga perezosa
+  vía `library_path("i18n")`/`loadlib`, `Context`/`tr`, errores tipados y
+  fallback a `libneodos::i18n`. Empaquetado como `i18n.nxl` (10 128 bytes) y
+  sonda Ring 3 `I18NTEST`: tag, capacidades, catálogo, buffer corto, catálogo
+  truncado, contexto y fallback. 8 tests host de `libi18n` + 4 de ABI.
+  Limitación de fase 1: NLTv3 sin comprimir y UTF-8.
+
 - **i18n: ABI compartida de `i18n.nxl` (#848/#882).** Nuevo crate
   `libi18n-abi` con la tabla *version-first* (`version` + `struct_size`),
   `I18N_ABI_MIN_SIZE`, tipos `#[repr(C)]` (tag, catálogo, capabilities) y tests

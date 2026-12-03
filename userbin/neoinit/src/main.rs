@@ -197,6 +197,8 @@ pub extern "C" fn _start() -> ! {
         try_spawn_test_with_args("C:\\System\\Tools\\certctl.nxe", "CERTREPAIR", false, b"repair");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTREPAIRCHECK", false, b"TRUSTREPAIRCHECK");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTAUTH-USER", true, b"TRUSTAUTH-USER");
+        // #882 phase 1: Ring 3 load + translate through i18n.nxl.
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "I18NTEST", false, b"I18NTEST");
         try_spawn_test("C:\\Programs\\cmdtest.nxe", "CMDTEST");
         try_spawn_test("C:\\System\\Tools\\tcptest.nxe", "TCPTEST");
         try_spawn_test("C:\\System\\Tools\\netcli.nxe", "NETCLI");

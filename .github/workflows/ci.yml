@@ -110,6 +110,8 @@ jobs:
         run: cargo test --manifest-path libnet-deadline/Cargo.toml --lib
       - name: libi18n-abi host tests
         run: cargo test --manifest-path libi18n-abi/Cargo.toml --lib
+      - name: libi18n host tests
+        run: cargo test --manifest-path libi18n/Cargo.toml --lib
 
   guards:
     name: Static guards
