@@ -134,6 +134,30 @@
 
 ### Fixed
 
+- **La tabla de seguridad sobrevive a la reconstrucción de la free list.**
+  Cada mutación deja `freelist_lba = 0`, así que el montaje siguiente
+  reconstruye la lista desde los bloques vivos; `live_blocks` no incluía el
+  B-tree de descriptores (`security_lba`), de modo que sus bloques se marcaban
+  libres y la primera asignación podía reutilizarlos (los perfiles perdían su
+  DACL tras remontar). Ahora se recorre el árbol de seguridad al reconstruir.
+  Test: `neofs_v2_security_descriptor_persists` llena el volumen tras remontar
+  antes de releer el descriptor.
+
+- **COW no libera raíces vivas.** `BTree::insert/delete` ya no publican un
+  nodo en LBA 0 (ENOSPC): se trata como fallo de commit en vez de vaciar el
+  árbol en silencio. Los merges comprueban que el nodo fusionado cabe y lo
+  escriben **antes** de encolar los hermanos reemplazados, y
+  `propagate_dir_root` devuelve error en vez de continuar con una raíz
+  cacheada obsoleta; las operaciones solo encolan extents/nodos viejos cuando
+  la nueva raíz llegó hasta el volumen. `remove_dir` libera también la hoja
+  raíz del directorio vacío.
+
+- **`cmdtest` crea el fichero de borrado con `FileCreate`.** `ObCreate` no
+  tiene tipo File (0 devuelve `EINVAL`), así que el probe de `DEL` fallaba
+  siempre y la suite de comandos se reportaba mal; ahora usa
+  `ob_file_create`/`ob_file_delete` con una ruta VFS y emite una línea estable
+  por comprobación (`CD`/`MD`/`DEL`/`PING`).
+
 - **Raíces de directorio vivas y un inodo por entrada (#756).** Cada operación
   (`create`, `mkdir`, `write`, `remove`, `rename`, `set_security_bytes`) parte
   de la raíz **viva** del directorio padre (`live_dir_root`/`live_entry`) y de
