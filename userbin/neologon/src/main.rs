@@ -171,6 +171,10 @@ pub extern "C" fn _start() -> ! {
     let raw = trim_ascii(&raw);
     let mut toks: [&[u8]; 16] = [b""; 16];
     let ntok = tokenize(raw, &mut toks);
+    if ntok > 0 && toks[0].eq_ignore_ascii_case(b"/?") {
+        write_str(b"uso: neologon [runas] [/USER:<cuenta>] [comando [args...]]\r\n");
+        syscall::sys_exit(0);
+    }
     let mut ti = 0;
     let mode_runas = ntok > 0 && toks[0].eq_ignore_ascii_case(b"runas");
     if mode_runas {

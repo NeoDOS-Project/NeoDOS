@@ -58,7 +58,12 @@ const HUGE_BYTES: u64 = 1048576;
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let raw = args::read_args();
-    let code = run(args::trim_ascii(&raw));
+    let trimmed = args::trim_ascii(&raw);
+    if trimmed.split(|&b| b == b' ' || b == b'\t' || b == 0).any(|t| t == b"/?") {
+        let _ = syscall::sys_write(1, USAGE);
+        syscall::sys_exit(0);
+    }
+    let code = run(trimmed);
     syscall::sys_exit(code)
 }
 

@@ -74,11 +74,11 @@ pub extern "C" fn _start() -> ! {
         syscall::sys_exit(1);
     }
 
-    if args.eq_ignore_ascii_case(b"--all") || args.eq_ignore_ascii_case(b"-a") {
+    if args.eq_ignore_ascii_case(b"/ALL") {
         write_str(b"\r\n");
         write_str(tr_id!(IDS_VERIFY_ALL).as_bytes());
         write_str(b"\r\n\r\n");
-        write_str(b"  --all not yet fully implemented\r\n\r\n");
+        write_str(b"  /ALL not yet fully implemented\r\n\r\n");
         syscall::sys_exit(0);
     }
 

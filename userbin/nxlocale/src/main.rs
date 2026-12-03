@@ -69,7 +69,7 @@ pub extern "C" fn _start() -> ! {
         }
     };
 
-    if is_cmd(cmd, b"list") || is_cmd(cmd, b"-l") || is_cmd(cmd, b"--list") {
+    if is_cmd(cmd, b"list") || is_cmd(cmd, b"/LIST") {
         let locales = i18n::i18n_available_locales();
         write_str(b"\r\n");
         write_str(tr_id!(IDS_AVAILABLE).as_bytes());
@@ -92,7 +92,7 @@ pub extern "C" fn _start() -> ! {
         syscall::sys_exit(0);
     }
 
-    if is_cmd(cmd, b"set") || is_cmd(cmd, b"-s") || is_cmd(cmd, b"--set") {
+    if is_cmd(cmd, b"set") || is_cmd(cmd, b"/SET") {
         let rest = rest;
         let rest = libneodos::args::trim_ascii(rest);
 
@@ -134,7 +134,7 @@ pub extern "C" fn _start() -> ! {
         syscall::sys_exit(0);
     }
 
-    if is_cmd(cmd, b"region") || is_cmd(cmd, b"--region") {
+    if is_cmd(cmd, b"region") || is_cmd(cmd, b"/REGION") {
         write_str(b"\r\n");
         write_str(tr_id!(IDS_REGION).as_bytes());
         write_str(b"\r\n");

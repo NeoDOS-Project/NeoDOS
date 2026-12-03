@@ -71,10 +71,7 @@ pub extern "C" fn _start() -> ! {
 
     let code = if cmd.eq_ignore_ascii_case("show") {
         commands::show_state()
-    } else if cmd.eq_ignore_ascii_case("layouts")
-        || cmd.eq_ignore_ascii_case("--list")
-        || cmd.eq_ignore_ascii_case("-l")
-    {
+    } else if cmd.eq_ignore_ascii_case("layouts") || cmd.eq_ignore_ascii_case("/LIST") {
         commands::list_layouts()
     } else if cmd.eq_ignore_ascii_case("layout") {
         match value {

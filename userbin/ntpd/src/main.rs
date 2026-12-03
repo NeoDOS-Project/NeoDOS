@@ -469,7 +469,7 @@ fn network_ready() -> bool {
 fn arg_once() -> bool {
     let a = libneodos::args::read_args();
     for w in a.split(|&b| b == b' ' || b == b'\t' || b == b'\0' || b == b'\r' || b == b'\n') {
-        if w.eq_ignore_ascii_case(b"once") || w == b"-q" || w == b"--once" {
+        if w.eq_ignore_ascii_case(b"once") || w.eq_ignore_ascii_case(b"/ONCE") {
             return true;
         }
     }

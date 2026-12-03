@@ -352,6 +352,10 @@ fn run(argv: &[&[u8]]) -> i32 {
         return 2;
     }
     let cmd = argv[0];
+    if cmd.eq_ignore_ascii_case(b"/?") {
+        out(USAGE);
+        return 0;
+    }
     let arg = argv.get(1).copied().unwrap_or(b"");
     match cmd {
         b"list" => cmd_list(),
