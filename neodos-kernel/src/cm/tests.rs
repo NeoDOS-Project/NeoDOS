@@ -990,6 +990,61 @@ pub fn register_cm_tests() {
         }
         test_true!(hive.alloc_cell(hive::Cell::Free).is_none());
     });
+    test_case!("cm_software_hive_flush_applies_default_dacl", {
+        // #786: SOFTWARE.hiv does not exist in the image, so the first flush
+        // creates it through VFS. A created entry carries security_id = 0,
+        // which maps to the safe default DACL (Everyone read, admins write).
+        use crate::object::{ob_close_object, ob_open_path, ObError};
+        use crate::security::acl::ACCESS_READ;
+        use crate::security::acl::ACCESS_WRITE;
+        use crate::security::token::Token;
+
+        const MOUNT: &str = "\\Registry\\Machine\\Software";
+        const FILE: &str =
+            "\\Global\\FileSystem\\C:\\NeoDOS\\System\\config\\SOFTWARE.hiv";
+
+        let (snapshot, probe) = {
+            let mut cm = crate::cm::CM_MANAGER.lock();
+            let hm = cm
+                .find_hive_by_path_mut(MOUNT)
+                .expect("SOFTWARE hive is mounted");
+            let root = hm.hive.root_cell();
+            let probe = hm
+                .hive
+                .create_key(root, "__DaclFlushProbe")
+                .expect("probe key");
+            test_true!(hm.hive.is_dirty());
+            (hm.hive.clone(), probe)
+        };
+        crate::cm::init::flush_hive_to_vfs(&snapshot).expect("first flush creates SOFTWARE.hiv");
+
+        let user = Token::new_user();
+        let admin = Token::new_admin();
+        let id = ob_open_path(FILE, &user, ACCESS_READ).expect("user can read SOFTWARE.hiv");
+        ob_close_object(id).unwrap();
+        test_eq!(
+            ob_open_path(FILE, &user, ACCESS_WRITE),
+            Err(ObError::AccessDenied)
+        );
+        let id = ob_open_path(FILE, &admin, ACCESS_WRITE).expect("admin can write SOFTWARE.hiv");
+        ob_close_object(id).unwrap();
+
+        // Leave the hive as found (minus the probe) and clean.
+        let snapshot = {
+            let mut cm = crate::cm::CM_MANAGER.lock();
+            let hm = cm
+                .find_hive_by_path_mut(MOUNT)
+                .expect("SOFTWARE hive is still mounted");
+            hm.hive.delete_key(probe);
+            hm.hive.clone()
+        };
+        crate::cm::init::flush_hive_to_vfs(&snapshot).expect("cleanup flush");
+        let mut cm = crate::cm::CM_MANAGER.lock();
+        if let Some(hm) = cm.find_hive_by_path_mut(MOUNT) {
+            hm.hive.mark_clean();
+        }
+    });
+
     test_case!("cm_mount_objects_point_at_their_hive", {
         use crate::cm::decode_cell;
         let cm = crate::cm::CM_MANAGER.lock();
