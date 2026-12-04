@@ -3,6 +3,30 @@
 version = 4
 
 [[package]]
+name = "libconsole-abi"
+version = "0.1.0"
+
+[[package]]
+name = "libi18n"
+version = "0.1.0"
+dependencies = [
+ "libi18n-abi",
+ "libnlt",
+]
+
+[[package]]
+name = "libi18n-abi"
+version = "0.1.0"
+
+[[package]]
+name = "libi18n-core"
+version = "0.1.0"
+dependencies = [
+ "libi18n-abi",
+ "libnlt",
+]
+
+[[package]]
 name = "libmath"
 version = "0.1.0"
 dependencies = [
@@ -11,9 +35,13 @@ dependencies = [
 
 [[package]]
 name = "libneodos"
-version = "0.2.1"
+version = "0.6.0"
 dependencies = [
+ "libconsole-abi",
+ "libi18n",
+ "libi18n-core",
  "libnlt",
+ "libntargs",
 ]
 
 [[package]]
@@ -21,8 +49,12 @@ name = "libnlt"
 version = "0.1.0"
 
 [[package]]
-name = "neomem"
+name = "libntargs"
 version = "0.1.0"
+
+[[package]]
+name = "neomem"
+version = "0.1.2"
 dependencies = [
  "libmath",
  "libneodos",

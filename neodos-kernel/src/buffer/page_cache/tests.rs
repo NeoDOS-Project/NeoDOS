@@ -191,4 +191,26 @@ pub fn register_tests() {
         let s = a.read_sector(0).unwrap();
         test_eq!(s[0], 0xAA);
     });
+
+    test_case!("page_cache_flush_range_only_range", {
+        let mut pc = PageCache::new();
+        let mut dev = TestDevice { sectors: alloc::vec![[0u8; 512]; 16] };
+        {
+            let data = pc.get_page_mut(0, 1, 0, 0, 7, &mut dev).unwrap();
+            data[0] = 0x11;
+        }
+        {
+            let data = pc.get_page_mut(0, 1, 1, 8, 7, &mut dev).unwrap();
+            data[0] = 0x22;
+        }
+        test_eq!(pc.dirty_count(), 2);
+        pc.flush_range(7, 0, 8, &mut dev).unwrap();
+        test_eq!(dev.read_sector(0).unwrap()[0], 0x11);
+        // The page at LBA 8 is out of range and must stay dirty.
+        test_eq!(dev.read_sector(8).unwrap()[0], 0x00);
+        test_eq!(pc.dirty_count(), 1);
+        pc.flush_range(7, 8, 16, &mut dev).unwrap();
+        test_eq!(dev.read_sector(8).unwrap()[0], 0x22);
+        test_eq!(pc.dirty_count(), 0);
+    });
 }

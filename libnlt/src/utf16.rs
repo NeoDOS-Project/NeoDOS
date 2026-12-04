@@ -50,9 +50,7 @@ pub fn transcode_one(src: &[u8], start: usize, dst: &mut [u8]) -> Option<usize> 
             if !(0xDC00..0xE000).contains(&lo) {
                 return None;
             }
-            let cp = 0x1_0000
-                + (((u as u32) - 0xD800) << 10)
-                + ((lo as u32) - 0xDC00);
+            let cp = 0x1_0000 + (((u as u32) - 0xD800) << 10) + ((lo as u32) - 0xDC00);
             put_utf8(cp, &mut buf)
         } else if (0xDC00..0xE000).contains(&u) {
             return None; // lone low surrogate
@@ -154,13 +152,19 @@ pub fn rewrite_index_utf16(
             for c in 0..count {
                 let rel = *payload.get(base + 1 + c)? as usize;
                 let start = base + rel;
-                let n = transcode_one(payload, start, &mut out[cursor..])?;
+                // The relative offset points at the start of the transcoded
+                // string, so it must be captured before advancing `cursor`.
                 let new_rel = cursor - entry_base;
                 if new_rel > 255 {
                     return None;
                 }
                 out[entry_base + 1 + c] = new_rel as u8;
-                cursor += n;
+                let n = transcode_one(payload, start, &mut out[cursor..])?;
+                if cursor + n >= out.len() {
+                    return None;
+                }
+                out[cursor + n] = 0;
+                cursor += n + 1;
             }
             out[entry_base] = count as u8;
             write_index_v3(out, i, id, entry_base as u32, flags);
@@ -168,7 +172,11 @@ pub fn rewrite_index_utf16(
             let start = old_off as usize;
             let n = transcode_one(payload, start, &mut out[cursor..])?;
             write_index_v3(out, i, id, cursor as u32, flags);
-            cursor += n;
+            if cursor + n >= out.len() {
+                return None;
+            }
+            out[cursor + n] = 0;
+            cursor += n + 1;
         }
     }
     Some(cursor)
@@ -200,6 +208,44 @@ mod tests {
         let mut dst = [0u8; 8];
         let n = transcode_one(&src, 0, &mut dst).unwrap();
         assert_eq!(&dst[..n], "\u{1F600}".as_bytes());
+    }
+
+    fn put_utf16(dst: &mut [u8], off: usize, text: &str) -> usize {
+        let mut at = off;
+        for unit in text.encode_utf16() {
+            dst[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+            at += 2;
+        }
+        dst[at..at + 2].copy_from_slice(&0u16.to_le_bytes());
+        at + 2 - off
+    }
+
+    #[test]
+    fn rewrite_v3_terminates_strings_and_rewrites_plural_offsets() {
+        use crate::{find_entry, lookup, plural, write_index_v3, ENTRY_FLAG_PLURAL};
+
+        let mut src = [0u8; 128];
+        write_index_v3(&mut src, 0, 1, 24, ENTRY_FLAG_PLURAL);
+        write_index_v3(&mut src, 1, 2, 57, 0);
+        src[24] = 6;
+        src[25..31].copy_from_slice(&[15, 7, 17, 19, 21, 23]);
+        assert_eq!(put_utf16(&mut src, 31, "one"), 8);
+        assert_eq!(put_utf16(&mut src, 39, ""), 2);
+        assert_eq!(put_utf16(&mut src, 41, ""), 2);
+        assert_eq!(put_utf16(&mut src, 43, ""), 2);
+        assert_eq!(put_utf16(&mut src, 45, ""), 2);
+        assert_eq!(put_utf16(&mut src, 47, "many"), 10);
+        assert_eq!(put_utf16(&mut src, 57, "hi"), 6);
+
+        let mut out = [0u8; 128];
+        let n = rewrite_index_utf16(&src, VERSION_V3, 2, &mut out).unwrap();
+        let payload = &out[..n];
+        assert_eq!(lookup(payload, VERSION_V3, 2, 2), Some("hi"));
+
+        let (off, flags) = find_entry(payload, VERSION_V3, 2, 1).unwrap();
+        assert_eq!(flags, ENTRY_FLAG_PLURAL);
+        assert_eq!(plural::select(payload, off, 1, 1), Some("one"));
+        assert_eq!(plural::select(payload, off, 1, 5), Some("many"));
     }
 
     #[test]

@@ -1,0 +1,23 @@
+[meta]
+app = "neoedit"
+language = "ca-ES"
+
+[ids]
+"usage" = 1001
+"prompt" = 1002
+"help" = 1003
+"saved" = 1004
+"read.error" = 1005
+"write.error" = 1006
+"no.file" = 1007
+"line" = 1008
+
+[strings]
+"usage" = "Ús: NEOEDIT <fitxer>"
+"prompt" = "neoedit"
+"help" = "Ordres: l llistar, a <text> afegir, d <n> esborrar, s desar, q sortir"
+"saved" = "Desat."
+"read.error" = "No es pot llegir el fitxer"
+"write.error" = "No es pot escriure el fitxer"
+"no.file" = "Editant"
+"line" = "Línia"

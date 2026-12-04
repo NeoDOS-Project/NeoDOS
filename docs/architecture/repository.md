@@ -26,9 +26,9 @@ neodos/
 ├── libconsole-nxl/         # NXL DLL — console/progress
 ├── libnet-nxl/             # NXL DLL — networking
 ├── libnet/                 # User-mode networking library
-├── userbin/                # 52 user binaries (PID 1, shell, utilities)
+├── userbin/                # 61 user binaries (PID 1, shell, utilities)
 ├── drivers/                # 10 standalone NEM drivers
-├── tools/                  # 5 Rust host tools + 1 Python script
+├── tools/                  # Rust host tools (crash dump, hives, i18n, keyboard, HTTP E2E) + nem-pack.py
 │   ├── crashdump/          # Crash dump decoder
 │   ├── gen-hiv/            # Registry hive generator
 │   ├── kbdcompile/         # Keyboard layout compiler (.klc → .kbd)
@@ -69,7 +69,7 @@ kernel              ─── (no external deps beyond Rust std)
 kernel (NEM ABI)    ←─── drivers/* (10 standalone)
 kernel (syscall ABI) ←── libneodos
 kernel (NXL ABI)    ←─── libneodos-nxl, libmath-nxl, libconsole-nxl, libnet-nxl
-libneodos           ←─── userbin/* (52 binaries), libnet, libneodos-nxl
+libneodos           ←─── userbin/* (61 binaries), libnet, libneodos-nxl
 libnet-nxl          ───→ kernel (net subsystem)
 libnet              ───→ libneodos, libnet-nxl
 neodev (host)       ───→ build artifacts (read-only)
@@ -142,10 +142,10 @@ kbdcompile (host)   ───→ data/keyboard (layout sources)
 
 | Component | Repository | Reasoning |
 |-----------|-----------|-----------|
-| `neodev` | `NeoDev` | Fully standalone host tool. Standard Rust deps (clap, anyhow, serde). Changes at own pace. Can version independently. Build/test/image creation for any repo. |
+| `neodev` | [`NeoDev`](https://github.com/NeoDOS-Project/NeoDev) | Fully standalone host tool. Standard Rust deps (clap, anyhow, serde). Changes at own pace. Can version independently. Build/test/image creation for any repo. |
 | `neodos-lsp` + `scripts/mcp_server` | `NeoDOS Dev Server` (merged) | **Migrated.** LSP + MCP merged into single Rust workspace at [neodos-dev-server](https://github.com/NeoDOS-Project/neodos-dev-server). Shared toolkit (neodos-toolkit) + LSP binary + MCP binary. |
 | `nltc, kbdcompile, xkbcompile` | `NeoToolchain` or separate | Host-side compilers for OS data formats. Can evolve independently of kernel version. |
-| `nxdump, nxeinfo, nxpkg` | `NeoTools` | UX-focused analysis tools. Independent release cycle. Useful for OS analysis even without building kernel. |
+| `nxdump, nxeinfo, nxpkg` | [`NeoTools`](https://github.com/NeoDOS-Project/NeoTools) | UX-focused analysis tools. Independent release cycle. Useful for OS analysis even without building kernel. |
 | `scripts/mcp_server` | `NeoMCP` | Python MCP server for AI-assisted development. Completely independent of kernel. |
 | `data/locale/*` | `NeoTranslations` | Translation data. Community contributions don't need kernel access. Can be translated entirely by non-developers. |
 
@@ -183,7 +183,7 @@ NeoDOS-Project/
 |-----------|-------|
 | Contents | Kernel, bootloader, libneodos, all NXLs, userbin/, drivers/, core scripts (build, check_deps), core docs |
 | Dependencies | None (self-contained) |
-| Versioning | Semantic v0.x.x (current: v0.49.0) |
+| Versioning | Semantic v0.x.x (current: v0.55.0) |
 | Release strategy | Tagged releases, CHANGELOG-driven |
 | CI | Build kernel + bootloader, run kernel tests, build userbin, build disk image |
 | Artifacts | `kernel.elf`, `bootloader.efi`, `*.nxe`, `*.nxl`, `*.nem`, `disk_image.img` |
@@ -399,3 +399,49 @@ No immediate migration. All proposals are for **post-v1.0** unless otherwise not
 - **REPO-SEP-005.** Extract NeoDOS-LSP to separate repo
 - **REPO-SEP-006.** Move docs/ to NeoDocs repo after v1.0 stability
 - **REPO-SEP-007.** Re-evaluate drivers/ separation at v1.0 when NEM ABI is frozen
+
+---
+
+## 8. Dependency baseline reduction order (#823)
+
+`neodev check-deps` fails on any new violation; the file
+`check-deps-baseline.txt` lists the accepted ones (INV-1 exceptions).
+`neodev check-deps` must keep the count decreasing, never growing. Reduction
+order, smallest blast radius first:
+
+1. **`arch → globals`** — done (#823): the file-backed `mmap` loader moved to
+   `fs/vfs/mmap.rs` and is registered from `boot` via
+   `paging::set_mmap_file_loader`; `arch` no longer imports `PAGE_CACHE`/VFS.
+   Batch 1 also moved `abi_freeze` to `boot/`, `panic_classification` to
+   `arch/x64/idt/`, the security syscall-gate tests to `syscall/tests`,
+   `MODE_DIR` to local constants and the TSC helpers to `hal`
+   (baseline 141 → 90).
+   Batch 2 moved PCI config access to `hal::pci` (MSI/virtio) and benchmark
+   counters to `hal::bench` hooks (AHCI/virtio-blk): 90 → 73.
+   Batch 3 moved GPT parsing to `fs/vfs/gpt.rs`, replaced the remaining
+   `drivers → fs` mode-bit imports with local constants, wired MSI's
+   `pci.nem` probe and syscall's driver-unload/HST wake through hooks, and
+   re-exported `PageCache` via `globals`: 73 → 60.
+   Batch 4 moved `AddressSpace` to `memory`, `DateTime`/timer source to
+   `hal`, the benchmark registry reader and foreground-clear hook to `boot`,
+   and the driver isolation base to `memory/layout`: 60 → 48.
+   Batch 5 finished the job: arch timer/TEB hooks, TEB/framebuffer
+   initialization moved out of arch, the executive modules (`usermode`,
+   `nxl`) moved under `syscall/`, and the remaining intentional edges
+   (urn→security, watchdog→eventbus, globals→buffer/drivers, syscall→drivers,
+   input/kbd→security/interrupts/drivers, …) declared as sanctioned in NeoDev
+   (#57/#58/#59). Baseline: **0**.
+2. **`drivers → fs`** — boot loader/hot reload read `.nem` via VFS; move the
+   read helper behind a loader callback or into the boot layer.
+3. **`fs → drivers`** — VFS partition/GPT and block-device glue; introduce a
+   block-device trait boundary owned by `fs`.
+4. **`scheduler → input`** — `wake.rs` foreground-pid cleanup; move it to an
+   input callback or the syscall layer.
+5. **`infra → scheduler`** — ELF/panic helpers consume scheduler types; split
+   the shared types into a leaf module.
+6. **HAL exceptions** — `timers`/`interrupts`/`power` (#436–#438) and PCI test
+   `drivers` (#426) once their APIs are callback-based.
+
+Each step keeps `cargo build` + `neodev test` green and removes its lines from
+the baseline in the same PR. The baseline file is the ratchet: a PR that adds a
+line is rejected by CI.

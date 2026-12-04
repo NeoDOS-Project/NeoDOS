@@ -23,7 +23,7 @@ env:
   # update cannot turn the build red on its own.
   KERNEL_TOOLCHAIN: nightly-2026-07-14
   # Pinned NeoDev commit (no releases / no crates.io package upstream).
-  NEODEV_REV: ef75018c6d489ce320a14db5974ea0487c9d60d8
+  NEODEV_REV: b1aa8a5b18a40f051546a53159c6c4ccad7a8ddf
 
 jobs:
   kernel:
@@ -39,7 +39,7 @@ jobs:
       # is written out and must be kept in sync with KERNEL_TOOLCHAIN above.
       RUSTUP_TOOLCHAIN: nightly-2026-07-14
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -60,19 +60,22 @@ jobs:
 
       - name: cargo build (dev profile)
         working-directory: neodos-kernel
-        run: cargo build
+        run: cargo build --message-format=json > /tmp/neodos-build.json
+
+      - name: Dead-code guard
+        run: python3 scripts/check-dead-code.py --json-file /tmp/neodos-build.json
 
   deps:
     name: check-deps
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # NeoDev is an external tool (NeoDOS-Project/NeoDev) with no published
       # release, so it is built from a pinned revision and cached by that rev.
       - name: Cache neodev
         id: cache-neodev
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/neodev
@@ -86,21 +89,62 @@ jobs:
       - name: neodev check-deps
         run: neodev check-deps
 
+  host-tests:
+    name: Host tests (X.509 / trust store)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Deterministic fixtures under tests/fixtures/x509; no network, no
+      # openssl at test time, no VM or image build.
+      - name: libtrust host tests
+        run: cargo test --manifest-path libtrust/Cargo.toml --lib
+      - name: libtls host tests
+        run: cargo test --manifest-path libtls/Cargo.toml --lib
+      - name: libcrypto host tests
+        run: cargo test --manifest-path libcrypto/Cargo.toml --lib
+      - name: libntargs host tests
+        run: cargo test --manifest-path libntargs/Cargo.toml --lib
+      - name: libnet-deadline host tests
+        run: cargo test --manifest-path libnet-deadline/Cargo.toml --lib
+      - name: libi18n-abi host tests
+        run: cargo test --manifest-path libi18n-abi/Cargo.toml --lib
+      - name: libi18n host tests
+        run: cargo test --manifest-path libi18n/Cargo.toml --lib
+      - name: libi18n-core host tests
+        run: cargo test --manifest-path libi18n-core/Cargo.toml --lib
+      - name: nltc host tests
+        run: cargo test --manifest-path tools/nltc/Cargo.toml
+      - name: libi18n-pack host tests
+        run: cargo test --manifest-path libi18n-pack/Cargo.toml --lib --features signatures
+
   guards:
     name: Static guards
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: scripts/check-skills.sh
         run: ./scripts/check-skills.sh
+      - name: scripts/check-version.sh
+        run: ./scripts/check-version.sh
       - name: scripts/check-irq-locks.sh (INV-3 / Rule 3.5.1)
         run: ./scripts/check-irq-locks.sh
+
+  abi-manifest:
+    name: ABI manifest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify abi/kernel-abi.json is current
+        run: cargo run --quiet --manifest-path tools/abi-manifest/Cargo.toml -- --check
 
   keyboard-layouts:
     name: Keyboard layouts
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # xkbcompile is a host-side std tool; the layouts come from xkb-data.
       - uses: dtolnay/rust-toolchain@stable
@@ -110,3 +154,14 @@ jobs:
 
       - name: scripts/check-keyboard-layouts.sh (#702)
         run: ./scripts/check-keyboard-layouts.sh
+
+  docs:
+    name: Markdown lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: npx markdownlint '**/*.md'
+        run: npx --yes markdownlint-cli '**/*.md' --config .markdownlint.json

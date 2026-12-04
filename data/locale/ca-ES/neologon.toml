@@ -1,0 +1,31 @@
+[meta]
+app = "neologon"
+language = "ca-ES"
+
+[ids]
+"msg.usage" = 1001
+"msg.banner.runas" = 1002
+"msg.banner.logon" = 1003
+"err.create.session" = 1004
+"err.invalid.credentials" = 1005
+"prompt.user" = 1006
+"prompt.password" = 1007
+"err.auth.failed" = 1008
+"err.not.admin" = 1009
+"err.command.not.found" = 1010
+"err.exec.failed" = 1011
+"err.shell.failed" = 1012
+
+[strings]
+"msg.usage" = "ús: neologon [runas] [/USER:<compte>] [ordre [args...]]\r\n"
+"msg.banner.runas" = "NeoDOS runas - executar com un altre usuari\r\n"
+"msg.banner.logon" = "NeoDOS Logon\r\n"
+"err.create.session" = "neologon: no s'ha pogut crear la sessió\r\n"
+"err.invalid.credentials" = "Credencials no vàlides, torneu-ho a provar.\r\n"
+"prompt.user" = "Usuari: "
+"prompt.password" = "Contrasenya: "
+"err.auth.failed" = "neologon: autenticació fallida\r\n"
+"err.not.admin" = "runas: el compte no és administrador\r\n"
+"err.command.not.found" = "runas: ordre no trobada\r\n"
+"err.exec.failed" = "runas: no s'ha pogut executar l'ordre\r\n"
+"err.shell.failed" = "neologon: no s'ha pogut iniciar el shell\r\n"

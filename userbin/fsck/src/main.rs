@@ -14,11 +14,11 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "fsck";
-const IDS_ERR_OPEN: u32 = 1004;
-const IDS_ERR_GENERIC: u32 = 1005;
-const IDS_INVALID: u32 = 1006;
-const IDS_CHECKING: u32 = 1007;
-const IDS_HEADER: u32 = 1008;
+const IDS_ERR_OPEN: u32 = libneodos::i18n::key_id("fsck.err.open");
+const IDS_ERR_GENERIC: u32 = libneodos::i18n::key_id("fsck.err.generic");
+const IDS_INVALID: u32 = libneodos::i18n::key_id("fsck.invalid");
+const IDS_CHECKING: u32 = libneodos::i18n::key_id("fsck.checking");
+const IDS_HEADER: u32 = libneodos::i18n::key_id("fsck.header");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -102,6 +102,7 @@ fn print_report(stats: &libneodos::syscall::FsckStats, drive: u8) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("fsck");
     let _ = i18n::i18n_load(APP_NAME);
     let args = libneodos::args::read_args();
     if libneodos::args::is_help_flag(&args) {
@@ -120,15 +121,21 @@ pub extern "C" fn _start() -> ! {
         current_drive()
     };
 
-    let repair = arg_str.iter().any(|&b| b == b'/' || b == b'-')
-        && arg_str.iter().any(|&b| b == b'F' || b == b'f');
+    let repair = core::str::from_utf8(arg_str)
+        .map(|s| s.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("/F")))
+        .unwrap_or(false);
 
     let drive_str = [drive, b':', b'\\'];
     let vfs_str = core::str::from_utf8(&drive_str).unwrap_or("C:\\");
     let mut ob_buf = [0u8; 512];
     let ob_path = to_ob_path(vfs_str, &mut ob_buf);
 
-    let fd = match syscall::sys_ob_open(ob_path, libneodos::syscall::ob_access::READ) {
+    let access = if repair {
+        libneodos::syscall::ob_access::READ | libneodos::syscall::ob_access::WRITE
+    } else {
+        libneodos::syscall::ob_access::READ
+    };
+    let fd = match syscall::sys_ob_open(ob_path, access) {
         Ok(f) => f,
         Err(_) => {
             write_err(b"\r\n");

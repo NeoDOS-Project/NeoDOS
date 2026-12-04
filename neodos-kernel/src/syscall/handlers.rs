@@ -2,7 +2,7 @@
 //! All functions are `pub(super)` for SSDT registration in `mod.rs`.
 
 use crate::log::LogSubsys;
-use crate::scheduler::{self, ThreadState};
+use crate::scheduler;
 use crate::net::types::Ipv4Addr;
 use super::{err_to_u64, SyscallError, is_user_ptr_valid, copy_user_string,
            copy_from_user, copy_to_user,
@@ -49,13 +49,18 @@ pub(super) fn handler_exit(regs: super::Registers) -> u64 {
 // I/O handlers
 // ═══════════════════════════════════════════════════════════════════════
 
+/// Largest buffer a single legacy `sys_read`/`sys_write` copies through its
+/// 4 KiB kernel bounce buffer. Larger user buffers are written partially; the
+/// userland shims in `libneodos` loop (#774).
+pub(super) const MAX_IO_BYTES: usize = 4096;
+
+pub(super) fn clamp_io_len(len: usize) -> usize {
+    len.min(MAX_IO_BYTES)
+}
+
 pub(super) fn handler_write(regs: super::Registers) -> u64 {
     let fd = regs.rbx as u8;
-    let len = regs.rdx as usize;
-
-    if len > 4096 {
-        return err_to_u64(SyscallError::Fault);
-    }
+    let len = clamp_io_len(regs.rdx as usize);
     // Fault-safe copy: validation + read happen atomically under
     // SCHEDULER -> USER_MEMORY_LOCK (NEODOS-04 / #634).
     let mut kbuf = [0u8; 4096];
@@ -66,6 +71,11 @@ pub(super) fn handler_write(regs: super::Registers) -> u64 {
     let slice = &kbuf[..n];
 
     let entry = current_handle_entry(fd);
+    if entry.obj_type() == Some(crate::object::ObType::Filesystem)
+        && entry.access & crate::security::acl::ACCESS_WRITE == 0
+    {
+        return err_to_u64(SyscallError::Perm);
+    }
 
     // NEODOS-06 (#636): if the Ob object implements `write`, it handles it;
     // otherwise fall through to the legacy per-type path below.
@@ -132,13 +142,14 @@ pub(super) fn handler_yield(_regs: super::Registers) -> u64 {
 pub(super) fn handler_read(regs: super::Registers) -> u64 {
     let fd = regs.rbx as u8;
     let buf_ptr = regs.rcx;
-    let count = regs.rdx as usize;
-
-    if count > 4096 {
-        return err_to_u64(SyscallError::Fault);
-    }
+    let count = clamp_io_len(regs.rdx as usize);
 
     let entry = current_handle_entry(fd);
+    if entry.obj_type() == Some(crate::object::ObType::Filesystem)
+        && entry.access & crate::security::acl::ACCESS_READ == 0
+    {
+        return err_to_u64(SyscallError::Perm);
+    }
 
     // NEODOS-06 (#636): if the Ob object implements `read`, it handles it;
     // otherwise fall through to the legacy per-type path below.
@@ -242,97 +253,40 @@ pub(super) fn handler_dup2(regs: super::Registers) -> u64 {
     let old_fd = regs.rbx as u8;
     let new_fd = regs.rcx as u8;
 
+    if old_fd == new_fd {
+        return if current_handle_entry(old_fd).is_open() {
+            new_fd as u64
+        } else {
+            err_to_u64(SyscallError::BadF)
+        };
+    }
+
     let src_entry = current_handle_entry(old_fd);
     if !src_entry.is_open() {
         return err_to_u64(SyscallError::BadF);
     }
 
-    let dst_entry = current_handle_entry(new_fd);
-    if dst_entry.is_pipe_read() {
-        crate::object::pipe::PIPE_MANAGER.dec_read_ref(dst_entry.native_id().unwrap_or(0) as u8);
-    } else if dst_entry.is_pipe_write() {
-        crate::object::pipe::PIPE_MANAGER.dec_write_ref(dst_entry.native_id().unwrap_or(0) as u8);
-    } else if dst_entry.has_ob_object() {
-        let _ = crate::object::ob_close_object(dst_entry.object_id);
+    // Each fd owns its own reference; close the destination's references and
+    // give the duplicate a fresh one (#815).
+    let dup = src_entry.duplicate();
+    let mut dst_entry = current_handle_entry(new_fd);
+    if dst_entry.is_open() {
+        dst_entry.close();
     }
 
-    if src_entry.is_pipe_read() {
-        crate::object::pipe::PIPE_MANAGER.inc_read_ref(src_entry.native_id().unwrap_or(0) as u8);
-    } else if src_entry.is_pipe_write() {
-        crate::object::pipe::PIPE_MANAGER.inc_write_ref(src_entry.native_id().unwrap_or(0) as u8);
-    }
-
-    set_current_handle(new_fd, src_entry);
+    set_current_handle(new_fd, dup);
     new_fd as u64
-}
-
-pub(super) fn handler_waitpid(regs: super::Registers) -> u64 {
-    let wait_pid = regs.rbx as u32;
-
-    if wait_pid == 0xFFFFFFFF {
-        let child_pid = crate::hal::without_interrupts(|| {
-            let s = crate::scheduler::current_scheduler();
-            let scheduler = s.lock();
-            let my_pid = scheduler.current_pid();
-            for ep in scheduler.eprocesses.iter().flatten() {
-                if ep.parent_pid == my_pid && ep.thread_count == 0 {
-                    return Some(ep.pid);
-                }
-            }
-            None
-        });
-
-        if let Some(pid) = child_pid {
-            crate::scheduler::cleanup_terminated_process(pid);
-            return pid as u64;
-        }
-        crate::hal::without_interrupts(|| {
-            let s = crate::scheduler::current_scheduler();
-            let mut lock = s.lock();
-            let tid = lock.current_tid_for_this_cpu();
-            if tid > 0 {
-                if let Some(k) = lock.current_kthread_mut() {
-                    // Phase 13-A: record yield intent; `syscall_try_resched`
-                    // saves `rsp` and publishes the thread.
-                    k.yield_requested = true;
-                }
-            }
-        });
-        set_need_resched();
-        0
-    } else {
-        let is_terminated = crate::hal::without_interrupts(|| {
-            let s = crate::scheduler::current_scheduler();
-            let scheduler = s.lock();
-            if let Some(ep) = scheduler.find_eprocess(wait_pid) {
-                ep.thread_count == 0
-            } else {
-                true
-            }
-        });
-
-        if is_terminated {
-            crate::scheduler::cleanup_terminated_process(wait_pid);
-            0
-        } else {
-            crate::kwait::kwait_block(crate::kwait::WaitReason::ChildExit { pid: wait_pid });
-            err_to_u64(SyscallError::Again)
-        }
-    }
 }
 
 pub(super) fn handler_close(regs: super::Registers) -> u64 {
     let fd = regs.rbx as u8;
-    let entry = current_handle_entry(fd);
-    if entry.is_pipe_read() {
-        crate::object::pipe::PIPE_MANAGER.dec_read_ref(entry.native_id().unwrap_or(0) as u8);
-    } else if entry.is_pipe_write() {
-        crate::object::pipe::PIPE_MANAGER.dec_write_ref(entry.native_id().unwrap_or(0) as u8);
-    }
-    if entry.object_id != 0 {
-        let _ = crate::object::ob_close_object(entry.object_id);
-    }
-    set_current_handle(fd, crate::handle::HandleEntry::closed());
+    crate::hal::without_interrupts(|| {
+        let s = scheduler::current_scheduler();
+        let mut lock = s.lock();
+        if let Some(ep) = lock.current_eprocess_mut() {
+            ep.handle_table[fd as usize].close();
+        }
+    });
     0
 }
 
@@ -492,7 +446,8 @@ pub(super) fn handler_munmap(regs: super::Registers) -> u64 {
     let addr = regs.rbx;
     let length = regs.rcx;
 
-    if length == 0 || addr & 0xFFF != 0 {
+    // #763: base 0 is not a valid mapping and must never free anything.
+    if length == 0 || addr == 0 || addr & 0xFFF != 0 {
         return err_to_u64(SyscallError::Inval);
     }
 
@@ -620,7 +575,7 @@ pub(super) fn handler_driver_unload(regs: super::Registers) -> u64 {
         Err(_) => return err_to_u64(SyscallError::Fault),
     };
 
-    match crate::drivers::hotreload::unload_driver(&name, force) {
+    match crate::syscall::unload_driver(&name, force) {
         Ok(_) => 0,
         Err(_) => err_to_u64(SyscallError::Io),
     }
@@ -756,4 +711,46 @@ pub(super) fn handler_debug_dump(_regs: super::Registers) -> u64 {
     crate::arch::x64::idt::kbd_irq_dump();
     crate::interrupts::ioapic::dump_irq_routing(1);
     0
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// #763 — mmap argument validation
+// ═══════════════════════════════════════════════════════════════════════
+
+pub fn register_mmap_tests() {
+    use crate::syscall::{err_to_u64, Registers, SyscallError};
+    use crate::{test_case, test_eq};
+
+    test_case!("sys_mmap_rejects_invalid_args", {
+        // RBX=hint, RCX=len, RDX=prot, R8=flags, R9=fd.
+        let invalid = [
+            Registers::new(0, 0, 0, 1, 1, 0),          // len 0
+            Registers::new(0, 0, 0x100001, 1, 1, 0),   // > 1 MB
+            Registers::new(0, 0, 0x1000, 4, 1, 0),     // prot bits outside RW
+        ];
+        for regs in invalid {
+            test_eq!(handler_mmap(regs), err_to_u64(SyscallError::Inval));
+        }
+    });
+
+    test_case!("sys_munmap_rejects_zero_and_unaligned", {
+        // RBX=addr, RCX=len.
+        test_eq!(
+            handler_munmap(Registers::new(0, 0, 0x1000, 0, 0, 0)),
+            err_to_u64(SyscallError::Inval)
+        );
+        test_eq!(
+            handler_munmap(Registers::new(0, 0x2000_1001, 0x1000, 0, 0, 0)),
+            err_to_u64(SyscallError::Inval)
+        );
+        test_eq!(
+            handler_munmap(Registers::new(0, 0x2000_1000, 0, 0, 0, 0)),
+            err_to_u64(SyscallError::Inval)
+        );
+        // Not a registered region: EINVAL, never a silent free.
+        test_eq!(
+            handler_munmap(Registers::new(0, 0x2000_1000, 0x1000, 0, 0, 0)),
+            err_to_u64(SyscallError::Inval)
+        );
+    });
 }

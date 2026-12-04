@@ -1,6 +1,6 @@
 [package]
 name = "neocurl"
-version = "0.1.0"
+version = "0.1.7"
 edition = "2021"
 description = "NeoDOS HTTP/1.1 client (neocurl)"
 
@@ -10,9 +10,11 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+libntargs = { path = "../../libntargs" }
 libneodos = { path = "../../libneodos" }
 libnet = { path = "../../libnet" }
 libhttp = { path = "../../libhttp" }
+libclock = { path = "../../libclock", features = ["sys"] }
 
 [profile.release]
 panic = "abort"

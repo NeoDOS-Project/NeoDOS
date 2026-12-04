@@ -14,16 +14,16 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "coremd";
-const IDS_USAGE: u32 = 1004;
-const IDS_USAGE_LINE2: u32 = 1005;
-const IDS_USAGE_LINE3: u32 = 1006;
-const IDS_ERR_CANNOT_CREATE: u32 = 1007;
-const IDS_ERR_EINVAL: u32 = 1008;
-const IDS_ERR_ENOENT: u32 = 1009;
-const IDS_ERR_EACCES: u32 = 1010;
-const IDS_ERR_EEXIST: u32 = 1011;
-const IDS_ERR_EIO: u32 = 1012;
-const IDS_ERR_UNKNOWN: u32 = 1013;
+const IDS_USAGE: u32 = libneodos::i18n::key_id("coremd.usage");
+const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("coremd.usage.line2");
+const IDS_USAGE_LINE3: u32 = libneodos::i18n::key_id("coremd.usage.line3");
+const IDS_ERR_CANNOT_CREATE: u32 = libneodos::i18n::key_id("coremd.err.cannot.create");
+const IDS_ERR_EINVAL: u32 = libneodos::i18n::key_id("coremd.err.einval");
+const IDS_ERR_ENOENT: u32 = libneodos::i18n::key_id("coremd.err.enoent");
+const IDS_ERR_EACCES: u32 = libneodos::i18n::key_id("coremd.err.eacces");
+const IDS_ERR_EEXIST: u32 = libneodos::i18n::key_id("coremd.err.eexist");
+const IDS_ERR_EIO: u32 = libneodos::i18n::key_id("coremd.err.eio");
+const IDS_ERR_UNKNOWN: u32 = libneodos::i18n::key_id("coremd.err.unknown");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -50,6 +50,7 @@ fn print_usage() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("coremd");
     let _ = i18n::i18n_load(APP_NAME);
     let raw_args = libneodos::args::read_args();
     let args = libneodos::args::trim_ascii(&raw_args);

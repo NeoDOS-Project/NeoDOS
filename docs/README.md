@@ -1,6 +1,6 @@
 # NeoDOS Documentation
 
-> **Version:** v0.52 | **Tests:** 997 (kernel) | **ABI:** v8
+> **Version:** v0.56 | **Tests:** 1.131 (kernel) | **ABI:** v8
 
 ## Architecture
 
@@ -67,12 +67,15 @@
 |----------|-------------|
 | [Stack](networking/stack.md) | TCP/IP stack, sockets, DHCP, e1000 |
 | [Userland](networking/userland.md) | Network userland architecture |
+| [TLS / X.509](networking/tls-x509.md) | TLS 1.3 profile, chain validation and limitations |
 
 ## Security
 
 | Document | Description |
 |----------|-------------|
 | [Security](security/security.md) | SID, Token, ACL, SAM, SeAccessCheck |
+| [Security audit 2026-11](security/audit-2026-11.md) | Full audit: findings, fixes and regression tests (#112) |
+| [Trust store](security/trust-store.md) | System bundle, user CAs, authorization, revalidation |
 
 ## Registry
 
@@ -174,6 +177,7 @@
 | [NXP Packages, MSI Installation & Package Management](design/nxp-msi-package-management-design.md) | `.nxp` format, NeoDOS `.msi` bundles, libneopkg/neoget, trust, transactions |
 | [Raw Keyboard API](design/raw-keyboard-api-design.md) | Raw keyboard event API (#466) |
 | [Font Manager](design/font-manager-design.md) | Font manager design proposal |
+| [i18n NXL](design/i18n-nxl-design.md) | Centralized internationalization service (`i18n.nxl`) |
 | [NeoCfg](design/neocfg-design.md) | Configuration system design |
 | [NeoKBD](design/neokbd-design.md) | Keyboard system design |
 | [Registry Improvements](design/registry-improvements.md) | Registry improvements proposal |

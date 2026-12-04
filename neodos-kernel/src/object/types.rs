@@ -30,6 +30,9 @@ pub enum ObType {
     Service = 20,
     PowerManager = 21,
     KeyboardDevice = 22,
+    /// Security Accounts Manager object (`\Global\Security\Sam`). Account
+    /// creation is an admin-only `ObSetInfo` operation.
+    Sam = 23,
 }
 
 impl ObType {
@@ -58,6 +61,7 @@ impl ObType {
             ObType::Service => "SERVICE",
             ObType::PowerManager => "POWERMANAGER",
             ObType::KeyboardDevice => "KEYBOARD",
+            ObType::Sam => "SAM",
         }
     }
 }
@@ -191,6 +195,14 @@ pub enum ObInfoClass {
     Random = 48,
     /// Random source capabilities: `SysRandomCaps` (4 bytes) (#712/M8).
     RandomCaps = 49,
+    /// NT security descriptor metadata for a file/directory (owner/group).
+    FileSecurity = 50,
+    /// Current process token: SID, groups, session and integrity.
+    TokenInfo = 51,
+    /// Login session state, identity and process count (#37).
+    SessionInfo = 52,
+    /// Local SAM accounts (`ObSamUserInfo[]`) for `NET USER` listing.
+    SamUsers = 53,
 }
 
 /// Info classes for sys_ob_set_info (RAX=43).
@@ -247,9 +259,30 @@ pub enum ObSetInfoClass {
     /// VT, i.e. the Ctrl+C target. Declared explicitly by the interactive shell
     /// for the child it is about to wait on; ignored for other callers.
     SetForegroundProcess = 51,
+    /// Reposition a file handle: i64 LE offset + u8 whence (0 set, 1 cur, 2 end).
+    FileSeek = 52,
     /// Toggle raw keyboard mode for the caller's VT (#466). 1 byte: 0 = cooked,
     /// 1 = raw. Idempotent; cleared when the VT's foreground process exits.
     KeyboardSetRawMode = 55,
+    /// Authenticate `ObSessionCredentials` against SAM and bind the issued
+    /// token to the session (#37/#40).
+    SessionLogon = 56,
+    /// Lock an active session (`Active -> Locked`).
+    SessionLock = 57,
+    /// Log off a session: drop the token and invalidate issued copies (#39).
+    SessionLogoff = 58,
+    /// Unlock a locked session by re-authenticating its user (#38).
+    SessionUnlock = 59,
+    /// Create a SAM account (`ObSamUser` payload). Admin-only; targets the
+    /// `\Security\Sam` object.
+    SamCreateUser = 60,
+    /// Delete a SAM account (`ObSamUser` payload, username only). Admin-only.
+    SamDeleteUser = 61,
+    /// Modify a SAM account: password and/or administrator bit (`ObSamUser`
+    /// payload). Admin-only.
+    SamSetUser = 62,
+    /// Flush a file handle's dirty data to the device (NT `FlushFileBuffers`).
+    FlushFile = 63,
 }
 
 // ═══════════════════════════════════════════════════════════════════════

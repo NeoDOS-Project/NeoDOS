@@ -102,6 +102,45 @@ pub fn register_btree_tests() {
         crate::test_eq!(count, MAX_ENTRIES + 1);
     });
 
+    crate::test_case!("btree_empty_internal_root_does_not_panic", {
+        // A zeroed/freed block deserializes as an internal node with no
+        // entries. Lookup and insert must fail cleanly instead of indexing
+        // entries[0] and panicking (#844).
+        let mut io = MemBTreeIO::new();
+        let root = io.write_node(&BTreeNode::new(NodeType::Internal)).unwrap();
+        crate::test_eq!(BTree::lookup(&io, root, b"k"), None);
+        crate::test_eq!(BTree::insert(&mut io, root, b"k", b"v"), None);
+    });
+
+    crate::test_case!("btree_delete_merges_then_insert", {
+        let mut io = MemBTreeIO::new();
+        let mut r = 0;
+        let n = 120;
+        for i in 0..n {
+            let k = format!("key{:04}", i);
+            let v = format!("val{:04}", i);
+            r = BTree::insert(&mut io, r, k.as_bytes(), v.as_bytes()).unwrap();
+        }
+        // Delete a regular subset so leaves merge (and may collapse a parent).
+        for i in (0..n).step_by(4) {
+            let k = format!("key{:04}", i);
+            if let Some(new_root) = BTree::delete(&mut io, r, k.as_bytes()).unwrap() {
+                r = new_root;
+            }
+        }
+        // Inserting after merges must not hit an empty internal node.
+        for i in 0..n {
+            let k = format!("key{:04}", i);
+            let v = format!("val{:04}", i);
+            r = BTree::insert(&mut io, r, k.as_bytes(), v.as_bytes()).unwrap();
+        }
+        for i in 0..n {
+            let k = format!("key{:04}", i);
+            let v = format!("val{:04}", i);
+            crate::test_eq!(BTree::lookup(&io, r, k.as_bytes()), Some(v.into_bytes()));
+        }
+    });
+
     crate::test_case!("btree_split_then_delete_all", {
         let mut io = MemBTreeIO::new();
         let mut r = 0;

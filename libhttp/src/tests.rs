@@ -918,6 +918,7 @@ use core::cell::RefCell;
 struct Recorded {
     written: Vec<u8>,
     closed: bool,
+    connect_dl: Option<Deadline>,
 }
 
 struct FakeConn {
@@ -968,7 +969,8 @@ struct FakeTransport {
 impl Transport for FakeTransport {
     type Conn = FakeConn;
 
-    fn connect(&mut self, _host: &str, _port: u16, _dl: Deadline) -> Result<FakeConn, HttpError> {
+    fn connect(&mut self, _host: &str, _port: u16, dl: Deadline) -> Result<FakeConn, HttpError> {
+        self.recorded.borrow_mut().connect_dl = Some(dl);
         if let Some(err) = self.connect_error {
             return Err(err);
         }
@@ -993,6 +995,24 @@ fn fake(chunks: &[&[u8]]) -> (FakeTransport, Rc<RefCell<Recorded>>) {
 
 fn request(path: &str) -> Request<'static> {
     Request::get(Url::parse(path).unwrap())
+}
+
+#[test]
+fn connect_uses_the_connect_timeout_not_the_total_deadline() {
+    let (mut transport, recorded) = fake(&[b"HTTP/1.1 204 No Content\r\n\r\n"]);
+    let limits = Limits {
+        total_timeout_ms: 30_000,
+        connect_timeout_ms: 2_000,
+        ..Limits::default()
+    };
+    // Total deadline 30 s from t=70 s; connect must end at t=72 s.
+    let dl = Deadline { at_ms: 100_000 };
+    let mut sink = VecSink::default();
+    execute(&mut transport, &request("http://example.test/"), &limits, dl, &mut sink).unwrap();
+    assert_eq!(
+        recorded.borrow().connect_dl,
+        Some(Deadline { at_ms: 72_000 })
+    );
 }
 
 #[test]
@@ -1282,4 +1302,27 @@ fn execute_notifies_sink_before_body() {
     assert_eq!(head.status, 201);
     assert_eq!(sink.status, Some(201));
     assert_eq!(sink.body, b"hi");
+}
+
+// ── Transport deadline arithmetic (#867) ──
+
+#[test]
+fn io_deadline_caps_the_idle_timeout_at_the_total_deadline() {
+    use crate::transport::{io_deadline, Deadline};
+
+    let total = Deadline { at_ms: 15_000 };
+    assert_eq!(io_deadline(1_000, total, 5_000), Deadline { at_ms: 6_000 });
+    assert_eq!(io_deadline(1_000, total, 20_000), Deadline { at_ms: 15_000 });
+    assert_eq!(io_deadline(20_000, total, 5_000), Deadline { at_ms: 15_000 });
+}
+
+#[test]
+fn remaining_min_uses_the_earliest_deadline() {
+    use crate::transport::{remaining_min, Deadline};
+
+    let a = Deadline { at_ms: 5_000 };
+    let b = Deadline { at_ms: 3_000 };
+    assert_eq!(remaining_min(1_000, a, b), 2_000);
+    assert_eq!(remaining_min(3_000, a, b), 0);
+    assert_eq!(remaining_min(9_000, a, b), 0);
 }

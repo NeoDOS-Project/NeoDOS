@@ -3,21 +3,21 @@ app = "progress"
 language = "ca-ES"
 
 [ids]
-IDS_USAGE = 1001
-IDS_USAGE_LINE2 = 1002
-IDS_USAGE_LINE3 = 1003
-IDS_TITLE = 1004
-IDS_DONE = 1005
-IDS_COMPLETED = 1006
-IDS_ALL_DONE = 1007
-IDS_SPINNER = 1008
+"usage" = 1001
+"usage.line2" = 1002
+"usage.line3" = 1003
+"title" = 1004
+"done" = 1005
+"completed" = 1006
+"all.done" = 1007
+"spinner" = 1008
 
 [strings]
-IDS_USAGE = "PROGRESS [n]"
-IDS_USAGE_LINE2 = "  Demo de barres de progrés i spinner."
-IDS_USAGE_LINE3 = "  n  Nombre de barres (1-8, per defecte 3)."
-IDS_TITLE = "Barres de progrés:"
-IDS_DONE = "llest!"
-IDS_COMPLETED = "completat"
-IDS_SPINNER = "Simulant xarxa"
-IDS_ALL_DONE = "Tot llest!"
+"usage" = "PROGRESS [n]"
+"usage.line2" = "  Demo de barres de progrés i spinner."
+"usage.line3" = "  n  Nombre de barres (1-8, per defecte 3)."
+"title" = "Barres de progrés:"
+"done" = "llest!"
+"completed" = "completat"
+"spinner" = "Simulant xarxa"
+"all.done" = "Tot llest!"

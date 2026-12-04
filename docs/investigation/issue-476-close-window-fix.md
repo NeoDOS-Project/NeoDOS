@@ -21,7 +21,7 @@ window observes `KPRCB.current_thread = NEXT` while the live RSP belongs to
 immediately before each `call syscall_try_resched` (both reschedule call sites —
 path 1 "thread terminated", path 2 "NEED_RESCHED"). Resulting ordering:
 
-```
+```text
 cli
 call syscall_try_resched     ; publish KPRCB = NEXT (IF=0)
 mov rsp, next_rsp            ; physical stack switch (IF=0)
@@ -38,7 +38,7 @@ gate; `apc_dispatch_on_syscall_return` / `syscall_trace_frame` are non-blocking)
 
 Generated code (objdump):
 
-```
+```text
 401092c: cli
 4010930: call syscall_try_resched
 4010935: mov  %rax,%rsp
@@ -68,10 +68,11 @@ preserved as defence-in-depth.
 
 ### Semantic proof (temporary IF probes, removed)
 
-```
+```text
 [FIX_IF] resched_entry cpu=0 if=false
 [FIX_IF] clear site=2 cpu=0 if=false in_owner=true
 ```
+
 IF is 0 at the resched entry (after `cli`) and remains 0 across the physical
 switch; `owner(live rsp) == KPRCB.current_thread` holds. Generated asm confirms
 `cli` immediately precedes `call syscall_try_resched` and `mov %rax,%rsp`.
@@ -85,29 +86,29 @@ switch; `owner(live rsp) == KPRCB.current_thread` holds. Generated asm confirms
 | QEMU SMP4 (fix) | 3 | ok | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | **QEMU SMP1/2/4 (develop, no fix)** | 9 | ok | **1260** | n/a | **1** | 0 | 0 | 1 | **1** |
 
-* `RSP_FOREIGN` was **1260 → 0**; `IRETQ_BAD_FRAME` was **1 → 0**; the syscall
+- `RSP_FOREIGN` was **1260 → 0**; `IRETQ_BAD_FRAME` was **1 → 0**; the syscall
   handoff reports **no** ownership mismatch.
-* The permanent site-tagged assertion reports `RSP_OWNER_MISMATCH` only at
+- The permanent site-tagged assertion reports `RSP_OWNER_MISMATCH` only at
   `site=0/3` (timer/exception) with the live RSP on the **bootstrap** stack —
   the separate, pre-existing `wait_for_process` publish-before-`execute_usermode`
   window (see below). It is **0 at the syscall sites (1/2)**.
-* The baseline (no fix) intermittent kernel wild-RIP `INVALID_OPCODE` on cpu1
+- The baseline (no fix) intermittent kernel wild-RIP `INVALID_OPCODE` on cpu1
   (the #476 corruption) is gone with the fix.
 
 ### Separate pre-existing findings (not #476, not fixed here)
 
-* `wait_for_process` publishes `KPRCB=target` while the CPU is still on the
+- `wait_for_process` publishes `KPRCB=target` while the CPU is still on the
   bootstrap stack, then `execute_usermode` iretqs from it — the assertion flags
   this at `site=0` and by timer ticks at `site=3`. This is a distinct,
   documented window; recorded separately.
-* Intermittent object-manager GPF / ring3 `INVALID_OPCODE` appear in **both**
+- Intermittent object-manager GPF / ring3 `INVALID_OPCODE` appear in **both**
   baseline and fix at a similar rate → pre-existing/flaky, independent.
 
 `neodev build --quick --image`: OK. `neodev test`: **824/824**.
 
 ### Scope
 
-```
+```text
 #476: FIXED (syscall KPRCB/RSP ownership window closed)
 #477: untouched
 scheduler policy: unchanged
@@ -122,4 +123,3 @@ The #478 `save_live_rsp_checked` defence is preserved.
 ```text
 FIXED — syscall KPRCB/RSP ownership window closed
 ```
-

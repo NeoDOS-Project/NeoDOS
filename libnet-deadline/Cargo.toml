@@ -1,0 +1,12 @@
+[package]
+name = "libnet-deadline"
+version = "0.1.0"
+edition = "2021"
+description = "Host-testable deadline drivers for the NeoDOS network transports"
+
+[lib]
+name = "libnet_deadline"
+path = "src/lib.rs"
+
+[dependencies]
+libhttp = { path = "../libhttp" }

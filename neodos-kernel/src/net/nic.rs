@@ -243,12 +243,52 @@ lazy_static! {
     pub static ref NIC_REGISTRY: Mutex<NicRegistry> = Mutex::new(NicRegistry::new());
 }
 
+/// Preemption-safe handle to [`NIC_REGISTRY`].
+///
+/// The registry spin lock is not IRQ-safe, so a thread that holds it must not
+/// be descheduled: netpump acquires the registry with preemption disabled, and
+/// if a holder were preempted the pump would spin on the lock while unable to
+/// yield, wedging a single-CPU boot (#902, TCP loopback probe). Every registry
+/// acquisition therefore pins the current thread until the guard is dropped.
+pub struct NicRegistryGuard {
+    guard: Option<spin::MutexGuard<'static, NicRegistry, spin::Spin>>,
+}
+
+impl core::ops::Deref for NicRegistryGuard {
+    type Target = NicRegistry;
+    fn deref(&self) -> &NicRegistry {
+        self.guard.as_deref().expect("registry guard released")
+    }
+}
+
+impl core::ops::DerefMut for NicRegistryGuard {
+    fn deref_mut(&mut self) -> &mut NicRegistry {
+        self.guard.as_deref_mut().expect("registry guard released")
+    }
+}
+
+impl Drop for NicRegistryGuard {
+    fn drop(&mut self) {
+        // Release the spin lock before re-enabling preemption so a waiter on
+        // another CPU can take it while this CPU is still pinned.
+        drop(self.guard.take());
+        crate::scheduler::preempt_enable();
+    }
+}
+
+/// Acquire [`NIC_REGISTRY`] with preemption disabled for the guard's lifetime.
+pub fn nic_registry() -> NicRegistryGuard {
+    crate::scheduler::preempt_disable();
+    let guard = NIC_REGISTRY.lock();
+    NicRegistryGuard { guard: Some(guard) }
+}
+
 pub fn nic_register(interface: Box<dyn NetworkInterface>) -> Option<u32> {
-    NIC_REGISTRY.lock().register(interface)
+    nic_registry().register(interface)
 }
 
 pub fn nic_unregister(id: u32) {
-    NIC_REGISTRY.lock().unregister(id);
+    nic_registry().unregister(id);
 }
 
 /// Poll the driver-reported link state of every registered NIC and store it in
@@ -261,7 +301,7 @@ pub fn nic_unregister(id: u32) {
 /// `netapplier`'s link-up edge detection live even though the NEM bridge bootstrap
 /// object has no pollable vtable at registration time.
 pub fn nic_poll_link_state() {
-    let mut reg = NIC_REGISTRY.lock();
+    let mut reg = nic_registry();
     for i in 0..MAX_NICS {
         if let Some(ref nic) = reg.nics[i].interface {
             let up = nic.is_link_up();
@@ -272,16 +312,16 @@ pub fn nic_poll_link_state() {
 
 /// Cached link state of a NIC as last polled by [`nic_poll_link_state`].
 pub fn nic_is_link_up(id: u32) -> bool {
-    NIC_REGISTRY.lock().link_up(id)
+    nic_registry().link_up(id)
 }
 
 /// Link state of the default NIC as last polled by [`nic_poll_link_state`].
 pub fn nic_default_link_up() -> bool {
-    NIC_REGISTRY.lock().default_link_up()
+    nic_registry().default_link_up()
 }
 
 pub fn nic_send_packet(nic_id: u32, packet: &[u8]) -> Result<(), ()> {
-    let r = NIC_REGISTRY.lock().get_mut(nic_id)
+    let r = nic_registry().get_mut(nic_id)
         .ok_or(())?
         .send_packet(packet);
     // Per-interface accounting (#373); unknown ids are never counted.
@@ -295,11 +335,11 @@ pub fn nic_send_packet(nic_id: u32, packet: &[u8]) -> Result<(), ()> {
 }
 
 pub fn nic_count() -> usize {
-    NIC_REGISTRY.lock().count()
+    nic_registry().count()
 }
 
 pub fn nic_get_vendor_id(nic_id: u32) -> Option<u16> {
-    let reg = NIC_REGISTRY.lock();
+    let reg = nic_registry();
     if (nic_id as usize) < MAX_NICS && reg.nics[nic_id as usize].interface.is_some() {
         Some(reg.nics[nic_id as usize].vendor_id)
     } else {
@@ -308,7 +348,7 @@ pub fn nic_get_vendor_id(nic_id: u32) -> Option<u16> {
 }
 
 pub fn nic_get_device_id(nic_id: u32) -> Option<u16> {
-    let reg = NIC_REGISTRY.lock();
+    let reg = nic_registry();
     if (nic_id as usize) < MAX_NICS && reg.nics[nic_id as usize].interface.is_some() {
         Some(reg.nics[nic_id as usize].device_id)
     } else {
@@ -317,7 +357,7 @@ pub fn nic_get_device_id(nic_id: u32) -> Option<u16> {
 }
 
 pub fn nic_get_name(nic_id: u32) -> Option<[u8; 16]> {
-    let mut reg = NIC_REGISTRY.lock();
+    let mut reg = nic_registry();
     let nic = reg.get(nic_id)?;
     let s = nic.name();
     let mut buf = [0u8; 16];
@@ -328,7 +368,7 @@ pub fn nic_get_name(nic_id: u32) -> Option<[u8; 16]> {
 }
 
 pub fn nic_get_description(nic_id: u32) -> Option<[u8; 48]> {
-    let mut reg = NIC_REGISTRY.lock();
+    let mut reg = nic_registry();
     let nic = reg.get(nic_id)?;
     let s = nic.description();
     let mut buf = [0u8; 48];
@@ -339,50 +379,50 @@ pub fn nic_get_description(nic_id: u32) -> Option<[u8; 48]> {
 }
 
 pub fn nic_get_ip(nic_id: u32) -> Option<Ipv4Addr> {
-    NIC_REGISTRY.lock().get_ip(nic_id)
+    nic_registry().get_ip(nic_id)
 }
 
 pub fn nic_set_ip(nic_id: u32, ip: Ipv4Addr) {
     // No cross-slot propagation: each NIC owns its address (multi-NIC).
     // Registry-per-interface + per-iface apply are the source of truth.
     let send_gratuitous = !ip.is_unspecified();
-    NIC_REGISTRY.lock().set_ip(nic_id, ip);
+    nic_registry().set_ip(nic_id, ip);
     if send_gratuitous {
         crate::net::arp::send_gratuitous_arp(nic_id);
     }
 }
 
 pub fn nic_get_mask(nic_id: u32) -> Option<Ipv4Addr> {
-    NIC_REGISTRY.lock().get_mask(nic_id)
+    nic_registry().get_mask(nic_id)
 }
 
 pub fn nic_set_mask(nic_id: u32, mask: Ipv4Addr) {
-    NIC_REGISTRY.lock().set_mask(nic_id, mask);
+    nic_registry().set_mask(nic_id, mask);
 }
 
 pub fn nic_get_gateway(nic_id: u32) -> Option<Ipv4Addr> {
-    NIC_REGISTRY.lock().get_gateway(nic_id)
+    nic_registry().get_gateway(nic_id)
 }
 
 pub fn nic_set_gateway(nic_id: u32, gateway: Ipv4Addr) {
-    NIC_REGISTRY.lock().set_gateway(nic_id, gateway);
+    nic_registry().set_gateway(nic_id, gateway);
 }
 
 /// Resolve the IPv4 next hop for `dest_ip` on the default NIC (see
 /// [`NicRegistry::next_hop_ip`]). `None` means "no valid next hop" (off-link
 /// without a configured gateway).
 pub fn nic_next_hop(dest_ip: Ipv4Addr) -> Option<Ipv4Addr> {
-    NIC_REGISTRY.lock().next_hop_ip(dest_ip)
+    nic_registry().next_hop_ip(dest_ip)
 }
 
 /// IPv4 next hop for `dest_ip` on a specific NIC (#317).
 pub fn nic_next_hop_for(nic_id: u32, dest_ip: Ipv4Addr) -> Option<Ipv4Addr> {
-    NIC_REGISTRY.lock().next_hop_ip_for(nic_id, dest_ip)
+    nic_registry().next_hop_ip_for(nic_id, dest_ip)
 }
 
 /// MAC address of a specific NIC (source MAC for bound-interface sends).
 pub fn nic_mac(nic_id: u32) -> Option<MacAddr> {
-    let mut reg = NIC_REGISTRY.lock();
+    let mut reg = nic_registry();
     reg.get_mut(nic_id).map(|n| n.mac_address())
 }
 
@@ -408,7 +448,7 @@ pub fn nic_route(dest_ip: Ipv4Addr) -> Route {
     if dest_ip.is_broadcast() {
         return Route::OnLink(dest_ip);
     }
-    match NIC_REGISTRY.lock().next_hop_ip(dest_ip) {
+    match nic_registry().next_hop_ip(dest_ip) {
         Some(nh) if nh == dest_ip => Route::OnLink(nh),
         Some(gw) => Route::ViaGateway(gw),
         None => Route::Unreachable,
@@ -416,5 +456,5 @@ pub fn nic_route(dest_ip: Ipv4Addr) -> Route {
 }
 
 pub fn nic_default_id() -> Option<u32> {
-    NIC_REGISTRY.lock().default_nic_id()
+    nic_registry().default_nic_id()
 }

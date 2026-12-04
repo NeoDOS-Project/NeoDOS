@@ -17,6 +17,8 @@ use crate::exception::{
 };
 
 
+pub mod panic_classification;
+
 mod diag;
 
 pub use diag::timer::timer_diag_dump;
@@ -156,8 +158,8 @@ core::arch::global_asm!(
     "mov byte ptr gs:[{need_resched_off}], 0", // OFFSET_NEED_RESCHED
     // Also clear the global NEED_RESCHED (backward compat) and do work
     "call clear_need_resched",
-    "test al, al",
-    "jz 2f",
+    // The global NEED_RESCHED may have been consumed by another CPU's
+    // syscall. This CPU still had its per-CPU flag set, so it must reschedule.
     "call syscall_resched_enabled",
     "test rax, rax",
     "jz 2f",
@@ -335,7 +337,8 @@ fn terminate_user_process() -> ! {
 /// saved frame. Never returns to the faulting thread's `InterruptStackFrame`.
 fn exception_do_resched() -> ! {
     use crate::scheduler::current_scheduler;
-    let next_rsp = crate::hal::without_interrupts(|| {
+    let old_thread = unsafe { crate::arch::x64::cpu_local::this_cpu_current_thread() };
+    let (next_rsp, next) = crate::hal::without_interrupts(|| {
         let mut sched = current_scheduler().lock();
         let next = sched.schedule_with(true);
         if next.is_null() {
@@ -358,9 +361,10 @@ fn exception_do_resched() -> ! {
         // #476: validate the frame this exception-resched is about to iretq.
         let expect_ring3 = !sched.is_kernel_thread(unsafe { &*next });
         crate::scheduler::diag::iretq::audit(&sched, rsp, next, expect_ring3, "exception_resched");
-        rsp
+        (rsp, next)
     });
     unsafe {
+        crate::arch::x64::fpu::switch_threads(old_thread, next);
         core::arch::asm!(
             "mov rsp, {0}",
             // #476: old stack abandoned; clear its switch-out marker.
@@ -751,6 +755,7 @@ unsafe fn prepare_timer_return(next: *mut crate::scheduler::Kthread) {
 
 #[no_mangle]
 pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
+    let old_thread = unsafe { crate::arch::x64::cpu_local::this_cpu_current_thread() };
     crate::invariants::timer_irq_enter();
     crate::invariants::irq_enter_check(32);
 
@@ -839,7 +844,13 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
     });
 
     if is_user_mode && !current_is_idle {
-        let should_preempt = current_state == Some(ThreadState::Ready) || current_yield;
+        // #902: `preempt_disable` must be authoritative. `on_timer_tick`
+        // already refuses to publish an expired thread as Ready while a
+        // spinlock critical section is active, but a `yield_requested` set
+        // before entering the section would still force a switch-out. Never
+        // deschedule a thread that holds a non-IRQ-safe lock.
+        let should_preempt = (current_state == Some(ThreadState::Ready) || current_yield)
+            && !crate::scheduler::preempt_disabled();
 
         crate::trace_timer_irq!(
             if should_preempt { 1u8 } else { 3u8 },
@@ -936,7 +947,7 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
                     crate::invariants::timer_irq_exit();
                     crate::invariants::irq_exit_clear();
                     audit_iretq_frame(&scheduler, next_rsp, next, "timer_kernel_dispatch");
-                    return next_rsp;
+                    { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
                 }
                 if (tid == 5 || next_tid == 5) && crate::scheduler::sched_forensic_verbose() {
                     crate::serial_println!("[T5_TM] userpreempt REVERT next={} cs=0x{:x} (non-Ring3) keep cur={}",
@@ -1051,7 +1062,7 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
 
             audit_iretq_frame(&scheduler, next_rsp, next, "timer_preempt");
             crate::trace_cswitch!(tid as u64, unsafe { (*next).tid } as u64);
-            return next_rsp;
+            { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
         }
 
         // Thread alive and time slice not expired — just set per-CPU NEED_RESCHED
@@ -1141,7 +1152,7 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
 
             audit_iretq_frame(&scheduler, next_rsp, next, "timer_preempt");
             crate::trace_cswitch!(tid as u64, unsafe { (*next).tid } as u64);
-            return next_rsp;
+            { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
         }
     } else {
         // ── Kernel thread (Ring 0, non-idle) preemption ──
@@ -1166,7 +1177,8 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
         let should_preempt = crate::scheduler::schedule::ring0_publish_is_dispatchable(
             interrupted_cs,
             current_is_kernel_thread,
-        ) && (current_state == Some(ThreadState::Ready) || current_yield);
+        ) && (current_state == Some(ThreadState::Ready) || current_yield)
+            && !crate::scheduler::preempt_disabled();
 
         crate::trace_timer_irq!(if should_preempt { 2u8 } else { 0u8 },
             tid, interrupted_cs, has_non_idle as u8);
@@ -1273,7 +1285,7 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
             }
             audit_iretq_frame(&scheduler, next_rsp, next, "timer_preempt");
             crate::trace_cswitch!(tid as u64, unsafe { (*next).tid } as u64);
-            return next_rsp;
+            { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
         }
     }
 

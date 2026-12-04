@@ -11,8 +11,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "libcrypto"
+name = "libconsole-abi"
 version = "0.1.0"
+
+[[package]]
+name = "libcrypto"
+version = "0.1.1"
 
 [[package]]
 name = "libdns"
@@ -20,26 +24,52 @@ version = "0.1.0"
 
 [[package]]
 name = "libhttp"
-version = "0.1.0"
+version = "0.1.2"
 
 [[package]]
-name = "libneodos"
-version = "0.2.1"
+name = "libi18n"
+version = "0.1.0"
 dependencies = [
+ "libi18n-abi",
  "libnlt",
 ]
 
 [[package]]
-name = "libnet"
+name = "libi18n-abi"
 version = "0.1.0"
+
+[[package]]
+name = "libi18n-core"
+version = "0.1.0"
+dependencies = [
+ "libi18n-abi",
+ "libnlt",
+]
+
+[[package]]
+name = "libneodos"
+version = "0.6.0"
+dependencies = [
+ "libconsole-abi",
+ "libi18n",
+ "libi18n-core",
+ "libnlt",
+ "libntargs",
+]
+
+[[package]]
+name = "libnet"
+version = "0.2.3"
 dependencies = [
  "libclock",
  "libdns",
  "libhttp",
  "libneodos",
  "libnet-config",
+ "libnet-deadline",
  "libntp",
  "libtls",
+ "libtrust",
 ]
 
 [[package]]
@@ -47,7 +77,18 @@ name = "libnet-config"
 version = "0.1.0"
 
 [[package]]
+name = "libnet-deadline"
+version = "0.1.0"
+dependencies = [
+ "libhttp",
+]
+
+[[package]]
 name = "libnlt"
+version = "0.1.0"
+
+[[package]]
+name = "libntargs"
 version = "0.1.0"
 
 [[package]]
@@ -56,17 +97,28 @@ version = "0.1.0"
 
 [[package]]
 name = "libtls"
-version = "0.1.0"
+version = "0.2.5"
 dependencies = [
  "libclock",
  "libcrypto",
 ]
 
 [[package]]
-name = "neocurl"
-version = "0.1.0"
+name = "libtrust"
+version = "0.2.0"
 dependencies = [
+ "libcrypto",
+ "libneodos",
+ "libtls",
+]
+
+[[package]]
+name = "neocurl"
+version = "0.1.7"
+dependencies = [
+ "libclock",
  "libhttp",
  "libneodos",
  "libnet",
+ "libntargs",
 ]

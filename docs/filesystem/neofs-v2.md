@@ -55,7 +55,7 @@ Offset  Size  Campo            Descripción
 89      4     flags            bit0=dirty, bit1=needs_fsck
 93      8     freelist_lba     LBA de la cabeza de la free list persistida (0 = recuperar al montar)
 101     8     snapshot_table_lba  LBA del nodo de tabla de snapshots (0 = vacía)
-109     403   reserved         checksum CRC32 del superblock en los primeros 4 bytes
+109     403   reserved         CRC32 en [0..4]; security_lba en [4..12]; next_security_id en [12..16]; root_security_id en [16..20]
 ```
 
 Total: 512 bytes.
@@ -181,7 +181,8 @@ path = "C:\DOCS\INFORME.TXT"
 ```text
 1. Leer DirEntry existente (o crear uno nuevo en el B-tree)
 2. Alocar nuevos bloques de datos (de la freelist)
-3. Escribir datos en los nuevos bloques
+3. Escribir datos en los nuevos bloques y **volcarlos al dispositivo**
+   (`PageCache::flush_range` sobre el extent) antes de tocar metadatos
 4. Calcular CRC32 de los datos
 5. Crear nuevo DirEntry con nuevos extents (o inline)
 6. Insertar nuevo DirEntry en el B-tree (COW: nuevos nodos hasta la raíz)
@@ -191,7 +192,19 @@ path = "C:\DOCS\INFORME.TXT"
 10. Si version % 64 == 0 → crear snapshot automático
 ```
 
-**COW asegura consistencia:** Si el sistema se cae entre el paso 6 y 7, el superblock sigue apuntando a la raíz vieja. El archivo está intacto. No hay journal, no hay replay.
+**Orden datos → metadatos (#757):** los extents se escriben y se vacían del page
+cache antes de insertar el `DirEntry` y de publicar la nueva raíz. Si el sistema
+se cae entre los pasos 6 y 7, el superblock sigue apuntando a la raíz vieja y el
+archivo está intacto; si cae después del 7, los datos ya están en el
+dispositivo. `save_sb` propaga el error de escritura del sector 0 y de la tabla
+de snapshots (antes se descartaba). No hay journal ni replay.
+
+**Barrera explícita:** `ObSetInfoClass::FlushFile = 63` sobre un handle de
+fichero con permiso de escritura vuelca los extents sucios del inodo (NT
+`FlushFileBuffers`). `neocurl` lo llama antes de cerrar la salida y
+`cm_flush_key` sincroniza el hive tras escribirlo en sitio. Las páginas sucias
+restantes se vacían de forma acotada con `flush_cache_if_needed`, que se
+re-arma mientras quede trabajo.
 
 **Reclamación COW:** los nodos B-tree y extents de datos reemplazados se
 registran como basura y se devuelven a la free list al guardar
@@ -227,6 +240,15 @@ DEL INFORME.TXT
 ```
 
 `DEL` siempre libera los bloques de datos inmediatamente. Es O(log n + extents).
+
+Cuando se elimina la última entrada de un directorio, su B-tree queda vacío: la
+caché del inodo pasa a `root = 0` y la entrada del padre se republica con
+`extent_lba = 0` (directorio vacío). La raíz del volumen conserva una hoja vacía
+para no quedarse sin árbol. Los nodos reemplazados van a `cow_garbage`. La
+identidad de un directorio es `(padre, nombre)` también cuando está vacío, para
+que dos resoluciones no creen dos inodos sobre el mismo árbol (#844). Un nodo
+interno vacío (bloque liberado o a cero) se trata como árbol ausente en
+`lookup`/`insert`/`delete`, nunca como `entries[0]`.
 
 ### 3.5 Borrar directorio
 
@@ -363,19 +385,32 @@ Errors: -Inval, -NoEnt, -Io, -NoSys (si no es NeoFS)
 
 ---
 
-## 5. Permisos (mode bits)
+## 5. Permisos (NT DACL)
 
-```text
-bit 0 = R (read)
-bit 1 = W (write)
-bit 2 = X (execute)
-bit 3 = S (system)
-bit 4 = D (delete)
-bit 6 = directory flag
-bit 7 = file flag
-```
+NeoFS no usa bits rwx de UNIX. `DirEntryV2` conserva su tamaño de 128 bytes y
+guarda un `security_id: u32` en el padding (offset 112). El id referencia una
+tabla persistente de `SecurityDescriptor`:
 
-Sin DOS attributes. Sin owner/group (futuro: SID). Sin ACLs (futuro).
+- owner SID, group SID y DACL con ACEs (`allow`/`deny`, máscara, SID);
+- `security_id = 0` → descriptor por defecto (Everyone read/execute;
+  SYSTEM/Administrators full);
+- codec `NDSD` v1 en `security/acl.rs`, máximo 1 KiB y 32 ACEs;
+- tabla en un B-tree propio; su raíz se guarda en `reserved[4..12]` del
+  superblock (después del CRC) y el siguiente id en `reserved[12..16]`;
+- el `security_id` de un hijo se publica reescribiendo su `DirEntry` en el
+  árbol del **padre** (COW). Publicar el DACL de un directorio **no** cambia la
+  raíz de su propio árbol: solo se actualiza la entrada del padre (#792). El
+  volumen raíz no tiene entrada padre, así que su id vive en
+  `reserved[16..20]` del superblock;
+- `ObOpen`, read/write, create, delete, rename y destroy comprueban
+  `SeAccessCheck`; el handle conserva la máscara concedida;
+- el recorrido de directorios exige `EXECUTE` por componente.
+
+Las imágenes antiguas tienen `security_id = 0` y usan el descriptor por defecto;
+no hay cambio de tamaño ni necesidad de cambiar el image builder. Limitaciones:
+los descriptores aún no se recolectan al borrar el inodo, los snapshots no
+versionan la tabla de seguridad y la prueba Ring 3 depende de #767 (todo el
+userland es admin).
 
 ---
 
@@ -437,6 +472,25 @@ neodos-kernel/src/
 | `neofs_v2_rename_file` | REN → nombre viejo falla, nombre nuevo existe |
 | `neofs_v2_mkdir_lookup` | MD → DIR muestra el directorio, CD entra |
 | `neofs_v2_write_power_loss_safe` | Simular corte entre COW pasos → datos preservados |
+
+### Regresiones de escritura fragmentada (#748/#751/#753/#755)
+
+Estas pruebas existen en `neodos_v2.rs` y cubren los fallos originales:
+
+- `neofs_v2_chunked_write_preserves_prefix` — 1024 + 367 + 100 bytes.
+- `neofs_v2_chunked_writes_many_files` — el mismo patrón repetido sobre varios
+  ficheros (reutilización de bloques y page cache).
+- `neofs_v2_reused_blocks_do_not_leak_old_data` — crear/borrar/recrear y leer.
+- `neofs_v2_fragmented_write_survives_remount` — persistencia tras remontar.
+- `neofs_v2_repeated_chunked_writes_same_file` — reescrituras parciales
+  repetidas y remontaje.
+- `neofs_v2_chunked_write_in_multi_entry_dir` — directorio con varias entradas;
+  los vecinos no se alteran.
+- `neofs_v2_no_shared_blocks_between_files` — ningún rango de extents se
+  solapa y la free list no marca bloques vivos como libres.
+
+Limitación: el "reinicio" se simula cerrando y remontando el volumen; no hay una
+prueba de corte real a mitad de una transacción.
 
 ---
 

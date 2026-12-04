@@ -66,33 +66,28 @@ impl Transport for TcpTransport {
             return Err(HttpError::Connect);
         }
 
-        loop {
-            match tcp_state(fd) {
-                Ok(TCP_ESTABLISHED) => return Ok(conn),
-                Ok(TCP_CLOSED) => {
-                    conn.close();
-                    return Err(HttpError::Connect);
-                }
-                Ok(_) => {}
+        let mut poll_err: Option<HttpError> = None;
+        let result = libnet_deadline::connect(
+            dl,
+            now_ms,
+            || match tcp_state(fd) {
+                Ok(TCP_ESTABLISHED) => libnet_deadline::Poll::Ready(()),
+                Ok(TCP_CLOSED) => libnet_deadline::Poll::Closed,
+                Ok(_) => libnet_deadline::Poll::Pending,
                 Err(err) => {
-                    conn.close();
-                    return Err(err);
+                    poll_err = Some(err);
+                    libnet_deadline::Poll::Closed
                 }
-            }
-
-            let now = match now_ms() {
-                Ok(now) => now,
-                Err(err) => {
-                    conn.close();
-                    return Err(err);
-                }
-            };
-            if dl.expired_at(now) {
-                conn.close();
-                return Err(HttpError::Timeout);
-            }
-            let _ = syscall::sys_ob_wait_timeout(fd as u8, dl.remaining_ms(now) as u64);
+            },
+            |ms| {
+                let _ = syscall::sys_ob_wait_timeout(fd as u8, ms as u64);
+            },
+        );
+        if let Err(err) = result {
+            conn.close();
+            return Err(poll_err.unwrap_or(err));
         }
+        Ok(conn)
     }
 }
 
@@ -124,59 +119,51 @@ fn touch_pages(buf: &mut [u8]) {
 
 impl Read for TcpConn {
     fn read(&mut self, buf: &mut [u8], dl: Deadline) -> Result<usize, HttpError> {
-        let now = now_ms()?;
-        let idle = Deadline::after(now, self.limits.read_timeout_ms);
         touch_pages(buf);
-
-        loop {
-            let n = crate::socket_recv(self.fd, buf);
-            if n >= 0 {
-                return Ok(n as usize);
-            }
-            if n != syscall::EAGAIN as i32 {
-                return Err(HttpError::Io);
-            }
-
-            let now = now_ms()?;
-            if dl.expired_at(now) || idle.expired_at(now) {
-                return Err(HttpError::Timeout);
-            }
-            let rem = dl.remaining_ms(now).min(idle.remaining_ms(now));
-            if rem == 0 {
-                return Err(HttpError::Timeout);
-            }
-            let _ = syscall::sys_ob_wait_timeout(self.fd as u8, rem as u64);
-        }
+        let fd = self.fd;
+        libnet_deadline::io_ready(
+            dl,
+            self.limits.read_timeout_ms,
+            now_ms,
+            || {
+                let n = crate::socket_recv(fd, buf);
+                if n >= 0 {
+                    Ok(libnet_deadline::Poll::Ready(n as usize))
+                } else if n == syscall::EAGAIN as i32 {
+                    Ok(libnet_deadline::Poll::Pending)
+                } else {
+                    Err(HttpError::Io)
+                }
+            },
+            |ms| {
+                let _ = syscall::sys_ob_wait_timeout(fd as u8, ms as u64);
+            },
+        )
     }
 }
 
 impl Write for TcpConn {
     fn write_all(&mut self, buf: &[u8], dl: Deadline) -> Result<(), HttpError> {
-        let now = now_ms()?;
-        let idle = Deadline::after(now, self.limits.write_timeout_ms);
-
-        let mut off = 0usize;
-        while off < buf.len() {
-            let n = crate::socket_send(self.fd, &buf[off..]);
-            if n > 0 {
-                off += n as usize;
-                continue;
-            }
-            if n != syscall::EAGAIN as i32 {
-                return Err(HttpError::Io);
-            }
-
-            let now = now_ms()?;
-            if dl.expired_at(now) || idle.expired_at(now) {
-                return Err(HttpError::Timeout);
-            }
-            let rem = dl.remaining_ms(now).min(idle.remaining_ms(now));
-            if rem == 0 {
-                return Err(HttpError::Timeout);
-            }
-            let _ = syscall::sys_ob_wait_write_timeout(self.fd as u8, rem as u64);
-        }
-        Ok(())
+        let fd = self.fd;
+        libnet_deadline::write_all(
+            buf,
+            dl,
+            self.limits.write_timeout_ms,
+            now_ms,
+            |chunk| {
+                let n = crate::socket_send(fd, chunk);
+                if n > 0 {
+                    Ok(libnet_deadline::Poll::Ready(n as usize))
+                } else if n == syscall::EAGAIN as i32 {
+                    Ok(libnet_deadline::Poll::Pending)
+                } else {
+                    Err(HttpError::Io)
+                }
+            },
+            |ms| {
+                let _ = syscall::sys_ob_wait_write_timeout(fd as u8, ms as u64);
+            },
+        )
     }
 }
 
@@ -213,6 +200,71 @@ fn resolve(host: &str) -> Result<[u8; 4], HttpError> {
 // ── HTTPS (M10/M11) ──
 
 use libtls::{ClientConfig, Host, Rng, TlsError, Transport as TlsTransportTrait};
+
+// ── Trust store (D8) ──
+
+/// The trust store as loaded for a connection: the image's system bundle plus
+/// the CAs the user imported (`libtrust` keeps both in sync).
+#[derive(Debug, Clone, Default)]
+pub struct SystemTrust {
+    /// System bundle format version (`0` for an unversioned bundle).
+    pub version: u16,
+    /// System bundle build time in Unix seconds (`0` when unknown).
+    pub built_unix: i64,
+    /// Every anchor (system + user).
+    pub roots: alloc::vec::Vec<alloc::vec::Vec<u8>>,
+}
+
+/// Freshness of the system bundle, judged with the trusted clock (M7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustStatus {
+    /// No bundle, or nothing usable in it.
+    Missing,
+    /// Fresh enough.
+    Ok,
+    /// Built "in the future": clock or bundle is wrong.
+    Future,
+    /// Older than `libtls::der::BUNDLE_MAX_AGE_SECS`.
+    Stale { days: i64 },
+}
+
+/// Read the trust store (system bundle + user CAs) at `now`.
+///
+/// `now` must come from the trusted clock: every user CA and every bundle
+/// anchor is revalidated (DER, CA, keyUsage, fingerprint and validity) before
+/// it is returned.
+pub fn system_trust(now: i64) -> SystemTrust {
+    let (info, _) = libtrust::store::system_bundle();
+    SystemTrust {
+        version: info.version,
+        built_unix: info.built_unix,
+        roots: libtrust::store::anchors(now),
+    }
+}
+
+/// Anchors only (the common case), validated at `now`.
+pub fn system_roots(now: i64) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+    libtrust::store::anchors(now)
+}
+
+/// Judge the system bundle against the trusted clock.
+pub fn trust_status() -> TrustStatus {
+    let (info, _) = libtrust::store::system_bundle();
+    if info.count == 0 {
+        return TrustStatus::Missing;
+    }
+    let now = match libclock::system::unix_seconds() {
+        Ok(now) => now,
+        // Without a trusted clock the bundle's age cannot be judged; the TLS
+        // handshake still refuses to run on an untrusted clock.
+        Err(_) => return TrustStatus::Ok,
+    };
+    match libtls::der::bundle_freshness(info.built_unix, now) {
+        libtls::der::BundleFreshness::Ok => TrustStatus::Ok,
+        libtls::der::BundleFreshness::Future => TrustStatus::Future,
+        libtls::der::BundleFreshness::Stale { age_days } => TrustStatus::Stale { days: age_days },
+    }
+}
 
 /// Kernel CSPRNG backed by `\Device\Random`; fails closed unless the pool is
 /// backed by a hardware source (M8).

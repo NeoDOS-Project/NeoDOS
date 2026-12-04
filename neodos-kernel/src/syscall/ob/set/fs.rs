@@ -12,9 +12,34 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::WriteContent as u32
         || info_class == ObSetInfoClass::SetCwd as u32
         || info_class == ObSetInfoClass::SetVolumeLabel as u32
+        || info_class == ObSetInfoClass::FileSeek as u32
         || info_class == ObSetInfoClass::FileCreate as u32
         || info_class == ObSetInfoClass::FileDelete as u32
         || info_class == ObSetInfoClass::FsckRepair as u32
+        || info_class == ObSetInfoClass::FlushFile as u32
+}
+
+/// `FlushFileBuffers` needs a writable handle.
+pub(crate) fn flush_access_allowed(access: u32) -> bool {
+    access & crate::security::acl::ACCESS_WRITE != 0
+}
+
+/// Re-check the current DACL of an existing VFS path at operation time.
+///
+/// A handle carries the access granted at open time, but the descriptor may
+/// have changed (or the handle may be reused after a rename). Mutations call
+/// this before touching the file; `None` means the path no longer resolves
+/// (the caller keeps the handle-based decision for unlinked handles).
+pub(crate) fn revalidate_path( token: &crate::security::token::Token, path: &str, access: u32) -> Option<bool> {
+    crate::globals::with_vfs(|vfs| {
+        let (drive, node) = vfs.resolve_path(path).ok()?;
+        let descriptor = vfs.security_bytes(drive, node.inode);
+        Some(crate::security::access::vfs_access_check(
+            token,
+            descriptor.as_deref(),
+            access,
+        ))
+    })
 }
 
 /// Dispatch the `fs` info classes.
@@ -30,6 +55,9 @@ pub(super) fn dispatch(
             if entry.object_id == 0 {
                 return err_to_u64(SyscallError::Inval);
             }
+            if entry.access & crate::security::acl::ACCESS_DELETE == 0 {
+                return err_to_u64(SyscallError::Perm);
+            }
             let obj = match crate::object::ob_lookup(entry.object_id) {
                 Some(o) => o,
                 None => return err_to_u64(SyscallError::BadF),
@@ -41,6 +69,14 @@ pub(super) fn dispatch(
             let old_vfs_path = &obj_name["\\Global\\FileSystem\\".len()..];
             if old_vfs_path.is_empty() {
                 return err_to_u64(SyscallError::Inval);
+            }
+            if revalidate_path(
+                &crate::security::current_token(),
+                old_vfs_path,
+                crate::security::acl::ACCESS_DELETE,
+            ) == Some(false)
+            {
+                return err_to_u64(SyscallError::Perm);
             }
             let new_path = {
                 let mut tmp = [0u8; 256];
@@ -56,11 +92,31 @@ pub(super) fn dispatch(
             if new_path.is_empty() {
                 return err_to_u64(SyscallError::Inval);
             }
+            // A rename must not replace a protected target without DELETE on
+            // that target. Checking only the source handle would allow
+            // renaming an unprotected file over roots.der/SOFTWARE.hiv.
+            let token = crate::security::current_token();
+            let target_allowed = crate::globals::with_vfs(|vfs| {
+                match vfs.resolve_path(&new_path) {
+                    Ok((drive, node)) => {
+                        let sd = vfs.security_bytes(drive, node.inode);
+                        Some(crate::security::access::vfs_access_check(
+                            &token,
+                            sd.as_deref(),
+                            crate::security::acl::ACCESS_DELETE,
+                        ))
+                    }
+                    Err(_) => None,
+                }
+            });
+            if target_allowed == Some(false) {
+                return err_to_u64(SyscallError::Perm);
+            }
             match crate::globals::with_vfs(|vfs| vfs.rename(old_vfs_path, &new_path)) {
                 Ok(_) => {
                     let _ = crate::object::namespace::ob_remove_object(obj_name);
                     let new_ob_name = alloc::format!("\\Global\\FileSystem\\{}", new_path);
-                    let _ = crate::object::ob_set_object_name(entry.object_id, &new_ob_name);
+                    let _ = crate::object::ob_set_object_name_trusted(entry.object_id, &new_ob_name);
                     {
                         let _ = crate::object::namespace::ob_create_directory_tree(&new_ob_name);
                     }
@@ -71,6 +127,21 @@ pub(super) fn dispatch(
             }
         }
         _ if info_class == ObSetInfoClass::WriteContent as u32 => {
+            if entry.obj_type() == Some(crate::object::ObType::Filesystem)
+                && entry.access & crate::security::acl::ACCESS_WRITE == 0
+            {
+                return err_to_u64(SyscallError::Perm);
+            }
+            // Revalidate the current DACL, not only the access granted at open.
+            if let Some(obj) = crate::object::ob_lookup(entry.object_id) {
+                let name = obj.name_str();
+                if let Some(path) = name.strip_prefix("\\Global\\FileSystem\\") {
+                    let token = crate::security::current_token();
+                    if revalidate_path(&token, path, crate::security::acl::ACCESS_WRITE) == Some(false) {
+                        return err_to_u64(SyscallError::Perm);
+                    }
+                }
+            }
             let (drive_idx, inode_num, handle_offset) = crate::hal::without_interrupts(|| {
                 let s = scheduler::current_scheduler();
                 let mut lock = s.lock();
@@ -115,6 +186,23 @@ pub(super) fn dispatch(
                 Err(_) => err_to_u64(SyscallError::Io),
             }
         }
+        _ if info_class == ObSetInfoClass::FlushFile as u32 => {
+            if entry.obj_type() != Some(crate::object::ObType::Filesystem) {
+                return err_to_u64(SyscallError::Inval);
+            }
+            if !flush_access_allowed(entry.access) {
+                return err_to_u64(SyscallError::Perm);
+            }
+            let drive = entry.drive().unwrap_or(0xFF);
+            if drive == 0xFF {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let inode = entry.native_id().unwrap_or(0) as u32;
+            match crate::globals::with_vfs(|vfs| vfs.sync(drive as usize, inode)) {
+                Ok(()) => 0,
+                Err(_) => err_to_u64(SyscallError::Io),
+            }
+        }
         _ if info_class == ObSetInfoClass::SetCwd as u32 => {
             if entry.object_id == 0 {
                 return err_to_u64(SyscallError::Inval);
@@ -142,6 +230,12 @@ pub(super) fn dispatch(
             }
         }
         _ if info_class == ObSetInfoClass::SetVolumeLabel as u32 => {
+            // AUDIT-005 / #813: volume metadata is privileged and needs write access.
+            if !crate::syscall::is_current_admin()
+                || entry.access & crate::security::acl::ACCESS_WRITE == 0
+            {
+                return err_to_u64(SyscallError::Perm);
+            }
             if entry.obj_type() != Some(crate::object::ObType::Filesystem) {
                 return err_to_u64(SyscallError::Inval);
             }
@@ -162,6 +256,49 @@ pub(super) fn dispatch(
                 Err(_) => err_to_u64(SyscallError::Io),
             }
         }
+        _ if info_class == ObSetInfoClass::FileSeek as u32 => {
+            if entry.obj_type() != Some(crate::object::ObType::Filesystem) {
+                return err_to_u64(SyscallError::Inval);
+            }
+            if entry.access & crate::security::acl::ACCESS_READ == 0 {
+                return err_to_u64(SyscallError::Perm);
+            }
+            let mut payload = [0u8; 9];
+            if copy_from_user(&mut payload, buf_ptr).is_err() {
+                return err_to_u64(SyscallError::Fault);
+            }
+            let offset = i64::from_le_bytes([
+                payload[0], payload[1], payload[2], payload[3],
+                payload[4], payload[5], payload[6], payload[7],
+            ]);
+            let whence = payload[8];
+            let drive = entry.drive().unwrap_or(0xFF);
+            let inode = entry.native_id().unwrap_or(0) as u32;
+            if drive == 0xFF {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let size = crate::globals::with_vfs(|vfs| vfs.stat(drive as usize, inode).ok())
+                .map(|n| n.size as u64)
+                .unwrap_or(0);
+            let base: i128 = match whence {
+                0 => 0,
+                1 => entry.offset as i128,
+                2 => size as i128,
+                _ => return err_to_u64(SyscallError::Inval),
+            };
+            let new = base + offset as i128;
+            if new < 0 || new > u64::MAX as i128 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            crate::hal::without_interrupts(|| {
+                let s = scheduler::current_scheduler();
+                let mut lock = s.lock();
+                if let Some(ep) = lock.current_eprocess_mut() {
+                    ep.handle_table[fd as usize].offset = new as u64;
+                }
+            });
+            0
+        }
         _ if info_class == ObSetInfoClass::FileCreate as u32 => {
             if buf_size < 3 { return err_to_u64(SyscallError::Inval); }
             let path_str = match copy_user_string(buf_ptr) {
@@ -169,6 +306,30 @@ pub(super) fn dispatch(
                 Err(_) => return err_to_u64(SyscallError::Fault),
             };
             if !path_str.contains(':') { return err_to_u64(SyscallError::Inval); }
+            let token = crate::security::current_token();
+            // Accept `\` and `/` (the VFS treats them as equivalent) and check
+            // the volume root when there is no separator (AUDIT-008 / #816).
+            let parent = match crate::paths::parent_dir(&path_str) {
+                Some(p) => p,
+                None => return err_to_u64(SyscallError::Inval),
+            };
+            let parent_descriptor = {
+                let info = crate::globals::with_vfs(|vfs| {
+                    let (drive, node) = vfs.resolve_path(&parent).ok()?;
+                    let descriptor = vfs.security_bytes(drive, node.inode);
+                    let allowed = crate::security::access::vfs_access_check(
+                        &token,
+                        descriptor.as_deref(),
+                        crate::security::acl::ACCESS_WRITE | crate::security::acl::ACCESS_EXECUTE,
+                    );
+                    Some((allowed, descriptor))
+                });
+                match info {
+                    Some((true, descriptor)) => descriptor,
+                    Some((false, _)) => return err_to_u64(SyscallError::Perm),
+                    None => return err_to_u64(SyscallError::NoEnt),
+                }
+            };
             let node = match crate::globals::with_vfs(|vfs| vfs.create(&path_str)) {
                 Ok(n) => n,
                 Err(_) => return err_to_u64(SyscallError::Io),
@@ -178,6 +339,13 @@ pub(super) fn dispatch(
                 (drive_letter - b'A') as usize
             };
             let inode = node.inode;
+            if let Some(bytes) = crate::security::acl::serialize_security_descriptor(
+                &crate::security::access::child_descriptor(parent_descriptor.as_deref(), &token),
+            ) {
+                let _ = crate::globals::with_vfs(|vfs| {
+                    vfs.set_security_bytes(drive_idx, inode, &bytes)
+                });
+            }
             let ob_name = alloc::format!("\\Global\\FileSystem\\{}", path_str);
             let ob_id = match crate::object::ob_create_object(
                 crate::object::ObType::Filesystem, &ob_name,
@@ -190,7 +358,7 @@ pub(super) fn dispatch(
                 let _ = crate::object::namespace::ob_create_directory_tree(&ob_name);
             }
             let _ = crate::object::namespace::ob_insert_object(&ob_name, ob_id);
-            let entry = crate::handle::HandleEntry::ob_object(ob_id, 0);
+            let entry = crate::handle::HandleEntry::ob_object(ob_id, u32::MAX);
             let fd = crate::hal::without_interrupts(|| {
                 let s = scheduler::current_scheduler();
                 let mut lock = s.lock();
@@ -215,6 +383,9 @@ pub(super) fn dispatch(
         }
         _ if info_class == ObSetInfoClass::FileDelete as u32 => {
             if entry.object_id == 0 { return err_to_u64(SyscallError::BadF); }
+            if entry.access & crate::security::acl::ACCESS_DELETE == 0 {
+                return err_to_u64(SyscallError::Perm);
+            }
             let obj = match crate::object::ob_lookup(entry.object_id) {
                 Some(o) => o,
                 None => return err_to_u64(SyscallError::BadF),
@@ -230,6 +401,14 @@ pub(super) fn dispatch(
             if vfs_path.is_empty() {
                 return err_to_u64(SyscallError::Inval);
             }
+            if revalidate_path(
+                &crate::security::current_token(),
+                vfs_path,
+                crate::security::acl::ACCESS_DELETE,
+            ) == Some(false)
+            {
+                return err_to_u64(SyscallError::Perm);
+            }
             let _ = crate::globals::with_vfs(|vfs| vfs.remove_file(vfs_path));
             let _ = crate::object::namespace::ob_remove_object(obj_name);
             crate::hal::without_interrupts(|| {
@@ -242,6 +421,13 @@ pub(super) fn dispatch(
             0
         }
         _ if info_class == ObSetInfoClass::FsckRepair as u32 => {
+            // AUDIT-005 / #813: repairing a filesystem mutates metadata and is
+            // an administrator operation.
+            if !crate::syscall::is_current_admin()
+                || entry.access & crate::security::acl::ACCESS_WRITE == 0
+            {
+                return err_to_u64(SyscallError::Perm);
+            }
             if entry.obj_type() != Some(crate::object::ObType::Filesystem) {
                 return err_to_u64(SyscallError::Inval);
             }

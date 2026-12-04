@@ -14,11 +14,11 @@ use libneodos::syscall::{self, ObEnumEntry, ObProcessInfo};
 use libneodos::tr_id;
 
 const APP_NAME: &str = "ps";
-const IDS_ERR_CANNOT_OPEN: u32 = 1004;
-const IDS_ERR_ENUM_FAILED: u32 = 1005;
-const IDS_ERR_NO_PROCESSES: u32 = 1006;
-const IDS_HEADER: u32 = 1007;
-const IDS_SEPARATOR: u32 = 1008;
+const IDS_ERR_CANNOT_OPEN: u32 = libneodos::i18n::key_id("ps.err.cannot.open");
+const IDS_ERR_ENUM_FAILED: u32 = libneodos::i18n::key_id("ps.err.enum.failed");
+const IDS_ERR_NO_PROCESSES: u32 = libneodos::i18n::key_id("ps.err.no.processes");
+const IDS_HEADER: u32 = libneodos::i18n::key_id("ps.header");
+const IDS_SEPARATOR: u32 = libneodos::i18n::key_id("ps.separator");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -91,6 +91,7 @@ fn parse_pid_from_name(name: &str) -> Option<u32> {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("ps");
     let _ = i18n::i18n_load(APP_NAME);
     let raw = libneodos::args::read_args();
     if libneodos::args::is_help_flag(&raw) {

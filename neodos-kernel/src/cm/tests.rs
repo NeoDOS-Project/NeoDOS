@@ -698,4 +698,447 @@ pub fn register_cm_tests() {
         test_true!(hive.query_value(if0, "IP").is_none());
         test_true!(hive.query_value(if0, "Mask").is_none());
     });
+
+    // ── Trust-store key authorization (#A) ──
+
+    test_case!("cm_key_path_rebuilds", {
+        let mut hive = Hive::new("PathHive");
+        let root = hive.root_cell();
+        let trust = hive.create_key(root, "Trust").unwrap();
+        let user = hive.create_key(trust, "UserCAs").unwrap();
+        let leaf = hive.create_key(user, "abc").unwrap();
+
+        test_eq!(hive.key_path(root).unwrap(), "");
+        test_eq!(hive.key_path(trust).unwrap(), "Trust");
+        test_eq!(hive.key_path(user).unwrap(), "Trust\\UserCAs");
+        test_eq!(hive.key_path(leaf).unwrap(), "Trust\\UserCAs\\abc");
+    });
+
+    test_case!("cm_trust_path_matching", {
+        use crate::cm::security::{path_contains_trust, path_is_protected};
+
+        test_true!(path_is_protected(
+            "\\Registry\\Machine\\Software\\NeoDOS\\Trust"
+        ));
+        test_true!(path_is_protected(
+            "\\Registry\\Machine\\Software\\NeoDOS\\Trust\\UserCAs\\abc"
+        ));
+        test_true!(path_is_protected(
+            "\\registry\\machine\\software\\neodos\\trust\\abc"
+        ));
+        test_true!(!path_is_protected(
+            "\\Registry\\Machine\\Software\\NeoDOS\\TrustEvil"
+        ));
+        test_true!(!path_is_protected("\\Registry\\Machine\\System\\Control"));
+
+        test_true!(path_contains_trust(
+            "\\Registry\\Machine\\Software\\NeoDOS"
+        ));
+        test_true!(path_contains_trust(
+            "\\Registry\\Machine\\Software"
+        ));
+        test_true!(!path_contains_trust(
+            "\\Registry\\Machine\\System"
+        ));
+    });
+
+    test_case!("cm_trust_acl_admin_and_user", {
+        use crate::cm::security::{authorize_delete_token, authorize_token};
+        use crate::security::acl::{ACCESS_READ, ACCESS_WRITE};
+        use crate::security::sid::{sid_builtin_administrators, sid_world};
+        use crate::security::token::Token;
+
+        let trust = "\\Registry\\Machine\\Software\\NeoDOS\\Trust";
+        let child = "\\Registry\\Machine\\Software\\NeoDOS\\Trust\\UserCAs\\abc";
+        let ancestor = "\\Registry\\Machine\\Software\\NeoDOS";
+
+        let admin = Token::new_admin();
+        let user = Token::new_user();
+        let mut elevated = Token::new_user();
+        elevated.add_group(sid_builtin_administrators());
+
+        // Reads are public.
+        test_true!(authorize_token(&user, trust, ACCESS_READ));
+        test_true!(authorize_token(&user, child, ACCESS_READ));
+
+        // Writes require an administrator identity.
+        test_true!(!authorize_token(&user, trust, ACCESS_WRITE));
+        test_true!(!authorize_token(&user, child, ACCESS_WRITE));
+        test_true!(authorize_token(&admin, child, ACCESS_WRITE));
+        test_true!(authorize_token(&elevated, child, ACCESS_WRITE));
+
+        // Deleting an ancestor of the store would delete the store.
+        test_true!(!authorize_delete_token(&user, ancestor));
+        test_true!(authorize_delete_token(&admin, ancestor));
+
+        // Paths outside the subtree stay unprotected for non-admins.
+        test_true!(authorize_token(
+            &user,
+            "\\Registry\\Machine\\System\\CurrentControlSet\\Control",
+            ACCESS_WRITE
+        ));
+
+        // Everyone is a real SID, not an alias for the user account.
+        test_eq!(sid_world().format_string(), "S-1-1-0");
+        test_true!(sid_world() != crate::security::sid::sid_builtin_user());
+    });
+
+    test_case!("cm_locale_path_matching_and_acl", {
+        use crate::cm::security::{
+            authorize_delete_token, authorize_token, path_contains_locale, path_is_locale,
+            LOCALE_KEY,
+        };
+        use crate::security::acl::{ACCESS_READ, ACCESS_WRITE};
+        use crate::security::sid::sid_builtin_administrators;
+        use crate::security::token::Token;
+
+        test_true!(path_is_locale(LOCALE_KEY));
+        test_true!(path_is_locale(
+            "\\registry\\machine\\system\\currentcontrolset\\control\\locale\\Language"
+        ));
+        test_true!(!path_is_locale(
+            "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\LocaleEvil"
+        ));
+        test_true!(!path_is_locale(
+            "\\Registry\\Machine\\System\\CurrentControlSet\\Control"
+        ));
+        test_true!(path_contains_locale(
+            "\\Registry\\Machine\\System\\CurrentControlSet\\Control"
+        ));
+        // `System` is an ancestor of the locale key: deleting it would too.
+        test_true!(path_contains_locale("\\Registry\\Machine\\System"));
+        test_true!(!path_contains_locale("\\Registry\\Machine\\Software"));
+
+        let admin = Token::new_admin();
+        let user = Token::new_user();
+        let mut elevated = Token::new_user();
+        elevated.add_group(sid_builtin_administrators());
+
+        // Reading the current locale is public; changing it is not (#883).
+        test_true!(authorize_token(&user, LOCALE_KEY, ACCESS_READ));
+        test_true!(!authorize_token(&user, LOCALE_KEY, ACCESS_WRITE));
+        test_true!(authorize_token(&admin, LOCALE_KEY, ACCESS_WRITE));
+        test_true!(authorize_token(&elevated, LOCALE_KEY, ACCESS_WRITE));
+
+        // Deleting `Control` would delete the locale key with it.
+        let control = "\\Registry\\Machine\\System\\CurrentControlSet\\Control";
+        test_true!(!authorize_delete_token(&user, control));
+        test_true!(authorize_delete_token(&admin, control));
+
+        // Unrelated keys keep their previous behaviour.
+        test_true!(authorize_token(
+            &user,
+            "\\Registry\\Machine\\Software\\NeoDOS\\Other",
+            ACCESS_WRITE
+        ));
+    });
+
+    test_case!("cm_key_names_cannot_inject_paths", {
+        use crate::cm::security::valid_key_name;
+        test_true!(valid_key_name("NeoDOS"));
+        test_true!(valid_key_name("S-1-5-21-1"));
+        test_true!(!valid_key_name(""));
+        test_true!(!valid_key_name("."));
+        test_true!(!valid_key_name(".."));
+        test_true!(!valid_key_name("a\\b"));
+        test_true!(!valid_key_name("a/b"));
+        test_true!(!valid_key_name("bad\0name"));
+    });
+
+    test_case!("cm_user_hive_acl_scopes_by_sid", {
+        use crate::cm::security::{authorize_delete_token, authorize_token, USER_ROOT};
+        use crate::security::acl::{ACCESS_READ, ACCESS_WRITE};
+        use crate::security::token::Token;
+
+        let user = Token::new_user();
+        let admin = Token::new_admin();
+        let own_sid = user.sid.format_string();
+        let own = alloc::format!("{}\\{}\\Control Panel\\International", USER_ROOT, own_sid);
+        let other = alloc::format!("{}\\S-1-5-21-999-999-999-1001\\Control Panel\\International", USER_ROOT);
+
+        test_true!(authorize_token(&user, USER_ROOT, ACCESS_READ));
+        test_true!(!authorize_token(&user, USER_ROOT, ACCESS_WRITE));
+        test_true!(authorize_token(&user, &own, ACCESS_WRITE));
+        test_true!(!authorize_token(&user, &other, ACCESS_WRITE));
+        test_true!(authorize_token(&admin, &other, ACCESS_WRITE));
+        test_true!(authorize_delete_token(&user, &own));
+        test_true!(!authorize_delete_token(&user, &other));
+        test_true!(!authorize_delete_token(&user, USER_ROOT));
+        test_true!(authorize_delete_token(&admin, USER_ROOT));
+    });
+
+    // ── Atomic authorization + cell reuse (#787 follow-up) ──
+
+    test_case!("cm_trust_mutation_atomic_authorization", {
+        use crate::cm::security::{self, TRUST_STORE_KEY};
+        use crate::cm::{decode_cell, encode_cell, CmError, CM_MANAGER};
+        use crate::security::acl::ACCESS_READ;
+        use crate::security::token::Token;
+
+        struct TestMount;
+        impl Drop for TestMount {
+            fn drop(&mut self) {
+                let mut cm = CM_MANAGER.lock();
+                let _ = cm.unmount(TRUST_STORE_KEY);
+            }
+        }
+
+        let admin = Token::new_admin();
+        let user = Token::new_user();
+
+        let hive_idx = {
+            let mut cm = CM_MANAGER.lock();
+            let idx = cm.hives.len() as u32;
+            test_true!(cm
+                .mount("TrustTest", TRUST_STORE_KEY, Hive::new("TrustTest"), 0)
+                .is_some());
+            idx
+        };
+        let _mount = TestMount;
+        let root = encode_cell(hive_idx, 0);
+
+        test_true!(matches!(
+            crate::cm::cm_create_key_as(&user, root, "UserCAs"),
+            Err(CmError::Denied)
+        ));
+        let user_cas = crate::cm::cm_create_key_as(&admin, root, "UserCAs").unwrap();
+        test_true!(decode_cell(user_cas).0 == hive_idx);
+
+        test_eq!(
+            crate::cm::cm_set_value_as(
+                &user,
+                user_cas,
+                "Der",
+                crate::cm::hive::REG_BINARY,
+                b"x"
+            ),
+            Err(CmError::Denied)
+        );
+        test_true!(crate::cm::cm_set_value_as(
+            &admin,
+            user_cas,
+            "Der",
+            crate::cm::hive::REG_BINARY,
+            b"x"
+        )
+        .is_ok());
+        test_eq!(
+            crate::cm::cm_delete_value_as(&user, user_cas, "Der"),
+            Err(CmError::Denied)
+        );
+        test_true!(crate::cm::cm_delete_value_as(&admin, user_cas, "Der").is_ok());
+        test_true!(security::authorize_token(
+            &user,
+            "\\Registry\\Machine\\Software\\NeoDOS\\Trust\\UserCAs",
+            ACCESS_READ
+        ));
+        test_eq!(
+            crate::cm::cm_delete_key_as(&user, user_cas),
+            Err(CmError::Denied)
+        );
+        test_true!(crate::cm::cm_delete_key_as(&admin, user_cas).is_ok());
+    });
+
+    test_case!("cm_trust_smp_authorization_stress", {
+        use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        use crate::cm::{cm_create_key_as, CmError};
+        use crate::security::token::Token;
+
+        static ROOT: AtomicU64 = AtomicU64::new(0);
+        static OK: AtomicU32 = AtomicU32::new(0);
+        static DENIED: AtomicU32 = AtomicU32::new(0);
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+        unsafe extern "C" fn worker(loops: u64) {
+            let cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
+            let user = Token::new_user();
+            let admin = Token::new_admin();
+            let root = ROOT.load(Ordering::Relaxed);
+            for i in 0..loops {
+                // Denied mutation: authorization and the (non-)mutation share
+                // the CM_MANAGER critical section.
+                if matches!(cm_create_key_as(&user, root, "denied"), Err(CmError::Denied)) {
+                    DENIED.fetch_add(1, Ordering::Relaxed);
+                }
+                // Allowed mutation with a unique name per CPU/iteration.
+                let _ = i;
+                let _ = cpu;
+                let mut name = [0u8; 24];
+                let n = {
+                    let mut w = 0usize;
+                    name[..2].copy_from_slice(b"ok");
+                    w += 2;
+                    let mut v = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                    let mut digits = [0u8; 8];
+                    let mut d = 0;
+                    if v == 0 { digits[0] = b'0'; d = 1; }
+                    while v > 0 {
+                        digits[d] = b'0' + (v % 10) as u8;
+                        v /= 10;
+                        d += 1;
+                    }
+                    for j in 0..d { name[w + j] = digits[d - 1 - j]; }
+                    w + d
+                };
+                let name = core::str::from_utf8(&name[..n]).unwrap_or("ok");
+                if cm_create_key_as(&admin, root, name).is_ok() {
+                    OK.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        struct TestMount;
+        impl Drop for TestMount {
+            fn drop(&mut self) {
+                let mut cm = crate::cm::CM_MANAGER.lock();
+                let _ = cm.unmount(crate::cm::security::TRUST_STORE_KEY);
+            }
+        }
+        struct TestMode;
+        impl Drop for TestMode {
+            fn drop(&mut self) {
+                crate::scheduler::SCHED_TEST_MODE.store(false, Ordering::Relaxed);
+            }
+        }
+
+        let hive_idx = {
+            let mut cm = crate::cm::CM_MANAGER.lock();
+            let idx = cm.hives.len() as u32;
+            crate::test_true!(cm
+                .mount("TrustSmp", crate::cm::security::TRUST_STORE_KEY, Hive::new("TrustSmp"), 0)
+                .is_some());
+            idx
+        };
+        let _mount = TestMount;
+        ROOT.store(crate::cm::encode_cell(hive_idx, 0), Ordering::Relaxed);
+        OK.store(0, Ordering::Relaxed);
+        DENIED.store(0, Ordering::Relaxed);
+
+        let cpus = crate::arch::x64::cpu_local::cpu_count().max(1) as u64;
+        crate::test_true!(cpus <= 16);
+        let mask = (1u64 << cpus) - 1;
+        let loops = 64u64;
+        crate::scheduler::SCHED_TEST_MODE.store(true, Ordering::Relaxed);
+        let _mode = TestMode;
+        // IPIs need interrupts enabled; SCHED_TEST_MODE keeps the timer from
+        // switching this test thread away.
+        x86_64::instructions::interrupts::enable();
+        let ipi = crate::arch::x64::ipi::call_function_all(worker, loops, mask);
+        unsafe { worker(loops) }; // BSP participates too
+        x86_64::instructions::interrupts::disable();
+
+        crate::test_eq!(ipi, Ok(()));
+        crate::serial_println!("[CM_SMP] cpus={} loops={} ok={} denied={}",
+            cpus, loops, OK.load(Ordering::Relaxed), DENIED.load(Ordering::Relaxed));
+        crate::test_eq!(DENIED.load(Ordering::Relaxed), (loops * cpus) as u32);
+        crate::test_eq!(OK.load(Ordering::Relaxed), (loops * cpus) as u32);
+    });
+
+    test_case!("cm_cell_reuse_resolves_new_path", {
+        use crate::cm::security::{self, TRUST_STORE_KEY};
+        use crate::security::acl::ACCESS_WRITE;
+        use crate::security::token::Token;
+
+        let admin = Token::new_admin();
+        let user = Token::new_user();
+
+        let mut hive = Hive::new("Reuse");
+        let root = hive.root_cell();
+        let old = hive.create_key(root, "OldUnprotected").unwrap();
+        hive.set_value(old, "Der", crate::cm::hive::REG_BINARY, b"old").unwrap();
+        hive.delete_key(old);
+        hive.next_alloc_hint = old;
+        let new = hive.create_key(root, "Trust").unwrap();
+        test_eq!(new, old);
+
+        let path = alloc::format!("{}\\{}", TRUST_STORE_KEY, hive.key_path(new).unwrap());
+        test_true!(security::path_is_protected(&path));
+        test_true!(!security::authorize_token(&user, &path, ACCESS_WRITE));
+        test_true!(security::authorize_token(&admin, &path, ACCESS_WRITE));
+        test_eq!(hive.key_path(old).unwrap(), "Trust");
+    });
+
+    test_case!("cm_value_size_limit", {
+        let mut hive = Hive::new("ValueLimit");
+        let root = hive.root_cell();
+        let max = alloc::vec![0u8; crate::cm::hive::types::MAX_VALUE_DATA];
+        test_true!(hive.set_value(root, "Max", hive::REG_BINARY, &max).is_some());
+        let too_big = alloc::vec![0u8; crate::cm::hive::types::MAX_VALUE_DATA + 1];
+        test_true!(hive.set_value(root, "Big", hive::REG_BINARY, &too_big).is_none());
+    });
+
+    test_case!("cm_hive_capacity_is_fixed", {
+        let mut hive = Hive::new("Capacity");
+        for cell in hive.cells.iter_mut() {
+            *cell = Some(hive::Cell::Free);
+        }
+        test_true!(hive.alloc_cell(hive::Cell::Free).is_none());
+    });
+    test_case!("cm_software_hive_flush_applies_default_dacl", {
+        // #786: the image now ships SOFTWARE.hiv (gen-hiv, like SYSTEM.hiv),
+        // and a flush rewrites it through VFS. The entry carries security_id =
+        // 0, which maps to the safe default DACL (Everyone read, admins write).
+        // The pre-image fallback still created it on first flush.
+        use crate::object::{ob_close_object, ob_open_path, ObError};
+        use crate::security::acl::ACCESS_READ;
+        use crate::security::acl::ACCESS_WRITE;
+        use crate::security::token::Token;
+
+        const MOUNT: &str = "\\Registry\\Machine\\Software";
+        const FILE: &str =
+            "\\Global\\FileSystem\\C:\\NeoDOS\\System\\config\\SOFTWARE.hiv";
+
+        let (snapshot, probe) = {
+            let mut cm = crate::cm::CM_MANAGER.lock();
+            let hm = cm
+                .find_hive_by_path_mut(MOUNT)
+                .expect("SOFTWARE hive is mounted");
+            let root = hm.hive.root_cell();
+            let probe = hm
+                .hive
+                .create_key(root, "__DaclFlushProbe")
+                .expect("probe key");
+            test_true!(hm.hive.is_dirty());
+            (hm.hive.clone(), probe)
+        };
+        crate::cm::init::flush_hive_to_vfs(&snapshot).expect("first flush creates SOFTWARE.hiv");
+
+        let user = Token::new_user();
+        let admin = Token::new_admin();
+        let id = ob_open_path(FILE, &user, ACCESS_READ).expect("user can read SOFTWARE.hiv");
+        ob_close_object(id).unwrap();
+        test_eq!(
+            ob_open_path(FILE, &user, ACCESS_WRITE),
+            Err(ObError::AccessDenied)
+        );
+        let id = ob_open_path(FILE, &admin, ACCESS_WRITE).expect("admin can write SOFTWARE.hiv");
+        ob_close_object(id).unwrap();
+
+        // Leave the hive as found (minus the probe) and clean.
+        let snapshot = {
+            let mut cm = crate::cm::CM_MANAGER.lock();
+            let hm = cm
+                .find_hive_by_path_mut(MOUNT)
+                .expect("SOFTWARE hive is still mounted");
+            hm.hive.delete_key(probe);
+            hm.hive.clone()
+        };
+        crate::cm::init::flush_hive_to_vfs(&snapshot).expect("cleanup flush");
+        let mut cm = crate::cm::CM_MANAGER.lock();
+        if let Some(hm) = cm.find_hive_by_path_mut(MOUNT) {
+            hm.hive.mark_clean();
+        }
+    });
+
+    test_case!("cm_mount_objects_point_at_their_hive", {
+        use crate::cm::decode_cell;
+        let cm = crate::cm::CM_MANAGER.lock();
+        for (idx, hm) in cm.hives.iter().enumerate() {
+            if let Some(obj) = crate::object::ob_lookup(hm.ob_id) {
+                // The mount object must encode its own hive index, not always 0.
+                crate::test_eq!(decode_cell(obj.native_id).0 as usize, idx);
+            }
+        }
+    });
+
 }

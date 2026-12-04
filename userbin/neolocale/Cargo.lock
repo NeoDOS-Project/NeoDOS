@@ -9,6 +9,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1454db4f2edb7f0e8fe0c5b375b0c978fc63244cc9f010d160e417eb10139aa8"
 
 [[package]]
+name = "libi18n-pack"
+version = "0.1.0"
+dependencies = [
+ "libnlt",
+]
+
+[[package]]
+name = "libneopkg"
+version = "0.1.0"
+dependencies = [
+ "libnlt",
+]
+
+[[package]]
 name = "libnlt"
 version = "0.1.0"
 dependencies = [
@@ -17,7 +31,9 @@ dependencies = [
 
 [[package]]
 name = "neolocale"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "libi18n-pack",
+ "libneopkg",
  "libnlt",
 ]

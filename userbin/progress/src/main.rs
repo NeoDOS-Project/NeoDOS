@@ -15,14 +15,14 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "progress";
-const IDS_USAGE: u32 = 1001;
-const IDS_USAGE_LINE2: u32 = 1002;
-const IDS_USAGE_LINE3: u32 = 1003;
-const IDS_TITLE: u32 = 1004;
-const IDS_DONE: u32 = 1005;
-const IDS_COMPLETED: u32 = 1006;
-const IDS_ALL_DONE: u32 = 1007;
-const IDS_SPINNER: u32 = 1008;
+const IDS_USAGE: u32 = libneodos::i18n::key_id("progress.usage");
+const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("progress.usage.line2");
+const IDS_USAGE_LINE3: u32 = libneodos::i18n::key_id("progress.usage.line3");
+const IDS_TITLE: u32 = libneodos::i18n::key_id("progress.title");
+const IDS_DONE: u32 = libneodos::i18n::key_id("progress.done");
+const IDS_COMPLETED: u32 = libneodos::i18n::key_id("progress.completed");
+const IDS_ALL_DONE: u32 = libneodos::i18n::key_id("progress.all.done");
+const IDS_SPINNER: u32 = libneodos::i18n::key_id("progress.spinner");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -35,6 +35,7 @@ fn spin_delay() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("progress");
     let _ = i18n::i18n_load(APP_NAME);
     let raw = libneodos::args::read_args();
     if libneodos::args::is_help_flag(&raw) {

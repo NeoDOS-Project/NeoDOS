@@ -111,6 +111,20 @@ impl Scheduler {
         k.time_slice_remaining = TIME_SLICES[idx];
         k.ticks_since_scheduled = 0;
         Self::enqueue_to_cpu_run_queue(k);
+        // A wakeup enqueued on another CPU must interrupt it: an idle AP in
+        // HLT otherwise sleeps until its next timer, and the woken thread
+        // (e.g. a child activated by ObWait) never runs (#902).
+        let current = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
+        if k.cpu != current {
+            if let Some(apic) = crate::arch::x64::cpu_local::apic_id(k.cpu as usize) {
+                unsafe {
+                    crate::arch::x64::ipi::send_ipi(
+                        apic,
+                        crate::arch::x64::ipi::IPI_RESCHEDULE,
+                    );
+                }
+            }
+        }
     }
 
     /// Remove a thread from its assigned CPU's per-CPU run queue.

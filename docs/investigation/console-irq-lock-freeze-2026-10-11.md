@@ -20,7 +20,7 @@ console writer holds it (`console::write_char` → `font::draw_char`, `scroll`,
 `clear_screen`, …), and the shell enables automatic cursor blinking
 (`sys_cursor_blink(1)`), which makes the **BSP timer IRQ** render the cursor:
 
-```
+```text
 timer_handler_inner()            (neodos-kernel/src/arch/x64/idt/mod.rs)
   └─ console::cursor_timer_tick()
        └─ console::draw_cursor()

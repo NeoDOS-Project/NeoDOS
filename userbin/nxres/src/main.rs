@@ -14,12 +14,12 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "nxres";
-const IDS_ERR_APP_REQUIRED: u32 = 1006;
-const IDS_ERR_NOT_FOUND: u32 = 1007;
-const IDS_ERR_RES_NOT_FOUND: u32 = 1008;
-const IDS_LOCALES: u32 = 1009;
-const IDS_NO_LOCALE_RES: u32 = 1010;
-const IDS_NOT_IMPL: u32 = 1011;
+const IDS_ERR_APP_REQUIRED: u32 = libneodos::i18n::key_id("nxres.err.app.required");
+const IDS_ERR_NOT_FOUND: u32 = libneodos::i18n::key_id("nxres.err.not.found");
+const IDS_ERR_RES_NOT_FOUND: u32 = libneodos::i18n::key_id("nxres.err.res.not.found");
+const IDS_LOCALES: u32 = libneodos::i18n::key_id("nxres.locales");
+const IDS_NO_LOCALE_RES: u32 = libneodos::i18n::key_id("nxres.no.locale.res");
+const IDS_NOT_IMPL: u32 = libneodos::i18n::key_id("nxres.not.impl");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -42,6 +42,7 @@ use libneoutil::to_ob_path;
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("nxres");
     let _ = i18n::i18n_load(APP_NAME);
     let raw = libneodos::args::read_args();
     if libneodos::args::is_help_flag(&raw) {
@@ -115,7 +116,7 @@ pub extern "C" fn _start() -> ! {
                 write_str(b"\r\n");
             }
         }
-    } else if rest == b"--locales" || rest == b"-l" {
+    } else if libntargs::eq_switch(rest, b"/LOCALES") {
         let mut locale_buf = [0u8; 512];
         let lprefix = b"\\Global\\FileSystem\\C:\\Programs\\";
         let total_l = lprefix.len() + app_name.len() + 16;

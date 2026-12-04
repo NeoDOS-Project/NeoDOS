@@ -34,10 +34,24 @@ pub fn read_args() -> [u8; 256] {
     buf
 }
 
-/// Check if the given args slice matches any help flag pattern (/?, -h, --help).
+/// Write the argument string a child process will receive through the shared
+/// per-VT buffer (`ObCreate(Process)` copies it into the child's `Eprocess`).
+pub fn write_args(args: &[u8]) {
+    unsafe {
+        let dst = ARGS_ADDR as *mut u8;
+        dst.write_bytes(0, 256);
+        let n = args.len().min(255);
+        core::ptr::copy_nonoverlapping(args.as_ptr(), dst, n);
+        dst.add(n).write(0);
+    }
+}
+
+/// Check whether any argument is the NT help switch (`/?`).
+///
+/// Tokens are matched individually, so `DIR /W /?` prints help. GNU aliases
+/// (`-h`, `--help`) are intentionally not accepted (AGENTS.md rule 17).
 pub fn is_help_flag(args: &[u8]) -> bool {
-    let trimmed = trim_ascii(args);
-    trimmed == b"/?" || trimmed == b"-h" || trimmed == b"--help"
+    libntargs::has_help(trim_ascii(args))
 }
 
 /// Trim leading/trailing whitespace and null bytes from a byte slice.

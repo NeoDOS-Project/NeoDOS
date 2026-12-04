@@ -1,0 +1,25 @@
+[meta]
+app = "neoget"
+language = "ca-ES"
+
+[ids]
+"usage" = 1001
+"verify.ok" = 1002
+"install.ok" = 1003
+"err.read" = 1004
+"err.parse" = 1005
+"err.verify" = 1006
+"err.name" = 1007
+"err.write" = 1008
+"list" = 1009
+
+[strings]
+"usage" = "Ús: neoget <install|verify|list> <paquet.nxp>"
+"verify.ok" = "Paquet verificat."
+"install.ok" = "Instal·lat"
+"err.read" = "No es pot llegir el paquet"
+"err.parse" = "Paquet NXP no vàlid"
+"err.verify" = "Fallada de CRC del paquet"
+"err.name" = "Nom de paquet no suportat (app.* o locale.*)"
+"err.write" = "No es pot escriure el fitxer instal·lat"
+"list" = "Fitxers del paquet:"

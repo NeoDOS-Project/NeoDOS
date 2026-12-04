@@ -85,6 +85,14 @@ pub enum ObInfoClass {
     Random = 48,
     /// Random source capabilities (`SysRandomCaps`, 4 bytes) (#712/M8).
     RandomCaps = 49,
+    /// NT security descriptor metadata for a file/directory.
+    FileSecurity = 50,
+    /// Current process token: SID, groups, session and integrity.
+    TokenInfo = 51,
+    /// Login session metadata (state, identity, process count).
+    SessionInfo = 52,
+    /// Local SAM accounts (`ObSamUserInfo[]`); used by `NET USER` listing.
+    SamUsers = 53,
 }
 
 pub mod ob_type {
@@ -95,6 +103,7 @@ pub mod ob_type {
     pub const EVENT: u32 = 13;
     pub const THREAD: u32 = 16;
     pub const SOCKET: u32 = 18;
+    pub const SESSION: u32 = 19;
     pub const SERVICE: u32 = 20;
 }
 
@@ -161,9 +170,29 @@ pub enum ObSetInfoClass {
     /// Mark the target process object as the foreground process of the caller's
     /// VT (the Ctrl+C target). Used by the interactive shell.
     SetForegroundProcess = 51,
+    /// Reposition a file handle: i64 LE offset + u8 whence.
+    FileSeek = 52,
     /// Toggle raw keyboard mode for the caller's VT (#466). 1 byte: 0 = cooked,
     /// 1 = raw.
     KeyboardSetRawMode = 55,
+    /// Authenticate `ObSessionCredentials` against SAM (`#37/#40`).
+    SessionLogon = 56,
+    /// Lock an active session.
+    SessionLock = 57,
+    /// Log off a session and invalidate issued tokens (`#39`).
+    SessionLogoff = 58,
+    /// Unlock a locked session by re-authenticating its user (`#38`).
+    SessionUnlock = 59,
+    /// Create a SAM account (`ObSamUser` payload, admin only; NT `NET USER
+    /// <user> /ADD`).
+    SamCreateUser = 60,
+    /// Delete a SAM account (`ObSamUser` payload, username only; admin only).
+    SamDeleteUser = 61,
+    /// Modify a SAM account: password and/or administrator bit (`ObSamUser`
+    /// payload, admin only).
+    SamSetUser = 62,
+    /// Flush a file handle's dirty data to the device (NT `FlushFileBuffers`).
+    FlushFile = 63,
 }
 
 /// Backward-compatible constants for `ObSetInfoClass`.
@@ -227,9 +256,97 @@ impl ObBasicInfo {
     }
 }
 
+/// Current process token metadata (RAX=62, class=51).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ObTokenInfo {
+    pub sid_len: u8,
+    pub group_count: u8,
+    pub is_admin: u8,
+    pub integrity: u8,
+    pub session_id: u32,
+    pub sid: [u8; 40],
+    pub groups: [[u8; 40]; 8],
+    pub group_lens: [u8; 8],
+}
+
+/// Login session metadata (`ObInfoClass::SessionInfo`, class 52).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ObSessionInfo {
+    pub session_id: u32,
+    pub process_count: u32,
+    pub login_tick: u64,
+    pub state: u8,
+    pub vt_num: u8,
+    pub is_admin: u8,
+    pub user_sid_len: u8,
+    pub user_sid: [u8; 40],
+    pub username: [u8; 32],
+}
+
+/// Credentials for `ObSetInfoClass::SessionLogon`. Both fields are
+/// NUL-terminated UTF-8.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ObSessionCredentials {
+    pub username: [u8; 32],
+    pub password: [u8; 64],
+}
+
+/// Account payload for `ObSetInfoClass::SamCreateUser` (NT `NET USER /ADD`).
+/// Both strings are NUL-terminated UTF-8; bit 0 of `flags` creates the account
+/// in the Administrators group.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ObSamUser {
+    pub username: [u8; 32],
+    pub password: [u8; 64],
+    pub flags: u32,
+    pub _pad: [u8; 4],
+}
+
+/// `ObSamUser.flags` bit 0: create the account as an administrator.
+pub const SAM_USER_FLAG_ADMIN: u32 = 1;
+/// `ObSamUser.flags` bit 1 (`SamSetUser`): apply the administrator bit.
+pub const SAM_USER_SET_ADMIN: u32 = 2;
+/// `ObSamUser.flags` bit 2 (`SamSetUser`): replace the password.
+pub const SAM_USER_SET_PASSWORD: u32 = 4;
+
+/// SAM entry flags returned by `ObInfoClass::SamUsers`.
+pub const SAM_FLAG_ADMIN: u32 = 1;
+pub const SAM_FLAG_DISABLED: u32 = 2;
+pub const SAM_FLAG_LOCKED: u32 = 4;
+
+/// One local account returned by `ObInfoClass::SamUsers` (NT `NET USER`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ObSamUserInfo {
+    pub username: [u8; 32],
+    pub full_name: [u8; 48],
+    pub sid: [u8; 40],
+    pub flags: u32,
+    pub sid_len: u8,
+    pub _pad: [u8; 3],
+}
+
+/// NT security metadata for one file/directory (RAX=62, class=50).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ObFileSecurity {
+    pub security_id: u32,
+    pub owner_len: u8,
+    pub group_len: u8,
+    /// bit0: default descriptor; bit1: DACL present.
+    pub flags: u16,
+    pub owner: [u8; 40],
+    pub group: [u8; 40],
+}
+
 /// ObEnumEntry — ABI-compatible with kernel's ObEnumEntry (RAX=64).
 /// Backward compatible: first 44 bytes same as v0.44, new fields mode+size at end.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct ObEnumEntry {
     pub id: u64,
     pub obj_type: u32,
@@ -240,6 +357,15 @@ pub struct ObEnumEntry {
 }
 
 impl ObEnumEntry {
+    pub const EMPTY: ObEnumEntry = ObEnumEntry {
+        id: 0,
+        obj_type: 0,
+        name: [0u8; 32],
+        mode: 0,
+        _pad: [0u8; 2],
+        size: 0,
+    };
+
     pub fn name_str(&self) -> &str {
         let end = self.name.iter().position(|&b| b == 0).unwrap_or(32);
         core::str::from_utf8(&self.name[..end]).unwrap_or("<?>")
@@ -358,6 +484,229 @@ pub fn sys_ob_set_info(fd: u8, info_class: ObSetInfoClass, buf: &[u8]) -> Result
     let len = buf.len() as u64;
     let r = unsafe { ob_syscall_4!(43, fd as u64, info_class as u32 as u64, ptr, len) };
     if r < 0 { Err(r) } else { Ok(()) }
+}
+
+/// Query NT security metadata (owner/group/security_id) for a file or
+/// directory handle. Returns `FileSecurity` (class 50).
+pub fn ob_query_file_security(fd: u8) -> Result<ObFileSecurity, i64> {
+    let mut info = ObFileSecurity {
+        security_id: 0,
+        owner_len: 0,
+        group_len: 0,
+        flags: 0,
+        owner: [0u8; 40],
+        group: [0u8; 40],
+    };
+    let len = core::mem::size_of::<ObFileSecurity>();
+    let buf = unsafe {
+        core::slice::from_raw_parts_mut(&mut info as *mut ObFileSecurity as *mut u8, len)
+    };
+    sys_ob_query_info(fd, ObInfoClass::FileSecurity, buf)?;
+    Ok(info)
+}
+
+/// Query the calling process token (SID, groups, session, integrity).
+pub fn ob_query_token_info() -> Result<ObTokenInfo, i64> {
+    let fd = sys_ob_open("\\Global\\Info\\Process", ob_access::READ)?;
+    let mut info = ObTokenInfo {
+        sid_len: 0,
+        group_count: 0,
+        is_admin: 0,
+        integrity: 0,
+        session_id: 0,
+        sid: [0u8; 40],
+        groups: [[0u8; 40]; 8],
+        group_lens: [0u8; 8],
+    };
+    let len = core::mem::size_of::<ObTokenInfo>();
+    let buf = unsafe {
+        core::slice::from_raw_parts_mut(&mut info as *mut ObTokenInfo as *mut u8, len)
+    };
+    let r = sys_ob_query_info(fd, ObInfoClass::TokenInfo, buf);
+    let _ = sys_close(fd);
+    r.map(|_| info)
+}
+
+/// Create a login session. The kernel assigns the next session id and returns
+/// a handle to `\Session\{id}`.
+pub fn ob_create_session() -> Result<u8, i64> {
+    sys_ob_create("\\Session", ob_type::SESSION, None, 0xFF)
+}
+
+/// Authenticate `username`/`password` against SAM and bind the issued token to
+/// the session handle.
+pub fn ob_session_logon(fd: u8, username: &str, password: &str) -> Result<(), i64> {
+    let mut creds = ObSessionCredentials {
+        username: [0u8; 32],
+        password: [0u8; 64],
+    };
+    let u = username.as_bytes();
+    let ul = u.len().min(31);
+    creds.username[..ul].copy_from_slice(&u[..ul]);
+    let p = password.as_bytes();
+    let pl = p.len().min(63);
+    creds.password[..pl].copy_from_slice(&p[..pl]);
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            &creds as *const ObSessionCredentials as *const u8,
+            core::mem::size_of::<ObSessionCredentials>(),
+        )
+    };
+    sys_ob_set_info(fd, ObSetInfoClass::SessionLogon, bytes)
+}
+
+/// Drop the session token and invalidate every token issued for the session.
+pub fn ob_session_logoff(fd: u8) -> Result<(), i64> {
+    sys_ob_set_info(fd, ObSetInfoClass::SessionLogoff, &[])
+}
+
+/// Re-authenticate the session user and unlock the session.
+pub fn ob_session_unlock(fd: u8, password: &str) -> Result<(), i64> {
+    let mut creds = ObSessionCredentials {
+        username: [0u8; 32],
+        password: [0u8; 64],
+    };
+    let p = password.as_bytes();
+    let pl = p.len().min(63);
+    creds.password[..pl].copy_from_slice(&p[..pl]);
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            &creds as *const ObSessionCredentials as *const u8,
+            core::mem::size_of::<ObSessionCredentials>(),
+        )
+    };
+    sys_ob_set_info(fd, ObSetInfoClass::SessionUnlock, bytes)
+}
+
+/// Open the SAM object used to manage local accounts.
+pub fn ob_open_sam() -> Result<u8, i64> {
+    sys_ob_open("\\Security\\Sam", ob_access::READ)
+}
+
+fn sam_payload(username: &str, password: &[u8], flags: u32) -> Result<ObSamUser, i64> {
+    let user = username.as_bytes();
+    if user.is_empty() || user.len() >= 32 || password.len() > 64 {
+        return Err(EINVAL);
+    }
+    let mut payload = ObSamUser {
+        username: [0u8; 32],
+        password: [0u8; 64],
+        flags,
+        _pad: [0u8; 4],
+    };
+    payload.username[..user.len()].copy_from_slice(user);
+    payload.password[..password.len()].copy_from_slice(password);
+    Ok(payload)
+}
+
+fn sam_send(payload: &ObSamUser, class: ObSetInfoClass) -> Result<(), i64> {
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            payload as *const ObSamUser as *const u8,
+            core::mem::size_of::<ObSamUser>(),
+        )
+    };
+    let fd = ob_open_sam()?;
+    let result = sys_ob_set_info(fd, class, bytes);
+    let _ = sys_close(fd);
+    result
+}
+
+/// Create a local SAM account (NT `NET USER <user> /ADD [/ADMIN]`).
+///
+/// The kernel requires an administrator token and returns `EPERM` otherwise.
+/// The password is copied into the fixed-size `ObSamUser` payload and hashed by
+/// the kernel; it is never stored in plaintext.
+pub fn ob_sam_create_user(username: &str, password: &[u8], is_admin: bool) -> Result<(), i64> {
+    if password.is_empty() {
+        return Err(EINVAL);
+    }
+    let flags = if is_admin { SAM_USER_FLAG_ADMIN } else { 0 };
+    let payload = sam_payload(username, password, flags)?;
+    sam_send(&payload, ObSetInfoClass::SamCreateUser)
+}
+
+/// Delete a local SAM account (NT `NET USER <user> /DELETE`).
+pub fn ob_sam_delete_user(username: &str) -> Result<(), i64> {
+    let payload = sam_payload(username, &[], 0)?;
+    sam_send(&payload, ObSetInfoClass::SamDeleteUser)
+}
+
+/// Modify a local SAM account: optionally set a new password and/or change the
+/// administrator bit (NT `NET USER <user> [<password>] [/ADMIN|/STANDARD]`).
+pub fn ob_sam_set_user(
+    username: &str,
+    password: Option<&[u8]>,
+    is_admin: Option<bool>,
+) -> Result<(), i64> {
+    let mut flags = 0;
+    if password.is_some() {
+        flags |= SAM_USER_SET_PASSWORD;
+    }
+    if let Some(admin) = is_admin {
+        flags |= SAM_USER_SET_ADMIN;
+        if admin {
+            flags |= SAM_USER_FLAG_ADMIN;
+        }
+    }
+    if flags & (SAM_USER_SET_ADMIN | SAM_USER_SET_PASSWORD) == 0 {
+        return Err(EINVAL);
+    }
+    let payload = sam_payload(username, password.unwrap_or(&[]), flags)?;
+    sam_send(&payload, ObSetInfoClass::SamSetUser)
+}
+
+/// List local SAM accounts (NT `NET USER`). Returns the number written; pass a
+/// buffer of at least 64 entries to see every account (`MAX_SAM_ENTRIES`).
+pub fn ob_sam_list_users(out: &mut [ObSamUserInfo]) -> Result<usize, i64> {
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            out.as_mut_ptr() as *mut u8,
+            out.len() * core::mem::size_of::<ObSamUserInfo>(),
+        )
+    };
+    let fd = ob_open_sam()?;
+    let result = sys_ob_query_info(fd, ObInfoClass::SamUsers, bytes);
+    let _ = sys_close(fd);
+    result.map(|written| written / core::mem::size_of::<ObSamUserInfo>())
+}
+
+/// Flush a file handle's dirty data to the device (NT `FlushFileBuffers`).
+/// The handle must have write access.
+pub fn ob_flush_file(fd: u8) -> Result<(), i64> {
+    sys_ob_set_info(fd, ObSetInfoClass::FlushFile, &[])
+}
+
+/// Query session metadata (state, identity, process count).
+pub fn ob_query_session_info(fd: u8) -> Result<ObSessionInfo, i64> {    let mut info = ObSessionInfo {
+        session_id: 0,
+        process_count: 0,
+        login_tick: 0,
+        state: 0,
+        vt_num: 0,
+        is_admin: 0,
+        user_sid_len: 0,
+        user_sid: [0u8; 40],
+        username: [0u8; 32],
+    };
+    let len = core::mem::size_of::<ObSessionInfo>();
+    let buf = unsafe {
+        core::slice::from_raw_parts_mut(&mut info as *mut ObSessionInfo as *mut u8, len)
+    };
+    sys_ob_query_info(fd, ObInfoClass::SessionInfo, buf).map(|_| info)
+}
+
+/// Spawn `path` with the identity of an authenticated session.
+///
+/// `session_fd` must be a session handle in the caller, and the session must be
+/// `Active` (the kernel rejects the combination with the default-user flag).
+pub fn ob_spawn_in_session(path: &str, session_fd: u8) -> Result<u8, i64> {
+    let attrs = 0xFFu64
+        | (0xFFu64 << 8)
+        | (0xFFu64 << 16)
+        | (1u64 << 33)
+        | ((session_fd as u64) << 40);
+    sys_ob_create(path, ob_type::PROCESS, None, attrs)
 }
 
 /// sys_ob_enum (RAX=64): enumerate objects in a namespace directory by fd.

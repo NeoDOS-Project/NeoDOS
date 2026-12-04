@@ -4,7 +4,6 @@
 //! - KTHREAD: per-thread CPU context, priority, time slice, kernel stack
 //! - Schedule operates on threads, lazy CR3 swap across EPROCESS boundaries
 
-pub mod address_space;
 pub mod types;
 pub mod stack;
 pub mod process;
@@ -14,6 +13,7 @@ pub mod smp;
 pub mod aging;
 pub mod lifecycle;
 pub mod wake;
+pub use wake::set_foreground_clear_hook;
 pub mod schedule;
 pub mod snapshot;
 pub mod accounting;
@@ -154,7 +154,12 @@ pub fn preempt_enable() {
     }
     let cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as usize;
     if cpu < PREEMPT_COUNT.len() {
-        PREEMPT_COUNT[cpu].fetch_sub(1, Ordering::AcqRel);
+        // Saturating: a guard acquired before tracking was enabled (where
+        // `preempt_disable` was a no-op) must not underflow the counter and
+        // leave this CPU permanently non-preemptible (#902).
+        if PREEMPT_COUNT[cpu].load(Ordering::Acquire) > 0 {
+            PREEMPT_COUNT[cpu].fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -195,6 +200,10 @@ pub struct Scheduler {
     /// index miss (e.g. a test or legacy direct write).
     pid_index: IdIndex,
     tid_index: IdIndex,
+    /// Threads marked `Terminated` whose kernel stack/slot can only be freed
+    /// once no CPU is executing on them (#765). Reaped at the start of a later
+    /// `schedule()`, which runs on another thread's stack.
+    reap_pending: Vec<u32>,
 }
 
 #[allow(unused_macros)]
@@ -406,6 +415,7 @@ impl Scheduler {
             rsp: boot_ks_top,
             rip: 0,
             rflags: 0x202,
+            fx: crate::arch::x64::fpu::FxArea::initial(),
             tid: BOOT_TID,
             pid: 0,
             state: ThreadState::Running,
@@ -474,6 +484,7 @@ impl Scheduler {
             schedule_count: 0,
             pid_index: IdIndex::new(),
             tid_index: IdIndex::new(),
+            reap_pending: Vec::new(),
         }
     }
 
@@ -643,7 +654,7 @@ pub fn dump_per_cpu_current() {
         let name: &str = if cur_ptr == 0 { "" } else {
             unsafe { (*(cur_ptr as *const Kthread)).name() }
         };
-        let qlen = crate::arch::x64::cpu_local::with_runqueue(cpu, |rq| rq.len());
+        let qlen = crate::arch::x64::cpu_local::with_runqueue(cpu, |rq| rq.len() as usize);
         crate::serial_println!(
             "[AP_EVIDENCE] cpu={} kprcb=0x{:x} current_tid={} current_pid={} name={} idle={} qlen={}",
             cpu, kprcb, tid, cur_pid, name, idle, qlen);
@@ -763,14 +774,9 @@ pub fn add_current_mmap_region(region: MmapRegion) -> Option<u64> {
     let mut lock = SCHEDULER.lock();
     let _mem_guard = crate::syscall::util::USER_MEMORY_LOCK.lock();
     let result = if let Some(ep) = lock.current_eprocess_mut() {
-        // Use try_reserve to avoid panic on OOM (P0.2)
-        if ep.mmap_regions.try_reserve(1).is_err() {
-            None
-        } else {
-            ep.mmap_regions.push(region);
-            ep.mmap_next = region.base + region.len;
-            Some(region.base)
-        }
+        // #763: the scheduler owns base assignment; a caller-supplied base of 0
+        // means "pick the next free page inside the mmap window".
+        ep.mmap_add(region)
     } else {
         None
     };
@@ -785,8 +791,7 @@ pub fn remove_current_mmap_region(base: u64) -> Option<MmapRegion> {
     let mut lock = SCHEDULER.lock();
     let _mem_guard = crate::syscall::util::USER_MEMORY_LOCK.lock();
     let result = if let Some(ep) = lock.current_eprocess_mut() {
-        let idx = ep.mmap_regions.iter().position(|r| r.base == base);
-        idx.map(|i| ep.mmap_regions.remove(i))
+        ep.mmap_remove(base)
     } else {
         None
     };
@@ -882,3 +887,13 @@ pub fn wake_thread_joiner(tid: u32) {
 
 pub mod tests;
 pub use tests::register_tests;
+
+/// Global reschedule request (per-CPU flag mirror for compatibility).
+pub static NEED_RESCHED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Ask the current CPU to reschedule at the next safe boundary.
+pub fn request_resched() {
+    NEED_RESCHED.store(true, core::sync::atomic::Ordering::SeqCst);
+    unsafe { crate::arch::x64::cpu_local::this_cpu_set_need_resched(true); }
+}

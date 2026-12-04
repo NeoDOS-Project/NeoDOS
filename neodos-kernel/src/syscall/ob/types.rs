@@ -16,6 +16,18 @@ pub struct ObBasicInfo {
 
 
 #[repr(C)]
+#[repr(C)]
+pub struct ObFileSecurity {
+    pub security_id: u32,
+    pub owner_len: u8,
+    pub group_len: u8,
+    /// bit0: default descriptor (security_id == 0); bit1: DACL present.
+    pub flags: u16,
+    pub owner: [u8; 40],
+    pub group: [u8; 40],
+}
+
+#[repr(C)]
 pub struct ObFileInfo {
     pub size: u64,
     pub drive: u8,
@@ -23,6 +35,77 @@ pub struct ObFileInfo {
     pub padding: [u8; 3],
 }
 
+
+/// Login session metadata (`ObInfoClass::SessionInfo`, RAX=42 class=52).
+#[repr(C)]
+pub struct ObSessionInfo {
+    pub session_id: u32,
+    pub process_count: u32,
+    pub login_tick: u64,
+    pub state: u8,
+    pub vt_num: u8,
+    pub is_admin: u8,
+    pub user_sid_len: u8,
+    pub user_sid: [u8; 40],
+    pub username: [u8; 32],
+}
+
+/// Credentials payload for `ObSetInfoClass::SessionLogon` (#40).
+///
+/// Both fields are NUL-terminated UTF-8. The plaintext password exists only in
+/// this user buffer and is hashed before it leaves the handler.
+#[repr(C)]
+pub struct ObSessionCredentials {
+    pub username: [u8; 32],
+    pub password: [u8; 64],
+}
+
+/// Account payload for `ObSetInfoClass::SamCreateUser` (NT `NET USER /ADD`).
+///
+/// `username` and `password` are NUL-terminated UTF-8. `flags` bit 0 marks the
+/// new account as a member of Administrators. The plaintext password is hashed
+/// by SAM and the kernel copy is zeroed before returning.
+#[repr(C)]
+pub struct ObSamUser {
+    pub username: [u8; 32],
+    pub password: [u8; 64],
+    pub flags: u32,
+    pub _pad: [u8; 4],
+}
+
+/// `ObSamUser.flags` bit 0: create the account as an administrator.
+pub const SAM_USER_FLAG_ADMIN: u32 = 1;
+/// `ObSamUser.flags` bit 1 (`SamSetUser`): apply the admin bit.
+pub const SAM_USER_SET_ADMIN: u32 = 2;
+/// `ObSamUser.flags` bit 2 (`SamSetUser`): replace the password.
+pub const SAM_USER_SET_PASSWORD: u32 = 4;
+
+/// One local account returned by `ObInfoClass::SamUsers` (NT `NET USER`).
+///
+/// `flags` mirrors SAM's entry flags: bit 0 administrator, bit 1 disabled,
+/// bit 2 locked, bit 3 password set. `sid_len` bytes of `sid` are meaningful.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ObSamUserInfo {
+    pub username: [u8; 32],
+    pub full_name: [u8; 48],
+    pub sid: [u8; 40],
+    pub flags: u32,
+    pub sid_len: u8,
+    pub _pad: [u8; 3],
+}
+
+#[repr(C)]
+pub struct ObTokenInfo {
+    pub sid_len: u8,
+    pub group_count: u8,
+    pub is_admin: u8,
+    pub integrity: u8,
+    pub session_id: u32,
+    pub sid: [u8; 40],
+    pub groups: [[u8; 40]; 8],
+    pub group_lens: [u8; 8],
+}
 
 #[repr(C)]
 pub struct ObProcessInfo {

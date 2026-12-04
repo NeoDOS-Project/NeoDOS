@@ -29,26 +29,26 @@ unsafe impl GlobalAlloc for SbrkAlloc {
 static ALLOC: SbrkAlloc = SbrkAlloc;
 
 const APP_NAME: &str = "netcfg";
-const IDS_ERR_KEY: u32 = 1001;
-const IDS_STATIC: u32 = 1002;
-const IDS_SET_DNS_USAGE: u32 = 1006;
-const IDS_SET_DNS_OK: u32 = 1008;
-const IDS_SET_DNS_FLUSH: u32 = 1009;
-const IDS_SET_DNS_NOFLUSH: u32 = 1010;
-const IDS_UNKNOWN: u32 = 1020;
-const IDS_INVALID_ADDR: u32 = 1021;
-const IDS_SETIP_OK: u32 = 1022;
-const IDS_SETMASK_OK: u32 = 1023;
-const IDS_SETGW_OK: u32 = 1024;
-const IDS_DHCP_ON: u32 = 1025;
-const IDS_DHCP_OFF: u32 = 1026;
-const IDS_RESET_OK: u32 = 1027;
-const IDS_RESETDNS_OK: u32 = 1028;
-const IDS_STATUS_HEADER: u32 = 1029;
-const IDS_STATUS_APPLIED: u32 = 1030;
-const IDS_STATUS_PENDING: u32 = 1031;
-const IDS_TEST_OK: u32 = 1032;
-const IDS_TEST_WARN: u32 = 1033;
+const IDS_ERR_KEY: u32 = libneodos::i18n::key_id("netcfg.err.key");
+const IDS_STATIC: u32 = libneodos::i18n::key_id("netcfg.static");
+const IDS_SET_DNS_USAGE: u32 = libneodos::i18n::key_id("netcfg.set.dns.usage");
+const IDS_SET_DNS_OK: u32 = libneodos::i18n::key_id("netcfg.set.dns.ok");
+const IDS_SET_DNS_FLUSH: u32 = libneodos::i18n::key_id("netcfg.set.dns.flush");
+const IDS_SET_DNS_NOFLUSH: u32 = libneodos::i18n::key_id("netcfg.set.dns.noflush");
+const IDS_UNKNOWN: u32 = libneodos::i18n::key_id("netcfg.unknown");
+const IDS_INVALID_ADDR: u32 = libneodos::i18n::key_id("netcfg.invalid.addr");
+const IDS_SETIP_OK: u32 = libneodos::i18n::key_id("netcfg.setip.ok");
+const IDS_SETMASK_OK: u32 = libneodos::i18n::key_id("netcfg.setmask.ok");
+const IDS_SETGW_OK: u32 = libneodos::i18n::key_id("netcfg.setgw.ok");
+const IDS_DHCP_ON: u32 = libneodos::i18n::key_id("netcfg.dhcp.on");
+const IDS_DHCP_OFF: u32 = libneodos::i18n::key_id("netcfg.dhcp.off");
+const IDS_RESET_OK: u32 = libneodos::i18n::key_id("netcfg.reset.ok");
+const IDS_RESETDNS_OK: u32 = libneodos::i18n::key_id("netcfg.resetdns.ok");
+const IDS_STATUS_HEADER: u32 = libneodos::i18n::key_id("netcfg.status.header");
+const IDS_STATUS_APPLIED: u32 = libneodos::i18n::key_id("netcfg.status.applied");
+const IDS_STATUS_PENDING: u32 = libneodos::i18n::key_id("netcfg.status.pending");
+const IDS_TEST_OK: u32 = libneodos::i18n::key_id("netcfg.test.ok");
+const IDS_TEST_WARN: u32 = libneodos::i18n::key_id("netcfg.test.warn");
 
 const CRLF: &[u8] = b"\r\n";
 
@@ -313,6 +313,7 @@ fn cmd_test() -> ! {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("netcfg");
     let _ = i18n::i18n_load(APP_NAME);
 
     // netcfg is exclusively the one-shot network configuration CLI: it reads,
@@ -323,10 +324,7 @@ pub extern "C" fn _start() -> ! {
     let args = libneodos::args::trim_ascii(&raw);
     let arg_str = core::str::from_utf8(args).unwrap_or("");
     let cmd_raw = arg_str.split_ascii_whitespace().next().unwrap_or("");
-    let cmd = cmd_raw
-        .strip_prefix('/')
-        .or_else(|| cmd_raw.strip_prefix('-'))
-        .unwrap_or(cmd_raw);
+    let cmd = cmd_raw.strip_prefix('/').unwrap_or(cmd_raw);
     let rest = arg_str[cmd_raw.len()..].trim();
 
     if cmd.is_empty() {

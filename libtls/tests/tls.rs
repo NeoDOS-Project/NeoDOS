@@ -177,6 +177,58 @@ fn tls13_handshake_against_openssl() {
 }
 
 #[test]
+fn tls13_writes_a_64k_body_across_records() {
+    let Some(fixture) = start_server() else {
+        eprintln!("skipping: openssl s_server unavailable");
+        return;
+    };
+    let stream = TcpStream::connect(("127.0.0.1", fixture.port)).expect("connect");
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+
+    let mut rng = OsRng;
+    let clock = FixedClock(now());
+    let mut tls = libtls::connect(
+        StdTransport(stream),
+        ClientConfig {
+            roots: &fixture.roots,
+            clock: &clock,
+            rng: &mut rng,
+            server_name: Some("localhost"),
+            host: Host::Dns("localhost"),
+        },
+    )
+    .expect("TLS handshake");
+
+    // #770: more than MAX_PLAINTEXT forces several application-data records.
+    let body = vec![b'a'; 64 * 1024];
+    let mut request =
+        b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"
+            .to_vec();
+    request.extend_from_slice(&body);
+    tls.write_all(&request).expect("write 64 KiB request");
+
+    // `s_server -www` answers a GET and does not drain a POST body, so the
+    // connection may be reset after the response. The write itself must
+    // complete; if a response arrives it must be HTTP.
+    let mut response = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        match tls.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => response.extend_from_slice(&buf[..n]),
+        }
+        if response.len() > 64 * 1024 {
+            break;
+        }
+    }
+    if !response.is_empty() {
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/"), "unexpected response: {text:?}");
+    }
+}
+
+#[test]
 fn tls13_rejects_wrong_hostname() {
     let Some(fixture) = start_server() else {
         eprintln!("skipping: openssl s_server unavailable");

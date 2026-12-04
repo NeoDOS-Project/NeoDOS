@@ -52,13 +52,24 @@ pub const HIGH_LEVEL: u8 = 15;
 #[inline(always)]
 pub unsafe fn raise_irql(new_level: u8) -> u8 {
     let old_level = cpu_local::this_cpu_irql();
+    let mut restore_if = false;
     if new_level > old_level {
         cpu_local::this_cpu_set_irql(new_level);
         if new_level >= DISPATCH_LEVEL {
+            // Remember whether *this* raise turned interrupts off. The
+            // per-CPU IRQL value is not part of a thread's context, so after
+            // a context switch `lower_irql` cannot infer it from the per-CPU
+            // counter alone. Encoding the IF state in the token returned to
+            // the caller (which lives on that thread's stack) makes the
+            // restore immune to IRQL drift across switches (#902: netpump
+            // resumed with IF=0 and spun forever because `lower_irql` saw a
+            // stale PASSIVE counter and skipped the STI).
+            let was_enabled = (crate::hal::raw::raw_read_rflags() & 0x200) != 0;
             disable_interrupts();
+            restore_if = was_enabled;
         }
     }
-    old_level
+    old_level | if restore_if { 0x80 } else { 0 }
 }
 
 /// Lower the current CPU's IRQL to the previous level.
@@ -69,10 +80,10 @@ pub unsafe fn raise_irql(new_level: u8) -> u8 {
 /// # Safety
 /// `old_level` must be the value returned by a prior `raise_irql` call.
 #[inline(always)]
-pub unsafe fn lower_irql(old_level: u8) {
-    let current = cpu_local::this_cpu_irql();
+pub unsafe fn lower_irql(token: u8) {
+    let old_level = token & 0x7f;
     cpu_local::this_cpu_set_irql(old_level);
-    if current >= DISPATCH_LEVEL && old_level < DISPATCH_LEVEL {
+    if token & 0x80 != 0 {
         enable_interrupts();
     }
 }

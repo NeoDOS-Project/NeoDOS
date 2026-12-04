@@ -37,11 +37,11 @@ unsafe impl GlobalAlloc for SbrkAlloc {
 static ALLOC: SbrkAlloc = SbrkAlloc;
 
 const APP_NAME: &str = "tree";
-const IDS_USAGE: u32 = 1001;
-const IDS_USAGE_LINE2: u32 = 1002;
-const IDS_USAGE_LINE3: u32 = 1003;
-const IDS_USAGE_LINE4: u32 = 1004;
-const IDS_ERR_ENUM: u32 = 1005;
+const IDS_USAGE: u32 = libneodos::i18n::key_id("tree.usage");
+const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("tree.usage.line2");
+const IDS_USAGE_LINE3: u32 = libneodos::i18n::key_id("tree.usage.line3");
+const IDS_USAGE_LINE4: u32 = libneodos::i18n::key_id("tree.usage.line4");
+const IDS_ERR_ENUM: u32 = libneodos::i18n::key_id("tree.err.enum");
 
 const MAX_DEPTH: usize = 6;
 const MAX_ENTRIES: usize = 64;
@@ -288,6 +288,7 @@ fn print_tree(dir_path: &str, prefix: &[u8], depth: usize) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("tree");
     let _ = i18n::i18n_load(APP_NAME);
     let path_buf = read_args();
     let arg_slice = {

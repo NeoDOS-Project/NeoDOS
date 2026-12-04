@@ -13,10 +13,13 @@
 //!   Non-negative (≥ 0)  → success
 //!   Negative (< 0)       → error (`-SyscallError`)
 
+pub mod nxl;
 pub mod table;
+pub mod usermode;
 pub mod permission;
 mod handlers;
 mod ob;
+pub(crate) use ob::set::fs::revalidate_path;
 mod cm;
 mod tests;
 pub mod util;
@@ -31,7 +34,7 @@ use crate::log::LogSubsys;
 use crate::scheduler::{self, ThreadState};
 
 pub use table::{Registers, SyscallFn, MAX_SYSCALL};
-pub use permission::{SyscallPermission, CAP_ADMIN};
+pub use permission::SyscallPermission;
 
 // Import handler functions from sub-modules for SSDT registration
 use self::handlers::*;
@@ -40,6 +43,9 @@ use self::cm::*;
 pub use self::tests::{register_syscall_table_tests, register_sync_tests, register_path_tests};
 pub use self::ob::register_ob_stats_tests;
 pub use self::ob::register_ob_set_tests;
+pub use self::ob::query::register_ob_query_tests;
+pub use self::ob::register_ob_boundary_tests;
+pub use self::handlers::register_mmap_tests;
 
 
 // ── Syscall Number Constants (frozen ABI) ──
@@ -216,12 +222,30 @@ pub fn validate_abi() {
     kinfo!(LogSubsys::Syscall, "SSDT validated ({} assigned syscalls)", ASSIGNED.len());
 }
 
-pub static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
+
+/// Driver-unload hook (registered by boot/drivers; INV-1 keeps syscall out of
+/// the drivers layer).
+type DriverUnloadFn = fn(&str, bool) -> Result<String, &'static str>;
+static DRIVER_UNLOAD_HOOK: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_driver_unload_hook(hook: DriverUnloadFn) {
+    DRIVER_UNLOAD_HOOK.store(hook as usize as u64, Ordering::Release);
+}
+
+pub(crate) fn unload_driver(name: &str, force: bool) -> Result<String, &'static str> {
+    let raw = DRIVER_UNLOAD_HOOK.load(Ordering::Acquire) as usize;
+    if raw == 0 {
+        return Err("driver unload unavailable");
+    }
+    let hook: DriverUnloadFn = unsafe { core::mem::transmute(raw) };
+    hook(name, force)
+}
+
+pub use crate::scheduler::NEED_RESCHED;
 pub static KEYBOARD_LAYOUT: AtomicU8 = AtomicU8::new(1);
 
 pub fn set_need_resched() {
-    NEED_RESCHED.store(true, Ordering::SeqCst);
-    unsafe { crate::arch::x64::cpu_local::this_cpu_set_need_resched(true); }
+    crate::scheduler::request_resched();
 }
 
 /// Diagnostic switch used to isolate syscall-return scheduling from syscall
@@ -296,13 +320,9 @@ pub(crate) fn normalize_dos_path(path: &str) -> String {
 }
 
 pub(crate) fn copy_handle_entry_for_child(entry: &crate::handle::HandleEntry) -> crate::handle::HandleEntry {
-    if let Some(obj) = entry.obj_type() {
-        if obj == crate::object::ObType::Pipe {
-            if let Some(_nid) = entry.native_id() {
-            }
-        }
-    }
-    *entry
+    // The child owns its own reference: closing the parent's fd must not
+    // destroy the pipe/file still in use by the child (#815).
+    entry.duplicate()
 }
 
 pub(crate) fn resolve_chdir_target(path_str: String) -> Result<(u8, String), SyscallError> {

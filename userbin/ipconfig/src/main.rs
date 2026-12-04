@@ -30,47 +30,47 @@ unsafe impl GlobalAlloc for SbrkAlloc {
 static ALLOC: SbrkAlloc = SbrkAlloc;
 
 const APP_NAME: &str = "ipconfig";
-const IDS_HEADER: u32 = 1001;
-const IDS_HOSTNAME: u32 = 1002;
-const IDS_ETHERNET: u32 = 1003;
-const IDS_DESCRIPTION: u32 = 1004;
-const IDS_DRIVER: u32 = 1005;
-const IDS_PCI_DEVICE: u32 = 1006;
-const IDS_LINK_STATUS: u32 = 1007;
-const IDS_MAC: u32 = 1008;
-const IDS_IPV4: u32 = 1009;
-const IDS_SUBNET_MASK: u32 = 1010;
-const IDS_GATEWAY: u32 = 1011;
-const IDS_DNS: u32 = 1012;
-const IDS_DHCP_ENABLED: u32 = 1013;
-const IDS_CONFIG_SOURCE: u32 = 1014;
-const IDS_LEASE_TIME: u32 = 1015;
-const IDS_UP: u32 = 1016;
-const IDS_DOWN: u32 = 1017;
-const IDS_DHCP: u32 = 1018;
-const IDS_STATIC: u32 = 1019;
-const IDS_NONE: u32 = 1020;
-const IDS_YES: u32 = 1021;
-const IDS_NO: u32 = 1022;
-const IDS_ERR_NXL: u32 = 1023;
-const IDS_NO_IFACES: u32 = 1024;
-const IDS_STATS_RX: u32 = 1025;
-const IDS_STATS_TX: u32 = 1026;
-const IDS_STATS_RX_BYTES: u32 = 1027;
-const IDS_STATS_TX_BYTES: u32 = 1028;
-const IDS_LOOPBACK: u32 = 1029;
-const IDS_DHCP_SERVER: u32 = 1030;
-const IDS_AUTOCONFIG: u32 = 1031;
-const IDS_LEASE_OBTAINED: u32 = 1032;
-const IDS_LEASE_EXPIRES: u32 = 1033;
-const IDS_DOMAIN: u32 = 1034;
-const IDS_RENEW: u32 = 1035;
-const IDS_REBIND: u32 = 1036;
-const IDS_USAGE: u32 = 1037;
-const IDS_USAGE_OPTS: u32 = 1038;
-const IDS_MISMATCH: u32 = 1039;
-const IDS_GW_WARN: u32 = 1040;
-const IDS_LEASE_EXPIRED: u32 = 1041;
+const IDS_HEADER: u32 = libneodos::i18n::key_id("ipconfig.header");
+const IDS_HOSTNAME: u32 = libneodos::i18n::key_id("ipconfig.hostname");
+const IDS_ETHERNET: u32 = libneodos::i18n::key_id("ipconfig.ethernet");
+const IDS_DESCRIPTION: u32 = libneodos::i18n::key_id("ipconfig.description");
+const IDS_DRIVER: u32 = libneodos::i18n::key_id("ipconfig.driver");
+const IDS_PCI_DEVICE: u32 = libneodos::i18n::key_id("ipconfig.pci.device");
+const IDS_LINK_STATUS: u32 = libneodos::i18n::key_id("ipconfig.link.status");
+const IDS_MAC: u32 = libneodos::i18n::key_id("ipconfig.mac");
+const IDS_IPV4: u32 = libneodos::i18n::key_id("ipconfig.ipv4");
+const IDS_SUBNET_MASK: u32 = libneodos::i18n::key_id("ipconfig.subnet.mask");
+const IDS_GATEWAY: u32 = libneodos::i18n::key_id("ipconfig.gateway");
+const IDS_DNS: u32 = libneodos::i18n::key_id("ipconfig.dns");
+const IDS_DHCP_ENABLED: u32 = libneodos::i18n::key_id("ipconfig.dhcp.enabled");
+const IDS_CONFIG_SOURCE: u32 = libneodos::i18n::key_id("ipconfig.config.source");
+const IDS_LEASE_TIME: u32 = libneodos::i18n::key_id("ipconfig.lease.time");
+const IDS_UP: u32 = libneodos::i18n::key_id("ipconfig.up");
+const IDS_DOWN: u32 = libneodos::i18n::key_id("ipconfig.down");
+const IDS_DHCP: u32 = libneodos::i18n::key_id("ipconfig.dhcp");
+const IDS_STATIC: u32 = libneodos::i18n::key_id("ipconfig.static");
+const IDS_NONE: u32 = libneodos::i18n::key_id("ipconfig.none");
+const IDS_YES: u32 = libneodos::i18n::key_id("ipconfig.yes");
+const IDS_NO: u32 = libneodos::i18n::key_id("ipconfig.no");
+const IDS_ERR_NXL: u32 = libneodos::i18n::key_id("ipconfig.err.nxl");
+const IDS_NO_IFACES: u32 = libneodos::i18n::key_id("ipconfig.no.ifaces");
+const IDS_STATS_RX: u32 = libneodos::i18n::key_id("ipconfig.stats.rx");
+const IDS_STATS_TX: u32 = libneodos::i18n::key_id("ipconfig.stats.tx");
+const IDS_STATS_RX_BYTES: u32 = libneodos::i18n::key_id("ipconfig.stats.rx.bytes");
+const IDS_STATS_TX_BYTES: u32 = libneodos::i18n::key_id("ipconfig.stats.tx.bytes");
+const IDS_LOOPBACK: u32 = libneodos::i18n::key_id("ipconfig.loopback");
+const IDS_DHCP_SERVER: u32 = libneodos::i18n::key_id("ipconfig.dhcp.server");
+const IDS_AUTOCONFIG: u32 = libneodos::i18n::key_id("ipconfig.autoconfig");
+const IDS_LEASE_OBTAINED: u32 = libneodos::i18n::key_id("ipconfig.lease.obtained");
+const IDS_LEASE_EXPIRES: u32 = libneodos::i18n::key_id("ipconfig.lease.expires");
+const IDS_DOMAIN: u32 = libneodos::i18n::key_id("ipconfig.domain");
+const IDS_RENEW: u32 = libneodos::i18n::key_id("ipconfig.renew");
+const IDS_REBIND: u32 = libneodos::i18n::key_id("ipconfig.rebind");
+const IDS_USAGE: u32 = libneodos::i18n::key_id("ipconfig.usage");
+const IDS_USAGE_OPTS: u32 = libneodos::i18n::key_id("ipconfig.usage.opts");
+const IDS_MISMATCH: u32 = libneodos::i18n::key_id("ipconfig.mismatch");
+const IDS_GW_WARN: u32 = libneodos::i18n::key_id("ipconfig.gw.warn");
+const IDS_LEASE_EXPIRED: u32 = libneodos::i18n::key_id("ipconfig.lease.expired");
 
 /// Sentinel nic_id of the loopback `NicInfo` entry (see
 /// `net::loopback::LOOPBACK_NIC_ID`). Never a real `NicRegistry` slot.
@@ -362,6 +362,7 @@ fn print_loopback(info: &libnet::NetIfaceInfo) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("ipconfig");
     let _ = i18n::i18n_load(APP_NAME);
 
     write_str(b"\r\n");
@@ -372,10 +373,7 @@ pub extern "C" fn _start() -> ! {
     let args = libneodos::args::trim_ascii(&raw);
     let arg_str = core::str::from_utf8(args).unwrap_or("");
     let first = arg_str.split_ascii_whitespace().next().unwrap_or("");
-    let cmd = first
-        .strip_prefix('/')
-        .or_else(|| first.strip_prefix('-'))
-        .unwrap_or(first);
+    let cmd = first.strip_prefix('/').unwrap_or(first);
     let mode_all = if cmd.is_empty() {
         false
     } else if cmd.eq_ignore_ascii_case("ALL") {

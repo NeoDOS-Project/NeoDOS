@@ -3,37 +3,52 @@ app = "datetime"
 language = "en-US"
 
 [ids]
-IDS_USAGE = 1001
-IDS_USAGE_LINE2 = 1002
-IDS_USAGE_LINE3 = 1003
-IDS_USAGE_LINE4 = 1004
-IDS_USAGE_LINE5 = 1005
-IDS_CUR_DATE = 1006
-IDS_CUR_TIME = 1007
-IDS_RTC_UNAVAIL = 1008
-IDS_SET_OK = 1009
-IDS_ERR_INVALID = 1010
-IDS_ERR_PERM = 1011
-IDS_USAGE_LINE6 = 1012
-IDS_USAGE_LINE7 = 1013
-IDS_ERR_SET_FAIL = 1014
-IDS_USAGE_LINE8 = 1015
-IDS_UTC_SUFFIX = 1016
+"usage" = 1001
+"usage.line2" = 1002
+"usage.line3" = 1003
+"usage.line4" = 1004
+"usage.line5" = 1005
+"cur.date" = 1006
+"cur.time" = 1007
+"rtc.unavail" = 1008
+"set.ok" = 1009
+"err.invalid" = 1010
+"err.perm" = 1011
+"usage.line6" = 1012
+"usage.line7" = 1013
+"err.set.fail" = 1014
+"usage.line8" = 1015
+"utc.suffix" = 1016
 
 [strings]
-IDS_USAGE = "DATETIME [/D] [/T] [/U] [/S <date> <time>]"
-IDS_USAGE_LINE2 = "  Shows and sets the current date/time (local by default)."
-IDS_USAGE_LINE3 = "  /D     Show date only"
-IDS_USAGE_LINE4 = "  /T     Show time only"
-IDS_USAGE_LINE5 = "  /U     Show UTC instead of local time"
-IDS_CUR_DATE = "Current date: "
-IDS_CUR_TIME = "Current time: "
-IDS_RTC_UNAVAIL = "RTC not available"
-IDS_SET_OK = "UTC date/time set"
-IDS_ERR_INVALID = "Invalid date/time"
-IDS_ERR_PERM = "Access denied: administrator privileges required"
-IDS_USAGE_LINE6 = "  /S     Set UTC date and time (admin only)"
-IDS_USAGE_LINE7 = "         e.g. datetime /S 03/10/26 14:30:00"
-IDS_ERR_SET_FAIL = "Failed to set date/time"
-IDS_USAGE_LINE8 = "  (no flags = show both date and time)"
-IDS_UTC_SUFFIX = " (UTC)"
+"usage" = "DATETIME [/D] [/T] [/U] [/S <date> <time>]"
+"usage.line2" = "  Shows and sets the current date/time (local by default)."
+"usage.line3" = "  /D     Show date only"
+"usage.line4" = "  /T     Show time only"
+"usage.line5" = "  /U     Show UTC instead of local time"
+"cur.date" = "Current date: "
+"cur.time" = "Current time: "
+"rtc.unavail" = "RTC not available"
+"set.ok" = "UTC date/time set"
+"err.invalid" = "Invalid date/time"
+"err.perm" = "Access denied: administrator privileges required"
+"usage.line6" = "  /S     Set UTC date and time (admin only)"
+"usage.line7" = "         e.g. datetime /S 03/10/26 14:30:00"
+"err.set.fail" = "Failed to set date/time"
+"usage.line8" = "  (no flags = show both date and time)"
+"utc.suffix" = " (UTC)"
+
+[region]
+decimal_separator = "."
+thousands_separator = ","
+currency_symbol = "$"
+date_short = "MM/dd/yyyy"
+date_long = "EEEE, MMMM d, yyyy"
+time_pattern = "hh:mm:ss A"
+time_24h = false
+currency_before = true
+group_thousands = true
+months_long = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+months_short = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+weekdays_long = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+weekdays_short = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]

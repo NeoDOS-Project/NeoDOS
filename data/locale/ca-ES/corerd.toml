@@ -3,15 +3,15 @@ app = "corerd"
 language = "ca-ES"
 
 [ids]
-IDS_USAGE = 1001
-IDS_USAGE_LINE2 = 1002
-IDS_USAGE_LINE3 = 1003
-IDS_ERR_CANNOT_REMOVE = 1004
-IDS_ERR_CANNOT_OPEN = 1005
+"usage" = 1001
+"usage.line2" = 1002
+"usage.line3" = 1003
+"err.cannot.remove" = 1004
+"err.cannot.open" = 1005
 
 [strings]
-IDS_USAGE = "Ús: RD [unitat:]ruta"
-IDS_USAGE_LINE2 = "  Elimina un directori buit."
-IDS_USAGE_LINE3 = "  RD C:\\CarpetaBuida"
-IDS_ERR_CANNOT_REMOVE = "RD: no es pot eliminar el directori (error en destruir)"
-IDS_ERR_CANNOT_OPEN = "RD: no es pot obrir el directori"
+"usage" = "Ús: RD [unitat:]ruta"
+"usage.line2" = "  Elimina un directori buit."
+"usage.line3" = "  RD C:\\CarpetaBuida"
+"err.cannot.remove" = "RD: no es pot eliminar el directori (error en destruir)"
+"err.cannot.open" = "RD: no es pot obrir el directori"

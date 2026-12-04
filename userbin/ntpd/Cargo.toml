@@ -1,6 +1,6 @@
 [package]
 name = "ntpd"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 
 [[bin]]
@@ -9,6 +9,7 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+libntargs = { path = "../../libntargs" }
 libneodos = { path = "../../libneodos" }
 libnet = { path = "../../libnet" }
 libntp = { path = "../../libntp" }

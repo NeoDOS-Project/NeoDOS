@@ -2,6 +2,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, compiler_fence};
 use spin::Mutex;
 use core::ptr;
+use crate::slot_table::SlotTable;
 use crate::test_eq;
 use crate::test_true;
 
@@ -35,6 +36,7 @@ pub const EVENT_DRIVER_UNLOAD: EventType = 13;    // FROZEN v0.42
 pub const EVENT_DRIVER_UNLOAD_ACK: EventType = 14;// FROZEN v0.42
 pub const EVENT_NMI_WATCHDOG: EventType = 15;     // FROZEN v0.42
 pub const EVENT_MOUSE_INPUT: EventType = 16;      // PS/2 mouse raw bytes
+#[allow(dead_code)] // ABI event slot, no in-tree producer yet
 pub const EVENT_NETWORK_PACKET: EventType = 17;   // NIC received a packet (data0=nic_id, data1=len)
 /// Network interface configuration changed (a writer applied an IP/gateway).
 /// Waiters (the Ring 3 network applier) block on this via an Event object
@@ -48,10 +50,13 @@ pub const EVENT_RTC_WRITE: EventType = 32;
 /// Kernel → pci.nem: read a config dword.  data0[31:0] = packed BDF+offset.
 pub const EVENT_PCI_READ_CONFIG: EventType    = 0x1000;
 /// Kernel → pci.nem: write a config dword.  data0 = packed BDF+offset, data1 = value.
+#[allow(dead_code)] // ABI slot used by pci.nem
 pub const EVENT_PCI_WRITE_CONFIG: EventType   = 0x1001;
 /// pci.nem → kernel: result of a config read.  data0 = packed BDF+offset, data1 = value.
+#[allow(dead_code)] // ABI slot used by pci.nem
 pub const EVENT_PCI_READ_RESULT: EventType    = 0x1002;
 /// pci.nem → kernel: config write acknowledged.
+#[allow(dead_code)] // ABI slot used by pci.nem
 pub const EVENT_PCI_WRITE_DONE: EventType     = 0x1003;
 /// Kernel → pci.nem: configure MSI for a device.
 /// data0[63:32] = vector, data0[31:0] = packed BDF, data1 = cap_offset.
@@ -62,20 +67,26 @@ pub const EVENT_KEYDOWN: EventType = 27;
 pub const EVENT_KEYUP: EventType = 28;
 pub const EVENT_KEY_CHAR: EventType = 29;
 pub const EVENT_KBD_MODIFIER: EventType = 30;
+#[allow(dead_code)] // reserved keyboard ABI slot
 pub const EVENT_KBD_REPEAT: EventType = 31;
 pub const EVENT_USER: EventType = 0x2000;
 pub const EVENT_WILDCARD: EventType = 0xFFFFFFFF;
 
 pub const SOURCE_HAL: EventSource = 0;
+#[allow(dead_code)] // reserved source id
 pub const SOURCE_DRIVER: EventSource = 1;
 pub const SOURCE_KERNEL: EventSource = 2;
+#[allow(dead_code)] // reserved source id
 pub const SOURCE_USERLAND: EventSource = 3;
 
 pub const EVENT_FLAG_NONE: u32 = 0;
 pub const EVENT_FLAG_URGENT: u32 = 1 << 0;
+#[allow(dead_code)] // reserved event flag
 pub const EVENT_FLAG_BROADCAST: u32 = 1 << 1;
+#[allow(dead_code)] // reserved event flag
 pub const EVENT_FLAG_DYN_PAYLOAD: u32 = 1 << 4;
 
+#[allow(dead_code)] // public ABI error code
 pub const ERR_EVENT_BUS_FULL: i64 = -16;
 
 // ── Event struct (ABI-stable, used by NEM drivers) ──
@@ -108,6 +119,7 @@ pub type EventCallback = fn(&Event);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum EventPriority {
+    #[allow(dead_code)] // reserved priority level
     High = 0,
     Normal = 1,
 }
@@ -157,6 +169,7 @@ impl EventFilter {
 pub struct HandlerEntry {
     pub filter: EventFilter,
     pub callback: EventCallback,
+    #[allow(dead_code)] // kept for handler diagnostics
     pub name: &'static str,
 }
 
@@ -222,7 +235,7 @@ pub struct EventBus {
     next_id: AtomicU64,
 
     /// Handlers with subscription filters (up to 64)
-    handlers: Mutex<[Option<HandlerEntry>; MAX_HANDLERS]>,
+    handlers: Mutex<SlotTable<HandlerEntry, MAX_HANDLERS>>,
 }
 
 impl EventBus {
@@ -233,7 +246,7 @@ impl EventBus {
             tail: AtomicUsize::new(0),
             high_queue: HighPriorityQueue::new(),
             next_id: AtomicU64::new(1),
-            handlers: Mutex::new([None; MAX_HANDLERS]),
+            handlers: Mutex::new(SlotTable::new()),
         }
     }
 
@@ -331,7 +344,7 @@ impl EventBus {
             flags: 0,
         };
         let handlers = self.handlers.lock();
-        handlers.iter().flatten().filter(|h| h.filter.matches(&dummy)).count()
+        handlers.iter().filter(|(_, h)| h.filter.matches(&dummy)).count()
     }
 
     /// Register a handler with a subscription filter
@@ -342,22 +355,19 @@ impl EventBus {
         name: &'static str,
     ) -> Result<(), ()> {
         let mut handlers = self.handlers.lock();
-        for slot in handlers.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(HandlerEntry { filter, callback, name });
-                return Ok(());
-            }
-        }
-        Err(())
+        handlers
+            .alloc(HandlerEntry { filter, callback, name })
+            .map(|_| ())
+            .map_err(|_| ())
     }
 
     /// Unregister a handler by callback function pointer
     pub fn unregister_handler(&self, callback: EventCallback) -> bool {
         let mut handlers = self.handlers.lock();
-        for slot in handlers.iter_mut() {
-            if let Some(h) = slot {
+        for index in 0..MAX_HANDLERS {
+            if let Some(h) = handlers.get(index) {
                 if ptr::fn_addr_eq(h.callback, callback) {
-                    *slot = None;
+                    handlers.free(index);
                     return true;
                 }
             }
@@ -369,7 +379,7 @@ impl EventBus {
 
     fn dispatch_one_event(&self, event: &Event) {
         let handlers = self.handlers.lock();
-        for h in handlers.iter().flatten() {
+        for (_, h) in handlers.iter() {
             if h.filter.matches(event) {
                 (h.callback)(event);
             }
@@ -561,6 +571,17 @@ fn tevent_filter_source_mask() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn tevent_handler_table_full() -> Result<(), &'static str> {
+    fn cb(_: &Event) {}
+    let bus = EventBus::new();
+    for _ in 0..MAX_HANDLERS {
+        bus.register_handler(EVENT_TIMER_TICK, cb, "full")
+            .map_err(|_| "handler registration failed")?;
+    }
+    test_true!(bus.register_handler(EVENT_TIMER_TICK, cb, "overflow").is_err());
+    Ok(())
+}
+
 pub fn register_tests() {
     crate::testing::register("event_create", tevent_create);
     crate::testing::register("event_push_pop", tevent_push_pop);
@@ -570,6 +591,7 @@ pub fn register_tests() {
     crate::testing::register("event_handler_register_dispatch", tevent_handler_register_dispatch);
     crate::testing::register("event_handler_type_filter", tevent_handler_type_filter);
     crate::testing::register("event_unregister_handler", tevent_unregister_handler);
+    crate::testing::register("event_handler_table_full", tevent_handler_table_full);
     crate::testing::register("event_empty_queue", tevent_empty_queue);
     crate::testing::register("ev_filter_by_type", tevent_v2_filter_by_type);
     crate::testing::register("ev_strict_filter", tevent_strict_filter);

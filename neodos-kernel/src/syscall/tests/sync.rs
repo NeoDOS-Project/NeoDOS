@@ -151,6 +151,42 @@ pub fn register_sync_tests() {
         test_true!(probe_read_u8(0x1_0000_0000).is_none());
         test_true!(!probe_armed());
     });
+    test_case!("syscall_io_buffer_zero_and_large_lengths", {
+        use crate::syscall::handlers::clamp_io_len;
+        test_eq!(clamp_io_len(0), 0);
+        test_eq!(clamp_io_len(4096), 4096);
+        // Larger buffers are partial, never EFAULT (#774).
+        test_eq!(clamp_io_len(4097), 4096);
+        test_eq!(clamp_io_len(64 * 1024), 4096);
+        // Zero-length copies accept a null pointer symmetrically.
+        let mut empty: [u8; 0] = [];
+        test_true!(crate::syscall::copy_from_user(&mut empty, 0).is_ok());
+        test_true!(crate::syscall::copy_to_user(0, &[]).is_ok());
+    });
+
+    test_case!("cm_split_mount_path_prefers_the_longest_prefix", {
+        use crate::syscall::cm::split_mount_path;
+        let mounts = alloc::vec![
+            alloc::string::String::from("\\Registry\\Machine"),
+            alloc::string::String::from("\\Registry\\Machine\\Software"),
+        ];
+        let (mount, sub) = split_mount_path(
+            "\\Registry\\Machine\\Software\\NeoDOS\\Trust",
+            &mounts,
+        )
+        .expect("split");
+        test_eq!(mount.as_str(), "\\Registry\\Machine\\Software");
+        test_eq!(sub.as_str(), "NeoDOS\\Trust");
+        test_eq!(
+            split_mount_path("\\Registry\\Machine\\System", &mounts)
+                .map(|(m, s)| (m, s)),
+            Some((
+                alloc::string::String::from("\\Registry\\Machine"),
+                alloc::string::String::from("System")
+            ))
+        );
+    });
+
 }
 
 // ── DOS path canonicalization tests (cd/chdir resolution) ──────────────

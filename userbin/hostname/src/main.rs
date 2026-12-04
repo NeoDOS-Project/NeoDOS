@@ -6,15 +6,15 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "hostname";
-const IDS_USAGE: u32 = 1001;
-const IDS_ERR_READ: u32 = 1002;
-const IDS_USAGE_LINE2: u32 = 1003;
-const IDS_USAGE_LINE3: u32 = 1004;
-const IDS_USAGE_LINE4: u32 = 1005;
-const IDS_SET_OK: u32 = 1006;
-const IDS_ERR_SET: u32 = 1007;
-const IDS_ERR_INVALID: u32 = 1008;
-const IDS_ERR_PERM: u32 = 1009;
+const IDS_USAGE: u32 = libneodos::i18n::key_id("hostname.usage");
+const IDS_ERR_READ: u32 = libneodos::i18n::key_id("hostname.err.read");
+const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("hostname.usage.line2");
+const IDS_USAGE_LINE3: u32 = libneodos::i18n::key_id("hostname.usage.line3");
+const IDS_USAGE_LINE4: u32 = libneodos::i18n::key_id("hostname.usage.line4");
+const IDS_SET_OK: u32 = libneodos::i18n::key_id("hostname.set.ok");
+const IDS_ERR_SET: u32 = libneodos::i18n::key_id("hostname.err.set");
+const IDS_ERR_INVALID: u32 = libneodos::i18n::key_id("hostname.err.invalid");
+const IDS_ERR_PERM: u32 = libneodos::i18n::key_id("hostname.err.perm");
 
 /// Kernel `SyscallError::Perm` (16) encoded at the syscall boundary.
 const EPERM: i64 = -16;
@@ -85,6 +85,7 @@ fn set_hostname(name: &str) -> u32 {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("hostname");
     let _ = i18n::i18n_load(APP_NAME);
 
     let raw = libneodos::args::read_args();

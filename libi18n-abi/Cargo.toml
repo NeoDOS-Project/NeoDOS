@@ -1,0 +1,9 @@
+[package]
+name = "libi18n-abi"
+version = "0.1.0"
+edition = "2021"
+description = "Shared ABI types for the NeoDOS i18n.nxl engine"
+
+[lib]
+name = "libi18n_abi"
+path = "src/lib.rs"

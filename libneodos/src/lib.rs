@@ -11,6 +11,7 @@ fn noop_test_runner(_tests: &[&dyn Fn()]) {
 pub mod paths;
 pub mod export;
 pub mod syscall;
+pub mod sysinfo;
 pub mod io;
 pub mod fs;
 pub mod mem;

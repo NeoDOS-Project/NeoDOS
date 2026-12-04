@@ -14,7 +14,7 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 // ── String IDs (from TOML) ──
-const IDS_SHELL_SPAWN: u32 = 1001;
+const IDS_SHELL_SPAWN: u32 = libneodos::i18n::key_id("neoinit.shell.spawn");
 
 const APP_NAME: &str = "neoinit";
 const NEOINIT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -59,15 +59,18 @@ fn read_reg_dword(key_fd: u8, name: &str) -> Option<u32> {
     Some(u32::from_le_bytes([reg_buf[8], reg_buf[9], reg_buf[10], reg_buf[11]]))
 }
 
-fn spawn_and_wait(path: &str) -> Result<u32, i64> {
-    let attrs = 0xFFu64 | (0xFFu64 << 8) | (0xFFu64 << 16);
+fn spawn_and_wait(path: &str, as_user: bool) -> Result<u32, i64> {
+    let mut attrs = 0xFFu64 | (0xFFu64 << 8) | (0xFFu64 << 16);
+    if as_user {
+        attrs |= 1u64 << 32;
+    }
     let fd = syscall::sys_ob_create(path, 1, None, attrs)?;
     let _ = syscall::sys_ob_wait(fd);
     let _ = syscall::sys_close(fd);
     Ok(0)
 }
 
-fn try_spawn_test(path: &str, tag: &str) {
+fn try_spawn_test_as(path: &str, tag: &str, as_user: bool) {
     let mut ob_path_buf = [0u8; 512];
     let bytes = path.as_bytes();
     let total = OB_FS_PREFIX.len() + bytes.len();
@@ -78,7 +81,7 @@ fn try_spawn_test(path: &str, tag: &str) {
         Ok(s) => s,
         Err(_) => return,
     };
-    match spawn_and_wait(ob_path) {
+    match spawn_and_wait(ob_path, as_user) {
         Ok(_) => write_str(b"[neoinit] test completed: "),
         Err(_) => write_str(b"[neoinit] test not found or failed: "),
     }
@@ -86,9 +89,22 @@ fn try_spawn_test(path: &str, tag: &str) {
     write_str(b"\r\n");
 }
 
+fn try_spawn_test(path: &str, tag: &str) {
+    try_spawn_test_as(path, tag, false);
+}
+
+/// Spawn a test binary with argv through the shared args buffer. The kernel
+/// copies it into the child's EPROCESS before the parent continues.
+fn try_spawn_test_with_args(path: &str, tag: &str, as_user: bool, args: &[u8]) {
+    libneodos::args::write_args(args);
+    try_spawn_test_as(path, tag, as_user);
+    libneodos::args::write_args(b"");
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("neoinit");
     let _ = i18n::i18n_load(APP_NAME);
 
     write_str(b"\r\n");
@@ -167,12 +183,45 @@ pub extern "C" fn _start() -> ! {
 
     // ── Run user-mode test binaries (if enabled) ──
     if enable_tests != 0 {
+        // AUDIT-001 / #809 end-to-end probe: cmdtest runs once with the
+        // unprivileged account (must be denied) and once as SYSTEM (must not be
+        // blocked by the authorization gate).
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "NEMAUTH-USER", true, b"NEMAUTH");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "NEMAUTH-ADMIN", false, b"NEMAUTH");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "NEMLOAD", false, b"NEMLOAD");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "USERWIN", true, b"USERWIN");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "PRIVSET", true, b"PRIVSET");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "PATHSLASH", true, b"PATHSLASH");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTAUTH-ADMIN", false, b"TRUSTAUTH-ADMIN");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTPERSIST", false, b"TRUSTPERSIST");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTCORRUPT", false, b"TRUSTCORRUPT");
+        try_spawn_test_with_args("C:\\System\\Tools\\certctl.nxe", "CERTREPAIR", false, b"repair");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTREPAIRCHECK", false, b"TRUSTREPAIRCHECK");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTAUTH-USER", true, b"TRUSTAUTH-USER");
+        // #882 phase 1: Ring 3 load + translate through i18n.nxl.
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "I18NTEST", false, b"I18NTEST");
+        // #883 phase 2a: system locale is readable but user-write denied.
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "LOCALEAUTH-USER", true, b"LOCALEAUTH-USER");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "LOCALEAUTH-ADMIN", false, b"LOCALEAUTH-ADMIN");
+        try_spawn_test_with_args("C:\\Programs\\nxlocale.nxe", "NXLOCALE", true, b"/SELFTEST");
+        try_spawn_test_with_args("C:\\Programs\\nxlocale.nxe", "NXLOCALE-ADMIN", false, b"/SELFTEST:ADMIN");
+        // #886: graphical-free regional data and datetime integration.
+        try_spawn_test_with_args("C:\\Programs\\nxlocale.nxe", "NXLOCALE-REGION", true, b"region");
+        try_spawn_test_with_args("C:\\Programs\\datetime.nxe", "DATETIME", true, b"/SELFTEST");
+        // #885 pilot: ver translates through libi18n directly.
+        try_spawn_test_with_args("C:\\System\\Tools\\ver.nxe", "VER-I18N", true, b"/?");
         try_spawn_test("C:\\Programs\\cmdtest.nxe", "CMDTEST");
+        // #468: seek/read-at-offset before the Doom port.
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "SEEKTEST", false, b"SEEKTEST");
+        // #92: per-user locale preference (SID-scoped registry).
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "USERLOCALE", true, b"USERLOCALE");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "PACKTEST", false, b"PACKTEST");
         try_spawn_test("C:\\System\\Tools\\tcptest.nxe", "TCPTEST");
         try_spawn_test("C:\\System\\Tools\\netcli.nxe", "NETCLI");
         try_spawn_test("C:\\System\\Tools\\netsrv.nxe", "NETSRV");
         try_spawn_test("C:\\System\\Tools\\stresscmd.nxe", "STRESSCMD");
         try_spawn_test("C:\\System\\Tools\\shtest.nxe", "SHTEST");
+
     }
 
     // ── Run network test if enabled (requires bridged networking) ──
@@ -202,7 +251,7 @@ pub extern "C" fn _start() -> ! {
         if enable_vt != 0 {
             set_vt(0);
         }
-        match spawn_and_wait(ob_path) {
+        match spawn_and_wait(ob_path, true) {
             Ok(_pid) => {
                 write_str(b"[neoinit] shell exited, respawning...\r\n");
             }

@@ -10,7 +10,7 @@ use crate::syscall::util::is_user_ptr_valid;
 
 mod process;
 mod keyboard;
-mod fs;
+pub(crate) mod fs;
 mod ipc;
 mod net;
 mod registry;
@@ -18,6 +18,20 @@ mod service;
 mod power;
 mod object;
 mod time;
+mod session;
+mod sam;
+
+/// Privilege gate for `ObSetInfo` classes that change system configuration
+/// (services, NIC address/gateway, volume label, fsck repair).
+pub(crate) use object::object_rename_allowed;
+
+pub(crate) fn require_admin_for_set_info(is_admin: bool) -> Result<(), SyscallError> {
+    if is_admin {
+        Ok(())
+    } else {
+        Err(SyscallError::Perm)
+    }
+}
 
 /// True if `info_class` is routed by some set domain. Completeness guard for
 /// ObSetInfoClass (NEODOS-06/#636, CH-06/#510, AUD-006/#526).
@@ -32,6 +46,8 @@ pub fn set_class_handled(info_class: u32) -> bool {
         || power::handles(info_class)
         || object::handles(info_class)
         || time::handles(info_class)
+        || session::handles(info_class)
+        || sam::handles(info_class)
 }
 
 /// Set-info classes that carry no payload: the operation ignores the buffer, so
@@ -43,6 +59,11 @@ pub fn set_info_allows_empty_payload(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::SetForegroundProcess as u32
         || info_class == ObSetInfoClass::SocketListen as u32
         || info_class == ObSetInfoClass::SocketClose as u32
+        || info_class == ObSetInfoClass::SessionLock as u32
+        || info_class == ObSetInfoClass::SessionLogoff as u32
+        || info_class == ObSetInfoClass::FlushFile as u32
+        // RegistryDeleteKey with an empty payload deletes the key itself.
+        || info_class == ObSetInfoClass::RegistryDeleteKey as u32
 }
 
 pub fn handler_ob_set_info(regs: crate::syscall::Registers) -> u64 {
@@ -61,6 +82,9 @@ pub fn handler_ob_set_info(regs: crate::syscall::Registers) -> u64 {
             if info_class == ObSetInfoClass::SetNicIp as u32 {
                 kdebug!(LogSubsys::Object, "ObSetInfo SetNicIp: REJECTED (null buf)");
             }
+            return err_to_u64(SyscallError::Inval);
+        }
+        if crate::syscall::ob::query::check_ob_io_buf_cap(buf_size).is_err() {
             return err_to_u64(SyscallError::Inval);
         }
         if !is_user_ptr_valid(buf_ptr, buf_size as u64) {
@@ -90,6 +114,8 @@ pub fn handler_ob_set_info(regs: crate::syscall::Registers) -> u64 {
         _ if power::handles(info_class) => power::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ if object::handles(info_class) => object::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ if time::handles(info_class) => time::dispatch(info_class, fd, entry, buf_ptr, buf_size),
+        _ if session::handles(info_class) => session::dispatch(info_class, fd, entry, buf_ptr, buf_size),
+        _ if sam::handles(info_class) => sam::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ => err_to_u64(SyscallError::Inval),
     }
 }
@@ -135,13 +161,14 @@ pub fn register_ob_set_tests() {
     // window shortcut (that path wrote past the break and panicked).
     test_case!("ob_user_ptr_past_heap_break_rejected", {
         let (base, brk) = crate::scheduler::current_process_heap_range();
-        test_true!(base != 0);
-        test_true!(brk > base);
-        test_true!(crate::syscall::util::is_user_ptr_valid(base, 8));
-        test_true!(!crate::syscall::util::is_user_ptr_valid(brk, 8));
-        test_true!(!crate::syscall::util::is_user_ptr_valid(brk + 0x1000, 8));
-        // A range that starts before the break but ends past it is rejected too.
-        test_true!(!crate::syscall::util::is_user_ptr_valid(brk - 4, 8));
+        // The suite also runs from kernel threads, which have no heap.
+        if base != 0 && brk > base {
+            test_true!(crate::syscall::util::is_user_ptr_valid(base, 8));
+            test_true!(!crate::syscall::util::is_user_ptr_valid(brk, 8));
+            test_true!(!crate::syscall::util::is_user_ptr_valid(brk + 0x1000, 8));
+            // A range that starts before the break but ends past it is rejected.
+            test_true!(!crate::syscall::util::is_user_ptr_valid(brk - 4, 8));
+        }
     });
 
     test_case!("ob_set_empty_payload_classes", {
@@ -195,24 +222,27 @@ pub fn register_ob_set_tests() {
 
     test_case!("neodos06_ob_class_coverage", {
         // Complete coverage guard (NEODOS-06/#636, CH-06/#510, AUD-006/#526):
-        // every ObInfoClass variant must be routed by a query domain. PowerState
-        // (=32) is the known CH-06 gap and is excluded *explicitly*; any NEW gap
-        // fails the test.
-        let known_unhandled: [u32; 1] = [crate::object::types::ObInfoClass::PowerState as u32];
-        for c in 0..=49u32 {
-            if !known_unhandled.contains(&c) {
-                test_true!(crate::syscall::ob::query::info_class_handled(c));
-            }
+        // every ObInfoClass variant must be routed by a query domain.
+        // Bump the upper bound when a new variant is appended.
+        for c in 0..=crate::object::types::ObInfoClass::SamUsers as u32 {
+            test_true!(crate::syscall::ob::query::info_class_handled(c));
         }
         // Every defined ObSetInfoClass variant must be routed.
         for c in [
             0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
             22, 23, 24, 25, 26, 27, 28, 29, 33, 34, 35, 36, 37, 38, 39, 43, 44, 45, 46, 47,
-            49, 50, 51,
+            49, 50, 51, 55, 56, 57, 58, 59, 60, 61, 62, 63,
         ] {
             test_true!(set_class_handled(c));
         }
     });
+
+    test_case!("flush_file_requires_write_access", {
+        test_true!(fs::flush_access_allowed(crate::security::acl::ACCESS_WRITE));
+        test_true!(!fs::flush_access_allowed(crate::security::acl::ACCESS_READ));
+    });
+
+    sam::register_tests();
 
     // #491: the RTC-write ACK guard lives in `time` (the module that already
     // owns the `rtc_bridge` dependency).

@@ -10,26 +10,26 @@ use alloc::vec::Vec;
 use libneodos::{i18n, mem, syscall, tr_id};
 
 const APP_NAME: &str = "ping";
-const IDS_USAGE: u32 = 1001;
-const IDS_USAGE_LINE2: u32 = 1002;
-const IDS_USAGE_LINE3: u32 = 1003;
-const IDS_ERR_INVALID_IP: u32 = 1004;
-const IDS_PINGING: u32 = 1005;
-const IDS_REPLY: u32 = 1006;
-const IDS_TIMEOUT: u32 = 1007;
-const IDS_COMPLETE: u32 = 1008;
-const IDS_ERR_DNS_NOCONFIG: u32 = 1009;
-const IDS_ERR_DNS_NOSERVER: u32 = 1010;
-const IDS_ERR_DNS_INVALID_HOST: u32 = 1011;
-const IDS_ERR_DNS_TIMEOUT: u32 = 1012;
-const IDS_ERR_DNS_UNREACHABLE: u32 = 1013;
-const IDS_ERR_DNS_NXDOMAIN: u32 = 1014;
-const IDS_ERR_DNS_MALFORMED: u32 = 1015;
-const IDS_ERR_DNS_TRUNCATED: u32 = 1016;
-const IDS_ERR_DNS_SERVER_FAILURE: u32 = 1017;
-const IDS_ERR_DNS_NO_A: u32 = 1018;
-const IDS_ERR_DNS_NETWORK: u32 = 1019;
-const IDS_RESOLVED: u32 = 1020;
+const IDS_USAGE: u32 = libneodos::i18n::key_id("ping.usage");
+const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("ping.usage.line2");
+const IDS_USAGE_LINE3: u32 = libneodos::i18n::key_id("ping.usage.line3");
+const IDS_ERR_INVALID_IP: u32 = libneodos::i18n::key_id("ping.err.invalid.ip");
+const IDS_PINGING: u32 = libneodos::i18n::key_id("ping.pinging");
+const IDS_REPLY: u32 = libneodos::i18n::key_id("ping.reply");
+const IDS_TIMEOUT: u32 = libneodos::i18n::key_id("ping.timeout");
+const IDS_COMPLETE: u32 = libneodos::i18n::key_id("ping.complete");
+const IDS_ERR_DNS_NOCONFIG: u32 = libneodos::i18n::key_id("ping.err.dns.noconfig");
+const IDS_ERR_DNS_NOSERVER: u32 = libneodos::i18n::key_id("ping.err.dns.noserver");
+const IDS_ERR_DNS_INVALID_HOST: u32 = libneodos::i18n::key_id("ping.err.dns.invalid.host");
+const IDS_ERR_DNS_TIMEOUT: u32 = libneodos::i18n::key_id("ping.err.dns.timeout");
+const IDS_ERR_DNS_UNREACHABLE: u32 = libneodos::i18n::key_id("ping.err.dns.unreachable");
+const IDS_ERR_DNS_NXDOMAIN: u32 = libneodos::i18n::key_id("ping.err.dns.nxdomain");
+const IDS_ERR_DNS_MALFORMED: u32 = libneodos::i18n::key_id("ping.err.dns.malformed");
+const IDS_ERR_DNS_TRUNCATED: u32 = libneodos::i18n::key_id("ping.err.dns.truncated");
+const IDS_ERR_DNS_SERVER_FAILURE: u32 = libneodos::i18n::key_id("ping.err.dns.server.failure");
+const IDS_ERR_DNS_NO_A: u32 = libneodos::i18n::key_id("ping.err.dns.no.a");
+const IDS_ERR_DNS_NETWORK: u32 = libneodos::i18n::key_id("ping.err.dns.network");
+const IDS_RESOLVED: u32 = libneodos::i18n::key_id("ping.resolved");
 
 struct SbrkAlloc;
 
@@ -120,13 +120,11 @@ fn parse_args(arg_str: &str) -> (&str, u32, bool) {
     let mut tokens = arg_str.split_ascii_whitespace();
     let mut positional_count_seen = false;
     while let Some(tok) = tokens.next() {
-        if tok.eq_ignore_ascii_case("/n") || tok.eq_ignore_ascii_case("/c")
-            || tok.eq_ignore_ascii_case("-n") || tok.eq_ignore_ascii_case("-c")
-        {
+        if tok.eq_ignore_ascii_case("/n") || tok.eq_ignore_ascii_case("/c") {
             if let Some(v) = tokens.next() {
                 count = v.parse().unwrap_or(count);
             }
-        } else if tok.eq_ignore_ascii_case("/t") || tok.eq_ignore_ascii_case("-t") {
+        } else if tok.eq_ignore_ascii_case("/t") {
             continuous = true;
         } else if host.is_empty() {
             host = tok;
@@ -142,6 +140,7 @@ fn parse_args(arg_str: &str) -> (&str, u32, bool) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("ping");
     let _ = i18n::i18n_load(APP_NAME);
     let raw = libneodos::args::read_args();
     if libneodos::args::is_help_flag(&raw) {

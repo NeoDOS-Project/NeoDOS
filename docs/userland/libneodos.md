@@ -312,6 +312,12 @@ version 8, version-first.
 Fixed-base (legacy) libraries occupy their designated slot; PIE libraries take
 the first free slot at load time.
 
+An already-loaded PIE is reused by a stable key: a 192-bit hash of its
+**canonicalized, case-insensitive path**. The legacy and canonical spellings
+(`C:\System\Libraries\math.nxl` and `C:\NeoDOS\Libraries\math.nxl`) map to
+the same key and return the same base; two files whose names only differ after
+the old 23-byte prefix get different keys (#777).
+
 ### NXL path resolution
 
 Userland thin clients (`libmath`, `libnet`, `libneodos::console`) resolve the
@@ -330,12 +336,35 @@ itself never reads these values: `math.nxl`/`net.nxl`/`console.nxl` are userland
 libraries and are loaded on demand. Only `fs.nxl` (the syscall gateway) is
 boot-loaded, at a fixed path.
 
+## System information helpers (#327)
+
+`libneodos::sysinfo` wraps the `\Global\Info\*` objects so userland does not
+repeat `ob_open` + `ob_query_info` + `ob_close`:
+
+```rust
+pub fn sys_version() -> Result<[u8; 64], i64>;
+pub fn sys_mem_info() -> Result<MemInfo, i64>;
+pub fn sys_cpu_info() -> Result<CpuInfoFull, i64>;
+pub fn sys_drive_list() -> Result<[DriveInfo; 26], i64>;
+pub fn sys_date_time() -> Result<DateTime, i64>;
+pub fn sys_service_status(fd: u8) -> Result<ServiceStatus, i64>;
+```
+
+Every helper closes the handle on success and on error. `sys_service_status`
+takes an already-open service object fd and returns the 29-byte
+`ServiceStatus` layout (state, pid, exit counters, start tick).
+
 ## ABI Table (Version 8)
 
 Current ABI is **v8**. Key ABI structs (all `#[repr(C)]`, defined in `libneodos/src/syscall.rs`):
 
 - `ObBasicInfo` — base info for any Ob object (type, refcount, name)
 - `ObEnumEntry` — directory listing entry (id, type, name, mode, size)
+- `ObFileSecurity` — NT owner/group/security_id metadata (`ob_query_file_security`)
+- `ObTokenInfo` — current token SID, groups, session and integrity (`ob_query_token_info`)
+- `ObSessionInfo` — session state, identity and process count (`ob_query_session_info`)
+- `ob_create_session` / `ob_session_logon` / `ob_session_logoff` / `ob_session_unlock` — logon lifecycle
+- `ob_spawn_in_session` — spawn a process with an authenticated session token
 - `ObProcessInfo` — process query result (pid, parent pid, priority, thread count, state)
 - `CpuStatsEntry` / `ThreadStatsEntry` — SMP observability snapshots (classes 24/25)
 - `SmpStats` — global work-stealing counters (class 27, `\Global\Info\CpuInfo`)

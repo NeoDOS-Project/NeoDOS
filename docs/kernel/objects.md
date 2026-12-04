@@ -73,6 +73,19 @@ Each process's handle table (`HandleTable`) is a `Vec<HandleEntry>` with fds
 free slot >= 3. The `ob_object()` variant also stores `desired_access` in
 offset for SeAccessCheck re-verification.
 
+### Bounded slot tables
+
+Fixed-capacity managers (timers, semaphores, sections, event handlers, pipes and
+the IRP pool) store their entries in `slot_table::SlotTable<T, N>`
+(`src/slot_table.rs`). `alloc()` returns `Result<usize, SlotTableFull>`, so
+exhaustion is distinguishable from an invalid argument; the owning manager maps
+it to its own error (usually `ObError::TableFull`). There is no silent
+`None`/`false` overflow.
+
+Most tables use first-free allocation. The IRP pool uses indexed allocation
+(`alloc_at(id % IRP_POOL_SIZE)`) because its slot is derived from the global IRP
+ID; pipes keep their per-entry refcount/KOBJ lifecycle inside the slot table.
+
 ## ObType Enum
 
 | Value | Type | Description |
@@ -100,6 +113,7 @@ offset for SeAccessCheck re-verification.
 | 20 | Service | Managed service process (Sm) |
 | 21 | PowerManager | Power management (kernel-created, `\System\PowerManager`) |
 | 22 | KeyboardDevice | Keyboard device — NeoKBD (kernel-created, `\Device\Keyboard`) |
+| 23 | Sam | Security Accounts Manager (`\Security\Sam`; account CRUD via `ObSetInfo`, admin-only) |
 
 ## Namespace Hierarchy
 
@@ -136,8 +150,9 @@ offset for SeAccessCheck re-verification.
 │   └── PowerManager               — power management (ObType::PowerManager, selo shutdown/reboot via ob_set_info)
 ├── \Registry\                     — registry keys (Cm)
 ├── \Service\                      — registered service objects (ObType::Service)
+├── \Security\                     — security objects
+│   └── Sam                        — Security Accounts Manager (ObType::Sam; `NET USER`)
 ├── \Ob\Process\                   — PID-indexed process objects
-├── \Security\                     — security objects (future)
 └── \DosDevices\                   — drive letter symlinks (C:, A:)
 ```
 
@@ -220,9 +235,10 @@ Supports the following info classes:
 | 40 | TimeZone | `SysTimeZone` (16 bytes: standard/DST offsets + DST window) read from the Registry — `\Global\Info\DateTime` (#357) |
 | 41 | LocalDateTime | `SysDateTime` (7 bytes) with the RTC UTC time converted to local using the configured timezone — `\Global\Info\DateTime` (#357) |
 | 42 | ProcessShutdownState | 1 byte: `0` = normal execution, `1` = graceful shutdown requested. Any valid handle; answers for the *calling* process. Set by the Service Manager `stop_service()` and cleared on process exit — #358 |
-| 32 | PowerState | PowerSystemState u32 (Active/ShuttingDown/Rebooting/Suspending/Hibernating/Off) — `\System\PowerManager`. Class declared; handler not yet implemented. |
+| 32 | PowerState | PowerSystemState u32 (Active/ShuttingDown/Rebooting/Suspending/Hibernating/Off) — `\System\PowerManager`; returned as a little-endian `u32`. |
 | 48 | Random | Fill the buffer from `\Device\Random` (kernel ChaCha20 DRBG). Returns the byte count; at most 4096 bytes per call (#712/M8). |
 | 49 | RandomCaps | `SysRandomCaps` (4 bytes: `hw_rdrand`, `hw_rdseed`, `pool_ready`, pad) — `\Device\Random`. Consumers that need a CSPRNG (TLS) fail closed unless a hardware source is reported (#712/M8). |
+| 50 | FileSecurity | `ObFileSecurity` (88 bytes: security_id, owner/group length, flags, owner/group SID bytes) for files/directories. Additive ABI extension; `security_id=0` reports the default descriptor (SYSTEM/Administrators). |
 
 ### SMP observability (CpuStats = 24, ThreadStats = 25)
 

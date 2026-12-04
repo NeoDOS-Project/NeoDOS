@@ -1,22 +1,44 @@
-use crate::security::sid::{Sid, sid_builtin_admin, sid_builtin_user};
+use crate::security::sid::{
+    sid_builtin_administrator, sid_builtin_administrators, sid_builtin_system,
+    sid_builtin_user, sid_builtin_users, Sid,
+};
+use crate::security::sam::SamEntry;
 use alloc::vec::Vec;
 
 // ── Privilege flags ─────────────────────────────────────────────────
 
+#[allow(dead_code)] // reserved for privilege enforcement (#56)
 pub const SE_CREATE_TOKEN_PRIVILEGE: u64 = 1 << 0;
+#[allow(dead_code)] // reserved for privilege enforcement (#56)
 pub const SE_TCB_PRIVILEGE: u64 = 1 << 1;
+#[allow(dead_code)] // reserved for privilege enforcement (#56)
 pub const SE_LOAD_DRIVER_PRIVILEGE: u64 = 1 << 2;
+#[allow(dead_code)] // reserved for privilege enforcement (#56)
 pub const SE_SHUTDOWN_PRIVILEGE: u64 = 1 << 3;
+#[allow(dead_code)] // reserved for privilege enforcement (#56)
 pub const SE_DEBUG_PRIVILEGE: u64 = 1 << 4;
+#[allow(dead_code)] // reserved for privilege enforcement (#56)
 pub const SE_SYSTEM_ENVIRONMENT_PRIVILEGE: u64 = 1 << 5;
+#[allow(dead_code)] // reserved for privilege enforcement (#56)
 pub const SE_CHANGE_NOTIFY_PRIVILEGE: u64 = 1 << 6;
+#[allow(dead_code)] // reserved for privilege enforcement (#56)
 pub const SE_BACKUP_PRIVILEGE: u64 = 1 << 7;
+#[allow(dead_code)] // reserved for privilege enforcement (#56)
 pub const SE_RESTORE_PRIVILEGE: u64 = 1 << 8;
+#[allow(dead_code)] // reserved for privilege enforcement (#56)
 pub const SE_TAKE_OWNERSHIP_PRIVILEGE: u64 = 1 << 9;
+#[allow(dead_code)] // reserved for privilege enforcement (#56)
 pub const SE_INCREASE_QUOTA_PRIVILEGE: u64 = 1 << 10;
+#[allow(dead_code)] // reserved for privilege enforcement (#56)
 pub const SE_MANAGE_VOLUME_PRIVILEGE: u64 = 1 << 11;
+/// Impersonate another user's session (e.g. a trusted logon service opening a
+/// session it does not own). Granted to administrators/SYSTEM by default.
+#[allow(dead_code)] // reserved for privilege enforcement (#56)
+pub const SE_IMPERSONATE_PRIVILEGE: u64 = 1 << 12;
 
+#[allow(dead_code)] // reserved for privilege enforcement (#56)
 pub const SE_ADMIN_PRIVILEGES: u64 = 0xFFFF;
+#[allow(dead_code)] // reserved for privilege enforcement (#56)
 pub const SE_USER_PRIVILEGES: u64 = SE_CHANGE_NOTIFY_PRIVILEGE;
 
 // ── Integrity levels (NT Mandatory Integrity Control) ───────────────
@@ -120,11 +142,12 @@ impl Token {
         }
     }
 
+    /// Built-in Administrator account (`-500`) with Users/Administrators.
     pub fn new_admin() -> Self {
         Token {
-            sid: sid_builtin_admin(),
+            sid: sid_builtin_administrator(),
             is_admin: true,
-            groups: Vec::new(),
+            groups: alloc::vec![sid_builtin_users(), sid_builtin_administrators()],
             privileges: SE_ADMIN_PRIVILEGES,
             session_id: 0,
             integrity_level: IntegrityLevel::System,
@@ -132,14 +155,48 @@ impl Token {
         }
     }
 
+    /// Kernel/SYSTEM identity (`S-1-5-18`).
+    pub fn new_system() -> Self {
+        Token {
+            sid: sid_builtin_system(),
+            is_admin: true,
+            groups: alloc::vec![sid_builtin_users(), sid_builtin_administrators()],
+            privileges: SE_ADMIN_PRIVILEGES,
+            session_id: 0,
+            integrity_level: IntegrityLevel::System,
+            creation_time: token_timestamp(),
+        }
+    }
+
+    /// Ordinary user token, with the Users group populated.
     pub fn new_user() -> Self {
         Token {
             sid: sid_builtin_user(),
             is_admin: false,
-            groups: Vec::new(),
+            groups: alloc::vec![sid_builtin_users()],
             privileges: SE_USER_PRIVILEGES,
             session_id: 1,
             integrity_level: IntegrityLevel::Medium,
+            creation_time: token_timestamp(),
+        }
+    }
+
+    /// Build a token from a SAM account. `session_id` is assigned by the
+    /// session/logon layer; phase 1 uses a fixed interactive session.
+    pub fn from_sam(entry: &SamEntry, session_id: u32) -> Self {
+        let is_admin = entry.is_admin();
+        let groups = if is_admin {
+            alloc::vec![sid_builtin_users(), sid_builtin_administrators()]
+        } else {
+            alloc::vec![sid_builtin_users()]
+        };
+        Token {
+            sid: entry.sid,
+            is_admin,
+            groups,
+            privileges: if is_admin { SE_ADMIN_PRIVILEGES } else { SE_USER_PRIVILEGES },
+            session_id,
+            integrity_level: Self::default_integrity(is_admin),
             creation_time: token_timestamp(),
         }
     }

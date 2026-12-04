@@ -49,6 +49,7 @@ Dependen de `libneodos`, target `x86_64-unknown-none`, linker script `user.ld`, 
 | Power | — | Power Manager: `ob_set_info(PowerShutdown=37)`, `ob_set_info(PowerReboot=38)`, `ob_set_info(PowerSetPlan=41)`, `ob_query_info(PowerPlanInfo=32)`, `ob_query_info(PowerStatus=33)` |
 | Locale | — | i18n runtime: `i18n_init()`, `i18n_load()`, `i18n_get()`, `i18n_available_locales()` |
 | Keyboard | `ob_set_info(fd, KeyboardLayout=5, &[layout])`, `ob_query_info(fd, KeyboardLayout=14, &mut buf)` | Ninguna |
+| Certificates | `libtrust::store::{system_entries, user_entries, import_all, remove}` (almacén de usuario en `\Registry\Machine\Software\NeoDOS\Trust`), `ob_query_info(ReadContent=15)` para leer el fichero a importar | Ninguna |
 | About | `ob_query_info(Version=8)` (vía `\Global\Info\Version`) | Ninguna |
 
 ---
@@ -238,7 +239,7 @@ tr!("power.actions"):
 
 **Implementación** (vía Power Manager API, una vez implementado):
 
-- `ob_open("\Device\PowerManager")` → cache fd en static
+- `ob_open("\System\PowerManager")` → cache fd en static
 - Query: `ob_query_info(fd, PowerPlanInfo=32)` → `PowerPlanInfo`
 - Set plan: `ob_set_info(fd, PowerSetPlan=41, &plan_index)`
 - Shutdown: `ob_set_info(fd, PowerShutdown=37, &[])` (no retorna)
@@ -455,7 +456,7 @@ NeoCfg no extiende el kernel. Es una aplicación Ring 3 que **consume** APIs exi
 | Enumerar servicios | `ob_enum(\Service)` + `ob_query_info(ServiceStatus=31)` | RAX 44, clase 31 |
 | Cambiar teclado | `ob_set_info(KeyboardLayout=5)` | Clase 5 |
 | Leer teclado | `ob_query_info(KeyboardLayout=14)` | Clase 14 |
-| Abrir Power Manager (futuro) | `ob_open(\Device\PowerManager)` | RAX 40 |
+| Abrir Power Manager (futuro) | `ob_open(\System\PowerManager)` | RAX 40 |
 | Consultar plan (futuro) | `ob_query_info(PowerPlanInfo=32)` | Clase 32 |
 | Cambiar plan (futuro) | `ob_set_info(PowerSetPlan=41)` | Clase 41 |
 | Apagar (futuro) | `ob_set_info(PowerShutdown=37)` | Clase 37 |
@@ -649,7 +650,7 @@ pub fn i18n_reload_all();
 
 | # | Test | Expected |
 | --- | --- | --- |
-| 1 | NeoCfg inicia y muestra menú principal con módulos System, Power, Locale, Keyboard, About | 5 opciones numeradas visibles |
+| 1 | NeoCfg inicia y muestra menú principal con módulos System, Power, Locale, Keyboard, Certificates, About | 6 opciones numeradas visibles |
 | 2 | Pulsar `Q` o `Esc` en menú principal → NeoCfg termina con código 0 | `sys_exit(0)` |
 | 3 | Pulsar `1` (System) → se ejecuta módulo System → `Esc` vuelve al menú principal | Navegación correcta |
 
@@ -683,7 +684,7 @@ pub fn i18n_reload_all();
 
 | # | Test | Expected |
 | --- | --- | --- |
-| 15 | Power muestra mensaje "not available" cuando Power Manager no existe | El stub no crashea, muestra texto informativo |
+| 15 | Power muestra mensaje "not available" cuando Power Manager no existe | Sin crash; con Power Manager abre el menú de planes/apagar/reiniciar |
 | 16 | Locale muestra mensaje "not available" cuando i18n runtime no existe | El stub no crashea, muestra texto informativo |
 | 17 | `Esc` desde stub → vuelve al menú principal | Navegación correcta |
 
@@ -693,7 +694,7 @@ pub fn i18n_reload_all();
 | --- | --- | --- |
 | 18 | `tr!("neocfg.title")` devuelve string no vacío | `&str` con contenido |
 | 19 | `tr!("nonexistent.key")` devuelve `"nonexistent.key"` (fallback seguro) | Sin panic, sin crash |
-| 20 | Enumerar todas las claves i18n de neocfg → cada una tiene entrada en `en-US/neocfg.nlt` | No hay claves huérfanas |
+| 20 | Enumerar todas las claves i18n de neocfg → cada una tiene entrada en los catálogos `en-US/es-ES/ca-ES/neocfg.toml` | No hay claves huérfanas (`check-i18n.sh`) |
 
 ### 7.7 Tests de integración (invariante: el binario se construye y ejecuta correctamente)
 
@@ -702,7 +703,7 @@ pub fn i18n_reload_all();
 | 21 | `cargo build --release` en userbin/neocfg/ → `neocfg.nxe` generado | Exit code 0, archivo existe |
 | 22 | El binario se incluye en la imagen de disco vía `neodev/src/image.rs` | `'neocfg'` en la lista |
 | 23 | `NEOCFG` desde NeoShell → lanza NeoCfg | Proceso se ejecuta sin error |
-| 24 | NeoCfg usa solo libneodos (verificar imports) | No `core::` raw syscalls, solo `libneodos::*` |
+| 24 | NeoCfg usa solo libneodos (verificar imports) | No `core::` raw syscalls; `CfgPlatform` es la única costura con el kernel |
 
 ---
 
@@ -801,7 +802,7 @@ userbin/neocfg/
 
 **Archivos:** `src/modules/power.rs`
 
-1. Intentar `ob_open("\Device\PowerManager")`
+1. Intentar `ob_open("\System\PowerManager")`
 2. Si falla (Not Found) → mostrar `tr!("power.not_available")`, retornar
 3. Si existe (futuro) → implementar menú completo con planes, shutdown, reboot
 4. Esperar tecla, retornar
@@ -849,6 +850,20 @@ userbin/neocfg/
 ### Total estimated effort: ~5 days
 
 ---
+
+## Implementation status (v1)
+
+- **System**, **Keyboard**, **Locale**, **Certificates** and **About** are
+  implemented. **Power** is prepared: the full ready path (plan menu plus
+  shutdown/reboot) is implemented and tested in `libneocfg` behind `PowerOps`;
+  the target seam returns `None` until the kernel exposes plan read/set
+  classes, so the module shows the `power.not.available` message.
+- `libneocfg` is UI-agnostic and host-tested (27 module/navigation tests); the
+  NeoDOS target supplies data through `CfgPlatform`.
+- QEMU walkthrough: kernel 0.56.0, System detail (CPU/memory/drives/processes/
+  services) and Keyboard `es-ES` selection.
+- `libneodos::sysinfo` provides the high-level system-info helpers used by the
+  target.
 
 ## Appendix A: i18n keys for NeoCfg
 

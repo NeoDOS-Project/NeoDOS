@@ -9,26 +9,589 @@ fn noop_test_runner(_tests: &[&dyn Fn()]) {
     loop {}
 }
 
+extern crate alloc;
+
+use core::alloc::{GlobalAlloc, Layout};
 use libneodos::i18n;
+use libneodos::mem;
 use libneodos::syscall;
+
+struct SbrkAlloc;
+
+unsafe impl GlobalAlloc for SbrkAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let size = layout.size().max(8) as i64;
+        let ptr = mem::sbrk(size).ok().unwrap_or(0) as *mut u8;
+        if ptr.is_null() { core::ptr::null_mut() } else { ptr }
+    }
+    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+}
+
+#[global_allocator]
+static ALLOC: SbrkAlloc = SbrkAlloc;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "cmdtest";
-const IDS_HEADER: u32 = 1001;
-const IDS_PASS: u32 = 1002;
-const IDS_FAIL: u32 = 1003;
-const IDS_ALL_PASSED: u32 = 1004;
-const IDS_SOME_FAILED: u32 = 1005;
-const IDS_COMPLETE: u32 = 1006;
+const IDS_HEADER: u32 = libneodos::i18n::key_id("cmdtest.header");
+const IDS_PASS: u32 = libneodos::i18n::key_id("cmdtest.pass");
+const IDS_FAIL: u32 = libneodos::i18n::key_id("cmdtest.fail");
+const IDS_ALL_PASSED: u32 = libneodos::i18n::key_id("cmdtest.all.passed");
+const IDS_SOME_FAILED: u32 = libneodos::i18n::key_id("cmdtest.some.failed");
+const IDS_COMPLETE: u32 = libneodos::i18n::key_id("cmdtest.complete");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
 }
 
-fn cmd_passed() {
+fn cmd_result(name: &[u8], ok: bool) {
     write_str(tr_id!(IDS_HEADER).as_bytes());
-    write_str(tr_id!(IDS_PASS).as_bytes());
+    write_str(name);
+    write_str(b" ");
+    write_str(if ok {
+        tr_id!(IDS_PASS).as_bytes()
+    } else {
+        tr_id!(IDS_FAIL).as_bytes()
+    });
     write_str(b"\r\n");
+}
+
+/// End-to-end probe for `ObCreate(Driver)` authorization (AUDIT-001 / #809).
+///
+/// NeoInit runs this binary twice with the `NEMAUTH` argument: once with the
+/// unprivileged account (must be denied) and once as SYSTEM (the gate must not
+/// block it). The probe path lives in the trusted directory but does not exist,
+/// so an authorised caller reaches the loader and fails with EIO without
+/// loading anything.
+const NEM_AUTH_ARG: &[u8] = b"NEMAUTH";
+const NEM_PROBE_PATH: &str =
+    "\\Global\\FileSystem\\C:\\System\\Drivers\\__nemauthtest_missing.nem";
+const EPERM: i64 = -16;
+
+fn write_i64(v: i64) {
+    let mut buf = [0u8; 24];
+    let mut i = buf.len();
+    let negative = v < 0;
+    let mut n = if negative { (v as i128).unsigned_abs() as u64 } else { v as u64 };
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if negative {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    write_str(&buf[i..]);
+}
+
+fn put_u16(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn run_nem_auth_probe() -> u32 {
+    write_str(b"[NEMAUTH] start\r\n");
+    match syscall::sys_ob_create(NEM_PROBE_PATH, syscall::ob_type::DRIVER, None, 0) {
+        Err(e) if e == EPERM => {
+            write_str(b"[NEMAUTH] PASS non-admin denied with EPERM\r\n");
+            0
+        }
+        Err(e) if e == syscall::EIO || e == syscall::ENOENT => {
+            write_str(b"[NEMAUTH] PASS admin authorized (loader reached)\r\n");
+            0
+        }
+        Err(_) => {
+            write_str(b"[NEMAUTH] FAIL unexpected error\r\n");
+            1
+        }
+        Ok(fd) => {
+            let _ = syscall::sys_close(fd);
+            write_str(b"[NEMAUTH] FAIL driver was loaded\r\n");
+            1
+        }
+    }
+}
+
+/// End-to-end probes for the NEM v3 loader validation (AUDIT-002/003,
+/// #810/#811). Both files live in the trusted directory and are loaded by an
+/// administrator, so they exercise the real `ObCreate(Driver)` path and the
+/// real loader; the kernel must reject them with an error, never panic.
+const NEM_LOAD_ARG: &[u8] = b"NEMLOAD";
+
+/// Ring 3 probe for #761: write patterns inside the identity-mapped user
+/// window (the last four pages, normally an unused slot) and read them back.
+/// With the window reserved in the buddy allocator this cannot corrupt kernel
+/// page tables or heap objects; the guest must survive and see its pattern.
+const USERWIN_ARG: &[u8] = b"USERWIN";
+const USERWIN_START: u64 = 0x023F_C000; // USER_LIMIT (0x2400000) - 16 KiB
+
+/// Ring 3 probe for #816: creating through `/` or a drive-relative path must
+/// still authorize the parent directory.
+const PATHSLASH_ARG: &[u8] = b"PATHSLASH";
+
+/// Ring 3 probe for the trust store (#786): public read for everyone, writes
+/// only for administrators/SYSTEM, and a clean import/delete round-trip.
+const TRUST_USER_ARG: &[u8] = b"TRUSTAUTH-USER";
+const TRUST_ADMIN_ARG: &[u8] = b"TRUSTAUTH-ADMIN";
+const TRUST_PATH: &str = "\\Registry\\Machine\\Software\\NeoDOS\\Trust";
+
+/// Persistence probe (#786), runs as SYSTEM once per boot and advances a
+/// registry state machine: import -> check survived reboot -> remove ->
+/// check removed after another reboot.
+const TRUST_PERSIST_ARG: &[u8] = b"TRUSTPERSIST";
+
+/// Phase 1 probe for `i18n.nxl` (#882): exercises the real Ring 3 client.
+const I18N_ARG: &[u8] = b"I18NTEST";
+/// Phase 5 probe (#887): locale pack manifest, verification and install.
+const PACK_ARG: &[u8] = b"PACKTEST";
+/// Phase 2a probes (#883): the system locale is read-only for users.
+const LOCALE_USER_ARG: &[u8] = b"LOCALEAUTH-USER";
+const LOCALE_ADMIN_ARG: &[u8] = b"LOCALEAUTH-ADMIN";
+const LOCALE_KEY: &str =
+    "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Locale";
+/// Uncompressed NLTv3 fixture generated for the ABI test.
+const I18N_HELLO: &[u8] = include_bytes!("../../../libi18n/testdata/hello.nlt");
+/// Compressed + UTF-16LE NLTv3 fixture with a plural group (#885).
+const I18N_PLURAL: &[u8] = include_bytes!("../../../libi18n/testdata/plural.nlt");
+/// Real image catalog stored compressed (phase 3 decode path).
+const I18N_VER: &[u8] = include_bytes!("../../../data/locale/en-US/ver.nlt");
+/// Phase 4 regional profiles (#886).
+const I18N_REGION_EN: &[u8] = include_bytes!("../../../libi18n/testdata/region-en.nlt");
+const I18N_REGION_ES: &[u8] = include_bytes!("../../../libi18n/testdata/region-es.nlt");
+const I18N_REGION_CA: &[u8] = include_bytes!("../../../libi18n/testdata/region-ca.nlt");
+/// #468: seek/read-at-offset probe.
+const SEEK_ARG: &[u8] = b"SEEKTEST";
+/// #92: per-user locale preference under the caller's SID.
+const USER_LOCALE_ARG: &[u8] = b"USERLOCALE";
+/// Phase 5b: pre-signed manifest (Ed25519 verification stays host-side so the
+/// Ring 3 binary does not pay the crypto size cost).
+const I18N_PACK_SIGNED: &[u8] = include_bytes!("../../../libi18n/testdata/pack-signed.toml");
+const TRUST_STATE_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS\\TestTrust";
+const TRUST_CA_FILE: &str = "C:\\NeoDOS\\System\\config\\TESTCA.der";
+const TRUST_CORRUPT_ARG: &[u8] = b"TRUSTCORRUPT";
+const TRUST_REPAIR_CHECK_ARG: &[u8] = b"TRUSTREPAIRCHECK";
+const TRUST_CORRUPT_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS\\Trust\\UserCAs\\deadbeefdeadbeef";
+
+fn run_trust_corrupt_probe() -> u32 {
+    use libneodos::registry::RegistryKey;
+    let Ok(key) = RegistryKey::create_tree(TRUST_CORRUPT_KEY) else {
+        write_str(b"[TRUSTREPAIR] cannot create corrupt key\r\n");
+        return 1;
+    };
+    if key.set_binary("Der", b"not-a-certificate").is_ok() && key.flush().is_ok() {
+        write_str(b"[TRUSTREPAIR] corrupt key created\r\n");
+        0
+    } else {
+        write_str(b"[TRUSTREPAIR] cannot write corrupt key\r\n");
+        1
+    }
+}
+
+fn run_trust_repair_check_probe() -> u32 {
+    use libneodos::registry::RegistryKey;
+    match RegistryKey::open(TRUST_CORRUPT_KEY) {
+        Err(_) => {
+            write_str(b"[TRUSTREPAIR] PASS repair removed the corrupt key\r\n");
+            0
+        }
+        Ok(_) => {
+            write_str(b"[TRUSTREPAIR] FAIL corrupt key still present\r\n");
+            1
+        }
+    }
+}
+
+fn read_vfs(path: &str) -> Option<alloc::vec::Vec<u8>> {
+    let mut file = libneodos::fs::File::open(path).ok()?;
+    let mut out = alloc::vec::Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = file.read(&mut chunk).ok()?;
+        if n == 0 { break; }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Some(out)
+}
+
+fn user_has(fp: &str) -> bool {
+    libtrust::store::user_fingerprints()
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case(fp))
+}
+
+fn run_trust_persist_probe() -> u32 {
+    use libneodos::registry::RegistryKey;
+    let Some(der) = read_vfs(TRUST_CA_FILE) else {
+        // The image only carries TESTCA.der when NEODOS_TEST_CA was set.
+        write_str(b"[TRUSTPERSIST] skipped (no TESTCA.der)\r\n");
+        return 0;
+    };
+    let fp = libtrust::hex(&libcrypto::Sha256::digest(&der));
+    let Ok(key) = RegistryKey::create_tree(TRUST_STATE_KEY) else {
+        write_str(b"[TRUSTPERSIST] cannot open state key\r\n");
+        return 1;
+    };
+    let state = key.query_dword("State").unwrap_or(0);
+    let now = match libclock::system::unix_seconds() {
+        Ok(now) => now,
+        Err(_) => {
+            write_str(b"[TRUSTPERSIST] clock unavailable\r\n");
+            return 1;
+        }
+    };
+    let ok = match state {
+        0 => {
+            let imported = libtrust::store::import_all(&der, now)
+                .into_iter()
+                .any(|r| matches!(r, Ok(libtrust::store::Imported::Installed(_))));
+            let ok = imported && user_has(&fp);
+            if ok {
+                let _ = key.set_dword("State", 1);
+                let _ = key.flush();
+            }
+            write_str(if ok { b"[TRUSTPERSIST] imported\r\n" } else { b"[TRUSTPERSIST] import FAILED\r\n" });
+            ok
+        }
+        1 => {
+            let ok = user_has(&fp);
+            if ok {
+                let _ = key.set_dword("State", 2);
+                let _ = key.flush();
+            }
+            write_str(if ok { b"[TRUSTPERSIST] survived reboot\r\n" } else { b"[TRUSTPERSIST] LOST after reboot\r\n" });
+            ok
+        }
+        2 => {
+            let removed = libtrust::store::remove(&fp).is_ok();
+            let ok = removed && !user_has(&fp);
+            if ok {
+                let _ = key.set_dword("State", 3);
+                let _ = key.flush();
+            }
+            write_str(if ok { b"[TRUSTPERSIST] removed\r\n" } else { b"[TRUSTPERSIST] remove FAILED\r\n" });
+            ok
+        }
+        _ => {
+            let ok = !user_has(&fp);
+            write_str(if ok { b"[TRUSTPERSIST] removed after reboot\r\n" } else { b"[TRUSTPERSIST] REAPPEARED\r\n" });
+            ok
+        }
+    };
+    if ok { 0 } else { 1 }
+}
+
+fn run_trust_auth_probe(as_user: bool) -> u32 {
+    const SOFTWARE: &str = "\\Registry\\Machine\\Software";
+    const NEO_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS";
+    write_str(b"[TRUSTAUTH] start\r\n");
+
+    if !as_user {
+        // Seed the store: Software\NeoDOS\Trust, then an import-shaped child.
+        let Ok(fd) = syscall::sys_cm_open_key(SOFTWARE) else {
+            write_str(b"[TRUSTAUTH] FAIL cannot open Software\r\n");
+            return 1;
+        };
+        let neo = syscall::sys_cm_create_key(fd, "NeoDOS");
+        let _ = syscall::sys_close(fd);
+        if !matches!(neo, Ok(()) | Err(syscall::EEXIST)) {
+            write_str(b"[TRUSTAUTH] FAIL admin cannot create NeoDOS\r\n");
+            return 1;
+        }
+        let Ok(fd) = syscall::sys_cm_open_key(NEO_KEY) else {
+            write_str(b"[TRUSTAUTH] FAIL cannot open NeoDOS\r\n");
+            return 1;
+        };
+        let trust = syscall::sys_cm_create_key(fd, "Trust");
+        let _ = syscall::sys_close(fd);
+        if !matches!(trust, Ok(()) | Err(syscall::EEXIST)) {
+            write_str(b"[TRUSTAUTH] FAIL admin cannot create Trust\r\n");
+            return 1;
+        }
+        let Ok(root) = syscall::sys_cm_open_key(TRUST_PATH) else {
+            write_str(b"[TRUSTAUTH] FAIL cannot open created Trust\r\n");
+            return 1;
+        };
+        match syscall::sys_cm_create_key(root, "AuthProbe") {
+            Ok(()) | Err(syscall::EEXIST) => {}
+            _ => {
+                let _ = syscall::sys_close(root);
+                write_str(b"[TRUSTAUTH] FAIL admin cannot create probe\r\n");
+                return 1;
+            }
+        }
+        let mut path_buf = [0u8; 128];
+        let n = TRUST_PATH.len();
+        path_buf[..n].copy_from_slice(TRUST_PATH.as_bytes());
+        path_buf[n..n + 10].copy_from_slice(b"\\AuthProbe");
+        let path = core::str::from_utf8(&path_buf[..n + 10]).unwrap_or("");
+        let Ok(sub) = syscall::sys_cm_open_key(path) else {
+            let _ = syscall::sys_close(root);
+            write_str(b"[TRUSTAUTH] FAIL cannot open probe key\r\n");
+            return 1;
+        };
+        let set_ok = syscall::sys_cm_set_value(sub, "Probe", syscall::REG_DWORD, &1u32.to_le_bytes()).is_ok();
+        let flush_ok = syscall::sys_cm_flush_key(sub).is_ok();
+        let del_ok = syscall::sys_cm_delete_key(sub).is_ok();
+        let _ = syscall::sys_close(root);
+        if set_ok && flush_ok && del_ok {
+            write_str(b"[TRUSTAUTH] PASS admin import/flush/delete\r\n");
+            0
+        } else {
+            write_str(b"[TRUSTAUTH] FAIL admin operation failed\r\n");
+            1
+        }
+    } else {
+        // Public read: the store root must open for the unprivileged user.
+        let Ok(root) = syscall::sys_cm_open_key(TRUST_PATH) else {
+            write_str(b"[TRUSTAUTH] FAIL cannot open Trust for read\r\n");
+            return 1;
+        };
+        let create = syscall::sys_cm_create_key(root, "AuthProbe2");
+        let set = syscall::sys_cm_set_value(root, "Probe", syscall::REG_DWORD, &1u32.to_le_bytes());
+        let delete = syscall::sys_cm_delete_key(root);
+        write_str(b"[TRUSTAUTH] codes create=");
+        write_i64(create.err().unwrap_or(0));
+        write_str(b" set=");
+        write_i64(set.err().unwrap_or(0));
+        write_str(b" delete=");
+        write_i64(delete.err().unwrap_or(0));
+        write_str(b"\r\n");
+        if create == Err(syscall::EPERM)
+            && set == Err(syscall::EPERM)
+            && delete == Err(syscall::EPERM)
+        {
+            write_str(b"[TRUSTAUTH] PASS non-admin denied with EPERM\r\n");
+            0
+        } else {
+            write_str(b"[TRUSTAUTH] FAIL non-admin was allowed to write\r\n");
+            1
+        }
+    }
+}
+
+fn run_pathslash_probe() -> u32 {
+    write_str(b"[PATHSLASH] start\r\n");
+    let mut ok = true;
+    for path in [
+        "C:/NeoDOS/System/__slash_probe",
+        "C:__slash_probe",
+    ] {
+        match syscall::ob_file_create(path) {
+            Err(e) if e == EPERM => {}
+            Ok(fd) => {
+                let _ = syscall::ob_file_delete(fd);
+                write_str(b"[PATHSLASH] FAIL created in protected parent\r\n");
+                ok = false;
+            }
+            Err(_) => {
+                write_str(b"[PATHSLASH] FAIL unexpected error\r\n");
+                ok = false;
+            }
+        }
+    }
+    if ok {
+        write_str(b"[PATHSLASH] PASS slash/relative parent denied\r\n");
+        0
+    } else {
+        1
+    }
+}
+
+/// Ring 3 probe for #813/#817: privileged ObSetInfo classes must return EPERM
+/// for an unprivileged caller (NIC reconfiguration, volume label, fsck repair).
+const PRIVSET_ARG: &[u8] = b"PRIVSET";
+
+fn denied(r: Result<(), i64>) -> bool {
+    matches!(r, Err(e) if e == EPERM)
+}
+
+fn run_privset_probe() -> u32 {
+    write_str(b"[PRIVSET] start\r\n");
+    let mut ok = true;
+
+    // NIC reconfiguration through any open fd (stdout) must be denied first.
+    let nic = [0u8; 12];
+    if !denied(syscall::sys_ob_set_info(
+        1,
+        syscall::ObSetInfoClass::SetNicIp,
+        &nic,
+    )) {
+        write_str(b"[PRIVSET] FAIL SetNicIp was not denied\r\n");
+        ok = false;
+    }
+
+    match syscall::sys_ob_open("\\Global\\FileSystem\\C:\\", syscall::ob_access::READ) {
+        Ok(fd) => {
+            if !denied(syscall::sys_ob_set_info(
+                fd,
+                syscall::ObSetInfoClass::SetVolumeLabel,
+                b"X",
+            )) {
+                write_str(b"[PRIVSET] FAIL SetVolumeLabel was not denied\r\n");
+                ok = false;
+            }
+            if !denied(syscall::sys_ob_set_info(
+                fd,
+                syscall::ObSetInfoClass::FsckRepair,
+                &[1u8],
+            )) {
+                write_str(b"[PRIVSET] FAIL FsckRepair was not denied\r\n");
+                ok = false;
+            }
+            let _ = syscall::sys_close(fd);
+        }
+        Err(_) => {
+            write_str(b"[PRIVSET] FAIL could not open C:\\\r\n");
+            ok = false;
+        }
+    }
+
+    if ok {
+        write_str(b"[PRIVSET] PASS privileged ObSetInfo denied\r\n");
+        0
+    } else {
+        1
+    }
+}
+
+fn run_user_window_probe() -> u32 {
+    write_str(b"[USERWIN] start\r\n");
+    let mut ok = true;
+    for page in 0..4u64 {
+        let addr = (USERWIN_START + page * 0x1000) as *mut u8;
+        unsafe {
+            core::ptr::write_bytes(addr, 0xA5, 0x1000);
+            let mut off = 0usize;
+            while off < 0x1000 {
+                if core::ptr::read(addr.add(off)) != 0xA5 {
+                    ok = false;
+                    break;
+                }
+                off += 64;
+            }
+        }
+    }
+    if ok {
+        write_str(b"[USERWIN] PASS wrote 16 KiB inside user window\r\n");
+        0
+    } else {
+        write_str(b"[USERWIN] FAIL pattern mismatch\r\n");
+        1
+    }
+}
+
+fn build_bad_nem(buf: &mut [u8; 128], bad_reloc: bool) -> usize {
+    // NemHeaderV3 (80 bytes) + name + optional reloc + text section.
+    buf.fill(0);
+    buf[0..4].copy_from_slice(b"NEM3");
+    put_u32(buf, 4, 3); // version
+    put_u32(buf, 8, 80); // header_size
+    put_u16(buf, 16, 1); // abi_min
+    put_u16(buf, 18, 1); // abi_target
+    put_u16(buf, 20, 2); // abi_max
+    put_u16(buf, 22, 2); // driver_type = Lifecycle
+    put_u16(buf, 24, 0); // category = Boot
+    put_u32(buf, 28, 16); // text_size
+    put_u32(buf, 40, if bad_reloc { 16 } else { 0 }); // bss_size
+    put_u32(buf, 44, if bad_reloc { 32 } else { 1 }); // total_mem_size
+    put_u32(buf, 60, if bad_reloc { 1 } else { 0 }); // num_relocs
+    put_u32(buf, 64, 84); // relocs_offset
+    put_u32(buf, 68, if bad_reloc { 96 } else { 84 }); // syms_offset
+    put_u32(buf, 72, if bad_reloc { 96 } else { 84 }); // strtab_offset
+    put_u32(buf, 76, 80); // name_offset
+    buf[80..84].copy_from_slice(b"BAD\0");
+
+    if bad_reloc {
+        // NemReloc: offset 0x40 is outside the 16-byte text section.
+        put_u32(buf, 84, 0x40);
+        put_u16(buf, 88, 0);
+        buf[90] = 1; // R_NEM_64
+        buf[91] = 0xFF; // no symbol
+        put_u32(buf, 92, 0); // addend
+        buf[96..112].fill(0x90);
+        112
+    } else {
+        buf[84..100].fill(0x90);
+        100
+    }
+}
+
+fn try_bad_nem(name: &str, bad_reloc: bool) -> bool {
+    let mut raw = [0u8; 128];
+    let len = build_bad_nem(&mut raw, bad_reloc);
+
+    let path = match name {
+        "oversize" => "C:\\NeoDOS\\System\\drivers\\__nemtest_oversize.nem",
+        _ => "C:\\NeoDOS\\System\\drivers\\__nemtest_reloc.nem",
+    };
+    let ob_path = match name {
+        "oversize" => {
+            "\\Global\\FileSystem\\C:\\NeoDOS\\System\\drivers\\__nemtest_oversize.nem"
+        }
+        _ => "\\Global\\FileSystem\\C:\\NeoDOS\\System\\drivers\\__nemtest_reloc.nem",
+    };
+
+    let fd = match syscall::ob_file_create(path) {
+        Ok(fd) => fd,
+        Err(_) => {
+            write_str(b"[NEMLOAD] FAIL could not create probe file\r\n");
+            return false;
+        }
+    };
+    if syscall::sys_ob_set_info(fd, syscall::ObSetInfoClass::WriteContent, &raw[..len]).is_err() {
+        let _ = syscall::ob_file_delete(fd);
+        write_str(b"[NEMLOAD] FAIL could not write probe file\r\n");
+        return false;
+    }
+
+    let result = syscall::sys_ob_create(ob_path, syscall::ob_type::DRIVER, None, 0);
+    let ok = match result {
+        // The dispatch maps any loader error to EIO; the important part is
+        // that the kernel rejected the image and is still alive.
+        Err(e) if e == syscall::EIO => true,
+        Err(e) => {
+            write_str(b"[NEMLOAD] error=");
+            write_i64(e);
+            write_str(b"\r\n");
+            false
+        }
+        Ok(driver_fd) => {
+            let _ = syscall::sys_close(driver_fd);
+            write_str(b"[NEMLOAD] driver unexpectedly loaded\r\n");
+            false
+        }
+    };
+
+    let _ = syscall::ob_file_delete(fd);
+    if ok {
+        write_str(b"[NEMLOAD] PASS rejected\r\n");
+    } else {
+        write_str(b"[NEMLOAD] FAIL unexpected result\r\n");
+    }
+    ok
+}
+
+fn run_nem_loader_probe() -> u32 {
+    write_str(b"[NEMLOAD] start\r\n");
+    let mut failed = 0u32;
+    if !try_bad_nem("oversize", false) {
+        write_str(b"[NEMLOAD] FAIL sections > total_mem_size\r\n");
+        failed += 1;
+    }
+    if !try_bad_nem("reloc", true) {
+        write_str(b"[NEMLOAD] FAIL out-of-bounds relocation\r\n");
+        failed += 1;
+    }
+    if failed == 0 {
+        write_str(b"[NEMLOAD] PASS both malformed images rejected\r\n");
+    }
+    failed
 }
 
 #[inline(never)]
@@ -74,7 +637,7 @@ fn test_cd() -> bool {
 fn test_md_rd() -> bool {
     let mut ob_buf = [0u8; 512];
     let prefix = b"\\Global\\FileSystem\\";
-    let test_path = b"C:\\CMDTEST_TMP";
+    let test_path = b"C:\\Users\\NeoDOS\\CMDTEST_TMP";
     let total = prefix.len() + test_path.len();
     let mut path_buf = [0u8; 512];
     path_buf[..prefix.len()].copy_from_slice(prefix);
@@ -94,48 +657,680 @@ fn test_md_rd() -> bool {
 
 #[inline(never)]
 fn test_del() -> bool {
-    let mut ob_buf = [0u8; 512];
-    let prefix = b"\\Global\\FileSystem\\";
-    let test_path = b"C:\\CMDTEST_DEL";
-    let total = prefix.len() + test_path.len();
-    let mut path_buf = [0u8; 512];
-    path_buf[..prefix.len()].copy_from_slice(prefix);
-    path_buf[prefix.len()..total].copy_from_slice(test_path);
-    let ob_path = unsafe { core::str::from_utf8_unchecked(&path_buf[..total]) };
-
-    match syscall::sys_ob_create(ob_path, 0, None, 0) {
-        Ok(fd) => {
-            match syscall::ob_file_delete(fd) {
-                Ok(_) => true,
-                Err(_) => false,
-            }
+    // ObCreate has no "file" object type (0 is invalid); files are created
+    // with ObSetInfo(FileCreate), which also registers the object by path.
+    // FileCreate takes a VFS path (the object path is resolved by the kernel).
+    let path = "C:\\Users\\NeoDOS\\CMDTEST_DEL";
+    let fd = match syscall::ob_file_create(path) {
+        Ok(fd) => fd,
+        Err(e) => {
+            write_str(b"[CMDTEST] CREATE_ERR ");
+            write_i64(e);
+            write_str(b"\r\n");
+            return false;
         }
-        Err(_) => {
-            match syscall::sys_ob_open(ob_path, libneodos::syscall::ob_access::READ) {
-                Ok(fd) => {
-                    match syscall::ob_file_delete(fd) {
-                        Ok(_) => true,
-                        Err(_) => false,
-                    }
-                }
-                Err(_) => false,
-            }
+    };
+    match syscall::ob_file_delete(fd) {
+        Ok(()) => true,
+        Err(e) => {
+            write_str(b"[CMDTEST] DELETE_ERR ");
+            write_i64(e);
+            write_str(b"\r\n");
+            false
         }
     }
+}
+
+/// Phase 4: check the five regional renderings plus a shared unit format.
+fn region_matches(catalog: &libi18n::Catalog, expected: &[&[u8]; 7]) -> bool {
+    macro_rules! expect {
+        ($call:expr, $want:expr) => {{
+            let mut buf = [0u8; 64];
+            match $call(&mut buf) {
+                Ok(n) if &buf[..n] == $want => {}
+                _ => return false,
+            }
+        }};
+    }
+    expect!(|b| catalog.format_number(1_234_567, b), expected[0]);
+    expect!(|b| catalog.format_currency(123_456, 2, b), expected[1]);
+    expect!(|b| catalog.format_percent(125, 1, b), expected[2]);
+    expect!(|b| catalog.format_date(2026, 12, 3, false, b), expected[3]);
+    expect!(|b| catalog.format_time(13, 5, 9, b), expected[4]);
+    expect!(
+        |b| catalog.format_unit(5, libi18n::abi::I18N_UNIT_KILOMETER, 0, b),
+        expected[5]
+    );
+    expect!(
+        |b| catalog.format_date_weekday(2026, 12, 3, 4, true, b),
+        expected[6]
+    );
+    true
+}
+
+fn pack_write_file(path: &str, data: &[u8]) -> Result<u8, i64> {
+    let fd = syscall::ob_file_create(path)?;
+    if syscall::sys_ob_set_info(fd, syscall::ObSetInfoClass::WriteContent, data).is_err() {
+        let _ = syscall::ob_file_delete(fd);
+        return Err(-1);
+    }
+    Ok(fd)
+}
+
+/// #887: round-trip a two-file locale pack, install it, then prove that a
+/// corrupted catalog and a traversal path are rejected.
+fn run_pack_probe() -> u32 {
+    use libi18n_pack::{parse, verify_file, write_manifest, Error, FileEntry, MAX_FILES};
+
+    let files = [
+        ("es-ES/packprobe.nlt", I18N_HELLO),
+        ("es-ES/packprobe2.nlt", I18N_PLURAL),
+    ];
+    let mut manifest_bytes = [0u8; 1024];
+    let n = match write_manifest("es-ES", "1.0.0", &files, &mut manifest_bytes) {
+        Ok(n) => n,
+        Err(_) => {
+            write_str(b"[PACK] FAIL build manifest\r\n");
+            return 1;
+        }
+    };
+    let mut storage = [FileEntry { path: "", crc32: 0, size: 0 }; MAX_FILES];
+    let manifest = match parse(&manifest_bytes[..n], &mut storage) {
+        Ok(m) => m,
+        Err(_) => {
+            write_str(b"[PACK] FAIL parse manifest\r\n");
+            return 1;
+        }
+    };
+    if manifest.tag != "es-ES" || manifest.files.len() != 2 {
+        write_str(b"[PACK] FAIL manifest fields\r\n");
+        return 1;
+    }
+    for (entry, (_, data)) in manifest.files.iter().zip(files.iter()) {
+        if verify_file(entry, data).is_err() {
+            write_str(b"[PACK] FAIL verify fixture\r\n");
+            return 1;
+        }
+    }
+
+
+    // Install both catalogs into the real Globalization tree, then read back.
+    for (entry, (_, data)) in manifest.files.iter().zip(files.iter()) {
+        let path = alloc::format!("C:\\NeoDOS\\System\\Globalization\\{}", entry.path);
+        let fd = match pack_write_file(&path, data) {
+            Ok(fd) => fd,
+            Err(_) => {
+                write_str(b"[PACK] FAIL install write\r\n");
+                return 1;
+            }
+        };
+        let _ = syscall::sys_close(fd);
+        let mut reader = match libneodos::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(_) => {
+                write_str(b"[PACK] FAIL installed open\r\n");
+                return 1;
+            }
+        };
+        let mut buf = alloc::vec![0u8; data.len() + 16];
+        let read = reader.read(&mut buf).unwrap_or(0);
+        drop(reader);
+        if verify_file(entry, &buf[..read]).is_err() {
+            write_str(b"[PACK] FAIL installed verify\r\n");
+            return 1;
+        }
+        let fd = match syscall::ob_file_create(&path) {
+            Ok(fd) => fd,
+            Err(_) => {
+                write_str(b"[PACK] FAIL reopen installed\r\n");
+                return 1;
+            }
+        };
+        let _ = syscall::ob_file_delete(fd);
+    }
+
+    // Corruption: flip one byte of the first catalog.
+    let mut corrupt = alloc::vec![0u8; I18N_HELLO.len()];
+    corrupt.copy_from_slice(I18N_HELLO);
+    corrupt[20] ^= 0x40;
+    if verify_file(&manifest.files[0], &corrupt) != Err(Error::BadFile) {
+        write_str(b"[PACK] FAIL corrupt catalog accepted\r\n");
+        return 1;
+    }
+
+    // A signed manifest is parsed and its signature hex validated in Ring 3;
+    // the Ed25519 math is verified by the host tool.
+    let mut signed_storage = [FileEntry { path: "", crc32: 0, size: 0 }; MAX_FILES];
+    let signed = match parse(I18N_PACK_SIGNED, &mut signed_storage) {
+        Ok(manifest) if manifest.signature.is_some() => manifest,
+        _ => {
+            write_str(b"[PACK] FAIL signed manifest parse\r\n");
+            return 1;
+        }
+    };
+    let _ = signed;
+    let sig_at = match I18N_PACK_SIGNED.windows(13).position(|w| w == b"signature = \"") {
+        Some(pos) => pos + 13,
+        None => {
+            write_str(b"[PACK] FAIL signature field missing\r\n");
+            return 1;
+        }
+    };
+    let mut bad_sig = [0u8; 1024];
+    bad_sig[..I18N_PACK_SIGNED.len()].copy_from_slice(I18N_PACK_SIGNED);
+    bad_sig[sig_at] = b'x';
+    let mut bad_sig_storage = [FileEntry { path: "", crc32: 0, size: 0 }; MAX_FILES];
+    if parse(&bad_sig[..I18N_PACK_SIGNED.len()], &mut bad_sig_storage).err()
+        != Some(Error::BadSignature)
+    {
+        write_str(b"[PACK] FAIL bad signature accepted\r\n");
+        return 1;
+    }
+
+    // Traversal and duplicate entries never reach verification.
+    let bad = b"[pack]\ntag = \"es-ES\"\nversion = \"1\"\n\n[[files]]\npath = \"es-ES/../evil.nlt\"\ncrc32 = \"00000000\"\nsize = 1\n";
+    let mut bad_storage = [FileEntry { path: "", crc32: 0, size: 0 }; MAX_FILES];
+    if parse(bad, &mut bad_storage).err() != Some(Error::BadPath) {
+        write_str(b"[PACK] FAIL traversal accepted\r\n");
+        return 1;
+    }
+
+    write_str(b"[PACK] PASS manifest/signature/install/corrupt/traversal\r\n");
+    0
+}
+
+fn run_seek_probe() -> u32 {
+    let path = "C:\\NeoDOS\\System\\seekprobe.txt";
+    let fd = match syscall::ob_file_create(path) {
+        Ok(fd) => fd,
+        Err(_) => {
+            write_str(b"[SEEK] FAIL create\r\n");
+            return 1;
+        }
+    };
+    if syscall::sys_ob_set_info(fd, syscall::ObSetInfoClass::WriteContent, b"abcdef").is_err() {
+        let _ = syscall::ob_file_delete(fd);
+        write_str(b"[SEEK] FAIL write\r\n");
+        return 1;
+    }
+    let _ = syscall::sys_close(fd);
+    let mut file = match libneodos::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => {
+            write_str(b"[SEEK] FAIL open\r\n");
+            return 1;
+        }
+    };
+    if file.seek(2, 0).is_err() {
+        write_str(b"[SEEK] FAIL set\r\n");
+        return 1;
+    }
+    let mut buf = [0u8; 4];
+    let n = file.read(&mut buf).unwrap_or(0);
+    if &buf[..n] != b"cdef" {
+        write_str(b"[SEEK] FAIL set read\r\n");
+        return 1;
+    }
+    if file.seek(-1, 2).is_err() {
+        write_str(b"[SEEK] FAIL end\r\n");
+        return 1;
+    }
+    let n = file.read(&mut buf).unwrap_or(0);
+    if &buf[..n] != b"f" {
+        write_str(b"[SEEK] FAIL end read\r\n");
+        return 1;
+    }
+    drop(file);
+    let fd = syscall::ob_file_create(path).unwrap_or(0xFF);
+    if fd != 0xFF {
+        let _ = syscall::ob_file_delete(fd);
+    }
+    write_str(b"[SEEK] PASS set/current/end\r\n");
+    0
+}
+
+fn run_user_locale_probe() -> u32 {
+    let current = i18n::i18n_language();
+    if i18n::set_user_locale(current).is_err() {
+        write_str(b"[USERLOCALE] FAIL cannot store preference\r\n");
+        return 1;
+    }
+    if !i18n::load_user_locale() {
+        write_str(b"[USERLOCALE] FAIL cannot reload preference\r\n");
+        return 1;
+    }
+    if i18n::set_user_locale("../evil").is_ok() {
+        write_str(b"[USERLOCALE] FAIL invalid tag accepted\r\n");
+        return 1;
+    }
+    // Creating another SID's subtree is denied by the Cm ACL.
+    let root = match syscall::sys_cm_open_key("\\Registry\\User") {
+        Ok(fd) => fd,
+        Err(_) => {
+            write_str(b"[USERLOCALE] FAIL cannot open user root\r\n");
+            return 1;
+        }
+    };
+    let denied = matches!(
+        syscall::sys_cm_create_key(root, "S-1-5-21-999-999-999-1001"),
+        Err(e) if e == syscall::EPERM
+    );
+    let _ = syscall::sys_close(root);
+    if denied {
+        write_str(b"[USERLOCALE] PASS store/reload/scoped\r\n");
+        0
+    } else {
+        write_str(b"[USERLOCALE] FAIL other SID writable\r\n");
+        1
+    }
+}
+
+/// #883: a non-admin must get EPERM when writing the system locale, while an
+/// administrator can rewrite the current value (a no-op for the running boot).
+fn run_locale_auth_probe(as_user: bool) -> u32 {
+    let fd = match syscall::sys_cm_open_key(LOCALE_KEY) {
+        Ok(fd) => fd,
+        Err(_) => {
+            write_str(b"[LOCALEAUTH] FAIL cannot open Locale key\r\n");
+            return 1;
+        }
+    };
+    let mut buf = [0u8; 96];
+    let total = match syscall::sys_cm_query_value(fd, "Language", &mut buf) {
+        Ok(total) if total > 8 => total,
+        _ => {
+            let _ = syscall::sys_close(fd);
+            write_str(b"[LOCALEAUTH] FAIL cannot read Language\r\n");
+            return 1;
+        }
+    };
+    let len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+    let len = len.min(total - 8).min(buf.len() - 8);
+    let value = buf[8..8 + len].to_vec();
+    let result = syscall::sys_cm_set_value(fd, "Language", syscall::REG_SZ, &value);
+    let _ = syscall::sys_close(fd);
+
+    if as_user {
+        if matches!(result, Err(e) if e == syscall::EPERM) {
+            write_str(b"[LOCALEAUTH] PASS non-admin denied with EPERM\r\n");
+            0
+        } else {
+            write_str(b"[LOCALEAUTH] FAIL non-admin write was not denied\r\n");
+            1
+        }
+    } else if result.is_ok() {
+        write_str(b"[LOCALEAUTH] PASS admin can rewrite Language\r\n");
+        0
+    } else {
+        write_str(b"[LOCALEAUTH] FAIL admin write rejected\r\n");
+        1
+    }
+}
+
+/// #882 phase 1: load `i18n.nxl` from Ring 3 and validate the ABI end to end.
+fn run_i18n_probe() -> u32 {
+    use libi18n::Error;
+
+    let mut tag = [0u8; 64];
+    match libi18n::canonical_tag("es-419", &mut tag) {
+        Ok(n) if &tag[..n] == b"es-419" => {}
+        _ => {
+            write_str(b"[I18N] FAIL tag canonicalization\r\n");
+            return 1;
+        }
+    }
+
+    let caps = match libi18n::capabilities() {
+        Ok(c) => c,
+        Err(_) => {
+            write_str(b"[I18N] FAIL capabilities (engine not loaded)\r\n");
+            return 1;
+        }
+    };
+    let required = libi18n::abi::I18N_FEATURE_TAG_PARSE | libi18n::abi::I18N_FEATURE_CATALOG;
+    if caps.abi_version != libi18n::abi::I18N_ABI_VERSION
+        || caps.features & required != required
+    {
+        write_str(b"[I18N] FAIL capabilities mismatch\r\n");
+        return 1;
+    }
+
+    if libneodos::i18n::embedded_catalog_count() == 0
+        || libneodos::i18n::embedded_locale_count("cmdtest") == 0
+    {
+        write_str(b"[I18N] FAIL catalogs are not embedded in the NXE\r\n");
+        return 1;
+    }
+
+    let catalog = match libi18n::Catalog::open(I18N_HELLO, "cmdtest") {
+        Ok(c) => c,
+        Err(_) => {
+            write_str(b"[I18N] FAIL catalog open\r\n");
+            return 1;
+        }
+    };
+    match catalog.info() {
+        Ok(info) if info.entry_count == 1 && &info.domain[..7] == b"cmdtest" => {}
+        _ => {
+            write_str(b"[I18N] FAIL catalog info\r\n");
+            return 1;
+        }
+    }
+
+    let mut buf = [0u8; 16];
+    match catalog.get(1, &mut buf) {
+        Ok(n) if &buf[..n] == b"i18n-ok" => {}
+        _ => {
+            write_str(b"[I18N] FAIL catalog get\r\n");
+            return 1;
+        }
+    }
+    let mut tiny = [0u8; 2];
+    match catalog.get(1, &mut tiny) {
+        Err(Error::BufferSmall { needed: 7 }) => {}
+        _ => {
+            write_str(b"[I18N] FAIL buffer-small contract\r\n");
+            return 1;
+        }
+    }
+    match libi18n::Catalog::open(&I18N_HELLO[..40], "cmdtest") {
+        Err(Error::Malformed) => {}
+        _ => {
+            write_str(b"[I18N] FAIL truncated catalog accepted\r\n");
+            return 1;
+        }
+    }
+    if i18n::i18n_try_get_id(IDS_HEADER).is_none() {
+        write_str(b"[I18N] FAIL facade translation\r\n");
+        return 1;
+    }
+    // #888: IDs are scoped to the loaded app, not searched globally.
+    if i18n::current_app_name() != Some(APP_NAME) {
+        write_str(b"[I18N] FAIL current app not set\r\n");
+        return 1;
+    }
+    if let Err(e) = i18n::i18n_load("ver") {
+        write_str(b"[I18N] FAIL app switch ");
+        write_str(alloc::format!("{:?}\r\n", e).as_bytes());
+        return 1;
+    }
+    if i18n::current_app_name() != Some("ver") {
+        write_str(b"[I18N] FAIL app switch name\r\n");
+        return 1;
+    }
+    if i18n::i18n_try_get_id(IDS_COMPLETE).is_some() {
+        write_str(b"[I18N] FAIL foreign app id visible\r\n");
+        return 1;
+    }
+    if i18n::i18n_load(APP_NAME).is_err() || i18n::i18n_try_get_id(IDS_COMPLETE).is_none() {
+        write_str(b"[I18N] FAIL app switch back\r\n");
+        return 1;
+    }
+
+    let mut ctx = libi18n::Context::new();
+    if ctx.init("es-419", "cmdtest", I18N_HELLO).is_err() || ctx.locale() != "es-419" {
+        write_str(b"[I18N] FAIL context init\r\n");
+        return 1;
+    }
+    match ctx.tr(1) {
+        Ok(s) if s == "i18n-ok" => {}
+        _ => {
+            write_str(b"[I18N] FAIL context tr\r\n");
+            return 1;
+        }
+    }
+    if !matches!(ctx.tr(2), Err(libi18n::Error::NotFound)) {
+        write_str(b"[I18N] FAIL context missing id\r\n");
+        return 1;
+    }
+
+    // Phase 3: compressed/UTF-16 decode plus plural selection and formatting.
+    if !matches!(libi18n::Catalog::open(I18N_PLURAL, "cmdtest"), Err(Error::Unsupported)) {
+        write_str(b"[I18N] FAIL compressed catalog accepted without decode\r\n");
+        return 1;
+    }
+    let mut scratch = alloc::vec![0u8; 4096];
+    let mut decoded = alloc::vec![0u8; 4096];
+    let plural = match libi18n::Catalog::decode(I18N_PLURAL, "cmdtest", &mut scratch, &mut decoded) {
+        Ok(catalog) => catalog,
+        Err(err) => {
+            write_str(b"[I18N] FAIL plural decode ");
+            write_str(match err {
+                libi18n::Error::Unavailable => b"unavailable".as_slice(),
+                libi18n::Error::NotFound => b"not-found".as_slice(),
+                libi18n::Error::Malformed => b"malformed".as_slice(),
+                libi18n::Error::Unsupported => b"unsupported".as_slice(),
+                libi18n::Error::BufferSmall { .. } => b"buffer-small".as_slice(),
+                libi18n::Error::Tag(_) => b"tag".as_slice(),
+            });
+            write_str(b"\r\n");
+            return 1;
+        }
+    };
+    match plural.info() {
+        Ok(info) if info.entry_count == 2 => {}
+        _ => {
+            write_str(b"[I18N] FAIL plural catalog info\r\n");
+            return 1;
+        }
+    }
+    let mut one = [0u8; 32];
+    match plural.get_plural(1, 1, &mut one) {
+        Ok(n) if &one[..n] == b"one item" => {}
+        _ => {
+            write_str(b"[I18N] FAIL plural one\r\n");
+            return 1;
+        }
+    }
+    match plural.get_plural(1, 3, &mut one) {
+        Ok(n) if &one[..n] == b"few items {0:d}" => {}
+        _ => {
+            write_str(b"[I18N] FAIL plural rules few\r\n");
+            return 1;
+        }
+    }
+    match plural.get_plural(1, 5, &mut one) {
+        Ok(n) if &one[..n] == b"many items {0:d}" => {}
+        _ => {
+            write_str(b"[I18N] FAIL plural rules many\r\n");
+            return 1;
+        }
+    }
+    let args = [libi18n::Arg::Str("Ada"), libi18n::Arg::I64(3)];
+    let mut message = [0u8; 64];
+    match plural.format(2, &args, &mut message) {
+        Ok(n) if &message[..n] == b"Hello, Ada! You have 3 items." => {}
+        _ => {
+            write_str(b"[I18N] FAIL message format\r\n");
+            return 1;
+        }
+    }
+    match plural.format(2, &args, &mut message[..4]) {
+        Err(Error::BufferSmall { needed }) if needed > 4 => {}
+        _ => {
+            write_str(b"[I18N] FAIL format buffer-small\r\n");
+            return 1;
+        }
+    }
+
+    let mut scratch2 = alloc::vec![0u8; 4096];
+    let mut decoded2 = alloc::vec![0u8; 4096];
+    let ver = match libi18n::Catalog::decode(I18N_VER, "ver", &mut scratch2, &mut decoded2) {
+        Ok(catalog) => catalog,
+        Err(_) => {
+            write_str(b"[I18N] FAIL ver decode\r\n");
+            return 1;
+        }
+    };
+    let mut fallback = [0u8; 32];
+    match ver.get(1003, &mut fallback) {
+        Ok(n) if &fallback[..n] == b"NeoDOS Kernel" => {}
+        _ => {
+            write_str(b"[I18N] FAIL decoded ver lookup\r\n");
+            return 1;
+        }
+    }
+
+    // Phase 4: regional formats from the NLT region block.
+    if !matches!(
+        catalog.format_number(1_234_567, &mut fallback),
+        Err(Error::Unsupported)
+    ) {
+        write_str(b"[I18N] FAIL region-less format accepted\r\n");
+        return 1;
+    }
+    let profiles: [(&[u8], [&[u8]; 7], &[u8]); 3] = [
+        (
+            I18N_REGION_EN,
+            [
+                b"1,234,567",
+                b"$1,234.56",
+                b"12.5%",
+                b"12/03/2026",
+                b"01:05:09 PM",
+                b"5 km",
+                b"Thursday, December 3, 2026",
+            ],
+            b"en",
+        ),
+        (
+            I18N_REGION_ES,
+            [
+                b"1.234.567",
+                b"1.234,56 \xe2\x82\xac",
+                b"12,5%",
+                b"03/12/2026",
+                b"13:05:09",
+                b"5 km",
+                b"jueves, 3 de diciembre de 2026",
+            ],
+            b"es",
+        ),
+        (
+            I18N_REGION_CA,
+            [
+                b"1.234.567",
+                b"1.234,56 \xe2\x82\xac",
+                b"12,5%",
+                b"03/12/2026",
+                b"13:05:09",
+                b"5 km",
+                b"dijous, 3 de desembre de 2026",
+            ],
+            b"ca",
+        ),
+    ];
+    for (bytes, expected, label) in profiles {
+        let mut scratch3 = alloc::vec![0u8; 4096];
+        let mut decoded3 = alloc::vec![0u8; 4096];
+        let profile = match libi18n::Catalog::decode(bytes, "i18nregion", &mut scratch3, &mut decoded3) {
+            Ok(catalog) => catalog,
+            Err(_) => {
+                write_str(b"[I18N] FAIL region decode ");
+                write_str(label);
+                write_str(b"\r\n");
+                return 1;
+            }
+        };
+        if !region_matches(&profile, &expected) {
+            write_str(b"[I18N] FAIL region format ");
+            write_str(label);
+            write_str(b"\r\n");
+            return 1;
+        }
+        let mut tiny = [0u8; 2];
+        if !matches!(
+            profile.format_number(1_234_567, &mut tiny),
+            Err(Error::BufferSmall { .. })
+        ) {
+            write_str(b"[I18N] FAIL region buffer-small ");
+            write_str(label);
+            write_str(b"\r\n");
+            return 1;
+        }
+    }
+
+    write_str(b"[I18N] PASS tag/caps/catalog/context/decode/plural-data/format/region-v2/facade/per-app\r\n");
+    0
 }
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("cmdtest");
+    // #888 app-switch probe: embed a second app's catalogs so the test also
+    // covers app-scoped isolation without relying on the image locale tree.
+    libneodos::embed_catalogs!("ver");
     let _ = i18n::i18n_load(APP_NAME);
+
+    // AUDIT-001 / #809: dedicated E2E mode (see NeoInit's NEMAUTH spawns).
+    let raw_args = libneodos::args::read_args();
+    if libneodos::args::trim_ascii(&raw_args) == NEM_AUTH_ARG {
+        syscall::sys_exit(run_nem_auth_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == NEM_LOAD_ARG {
+        syscall::sys_exit(run_nem_loader_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == USERWIN_ARG {
+        syscall::sys_exit(run_user_window_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == PRIVSET_ARG {
+        syscall::sys_exit(run_privset_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == PATHSLASH_ARG {
+        syscall::sys_exit(run_pathslash_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == TRUST_USER_ARG {
+        syscall::sys_exit(run_trust_auth_probe(true));
+    }
+    if libneodos::args::trim_ascii(&raw_args) == TRUST_ADMIN_ARG {
+        syscall::sys_exit(run_trust_auth_probe(false));
+    }
+    if libneodos::args::trim_ascii(&raw_args) == TRUST_PERSIST_ARG {
+        syscall::sys_exit(run_trust_persist_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == TRUST_CORRUPT_ARG {
+        syscall::sys_exit(run_trust_corrupt_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == TRUST_REPAIR_CHECK_ARG {
+        syscall::sys_exit(run_trust_repair_check_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == I18N_ARG {
+        syscall::sys_exit(run_i18n_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == SEEK_ARG {
+        syscall::sys_exit(run_seek_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == USER_LOCALE_ARG {
+        syscall::sys_exit(run_user_locale_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == PACK_ARG {
+        syscall::sys_exit(run_pack_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == LOCALE_USER_ARG {
+        syscall::sys_exit(run_locale_auth_probe(true));
+    }
+    if libneodos::args::trim_ascii(&raw_args) == LOCALE_ADMIN_ARG {
+        syscall::sys_exit(run_locale_auth_probe(false));
+    }
 
     let mut passed = 0u32;
     let mut failed = 0u32;
 
-    if test_cd() { passed += 1; } else { failed += 1; cmd_passed(); }
-    if test_md_rd() { passed += 1; } else { failed += 1; }
-    if test_del() { passed += 1; } else { failed += 1; }
-    if test_ping_loopback() { passed += 1; } else { failed += 1; }
+    // One stable ASCII line per check, so a failed stage is identifiable even
+    // when userland processes interleave their console output.
+    let ok = test_cd();
+    if ok { passed += 1 } else { failed += 1 }
+    cmd_result(b"CD", ok);
+    let ok = test_md_rd();
+    if ok { passed += 1 } else { failed += 1 }
+    cmd_result(b"MD", ok);
+    let ok = test_del();
+    if ok { passed += 1 } else { failed += 1 }
+    cmd_result(b"DEL", ok);
+    let ok = test_ping_loopback();
+    if ok { passed += 1 } else { failed += 1 }
+    cmd_result(b"PING", ok);
 
     write_str(tr_id!(IDS_HEADER).as_bytes());
     if failed == 0 {

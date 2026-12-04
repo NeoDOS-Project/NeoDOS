@@ -198,4 +198,3 @@ instrument the **`iretq`/switch-out frame** itself across the K355 idle
 hand-off and the syscall/timer return paths: verify the frame a CPU is about to
 `iretq` into (RIP/CS/RFLAGS/RSP/SS) belongs to the selected thread's
 `kernel_stack_top`, and flag any mismatch (`[IRETQ_BAD_FRAME]`) before the fault.
-

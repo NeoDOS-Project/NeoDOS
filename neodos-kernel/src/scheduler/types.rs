@@ -181,6 +181,8 @@ pub struct Kthread {
     pub r10: u64,  pub r11: u64,  pub r12: u64,  pub r13: u64,
     pub r14: u64,  pub r15: u64,  pub rbp: u64,
     pub rsp: u64,  pub rip: u64,  pub rflags: u64,
+    /// FPU/SIMD state (#471), saved/restored on context switch.
+    pub fx: crate::arch::x64::fpu::FxArea,
     pub tid: u32,
     pub pid: u32,
     pub state: ThreadState,
@@ -293,7 +295,7 @@ pub struct Eprocess {
     pub exit_code: i64,
     pub obj_id: Option<ObId>,
     pub ob_id: Option<ObId>,
-    pub address_space: crate::scheduler::address_space::AddressSpace,
+    pub address_space: crate::memory::address_space::AddressSpace,
     pub token: Token,
     pub vt_num: u8,
     pub args: [u8; 256],

@@ -27,12 +27,23 @@
 //! Completion callbacks are dispatched via the high-priority work queue.
 
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
+use crate::slot_table::SlotTable;
 use crate::work_queue::WORK_QUEUE;
 use crate::{test_case, test_eq, test_ne, test_true};
 
 const IRP_POOL_SIZE: usize = 64;
+
+/// Number of `irp_alloc` calls rejected because the slot for the generated ID
+/// was still in use (pool exhausted or `id % IRP_POOL_SIZE` collision).
+static IRP_ALLOC_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Total number of IRP allocations rejected by the pool.
+#[inline]
+pub fn irp_alloc_failures() -> u64 {
+    IRP_ALLOC_FAILURES.load(Ordering::Relaxed)
+}
 
 /// Magic number for IRP waiting — F-03 full-width 64-bit: high 32 tag, low 32 id.
 pub const IRP_WAIT_MAGIC: u64 = 0xAAAA_0000_0000_0000;
@@ -82,48 +93,41 @@ pub struct IrpParams {
     pub id: IrpId,
 }
 
-struct IrpSlot {
-    in_use: bool,
-    irp: Irp,
-}
-
 pub(crate) struct IrpPoolInner {
-    slots: [IrpSlot; IRP_POOL_SIZE],
+    slots: SlotTable<Irp, IRP_POOL_SIZE>,
 }
 
 impl IrpPoolInner {
+    fn new_irp(id: IrpId) -> Irp {
+        Irp {
+            id,
+            op: IrpOp::Read,
+            lba: 0,
+            count: 0,
+            buf: core::ptr::null_mut(),
+            buf_len: 0,
+            status: IrpStatus::Pending,
+            callback: None,
+            callback_ctx: core::ptr::null_mut(),
+            waiting_pid: None,
+        }
+    }
+
     fn alloc(&mut self, id: IrpId) -> Option<&mut Irp> {
         let idx = (id as usize) % IRP_POOL_SIZE;
-        if self.slots[idx].in_use {
-            return None;
-        }
-        self.slots[idx] = IrpSlot {
-            in_use: true,
-            irp: Irp {
-                id,
-                op: IrpOp::Read,
-                lba: 0,
-                count: 0,
-                buf: core::ptr::null_mut(),
-                buf_len: 0,
-                status: IrpStatus::Pending,
-                callback: None,
-                callback_ctx: core::ptr::null_mut(),
-                waiting_pid: None,
-            },
-        };
-        Some(&mut self.slots[idx].irp)
+        self.slots.alloc_at(idx, Self::new_irp(id)).ok()?;
+        self.slots.get_mut(idx)
     }
 
     fn free(&mut self, id: IrpId) {
         let idx = (id as usize) % IRP_POOL_SIZE;
-        self.slots[idx].in_use = false;
+        self.slots.free(idx);
     }
 
     pub fn get_mut(&mut self, id: IrpId) -> Option<&mut Irp> {
         let idx = (id as usize) % IRP_POOL_SIZE;
-        if self.slots[idx].in_use && self.slots[idx].irp.id == id {
-            Some(&mut self.slots[idx].irp)
+        if self.slots.get(idx).is_some_and(|irp| irp.id == id) {
+            self.slots.get_mut(idx)
         } else {
             None
         }
@@ -141,24 +145,9 @@ unsafe impl Sync for IrpPool {}
 
 impl IrpPool {
     pub const fn new() -> Self {
-        const EMPTY_SLOT: IrpSlot = IrpSlot {
-            in_use: false,
-            irp: Irp {
-                id: 0,
-                op: IrpOp::Read,
-                lba: 0,
-                count: 0,
-                buf: core::ptr::null_mut::<u8>(),
-                buf_len: 0,
-                status: IrpStatus::Pending,
-                callback: None,
-                callback_ctx: core::ptr::null_mut::<u8>(),
-                waiting_pid: None,
-            },
-        };
         IrpPool {
             inner: Mutex::new(IrpPoolInner {
-                slots: [EMPTY_SLOT; IRP_POOL_SIZE],
+                slots: SlotTable::new(),
             }),
             next_id: AtomicU32::new(1),
         }
@@ -189,7 +178,13 @@ pub fn irp_alloc(
 ) -> Option<IrpId> {
     let id = IRP_POOL.next_id.fetch_add(1, Ordering::Relaxed);
     with_pool(|pool| {
-        let irp = pool.alloc(id)?;
+        let irp = match pool.alloc(id) {
+            Some(irp) => irp,
+            None => {
+                IRP_ALLOC_FAILURES.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        };
         irp.op = op;
         irp.lba = lba;
         irp.count = count;
@@ -257,7 +252,7 @@ fn irp_wake_waiter(pid: u32) {
         {
             k.waiting_for = None;
             crate::scheduler::Scheduler::make_thread_ready(k);
-            crate::syscall::set_need_resched();
+            crate::scheduler::request_resched();
         }
     }
 }
@@ -294,7 +289,9 @@ pub fn irp_complete(irp_id: IrpId, status: IrpStatus) {
                 WORK_QUEUE.process_high();
             });
             if !WORK_QUEUE.push_high(irp_cb_dispatch, ptr) {
-                let _ = unsafe { Box::from_raw(ptr.cast::<IrpCbDispatch>()) };
+                // The queue is still full after draining it: run the completion
+                // inline so a full queue can never lose a driver callback.
+                irp_cb_dispatch(ptr);
             }
         }
     }
@@ -416,6 +413,23 @@ fn test_irp_free_reuse() -> Result<(), &'static str> {
         .ok_or("alloc2 failed")?;
     test_true!(id2 != 0);
     irp_free(id2);
+    Ok(())
+}
+
+fn test_irp_alloc_exhaustion_counted() -> Result<(), &'static str> {
+    let before = irp_alloc_failures();
+    let mut ids = alloc::vec::Vec::new();
+    loop {
+        match irp_alloc(IrpOp::Read, 0, 1, core::ptr::null_mut(), 512, None, core::ptr::null_mut()) {
+            Some(id) => ids.push(id),
+            None => break,
+        }
+    }
+    test_true!(ids.len() <= IRP_POOL_SIZE);
+    test_eq!(irp_alloc_failures(), before + 1);
+    for id in ids {
+        irp_free(id);
+    }
     Ok(())
 }
 
@@ -684,6 +698,7 @@ pub fn register_tests() {
     test_case!("irp_error_status", { test_irp_error_status()?; });
     test_case!("irp_alloc_unique_ids", { test_irp_alloc_unique_ids()?; });
     test_case!("irp_free_reuse", { test_irp_free_reuse()?; });
+    test_case!("irp_alloc_exhaustion_counted", { test_irp_alloc_exhaustion_counted()?; });
     test_case!("irp_queue_fifo", { test_irp_queue_fifo()?; });
     test_case!("irp_queue_wraparound", { test_irp_queue_wraparound()?; });
     test_case!("irp_callback_dispatched", { test_irp_callback_dispatched()?; });

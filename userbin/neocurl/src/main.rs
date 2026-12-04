@@ -8,15 +8,15 @@
 //!
 //! ```text
 //! neocurl URL                    GET; body to stdout
-//! neocurl -I URL                 HEAD; response headers to stdout
-//! neocurl -i URL                 include response headers before the body
-//! neocurl -d DATA URL            POST (application/x-www-form-urlencoded)
-//! neocurl -d @- URL              POST with the body read from stdin
-//! neocurl -o FILE URL            stream the body to a file
-//! neocurl --max-time MS URL      total deadline in milliseconds
-//! neocurl --max-bytes N URL      body limit (0 = unlimited)
-//! neocurl --ca FILE URL          HTTPS trust anchor (DER; test fixture only)
-//! neocurl -s URL                 silent: no status summary on stderr
+//! neocurl /HEAD URL              HEAD; response headers to stdout
+//! neocurl /INCLUDE URL           include response headers before the body
+//! neocurl /DATA:<data> URL       POST (application/x-www-form-urlencoded)
+//! neocurl /DATA:@- URL           POST with the body read from stdin
+//! neocurl /OUT:<file> URL        stream the body to a file
+//! neocurl /MAX-TIME:<ms> URL     total deadline in milliseconds
+//! neocurl /MAX-BYTES:<n> URL     body limit (0 = unlimited)
+//! neocurl /CA:<file> URL         HTTPS trust anchor (DER; test fixture only)
+//! neocurl /SILENT URL            no status summary on stderr
 //! ```
 //!
 //! Exit codes: `0` success, `1` transfer/parse error, `2` usage error.
@@ -133,7 +133,7 @@ unsafe impl GlobalAlloc for SbrkAlloc {
 #[global_allocator]
 static ALLOC: SbrkAlloc = SbrkAlloc;
 
-const USAGE: &[u8] = b"usage: neocurl [-I] [-i] [-s] [-d DATA | -d @-] [-o FILE] [--max-time MS] [--max-bytes N] URL\r\n";
+const USAGE: &[u8] = b"usage: neocurl [/HEAD] [/INCLUDE] [/SILENT] [/DATA:<data> | /DATA:@-] [/OUT:<file>] [/MAX-TIME:<ms>] [/MAX-BYTES:<n>] URL\r\n";
 const MAX_STDIN_BODY: usize = 256 * 1024;
 const WRITE_CHUNK: usize = 4096;
 
@@ -201,26 +201,60 @@ fn run(raw: &[u8]) -> Result<(), u32> {
         }
     };
     let is_https = url.scheme == Scheme::Https;
-    if is_https && opts.ca.is_none() {
-        fail("HTTPS needs --ca FILE (no system trust store yet)");
-        return Err(1);
-    }
-    let ca_der = match opts.ca {
+    // D8: `--ca` overrides the system trust store; without it the image's
+    // bundle (`\NeoDOS\System\config\roots.der`) is used.
+    let (ca_der, roots) = match opts.ca {
         Some(path) => {
             let Ok(path) = core::str::from_utf8(path) else {
                 fail("invalid --ca path");
                 return Err(1);
             };
             match read_ob_file(path) {
-                Ok(data) => Some(data),
+                Ok(data) => (Some(data.clone()), alloc::vec![data]),
                 Err(()) => {
                     fail("cannot read --ca file");
                     return Err(1);
                 }
             }
         }
-        None => None,
+        None => {
+            // The trust store is revalidated against the trusted clock before
+            // it is handed to TLS. Without a trusted clock the validation
+            // cannot be answered, and the handshake would fail anyway.
+            let now = match libclock::system::trusted_now_unix() {
+                Ok(now) => now,
+                Err(_) => {
+                    fail("system clock not trusted; sync it (ntpd) and retry");
+                    return Err(1);
+                }
+            };
+            // D8: the image's bundle. A stale or future-dated one is worth
+            // saying out loud, but it does not change what we trust: the
+            // anchors themselves are what get verified.
+            match libnet::http_transport::trust_status() {
+                libnet::http_transport::TrustStatus::Missing => {}
+                libnet::http_transport::TrustStatus::Ok => {}
+                libnet::http_transport::TrustStatus::Future => {
+                    if !opts.silent {
+                        fail("warning: trust bundle is dated in the future");
+                    }
+                }
+                libnet::http_transport::TrustStatus::Stale { days } => {
+                    if !opts.silent {
+                        err(b"neocurl: warning: trust bundle is ");
+                        write_u64(2, days.max(0) as u64);
+                        err(b" days old; rebuild the image to refresh it\r\n");
+                    }
+                }
+            }
+            let roots = libnet::http_transport::system_roots(now);
+            (None, roots)
+        }
     };
+    if is_https && roots.is_empty() {
+        fail("no trust anchors: system bundle missing (see --ca)");
+        return Err(1);
+    }
 
     let mut limits = Limits::default();
     if let Some(ms) = opts.max_time_ms {
@@ -278,7 +312,6 @@ fn run(raw: &[u8]) -> Result<(), u32> {
         count: 0,
     };
     let result = if is_https {
-        let roots = alloc::vec![ca_der.unwrap_or_default()];
         let mut transport = HttpsTransport::new(limits, roots);
         execute(&mut transport, &request, &limits, deadline, &mut sink)
     } else {
@@ -296,20 +329,36 @@ fn run(raw: &[u8]) -> Result<(), u32> {
                 err(b" bytes\r\n");
             }
             if out_fd != 1 {
+                let _ = syscall::ob_flush_file(out_fd);
                 let _ = syscall::sys_close(out_fd);
             }
             Ok(())
         }
-        Err(err) => {
+        Err(http_err) => {
             if out_fd != 1 {
+                // A fatal TLS alert can truncate a close-delimited body; do
+                // not leave a partial file behind (#771).
+                let _ = syscall::ob_file_delete(out_fd);
                 let _ = syscall::sys_close(out_fd);
             }
-            fail(err.as_str());
+            fail(http_err.as_str());
             // The HTTP core does not depend on `libtls`, so the TLS reason
             // (clock, trust, cipher, RNG) is reported by the transport.
             let detail = libnet::http_transport::last_tls_error();
             if !detail.is_empty() {
                 fail(detail);
+            }
+            // `--ca` bytes actually handed to libtls: the first four say whether
+            // a DER (30 82 ..) reached the parser or the file came back
+            // truncated/shifted (#748, #753).
+            if let Some(ca) = ca_der.as_deref() {
+                err(b"neocurl: ca ");
+                write_u64(2, ca.len() as u64);
+                err(b" bytes [");
+                for b in ca.iter().take(4) {
+                    write_hex_byte(2, *b);
+                }
+                err(b"]\r\n");
             }
             Err(1)
         }
@@ -390,51 +439,67 @@ fn parse_args(raw: &[u8]) -> Result<Options<'_>, ParseError> {
     let mut i = 0usize;
     while i < count {
         let token = tokens[i];
-        if token == b"-h" || token == b"--help" {
+        if token == b"/?" {
             return Err(ParseError::Help);
-        } else if token == b"-I" || token == b"--head" {
+        } else if libntargs::eq_switch(token, b"/HEAD") {
             opts.head = true;
-        } else if token == b"-i" {
+        } else if libntargs::eq_switch(token, b"/INCLUDE") {
             opts.include = true;
-        } else if token == b"-s" || token == b"--silent" {
+        } else if libntargs::eq_switch(token, b"/SILENT") {
             opts.silent = true;
-        } else if token == b"-d" {
+        } else if libntargs::eq_switch(token, b"/DATA") {
             i += 1;
             let value = *tokens
                 .get(i)
-                .ok_or(ParseError::Message("-d needs a value"))?;
+                .ok_or(ParseError::Message("/DATA needs a value"))?;
             if value == b"@-" {
                 opts.data_stdin = true;
             } else {
                 opts.data = Some(value);
             }
-        } else if token == b"-o" {
+        } else if let Some(value) = libntargs::switch_value(token, b"/DATA") {
+            if value == b"@-" {
+                opts.data_stdin = true;
+            } else {
+                opts.data = Some(value);
+            }
+        } else if libntargs::eq_switch(token, b"/OUT") {
             i += 1;
             let value = *tokens
                 .get(i)
-                .ok_or(ParseError::Message("-o needs a file"))?;
+                .ok_or(ParseError::Message("/OUT needs a file"))?;
             opts.out = Some(value);
-        } else if token == b"--max-time" {
+        } else if let Some(value) = libntargs::switch_value(token, b"/OUT") {
+            opts.out = Some(value);
+        } else if libntargs::eq_switch(token, b"/MAX-TIME") {
             i += 1;
             let value = tokens
                 .get(i)
-                .ok_or(ParseError::Message("--max-time needs milliseconds"))?;
+                .ok_or(ParseError::Message("/MAX-TIME needs milliseconds"))?;
             opts.max_time_ms =
-                Some(parse_u32(value).ok_or(ParseError::Message("invalid --max-time"))?);
-        } else if token == b"--ca" {
+                Some(parse_u32(value).ok_or(ParseError::Message("invalid /MAX-TIME"))?);
+        } else if let Some(value) = libntargs::switch_value(token, b"/MAX-TIME") {
+            opts.max_time_ms =
+                Some(parse_u32(value).ok_or(ParseError::Message("invalid /MAX-TIME"))?);
+        } else if libntargs::eq_switch(token, b"/CA") {
             i += 1;
             let value = *tokens
                 .get(i)
-                .ok_or(ParseError::Message("--ca needs a certificate file"))?;
+                .ok_or(ParseError::Message("/CA needs a certificate file"))?;
             opts.ca = Some(value);
-        } else if token == b"--max-bytes" {
+        } else if let Some(value) = libntargs::switch_value(token, b"/CA") {
+            opts.ca = Some(value);
+        } else if libntargs::eq_switch(token, b"/MAX-BYTES") {
             i += 1;
             let value = tokens
                 .get(i)
-                .ok_or(ParseError::Message("--max-bytes needs a number"))?;
+                .ok_or(ParseError::Message("/MAX-BYTES needs a number"))?;
             opts.max_bytes =
-                Some(parse_u64(value).ok_or(ParseError::Message("invalid --max-bytes"))?);
-        } else if token.first() == Some(&b'-') {
+                Some(parse_u64(value).ok_or(ParseError::Message("invalid /MAX-BYTES"))?);
+        } else if let Some(value) = libntargs::switch_value(token, b"/MAX-BYTES") {
+            opts.max_bytes =
+                Some(parse_u64(value).ok_or(ParseError::Message("invalid /MAX-BYTES"))?);
+        } else if libntargs::is_switch(token) || libntargs::is_gnu_flag(token) {
             return Err(ParseError::Message("unknown option"));
         } else if opts.url.is_some() {
             return Err(ParseError::Message("only one URL is supported"));
@@ -523,6 +588,12 @@ fn write_dec(fd: u8, value: u32) {
         value /= 10;
     }
     let _ = syscall::sys_write(fd, &buf[i..]);
+}
+
+fn write_hex_byte(fd: u8, value: u8) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let _ = syscall::sys_write(fd, &[HEX[(value >> 4) as usize]]);
+    let _ = syscall::sys_write(fd, &[HEX[(value & 0xF) as usize]]);
 }
 
 fn write_u64(fd: u8, mut value: u64) {

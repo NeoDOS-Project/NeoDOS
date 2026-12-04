@@ -17,8 +17,33 @@ mod fs;
 mod session;
 mod keyboard;
 mod random;
+mod power;
+mod sam;
 
 pub use stats::register_ob_stats_tests;
+
+/// Register the Ob query-domain tests (SAM account listing).
+pub fn register_ob_query_tests() {
+    sam::register_tests();
+}
+
+/// Upper bound for a single `ob_query_info`/`ob_set_info` payload. Prevents a
+/// Ring-3 caller from sizing a kernel allocation to the whole user window
+/// (heap-exhaustion DoS, #764). Individual classes remain free to impose
+/// smaller limits.
+pub const MAX_OB_IO_BUF: usize = 64 * 1024;
+
+/// Reject a payload size above [`MAX_OB_IO_BUF`] before any allocation.
+///
+/// Shared by the Ob query, set and snapshot entry points so every path that
+/// sizes a kernel buffer from a Ring-3 argument enforces the same cap (#764).
+pub fn check_ob_io_buf_cap(buf_size: usize) -> Result<(), SyscallError> {
+    if buf_size > MAX_OB_IO_BUF {
+        Err(SyscallError::Inval)
+    } else {
+        Ok(())
+    }
+}
 
 /// True if `info_class` is routed by some query domain. Completeness guard for
 /// ObInfoClass (NEODOS-06/#636, CH-06/#510, AUD-006/#526).
@@ -33,6 +58,8 @@ pub fn info_class_handled(info_class: u32) -> bool {
         || session::handles(info_class)
         || keyboard::handles(info_class)
         || random::handles(info_class)
+        || power::handles(info_class)
+        || sam::handles(info_class)
 }
 
 pub fn handler_ob_query_info(regs: crate::syscall::Registers) -> u64 {
@@ -42,6 +69,9 @@ pub fn handler_ob_query_info(regs: crate::syscall::Registers) -> u64 {
     let buf_size = regs.r8 as usize;
 
     if buf_ptr == 0 || buf_size == 0 {
+        return err_to_u64(SyscallError::Inval);
+    }
+    if check_ob_io_buf_cap(buf_size).is_err() {
         return err_to_u64(SyscallError::Inval);
     }
     if !is_user_ptr_valid(buf_ptr, buf_size as u64) {
@@ -64,6 +94,8 @@ pub fn handler_ob_query_info(regs: crate::syscall::Registers) -> u64 {
         _ if session::handles(info_class) => session::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ if keyboard::handles(info_class) => keyboard::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ if random::handles(info_class) => random::dispatch(info_class, fd, entry, buf_ptr, buf_size),
+        _ if power::handles(info_class) => power::dispatch(info_class, fd, entry, buf_ptr, buf_size),
+        _ if sam::handles(info_class) => sam::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ => err_to_u64(SyscallError::Inval),
     }
 }

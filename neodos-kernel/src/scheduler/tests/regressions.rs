@@ -2106,4 +2106,51 @@ pub fn register() {
         pids.dedup();
         test_eq!(pids.len(), n);
     });
+    test_case!("k765_reap_waits_until_thread_is_not_current", {
+        let mut sched = Scheduler::new();
+        add_test_thread(&mut sched, 2, 10, 0x400000, PRIORITY_NORMAL, ThreadState::Ready);
+        if let Some(k) = sched.find_kthread_mut(2) {
+            Scheduler::remove_from_run_queue(k);
+            k.state = ThreadState::Terminated;
+        }
+        sched.reap_pending.push(2);
+        // Still the current thread: must not free its stack under its feet.
+        set_test_current(&mut sched, 2);
+        test_eq!(sched.reap_terminated(), 0);
+        test_eq!(sched.reap_pending.len(), 1);
+        test_true!(sched.find_kthread(2).is_some());
+        // Switched away: safe to reclaim.
+        set_test_current(&mut sched, IDLE_TID);
+        test_eq!(sched.reap_terminated(), 1);
+        test_true!(sched.find_kthread(2).is_none());
+        if let Some(idx) = sched.eprocesses.iter().position(|e| e.as_ref().is_some_and(|ep| ep.pid == 10)) {
+            sched.clear_eprocess_slot(idx);
+        }
+    });
+
+    test_case!("k765_500_terminated_threads_reclaim_stack_and_slot", {
+        let mut sched = Scheduler::new();
+        set_test_current(&mut sched, IDLE_TID);
+        let base_slots = sched.kthreads.iter().flatten().count();
+        let base_heap = crate::allocator::heap_used_bytes();
+        for i in 0..500u32 {
+            let tid = 2 + i;
+            let pid = 10 + i;
+            add_test_thread(&mut sched, tid, pid, 0x400000, PRIORITY_NORMAL, ThreadState::Ready);
+            if let Some(k) = sched.find_kthread_mut(tid) {
+                Scheduler::remove_from_run_queue(k);
+                k.state = ThreadState::Terminated;
+            }
+            test_true!(sched.find_kthread(tid).is_some());
+            sched.reap_pending.push(tid);
+            test_eq!(sched.reap_terminated(), 1);
+            test_true!(sched.find_kthread(tid).is_none());
+            if let Some(idx) = sched.eprocesses.iter().position(|e| e.as_ref().is_some_and(|ep| ep.pid == pid)) {
+                sched.clear_eprocess_slot(idx);
+            }
+        }
+        test_eq!(sched.kthreads.iter().flatten().count(), base_slots);
+        test_eq!(crate::allocator::heap_used_bytes(), base_heap);
+    });
+
 }

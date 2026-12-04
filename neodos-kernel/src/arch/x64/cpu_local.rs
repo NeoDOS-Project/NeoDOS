@@ -523,6 +523,12 @@ pub fn kprcb_page(cpu_id: usize) -> Option<u64> {
     if addr == 0 { None } else { Some(addr) }
 }
 
+/// APIC ID for a CPU index, or `None` before the AP is online.
+pub fn apic_id(cpu_id: usize) -> Option<u32> {
+    let page = kprcb_page(cpu_id)?;
+    Some(unsafe { (*(page as *const Kprcb)).apic_id })
+}
+
 /// Set the APIC ID for a CPU's KPRCB.
 pub fn set_apic_id(cpu_id: usize, apic_id: u32) {
     if let Some(page) = kprcb_page(cpu_id) {

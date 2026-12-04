@@ -1,0 +1,13 @@
+[meta]
+app = "netapplier"
+language = "ca-ES"
+
+[ids]
+"startup" = 1001
+"notify.enabled" = 1002
+"applied" = 1003
+
+[strings]
+"startup" = "\r\n[netapplier] Servei de configuració de xarxa iniciat\r\n"
+"notify.enabled" = "[netapplier] notificacions de canvi de configuració habilitades\r\n"
+"applied" = "[netapplier] configuració del Registre aplicada a la NIC "

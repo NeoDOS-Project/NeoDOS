@@ -14,14 +14,14 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "label";
-const IDS_VOL_IN: u32 = 1005;
-const IDS_IS: u32 = 1006;
-const IDS_HAS_NO_LABEL: u32 = 1007;
-const IDS_IS_NOW: u32 = 1008;
-const IDS_ERR_INVALID_DRIVE: u32 = 1009;
-const IDS_ERR_INVALID_LABEL: u32 = 1010;
-const IDS_ERR_TOO_LONG: u32 = 1011;
-const IDS_ERR_SETTING_LABEL: u32 = 1012;
+const IDS_VOL_IN: u32 = libneodos::i18n::key_id("label.vol.in");
+const IDS_IS: u32 = libneodos::i18n::key_id("label.is");
+const IDS_HAS_NO_LABEL: u32 = libneodos::i18n::key_id("label.has.no.label");
+const IDS_IS_NOW: u32 = libneodos::i18n::key_id("label.is.now");
+const IDS_ERR_INVALID_DRIVE: u32 = libneodos::i18n::key_id("label.err.invalid.drive");
+const IDS_ERR_INVALID_LABEL: u32 = libneodos::i18n::key_id("label.err.invalid.label");
+const IDS_ERR_TOO_LONG: u32 = libneodos::i18n::key_id("label.err.too.long");
+const IDS_ERR_SETTING_LABEL: u32 = libneodos::i18n::key_id("label.err.setting.label");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -71,6 +71,7 @@ fn print_help() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("label");
     let _ = i18n::i18n_load(APP_NAME);
     let args = libneodos::args::read_args();
     if libneodos::args::is_help_flag(&args) {
@@ -174,7 +175,10 @@ fn set_label(drive: u8, label: &[u8]) {
     let vfs_str = core::str::from_utf8(&vfs_bytes).unwrap_or("C:\\");
     let mut ob_buf = [0u8; 512];
     let ob_path = to_ob_path(vfs_str, &mut ob_buf);
-    match syscall::sys_ob_open(ob_path, libneodos::syscall::ob_access::READ) {
+    match syscall::sys_ob_open(
+        ob_path,
+        libneodos::syscall::ob_access::READ | libneodos::syscall::ob_access::WRITE,
+    ) {
         Ok(fd) => {
             match syscall::sys_ob_set_info(fd, libneodos::syscall::ob_set_info_class::SET_VOLUME_LABEL, label) {
                 Ok(()) => {

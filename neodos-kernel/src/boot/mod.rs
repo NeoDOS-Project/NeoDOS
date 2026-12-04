@@ -4,10 +4,11 @@
 //! mount, scheduler, security, Ring 3 hand-off). `main.rs::rust_start` is the
 //! thin `#[no_mangle]` entrypoint that calls it.
 
+pub mod abi_freeze;
 use crate::*;
-use crate::{BootInfo, BOOTINFO_MAGIC, KERNEL_VERSION, KERNEL_VERSION_CODE};
+use crate::{BootInfo, BOOTINFO_MAGIC, KERNEL_CODENAME, KERNEL_GIT_REV, KERNEL_VERSION, KERNEL_VERSION_CODE};
 use crate::fs::fat32::Fat32Driver;
-use crate::drivers::gpt;
+use crate::fs::vfs::gpt;
 use crate::fs::neodos_v2::NeoDosFsV2;
 use crate::fs::vfs::partition::{PartitionInfo, PART_TYPE_NEODOS, PART_TYPE_ESP};
 use crate::fs::vfs::io::{IoStack, PageCacheLevel};
@@ -43,7 +44,7 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         kwarn!(LogSubsys::Kernel, "Version mismatch: bootloader v{:x}, kernel v{:x}",
             bootloader_version, KERNEL_VERSION_CODE);
     } else {
-        kinfo!(LogSubsys::Kernel, "Bootloader version: v0.10.1 (compatible)");
+        kinfo!(LogSubsys::Kernel, "Bootloader version: v{} (compatible)", env!("CARGO_PKG_VERSION"));
     }
 
     kinfo!(LogSubsys::Kernel, "Graphics initialized: {}x{}", boot_info.fb_info.width, boot_info.fb_info.height);
@@ -53,7 +54,10 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     drivers::ps2::set_leds(0b110); // Caps Lock + Num Lock ON = console ready
 
     println!("========================================");
-    println!("{}", KERNEL_VERSION);
+    println!(
+        "NeoDOS Kernel v{} (git {}) - {}",
+        KERNEL_VERSION, KERNEL_GIT_REV, KERNEL_CODENAME
+    );
     println!("========================================");
 
     // ============================================
@@ -61,6 +65,8 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     // ============================================
     println!("[+] Initializing GDT...");
     arch::x64::init_gdt();
+    // FPU/SSE must be usable before the first Kthread (FXSAVE areas).
+    arch::x64::fpu::init();
 
     println!("[+] Initializing IDT...");
     arch::x64::init_idt();
@@ -86,6 +92,12 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         println!("[!] ACPI power management not available");
     }
     timers::init();
+    arch::x64::smp::set_timer_hooks(
+        timers::apic::init_apic_enable,
+        timers::apic::init_apic_timer_ap,
+        timers::hpet::dump_madt,
+    );
+    arch::x64::paging::set_teb_writer(exception::init_teb_at);
     if timers::active() == timers::TimerSource::Hpet {
         println!("[+] Initializing APIC timer...");
         if timers::apic::init_apic_timer() {
@@ -208,6 +220,7 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     // support.
     arch::x64::features::detect();
     unsafe { arch::x64::features::enable_on_this_cpu(); }
+    arch::x64::fpu::init();
     println!(
         "[+] Initializing SMP (per-CPU data structures)... [CPU_FEAT] SMEP={}/{} SMAP={}/{} NX={}/{}",
         arch::x64::features::smep_supported(), arch::x64::features::smep_enabled(),
@@ -259,6 +272,9 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         arch::x64::paging::init_custom_page_tables();
     }
     crate::serial_println!("[PAGING] after init_custom_page_tables");
+    if let Some((fb_start, fb_size)) = graphics::framebuffer_range() {
+        unsafe { arch::x64::paging::configure_framebuffer(fb_start, fb_size); }
+    }
 
     // Split heap region huge pages into 4 KB PTs for demand paging
     arch::x64::paging::init_heap_demand_paging();
@@ -442,6 +458,16 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         println!("[+] FAT32 ESP mounted on A:");
     }
 
+    if let Err(letter) = vfs::mount::verify_mount_consistency() {
+        kerror!(LogSubsys::Kernel,
+            "Mount tables disagree for drive {}: Vfs.drives and MountManager are out of sync",
+            letter);
+    }
+
+    // Arch handles the demand-paging fault but must not depend on VFS/globals
+    // (INV-1). Wire the file-backed loader now that the filesystems are up.
+    crate::arch::x64::paging::set_mmap_file_loader(vfs::mmap::load_file_mmap_page);
+
     drivers::ps2::set_leds(0b111); // All ON = storage ready
 
     // A4.4: Initialize Input Manager (VT subsystem)
@@ -469,8 +495,15 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     // Auto-scan and load BOOT .nem drivers first,
     // then SYSTEM .nem drivers.
     // ============================================
+    crate::scheduler::set_foreground_clear_hook(
+        crate::input::manager::clear_foreground_pid,
+    );
     println!("[+] Initializing Boot Driver Loader...");
     drivers::boot_loader::boot_load_all();
+    // INV-1: MSI must not import drivers; wire the pci.nem probe here.
+    crate::interrupts::msi::set_pci_nem_probe(
+        crate::drivers::driver_runtime::pci_nem_active,
+    );
 
     // ============================================
     // PHASE 3.86: Reclaim AHCI port after NEM driver init
@@ -485,6 +518,8 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     drivers::rtc_bridge::init();
     nxl::init_nxl_region();
     drivers::hotreload::init_hot_reload();
+    crate::syscall::set_driver_unload_hook(crate::drivers::hotreload::unload_driver);
+    crate::drivers::nem::loader::hst::set_wake_hook(crate::syscall::wake_blocked_readers);
     nxl::load_nxl();
 
     // ============================================
@@ -671,6 +706,7 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     boot_benchmark::mark(boot_benchmark::BootStage::ShellReady);
 
     // Load benchmark configuration from BOOT.CFG (now that VFS is mounted)
+    boot_benchmark::set_config_reader(bench_config_from_registry);
     boot_benchmark::load_config();
 
     // Detect which storage driver was selected
@@ -695,7 +731,9 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     // Loads NEOINIT.NXE as the init process. NeoInit spawns NEOSHELL.NXE
     // via sys_spawn (RAX=7). When the shell exits, sys_spawn restores
     // NeoInit's code and returns, and NeoInit respawns the shell.
-    crate::globals::LOCK_DIAG.store(true, core::sync::atomic::Ordering::Relaxed);
+    // Lock tracing stays off: enabling it per lock operation floods the serial
+    // port and starves userland at 1 vCPU (#888).
+    crate::globals::LOCK_DIAG.store(false, core::sync::atomic::Ordering::Relaxed);
     crate::serial_println!("[BOOT_PROGRESS] NEOINIT_LOAD_START");
     println!("[+] Loading NeoInit (PID 1, Ring 3)...");
 
@@ -713,9 +751,9 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     kinfo!(LogSubsys::Init, "allocated slot {} at code_base=0x{:x}",
         slot.slot_idx, slot.code_base);
 
-    let mut addr_space = scheduler::address_space::AddressSpace::new();
+    let mut addr_space = memory::address_space::AddressSpace::new();
     let (entry, loaded, boot_name) = {
-        let try_load = |path: &str, addr: &mut scheduler::address_space::AddressSpace| -> Option<u64> {
+        let try_load = |path: &str, addr: &mut memory::address_space::AddressSpace| -> Option<u64> {
             crate::serial_println!("[INIT_DEBUG] before resolve path: {}", path);
             let mut bin_buf = alloc::vec![0u8; 65536];
             let mut result = None;
@@ -737,7 +775,12 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
                     let data = &bin_buf[..size];
                     crate::serial_println!("[BOOT_PROGRESS] NEOINIT_ELF_OK");
                     crate::serial_println!("[INIT_DEBUG] before ELF parse");
-                    if let Ok(r) = elf::load_elf(data, Some(addr), slot.code_base) {
+                    if let Ok(r) = elf::load_elf(
+                        data,
+                        elf::LoadRegion::new(slot.code_base, arch::x64::paging::MAX_BIN_SIZE),
+                        Some(addr),
+                        slot.code_base,
+                    ) {
                         crate::serial_println!("[INIT_DEBUG] after ELF parse: entry=0x{:x}", r.entry);
                         kinfo!(LogSubsys::Init, "ELF load OK: entry=0x{:x}", r.entry);
                         result = Some(r.entry);
@@ -753,7 +796,7 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         };
 
         // Primary: NeoInit.nxe. Fallback: try Neoshell.nxe directly.
-        let mut addr = scheduler::address_space::AddressSpace::new();
+        let mut addr = memory::address_space::AddressSpace::new();
         // Phase 14-A: track the human-readable name of the init binary actually
         // loaded (primary NeoInit, fallback NeoShell).
         let mut boot_name: &str = "neoinit";
@@ -825,3 +868,22 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     crate::hal::halt();
 }
 
+
+/// Registry-backed benchmark flags; kept in boot so `boot_benchmark` does not
+/// depend on the Configuration Manager (INV-1).
+fn bench_config_from_registry() -> Option<(bool, bool)> {
+    let key = crate::cm::cm_open_key(0, "CurrentControlSet\\Control").ok()?;
+    let mut report = true;
+    let mut debug = true;
+    if let Ok(vc) = crate::cm::cm_query_value(key, "BenchmarkReport") {
+        if let Some(v) = vc.as_dword() {
+            report = v != 0;
+        }
+    }
+    if let Ok(vc) = crate::cm::cm_query_value(key, "AhciDebug") {
+        if let Some(v) = vc.as_dword() {
+            debug = v != 0;
+        }
+    }
+    Some((report, debug))
+}

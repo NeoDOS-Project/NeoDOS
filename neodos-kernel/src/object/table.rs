@@ -403,8 +403,7 @@ pub fn ob_create_object_path(
 
     let native_id = match obj_type {
         ObType::Pipe => {
-            let pipe_id = crate::object::pipe::PIPE_MANAGER.alloc()
-                .ok_or(ObError::OutOfMemory)?;
+            let pipe_id = crate::object::pipe::PIPE_MANAGER.alloc()?;
             pipe_id as u64
         }
         _ => attrs as u64,
@@ -435,6 +434,13 @@ pub fn ob_set_object_name(id: ObId, name: &str) -> Result<(), ObError> {
     obj.name[..len].copy_from_slice(&bytes[..len]);
     obj.name[len] = 0;
     Ok(())
+}
+
+/// Kernel-internal name update for VFS operations (rename). Userland renames
+/// go through `ObSetInfo(ObjectName)`, which rejects protected namespaces and
+/// path-like names (AUDIT-004 / #812).
+pub fn ob_set_object_name_trusted(id: ObId, name: &str) -> Result<(), ObError> {
+    ob_set_object_name(id, name)
 }
 
 pub fn ob_set_security(

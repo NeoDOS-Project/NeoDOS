@@ -24,6 +24,79 @@ pub(super) fn dispatch(
             let stdout_fd = ((attrs >> 8) & 0xFF) as u8;
             let stderr_fd = ((attrs >> 16) & 0xFF) as u8;
 
+            // Optional identity override for the child:
+            //   bit 32 — default unprivileged account (NeoInit -> shell);
+            //   bit 33 — the active session passed in bits 40..47 (login UI).
+            // NeoInit's path is admin/SYSTEM only; the session path is gated by
+            // possession of the session handle, which only the login process
+            // gets after authenticating. Tokens are always built by the kernel.
+            const ATTR_SPAWN_USER: u64 = 1u64 << 32;
+            const ATTR_SPAWN_SESSION: u64 = 1u64 << 33;
+            let as_user = attrs & ATTR_SPAWN_USER != 0;
+            let spawn_session = attrs & ATTR_SPAWN_SESSION != 0;
+            if as_user && spawn_session {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let user_token = if spawn_session {
+                let session_fd = ((attrs >> 40) & 0xFF) as u8;
+                let entry = crate::syscall::current_handle_entry(session_fd);
+                if !entry.is_open() {
+                    return err_to_u64(SyscallError::BadF);
+                }
+                let session_id = match crate::security::session::id_for_ob(entry.object_id) {
+                    Some(id) => id,
+                    None => return err_to_u64(SyscallError::Inval),
+                };
+                let caller_pid = crate::hal::without_interrupts(|| {
+                    crate::scheduler::current_scheduler().lock().current_pid()
+                });
+                let token = {
+                    let mgr = crate::security::SESSIONS.lock();
+                    match mgr.get(session_id) {
+                        Some(s) if s.state == crate::security::session::SessionState::Active => {
+                            // Using another process's session requires
+                            // SE_IMPERSONATE_PRIVILEGE; the login UI may use
+                            // the session it just created.
+                            let token = s.token.clone();
+                            let privileged = crate::syscall::is_current_admin()
+                                || s.owner_pid == caller_pid;
+                            match token {
+                                Some(t)
+                                    if privileged
+                                        || t.privileges
+                                            & crate::security::token::SE_IMPERSONATE_PRIVILEGE
+                                            != 0 =>
+                                {
+                                    Some(t)
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                match token {
+                    Some(token) => Some(token),
+                    None => return err_to_u64(SyscallError::Perm),
+                }
+            } else if as_user {
+                if !crate::syscall::is_current_admin() {
+                    return err_to_u64(SyscallError::Perm);
+                }
+                let entry = crate::security::SAM_DB
+                    .lock()
+                    .find_by_username("NeoDOS")
+                    .cloned();
+                match entry {
+                    Some(entry) if !entry.is_disabled() && !entry.is_locked() => {
+                        Some(crate::security::token::Token::from_sam(&entry, 1))
+                    }
+                    _ => return err_to_u64(SyscallError::NoEnt),
+                }
+            } else {
+                None
+            };
+
             let (cwd_drive, cwd_path, parent_pid) = crate::hal::without_interrupts(|| {
                 let s = scheduler::current_scheduler().lock();
                 let pid = s.current_pid();
@@ -47,6 +120,25 @@ pub(super) fn dispatch(
             };
             let child_pid = created.pid;
             crate::serial_println!("[OB] Process spawned: child_pid={} entry=0x{:x}", child_pid, created.entry);
+
+            // The initial thread stays `Suspended` until ObWait hands it off, so
+            // replacing the inherited token here is race-free and keeps
+            // `infra::usermode` free of the SAM/token policy.
+            if let Some(token) = user_token {
+                crate::hal::without_interrupts(|| {
+                    let s = scheduler::current_scheduler();
+                    let mut lock = s.lock();
+                    if let Some(ep) = lock.find_eprocess_mut(child_pid) {
+                        crate::serial_println!(
+                            "[SEC] pid={} spawned as {} (admin={})",
+                            child_pid,
+                            token.sid,
+                            token.is_admin_token()
+                        );
+                        ep.token = token;
+                    }
+                });
+            }
 
             // ── Fix 1.2: per-process args storage ──
             // Atomically copy args from the shared 0x41F000 buffer into the child's

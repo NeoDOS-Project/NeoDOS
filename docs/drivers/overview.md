@@ -211,6 +211,12 @@ DEMAND drivers cannot escalate -- this is a hard security boundary.
 
 Each `hst_*` export function calls `check_cap()` before executing.
 
+> **Security boundary:** capabilities and X4 regions isolate faults and gate
+> the `hst_*` ABI; they are **not** a sandbox against malicious native code.
+> A NEM driver runs in Ring 0 and can bypass `hst_*` with direct MMIO or
+> instructions. Only trusted, authenticated images may be loaded (see
+> #809/#824); Ring 3 drivers and IOMMU mediation remain future work (#58).
+
 ## X4 Driver Isolation
 
 Source: `src/drivers/nem/management/isolation.rs`. Dedicated 16 MB region at
@@ -267,6 +273,24 @@ pub struct BootSummary {
 
 If a BOOT driver fails, the kernel continues (no panic); the driver is marked
 FAULTED and logged. 8 tests.
+
+## Driver registry layers
+
+Driver bookkeeping is split by concern, not duplicated. Every layer is keyed by
+the same `DriverId` and has a different owner:
+
+| Layer | Location | Owns | Lifetime |
+| ------- | -------- | ---- | -------- |
+| `DriverManager` | `management/driver_manager.rs` | Boot-time discovery, matching and load orchestration | Local to the boot loader |
+| `DriverRuntime` / `DRIVER_RUNTIME` | `runtime/runtime.rs` | Certification state machine and per-driver runtime state | Kernel lifetime |
+| `LOADED_DRIVERS` | `loader/runtime.rs` | Callable `init`/`event`/`fini` pointers and HST | Driver loaded |
+| `HOT_RELOAD_REGISTRY` | `management/hotreload.rs` | Reload/unload metadata (entry point, name, category) | Driver loaded |
+| `ISOLATED_REGIONS` | `management/isolation.rs` | Isolated memory regions and permissions | Driver loaded |
+
+Collapsing them into one structure would couple the loader, the isolation layer
+and hot reload without removing a duplicate: each answers a different question
+(what to load, what state it is in, how to call it, how to reload it, where its
+memory lives).
 
 ## Driver diagnostics
 

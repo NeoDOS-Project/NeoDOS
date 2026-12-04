@@ -3,25 +3,25 @@ app = "neolocale"
 language = "en-US"
 
 [ids]
-IDS_TOOL_USAGE = 1001
-IDS_TOOL_VALIDATE = 1002
-IDS_TOOL_STATS = 1003
-IDS_TOOL_DIFF = 1004
-IDS_TOOL_CHECK = 1005
-IDS_TOOL_CREATE = 1006
-IDS_STATUS_VALID = 1007
-IDS_STATUS_INVALID = 1008
-IDS_ERROR_CANNOT_OPEN = 1009
-IDS_ERROR_UNKNOWN_CMD = 1010
+"tool.usage" = 1001
+"tool.validate" = 1002
+"tool.stats" = 1003
+"tool.diff" = 1004
+"tool.check" = 1005
+"tool.create" = 1006
+"status.valid" = 1007
+"status.invalid" = 1008
+"error.cannot.open" = 1009
+"error.unknown.cmd" = 1010
 
 [strings]
-IDS_TOOL_USAGE = "NeoLocale v0.2 — NLT translation file tool"
-IDS_TOOL_VALIDATE = "  neolocale validate <file.nlt>     Validate format and structure"
-IDS_TOOL_STATS = "  neolocale stats    <file.nlt>     Show entry statistics"
-IDS_TOOL_DIFF = "  neolocale diff     <f1> <f2>      Key-by-key differences"
-IDS_TOOL_CHECK = "  neolocale check    [dir]          Cross-locale missing check"
-IDS_TOOL_CREATE = "  neolocale create   <app> [locale] Empty NLT scaffold (stdout)"
-IDS_STATUS_VALID = "VALID"
-IDS_STATUS_INVALID = "INVALID"
-IDS_ERROR_CANNOT_OPEN = "ERROR: cannot open file"
-IDS_ERROR_UNKNOWN_CMD = "Unknown command"
+"tool.usage" = "NeoLocale v0.2 — NLT translation file tool"
+"tool.validate" = "  neolocale validate <file.nlt>     Validate format and structure"
+"tool.stats" = "  neolocale stats    <file.nlt>     Show entry statistics"
+"tool.diff" = "  neolocale diff     <f1> <f2>      Key-by-key differences"
+"tool.check" = "  neolocale check    [dir]          Cross-locale missing check"
+"tool.create" = "  neolocale create   <app> [locale] Empty NLT scaffold (stdout)"
+"status.valid" = "VALID"
+"status.invalid" = "INVALID"
+"error.cannot.open" = "ERROR: cannot open file"
+"error.unknown.cmd" = "Unknown command"

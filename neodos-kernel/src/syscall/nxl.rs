@@ -247,7 +247,8 @@ pub fn nxl_load(path: &str) -> Option<u64> {
 
     kinfo!(LogSubsys::Nxl, "Loading '{}' @ slot {} => 0x{:x} (compiled 0x{:x})", path, slot_idx, base, compiled_base);
 
-    let result = match crate::elf::load_elf(data, None, 0) {
+    let region = crate::elf::LoadRegion::new(base, NXL_SLOT_SIZE);
+    let result = match crate::elf::load_elf(data, region, None, 0) {
         Ok(r) => r,
         Err(e) => {
             kerror!(LogSubsys::Nxl, "ELF load failed: {:?}", e);
@@ -281,13 +282,7 @@ pub fn nxl_load(path: &str) -> Option<u64> {
             loaded: true,
             base,
             size: image_size,
-            name: {
-                let mut n = [0u8; 24];
-                let b = path.as_bytes();
-                let l = core::cmp::min(b.len(), 23);
-                n[..l].copy_from_slice(&b[..l]);
-                n
-            },
+            name: nxl_slot_name(path),
         };
     }
 
@@ -343,12 +338,31 @@ fn first_load_vaddr(data: &[u8]) -> Option<u64> {
     min_vaddr
 }
 
-/// 24-byte slot name from an NXL path.
+/// Stable 192-bit reuse key for an NXL path.
+///
+/// The path is canonicalized first (`C:\System\Libraries\x.nxl` and
+/// `C:\NeoDOS\Libraries\x.nxl` are the same file) and hashed
+/// case-insensitively, so the key does not depend on a truncated prefix
+/// (#777). Two different basenames, even if they share the first 23 bytes,
+/// produce different keys.
 fn nxl_slot_name(path: &str) -> [u8; 24] {
+    let canonical = crate::paths::canonicalize(path);
+    let key = canonical.as_deref().unwrap_or(path);
+    let mut h = [
+        0xcbf2_9ce4_8422_2325u64,
+        0x9e37_79b9_7f4a_7c15u64,
+        0xbf58_476d_1ce4_e5b9u64,
+    ];
+    for byte in key.bytes() {
+        let b = byte.to_ascii_lowercase() as u64;
+        h[0] = (h[0] ^ b).wrapping_mul(0x0000_0100_0000_01b3);
+        h[1] = h[1].rotate_left(7) ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h[2] = (h[2] ^ b.wrapping_add(0x9e37)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
     let mut n = [0u8; 24];
-    let b = path.as_bytes();
-    let l = core::cmp::min(b.len(), 23);
-    n[..l].copy_from_slice(&b[..l]);
+    n[..8].copy_from_slice(&h[0].to_le_bytes());
+    n[8..16].copy_from_slice(&h[1].to_le_bytes());
+    n[16..].copy_from_slice(&h[2].to_le_bytes());
     n
 }
 
@@ -597,7 +611,8 @@ fn nxl_load_pie(data: &[u8], image_size: usize, path: &str) -> Option<u64> {
     kinfo!(LogSubsys::Nxl, "Loading PIE '{}' @ slot {} => 0x{:x} (link 0x{:x}, offset 0x{:x})",
         path, slot_idx, base, min_vaddr, load_offset);
 
-    let result = match crate::elf::load_elf(data, None, load_offset) {
+    let region = crate::elf::LoadRegion::new(base, NXL_SLOT_SIZE);
+    let result = match crate::elf::load_elf(data, region, None, load_offset) {
         Ok(r) => r,
         Err(e) => {
             kerror!(LogSubsys::Nxl, "PIE ELF load failed for '{}': {:?}", path, e);
@@ -867,7 +882,31 @@ fn build_synthetic_import_elf(sym_name: &[u8]) -> alloc::vec::Vec<u8> {
 pub fn register_nxl_tests() {
     use crate::test_case;
     use crate::test_eq;
+    use crate::test_ne;
     use crate::test_true;
+
+    test_case!("nxl_reuse_key_is_canonical_and_not_a_prefix", {
+        // Both spellings resolve to the same file and must share the key.
+        test_eq!(
+            nxl_slot_name("C:\\NeoDOS\\Libraries\\math.nxl"),
+            nxl_slot_name("C:\\System\\Libraries\\math.nxl")
+        );
+        // Differing after byte 23 of the old truncated name: different keys.
+        test_ne!(
+            nxl_slot_name("C:\\NeoDOS\\Libraries\\aaaaaaaaaaaaaaaaaaaaaaa1.nxl"),
+            nxl_slot_name("C:\\NeoDOS\\Libraries\\aaaaaaaaaaaaaaaaaaaaaaa2.nxl")
+        );
+    });
+
+    test_case!("nxl_same_library_two_spellings_reuses_the_base", {
+        let Some(first) = nxl_load("C:\\System\\Libraries\\math.nxl") else {
+            return Err("math.nxl not loaded");
+        };
+        let Some(second) = nxl_load("C:\\NeoDOS\\Libraries\\math.nxl") else {
+            return Err("math.nxl legacy path not loaded");
+        };
+        test_eq!(first, second);
+    });
 
     // `math.nxl` is a userland (PIE) library; tests load it on demand.
     test_case!("nxl_pie_math_export_table", {

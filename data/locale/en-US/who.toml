@@ -1,0 +1,27 @@
+[meta]
+app = "who"
+language = "en-US"
+
+[ids]
+"err.no.sessions" = 1001
+"err.enum" = 1002
+"no.active.sessions" = 1003
+"header" = 1004
+"state.active" = 1005
+"state.locked" = 1006
+"state.disconnected" = 1007
+"state.loggedoff" = 1008
+"admin.yes" = 1009
+"admin.no" = 1010
+
+[strings]
+"err.no.sessions" = "who: no sessions"
+"err.enum" = "who: could not enumerate \\Session"
+"no.active.sessions" = "No active sessions"
+"header" = "ID  User             SID                          State        VT Proc Admin"
+"state.active" = "Active"
+"state.locked" = "Locked"
+"state.disconnected" = "Disconnected"
+"state.loggedoff" = "LoggedOff"
+"admin.yes" = "yes"
+"admin.no" = "no"

@@ -3,13 +3,13 @@ app = "echo"
 language = "es-ES"
 
 [ids]
-IDS_USAGE = 1001
-IDS_USAGE_LINE2 = 1002
-IDS_USAGE_LINE3 = 1003
-IDS_USAGE_LINE4 = 1004
+"usage" = 1001
+"usage.line2" = 1002
+"usage.line3" = 1003
+"usage.line4" = 1004
 
 [strings]
-IDS_USAGE = "ECHO [texto]"
-IDS_USAGE_LINE2 = "  Imprime texto."
-IDS_USAGE_LINE3 = "  ECHO                imprime una línea en blanco."
-IDS_USAGE_LINE4 = "  ECHO Hola mundo    imprime \"Hola mundo\"."
+"usage" = "ECHO [texto]"
+"usage.line2" = "  Imprime texto."
+"usage.line3" = "  ECHO                imprime una línea en blanco."
+"usage.line4" = "  ECHO Hola mundo    imprime \"Hola mundo\"."

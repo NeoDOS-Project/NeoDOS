@@ -291,6 +291,46 @@ impl PageCache {
         Ok(())
     }
 
+    /// Flush the dirty pages whose sector LBA falls in `[start_lba, end_lba)`.
+    ///
+    /// Used to commit an extent before its metadata (directory entry +
+    /// superblock) is published: data -> metadata ordering (#757).
+    pub fn flush_range(
+        &mut self,
+        dev_tag: u64,
+        start_lba: u64,
+        end_lba: u64,
+        dev: &mut dyn BlockDevice,
+    ) -> Result<(), ()> {
+        for i in 0..CACHE_SIZE {
+            if !self.slots[i].valid
+                || !self.slots[i].dirty
+                || self.slots[i].write_pending
+                || self.slots[i].dev_tag != dev_tag
+            {
+                continue;
+            }
+            let lba = self.slots[i].lba;
+            if lba < start_lba || lba >= end_lba {
+                continue;
+            }
+            let dirty = self.slots[i].dirty_sectors;
+            for s in 0..8u8 {
+                if (dirty >> s) & 1 != 0 {
+                    let offset = (s as usize) * 512;
+                    let mut sector = [0u8; 512];
+                    sector.copy_from_slice(&self.slots[i].data[offset..offset + 512]);
+                    dev.write_sector(lba + s as u64, &sector)?;
+                }
+            }
+            self.slots[i].dirty = false;
+            self.slots[i].dirty_sectors = 0;
+            self.dirty_count = self.dirty_count.saturating_sub(1);
+            self.dirty_flushes += 1;
+        }
+        Ok(())
+    }
+
     // ── Invalidation ───────────────────────────────────────────────
 
     pub fn invalidate_inode(&mut self, drive_id: u8, inode: u32) {

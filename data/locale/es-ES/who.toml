@@ -1,0 +1,27 @@
+[meta]
+app = "who"
+language = "es-ES"
+
+[ids]
+"err.no.sessions" = 1001
+"err.enum" = 1002
+"no.active.sessions" = 1003
+"header" = 1004
+"state.active" = 1005
+"state.locked" = 1006
+"state.disconnected" = 1007
+"state.loggedoff" = 1008
+"admin.yes" = 1009
+"admin.no" = 1010
+
+[strings]
+"err.no.sessions" = "who: no hay sesiones"
+"err.enum" = "who: no se pudo enumerar \\Session"
+"no.active.sessions" = "No hay sesiones activas"
+"header" = "ID  Usuario          SID                          Estado       VT Proc Admin"
+"state.active" = "Activa"
+"state.locked" = "Bloqueada"
+"state.disconnected" = "Desconectada"
+"state.loggedoff" = "Cerrada"
+"admin.yes" = "si"
+"admin.no" = "no"

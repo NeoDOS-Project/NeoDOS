@@ -3,23 +3,23 @@ use libneodos::tr_id;
 use core;
 
 // ── String IDs (from TOML) ──
-const IDS_STARTUP_HINT: u32 = 1001;
-const IDS_INVALID_DRIVE: u32 = 1002;
-const IDS_OB_WAIT_ERROR: u32 = 1003;
-const IDS_CD_NOT_FOUND: u32 = 1004;
-const IDS_BAD_COMMAND: u32 = 1005;
-const IDS_PIPE_ERROR: u32 = 1006;
-const IDS_PIPE_SYNTAX: u32 = 1007;
-const IDS_PIPE_BUILTIN: u32 = 1008;
-const IDS_CALL_USAGE: u32 = 1009;
-const IDS_CALL_NOT_FOUND: u32 = 1010;
-const IDS_CALL_READ_ERROR: u32 = 1011;
-const IDS_PROMPT_PAUSE: u32 = 1012;
-const IDS_LOCALE_CURRENT: u32 = 1013;
-const IDS_LOCALE_AVAILABLE: u32 = 1014;
-const IDS_LOCALE_SET_OK: u32 = 1015;
-const IDS_LOCALE_SET_ERR: u32 = 1016;
-const IDS_LOCALE_USAGE: u32 = 1017;
+const IDS_STARTUP_HINT: u32 = libneodos::i18n::key_id("neoshell.startup.hint");
+const IDS_INVALID_DRIVE: u32 = libneodos::i18n::key_id("neoshell.invalid.drive");
+const IDS_OB_WAIT_ERROR: u32 = libneodos::i18n::key_id("neoshell.ob.wait.error");
+const IDS_CD_NOT_FOUND: u32 = libneodos::i18n::key_id("neoshell.cd.not.found");
+const IDS_BAD_COMMAND: u32 = libneodos::i18n::key_id("neoshell.bad.command");
+const IDS_PIPE_ERROR: u32 = libneodos::i18n::key_id("neoshell.pipe.error");
+const IDS_PIPE_SYNTAX: u32 = libneodos::i18n::key_id("neoshell.pipe.syntax");
+const IDS_PIPE_BUILTIN: u32 = libneodos::i18n::key_id("neoshell.pipe.builtin");
+const IDS_CALL_USAGE: u32 = libneodos::i18n::key_id("neoshell.call.usage");
+const IDS_CALL_NOT_FOUND: u32 = libneodos::i18n::key_id("neoshell.call.not.found");
+const IDS_CALL_READ_ERROR: u32 = libneodos::i18n::key_id("neoshell.call.read.error");
+const IDS_PROMPT_PAUSE: u32 = libneodos::i18n::key_id("neoshell.prompt.pause");
+const IDS_LOCALE_CURRENT: u32 = libneodos::i18n::key_id("neoshell.locale.current");
+const IDS_LOCALE_AVAILABLE: u32 = libneodos::i18n::key_id("neoshell.locale.available");
+const IDS_LOCALE_SET_OK: u32 = libneodos::i18n::key_id("neoshell.locale.set.ok");
+const IDS_LOCALE_SET_ERR: u32 = libneodos::i18n::key_id("neoshell.locale.set.err");
+const IDS_LOCALE_USAGE: u32 = libneodos::i18n::key_id("neoshell.locale.usage");
 
 use neoshell_lib::env::{EnvVar, MAX_ENV};
 use neoshell_lib::pipeline::{self, MAX_PIPELINE};
@@ -371,16 +371,31 @@ impl Shell {
             }
             _ => {
                 write_str(b"\r\n");
-                unsafe { let d = ARGS_ADDR as *mut u8; d.write_bytes(0,256); let n=args_slice.len().min(255); core::ptr::copy_nonoverlapping(args_slice.as_ptr(),d,n); d.add(n).write(0); }
-                const ALIASES: &[(&[u8], &[u8])] = &[
-                    (b"HELP", b"COREHELP"), (b"DIR", b"COREDIR"), (b"CLS", b"CORECLS"),
-                    (b"MD", b"COREMD"), (b"RD", b"CORERD"), (b"DEL", b"COREDEL"),
-                    (b"REN", b"COREREN"), (b"COPY", b"CORECOPY"), (b"TYPE", b"CORETYPE"),
-                    (b"TIME", b"DATETIME"), (b"DATE", b"DATETIME"),
+                // (alias, target, argument prefix). RUNAS reuses the logon
+                // binary with the `runas` mode argument (#40/#67).
+                const ALIASES: &[(&[u8], &[u8], &[u8])] = &[
+                    (b"HELP", b"COREHELP", b""), (b"DIR", b"COREDIR", b""), (b"CLS", b"CORECLS", b""),
+                    (b"MD", b"COREMD", b""), (b"RD", b"CORERD", b""), (b"DEL", b"COREDEL", b""),
+                    (b"REN", b"COREREN", b""), (b"COPY", b"CORECOPY", b""), (b"TYPE", b"CORETYPE", b""),
+                    (b"TIME", b"DATETIME", b""), (b"DATE", b"DATETIME", b""),
+                    (b"LOGON", b"NEOLOGON", b""), (b"RUNAS", b"NEOLOGON", b"runas "),
                 ];
                 let cmd = &cu[..cul];
-                let alias = ALIASES.iter().find(|(a,_)| *a == cmd).map(|(_,t)| *t);
-                let names = if let Some(a) = alias { &[cmd, a] } else { &[cmd][..] };
+                let alias = ALIASES.iter().find(|(a,_,_)| *a == cmd).map(|(_,t,p)| (*t,*p));
+                let names = if let Some((target, _)) = alias { &[cmd, target] } else { &[cmd][..] };
+                let arg_prefix = alias.map(|(_, p)| p).unwrap_or(b"");
+                unsafe {
+                    let d = ARGS_ADDR as *mut u8;
+                    d.write_bytes(0, 256);
+                    let mut n = 0usize;
+                    let pl = arg_prefix.len().min(255);
+                    core::ptr::copy_nonoverlapping(arg_prefix.as_ptr(), d, pl);
+                    n += pl;
+                    let al = args_slice.len().min(255 - n);
+                    core::ptr::copy_nonoverlapping(args_slice.as_ptr(), d.add(n), al);
+                    n += al;
+                    d.add(n).write(0);
+                }
                 let mut ok = false;
                 for name in names {
                     if let Ok(full) = self.resolve_path(name) {
@@ -652,7 +667,52 @@ impl Shell {
 
         console::register_completion(Some(shell_complete));
 
+        // Session-bound shells exit when their login session is closed. The
+        // first shell (legacy session 1) has no registered session and skips
+        // the check.
+        let my_session = syscall::ob_query_token_info()
+            .map(|info| info.session_id)
+            .unwrap_or(0);
+        let mut session_path = [0u8; 24];
+        let mut session_path_len = 0usize;
+        if my_session >= 2 {
+            for &b in b"\\Session\\" {
+                session_path[session_path_len] = b;
+                session_path_len += 1;
+            }
+            let mut v = my_session as u64;
+            let mut digits = [0u8; 10];
+            let mut d = 0usize;
+            while v > 0 {
+                digits[d] = b'0' + (v % 10) as u8;
+                v /= 10;
+                d += 1;
+            }
+            while d > 0 {
+                d -= 1;
+                session_path[session_path_len] = digits[d];
+                session_path_len += 1;
+            }
+        }
+
         loop {
+            if my_session >= 2 {
+                let path = core::str::from_utf8(&session_path[..session_path_len]).unwrap_or("");
+                let alive = match syscall::sys_ob_open(path, syscall::ob_access::READ) {
+                    Ok(fd) => {
+                        let ok = syscall::ob_query_session_info(fd)
+                            .map(|info| info.state == 0)
+                            .unwrap_or(false);
+                        let _ = syscall::sys_close(fd);
+                        ok
+                    }
+                    Err(_) => false,
+                };
+                if !alive {
+                    write_str(b"\r\nSesion finalizada.\r\n");
+                    syscall::sys_exit(0);
+                }
+            }
             let drive = self.get_drive();
             let path = self.env_get(b"PATH").unwrap_or(b"\\Programs");
             set_completion_ctx(drive, path);

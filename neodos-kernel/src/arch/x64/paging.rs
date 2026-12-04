@@ -107,11 +107,12 @@ pub const USER_LIMIT: u64 = 0x0240_0000; // 36 MB (32 MB window, v0.40)
 /// `MAX_BIN_SIZE` is the per-binary read cap (see `usermode::MAX_PROCESS_BIN`).
 /// The user window (`USER_BASE..USER_LIMIT`) tiles into `USER_SLOT_COUNT` slots
 /// of `USER_SLOT_SIZE` each. Raised from 64 KB once `neoshell.nxe` grew past it
-/// (#458).
-pub const MAX_BIN_SIZE: u64 = 192 * 1024;   // 192 KB per user binary
-pub const USER_STACK_SIZE: u64 = 64 * 1024; // 64 KB
-pub const USER_SLOT_SIZE: u64 = MAX_BIN_SIZE + USER_STACK_SIZE; // 256 KB
-pub const USER_SLOT_COUNT: u64 = (USER_LIMIT - USER_BASE) / USER_SLOT_SIZE; // 128
+/// (#458) and from 192 KB when `neocurl.nxe` (crypto + TLS + trust store)
+/// crossed it and the loader silently truncated the image (#755).
+pub const MAX_BIN_SIZE: u64 = 1024 * 1024;  // 1 MB per user binary (#470)
+pub const USER_STACK_SIZE: u64 = 256 * 1024; // 256 KB (#470)
+pub const USER_SLOT_SIZE: u64 = MAX_BIN_SIZE + USER_STACK_SIZE; // 576 KB
+pub const USER_SLOT_COUNT: u64 = (USER_LIMIT - USER_BASE) / USER_SLOT_SIZE; // 58
 
 pub struct UserSlot {
     pub code_base: u64,
@@ -247,6 +248,13 @@ pub fn free_heap_slot(index: u8) {
 pub fn used_heap_slots() -> usize {
     use core::sync::atomic::Ordering;
     HEAP_SLOT_USED[..MAX_HEAP_SLOTS].iter().filter(|s| s.load(Ordering::Relaxed)).count()
+}
+
+/// Number of user slots currently claimed (`alloc_user_slot` minus
+/// `free_user_slot`). Diagnostic and regression surface for slot leaks.
+pub fn used_user_slots() -> usize {
+    use core::sync::atomic::Ordering;
+    SLOT_USED[..USER_SLOT_COUNT as usize].iter().filter(|s| s.load(Ordering::Relaxed)).count()
 }
 
 /// Code base (load address) of user slot `slot_idx`.
@@ -405,6 +413,41 @@ pub static mut PD: [AlignedPageTable; 4] = [
 ///
 /// USER_BASE..USER_LIMIT is additionally marked USER_ACCESSIBLE so Ring 3 can
 /// read and write it.  All other pages stay kernel-only (no USER_ACCESSIBLE).
+
+/// Apply the framebuffer page attributes (UC-) and map >4 GiB ranges.
+/// Called by boot with the range from the graphics layer (arch must not import
+/// `graphics`, INV-1).
+pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) {
+    if fb_size == 0 { return; }
+    crate::hal::without_interrupts(|| {
+        if fb_start < 0x1_0000_0000 {
+            let start_idx = (fb_start / HUGE_PAGE_SIZE) as usize;
+            let end_idx = ((fb_start + fb_size - 1) / HUGE_PAGE_SIZE) as usize;
+            for page_idx in start_idx..=end_idx.min(2047) {
+                let pd_idx = page_idx / 512;
+                let entry_idx = page_idx % 512;
+                if pd_idx < 4 {
+                    let phys = PD[pd_idx].0[entry_idx].addr();
+                    let flags = PD[pd_idx].0[entry_idx].flags() | PageTableFlags::NO_CACHE;
+                    PD[pd_idx].0[entry_idx].set_addr(phys, flags);
+                }
+            }
+            ktrace!(crate::log::LogSubsys::Memory,
+                "FB 0x{:x}..0x{:x}: {} page(s) -> UC-",
+                fb_start, fb_start + fb_size, end_idx - start_idx + 1);
+        }
+    });
+    if fb_start + fb_size > 0x1_0000_0000 {
+        crate::hal::without_interrupts(|| {
+            map_phys_range_above_4g(
+                fb_start,
+                fb_start + fb_size,
+                PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::HUGE_PAGE,
+            );
+        });
+    }
+}
+
 pub unsafe fn init_custom_page_tables() {
     kinfo!(crate::log::LogSubsys::Kernel, "Initializing custom Page Tables...");
 
@@ -435,50 +478,9 @@ pub unsafe fn init_custom_page_tables() {
         }
     }
 
-    // 3.5. Mark framebuffer page(s) as uncacheable (UC-).
-    //      The CPU cache is incoherent with the display controller — writes
-    //      to a Write-Back framebuffer stay in the cache while the scanout
-    //      reads directly from physical DRAM, causing a "slow sweep" as
-    //      dirty lines are gradually evicted.
-    // This runs after `hal::enable_interrupts()`, so the renderer lock must be
-    // taken IRQ-safe (INV-3, Rule 3.5.1).
-    crate::hal::without_interrupts(|| {
-        if let Some(ref renderer) = *crate::graphics::RENDERER.lock() {
-            let fb_start = renderer.fb.base_address;
-            let fb_size = renderer.fb.size;
-            if fb_size > 0 && fb_start < 0x1_0000_0000 {
-                let start_idx = (fb_start / HUGE_PAGE_SIZE) as usize;
-                let end_idx = ((fb_start + fb_size as u64 - 1) / HUGE_PAGE_SIZE) as usize;
-                for page_idx in start_idx..=end_idx.min(2047) {
-                    let pd_idx = page_idx / 512;
-                    let entry_idx = page_idx % 512;
-                    if pd_idx < 4 {
-                        let phys = PD[pd_idx].0[entry_idx].addr();
-                        let flags = PD[pd_idx].0[entry_idx].flags() | PageTableFlags::NO_CACHE;
-                        PD[pd_idx].0[entry_idx].set_addr(phys, flags);
-                    }
-                }
-                ktrace!(crate::log::LogSubsys::Memory,
-                    "FB 0x{:x}..0x{:x}: {} page(s) -> UC-",
-                    fb_start, fb_start + fb_size as u64,
-                    end_idx - start_idx + 1
-                );
-            }
-        }
-    });
 
-    // 4. Map framebuffer if it's above 4 GiB.
-    //    This is common on real hardware with discrete GPUs.
-    crate::hal::without_interrupts(|| {
-        if let Some(ref renderer) = *crate::graphics::RENDERER.lock() {
-            let fb_start = renderer.fb.base_address;
-            let fb_size = renderer.fb.size as u64;
-            if fb_size > 0 && fb_start + fb_size > 0x1_0000_0000 {
-                ktrace!(crate::log::LogSubsys::Memory, "Mapping framebuffer at 0x{:x} ({} MB, extends >4 GiB)", fb_start, fb_size / 0x100000);
-                map_phys_range_above_4g(fb_start, fb_start + fb_size, kernel_flags | PageTableFlags::HUGE_PAGE);
-            }
-        }
-    });
+    // Framebuffer attributes and >4 GiB mapping are applied by boot through
+    // `configure_framebuffer` (arch must not depend on graphics).
 
     // 5. Load our PML4 into CR3.
     let pml4_addr = &PML4 as *const _ as u64;
@@ -577,16 +579,26 @@ pub fn init_mmap_demand_paging() {
 
 /// Allocate a physical 4 KB page and map it as USER_ACCESSIBLE at `virt`.
 /// `virt` must be in the mmap range and 4 KB-aligned.
-pub fn mmap_alloc_page(virt: u64) -> Option<u64> {
+/// PTE flags for a mmap page: USER + PRESENT, writable only when the VMA
+/// allows it, and NX whenever the CPU supports it (W^X, #819 / #639).
+pub(crate) fn mmap_pte_flags(writable: bool) -> u64 {
+    let mut flags = 0x4; // USER_ACCESSIBLE (PRESENT comes from map_page)
+    if writable {
+        flags |= 0x2;
+    }
+    if crate::arch::x64::features::nx_enabled() {
+        flags |= 1u64 << 63;
+    }
+    flags
+}
+
+pub fn mmap_alloc_page(virt: u64, writable: bool) -> Option<u64> {
     if !is_mmap_virtual_addr(virt) || virt & 0xFFF != 0 {
         return None;
     }
     let phys = crate::hal::alloc_page();
     if phys.is_null() { return None; }
-    // PRESENT | WRITABLE | USER_ACCESSIBLE, plus NX when the CPU supports it:
-    // mmap data is never executable (W^X, NEODOS-09 / #639).
-    let nx = if crate::arch::x64::features::nx_enabled() { 1u64 << 63 } else { 0 };
-    let rc = crate::hal::map_page(phys as u64, virt, 0x6 | nx);
+    let rc = crate::hal::map_page(phys as u64, virt, mmap_pte_flags(writable));
     if rc != 0 { return None; }
     Some(phys as u64)
 }
@@ -672,7 +684,7 @@ pub fn handle_mmap_page_fault(virt: u64, user: bool, write: bool) -> bool {
 
     if region.flags & 1 != 0 {
         // Anonymous: allocate zero-filled page
-        match mmap_alloc_page(aligned) {
+        match mmap_alloc_page(aligned, region.prot & 2 != 0) {
             Some(phys) => {
                 ktrace!(crate::log::LogSubsys::Memory, "Demand-alloc anon 4K @ 0x{:x} → phys 0x{:x}", aligned, phys);
                 true
@@ -685,61 +697,33 @@ pub fn handle_mmap_page_fault(virt: u64, user: bool, write: bool) -> bool {
     }
 }
 
-/// Load a single 4 KB page from a file-backed mmap region.
-/// Checks the global PageCache first; on miss, reads via VFS (which populates the cache).
+/// File-backed mmap loader registered by the VFS layer at boot. Arch must not
+/// depend on globals/VFS (INV-1); the boot code wires the hook after mounting.
+type MmapFileLoader = fn(u64, u8, u32, u32, u64, u16) -> bool;
+
+static MMAP_FILE_LOADER: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_mmap_file_loader(loader: MmapFileLoader) {
+    MMAP_FILE_LOADER.store(loader as usize, core::sync::atomic::Ordering::Release);
+}
+
 fn load_file_mmap_page(virt: u64, region: &MmapRegion) -> bool {
-    let offset_in_file = (virt - region.base) as usize;
-    let file_size = region.file_size as usize;
-    let block_num = offset_in_file / 4096;
-
-    let phys = crate::hal::alloc_page();
-    if phys.is_null() { return false; }
-    let phys_addr = phys as u64;
-
-    unsafe { core::ptr::write_bytes(phys_addr as *mut u8, 0, 4096); }
-
-    let bytes_to_read = core::cmp::min(4096, file_size.saturating_sub(offset_in_file));
-    let mut from_cache = false;
-
-    if bytes_to_read > 0 {
-        let dest_slice =
-            unsafe { core::slice::from_raw_parts_mut(phys_addr as *mut u8, bytes_to_read) };
-
-        {
-            // Arch layer: `check-deps` forbids arch -> globals, and this path
-            // runs from the page-fault handler with interrupts already
-            // disabled, so a raw cache peek is safe here. The rest of the
-            // filesystem locks arch does not touch.
-            let pc_lock = crate::globals::PAGE_CACHE.lock();
-            if let Some(cached) = pc_lock.peek_inode(region.drive, region.inode, block_num as u32) {
-                let to_copy = bytes_to_read.min(4096);
-                dest_slice[..to_copy].copy_from_slice(&cached[..to_copy]);
-                from_cache = true;
-            }
-        }
-
-        if !from_cache {
-            let result = crate::globals::with_vfs(|vfs| {
-                vfs.read(region.drive as usize, region.inode, offset_in_file as u64, dest_slice)
-            });
-            if result.is_err() {
-                crate::hal::free_page(phys);
-                return false;
-            }
-        }
-    }
-
-    let rc = crate::hal::map_page(phys_addr, virt, 0x7);
-    if rc != 0 {
-        crate::hal::free_page(phys);
+    let raw = MMAP_FILE_LOADER.load(core::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
         return false;
     }
-
-    kdebug!(crate::log::LogSubsys::Memory,
-        "Demand-load file 4K @ 0x{:x} (inode={}, offset={}, cache={})",
-        virt, region.inode, offset_in_file, from_cache
-    );
-    true
+    // SAFETY: only `set_mmap_file_loader` writes this slot, with a valid
+    // function pointer of this exact type.
+    let loader: MmapFileLoader = unsafe { core::mem::transmute(raw) };
+    loader(
+        virt,
+        region.drive,
+        region.inode,
+        region.file_size,
+        region.base,
+        region.prot,
+    )
 }
 
 /// Split a 2 MB huge page at `virt` into 512 × 4 KB page table entries.
@@ -958,12 +942,8 @@ pub fn handle_teb_page_fault(virt: u64) -> bool {
             crate::hal::free_page(phys);
             return false;
         }
-        // Set self-pointer
-        unsafe {
-            let teb_ptr = aligned as *mut crate::exception::Teb;
-            core::ptr::write(teb_ptr, crate::exception::Teb::new());
-            (*teb_ptr).teb_self = aligned;
-        }
+        // The exception layer initializes the TEB contents; arch only maps it.
+        teb_writer_hook(aligned);
         return true;
     }
     false
@@ -1069,4 +1049,18 @@ pub fn register_paging_tests() {
         });
         test_eq!(value, 0b10);
     });
+}
+
+static TEB_WRITER_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_teb_writer(hook: fn(u64)) {
+    TEB_WRITER_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+fn teb_writer_hook(addr: u64) {
+    let raw = TEB_WRITER_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if raw != 0 {
+        let f: fn(u64) = unsafe { core::mem::transmute(raw) };
+        f(addr);
+    }
 }

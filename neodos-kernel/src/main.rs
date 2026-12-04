@@ -43,6 +43,7 @@ pub use drivers::nem::format as nem;
 mod eventbus;
 mod dpc;
 mod memory;
+mod slot_table;
 pub mod syscall;
 mod apc;
 mod irp;
@@ -71,22 +72,22 @@ mod id_index; // NEODOS-05 (#635): O(1) id index (Obj table + scheduler)
 // Cross-cutting infrastructure now lives under `infra/`.
 mod infra;
 pub use infra::{
-    abi_freeze, boot_benchmark, cpu, elf, globals, handle, invariants, lock_order,
-    nxl, panic_classification, trace, usermode, work_queue,
+    boot_benchmark, cpu, elf, globals, handle, invariants, lock_order,
+    trace, work_queue,
 };
+pub use boot::abi_freeze;
+pub use syscall::{nxl, usermode};
+pub use arch::x64::idt::panic_classification;
 
 use graphics::FramebufferInfo;
 
-pub const KERNEL_VERSION: &str = concat!(
-    "NeoDOS Kernel v",
-    env!("CARGO_PKG_VERSION"),
-    " (git ",
-    env!("NEODOS_GIT_REV"),
-    ") - The Rusty DOS Revival"
-);
+pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const KERNEL_GIT_REV: &str = env!("NEODOS_GIT_REV");
+/// Product codename, kept separate from the exported version string.
+pub const KERNEL_CODENAME: &str = "The Rusty DOS Revival";
 
 const BOOTINFO_MAGIC: u32 = 0x4E444F53; // "NDOS" in ASCII
-const KERNEL_VERSION_CODE: u32 = (52) << 8 | 0; // v0.52.0
+const KERNEL_VERSION_CODE: u32 = (56) << 8 | 1; // v0.56.1
 
 #[repr(C)]
 pub struct BootInfo {

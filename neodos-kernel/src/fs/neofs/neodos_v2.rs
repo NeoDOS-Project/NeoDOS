@@ -38,6 +38,42 @@ pub(super) struct SuperblockNE2 {
     reserved: [u8; 403],
 }
 
+impl SuperblockNE2 {
+    /// Security-table root LBA, stored in the reserved area after the CRC.
+    fn security_lba(&self) -> u64 {
+        u64::from_le_bytes([
+            self.reserved[4], self.reserved[5], self.reserved[6], self.reserved[7],
+            self.reserved[8], self.reserved[9], self.reserved[10], self.reserved[11],
+        ])
+    }
+
+    fn set_security_lba(&mut self, lba: u64) {
+        self.reserved[4..12].copy_from_slice(&lba.to_le_bytes());
+    }
+
+    fn next_security_id(&self) -> u32 {
+        u32::from_le_bytes([
+            self.reserved[12], self.reserved[13], self.reserved[14], self.reserved[15],
+        ])
+    }
+
+    fn set_next_security_id(&mut self, id: u32) {
+        self.reserved[12..16].copy_from_slice(&id.to_le_bytes());
+    }
+
+    /// Security id of the volume root. The root has no parent `DirEntry` to
+    /// hold it field, so it lives in the superblock reserved area (#792).
+    fn root_security_id(&self) -> u32 {
+        u32::from_le_bytes([
+            self.reserved[16], self.reserved[17], self.reserved[18], self.reserved[19],
+        ])
+    }
+
+    fn set_root_security_id(&mut self, id: u32) {
+        self.reserved[16..20].copy_from_slice(&id.to_le_bytes());
+    }
+}
+
 /// Entrada del inode cache: raíz del B-tree del directorio (o del directorio
 /// padre para un fichero), su `DirEntry` tal como vive en el padre, y el inode
 /// del directorio padre (para propagar cambios de raíz hacia arriba).
@@ -83,9 +119,8 @@ impl BTreeIO for NeoDosFsV2 {
         })
     }
 
-    fn write_node(&mut self, node: &BTreeNode) -> u64 {
-        let block_lba = self.freelist.alloc_blocks(1).unwrap_or(0);
-        if block_lba == 0 { return 0; }
+    fn write_node(&mut self, node: &BTreeNode) -> Option<u64> {
+        let block_lba = self.freelist.alloc_blocks(1)?;
         let sector_lba = block_lba * 8;
         let abs_sector = self.io_stack.translate_lba(sector_lba);
         let dev_id = self.io_stack.device_id;
@@ -112,11 +147,116 @@ impl BTreeIO for NeoDosFsV2 {
                 true
             })
         });
-        if ok { block_lba } else { 0 }
+        if ok { Some(block_lba) } else { None }
     }
 }
 
 impl NeoDosFsV2 {
+    /// Serialized security descriptor for an inode, if it has one.
+    pub fn security_bytes(&mut self, inode: u32) -> Option<Vec<u8>> {
+        let id = self
+            .inode_cache
+            .get(inode as usize)
+            .and_then(|x| x.as_ref())
+            .map(|c| c.entry.security_id)?;
+        if id == 0 {
+            return None;
+        }
+        let root = self.sb.security_lba();
+        if root == 0 || root >= self.sb.num_blocks {
+            return None;
+        }
+        BTree::lookup(self, root, &id.to_le_bytes())
+    }
+
+    /// Attach (or replace) the serialized security descriptor of an inode.
+    pub fn set_security_bytes(&mut self, inode: u32, bytes: &[u8]) -> Result<(), VfsError> {
+        if bytes.len() > crate::security::acl::MAX_SECURITY_DESCRIPTOR_BYTES {
+            return Err(VfsError::InvalidPath);
+        }
+        let (mut entry, parent) = self
+            .inode_cache
+            .get(inode as usize)
+            .and_then(|x| x.as_ref())
+            .map(|c| (c.entry.clone(), c.parent))
+            .ok_or(VfsError::NotFound)?;
+
+        let mut id = entry.security_id;
+        if id == 0 {
+            id = self.sb.next_security_id().max(1);
+            self.sb.set_next_security_id(id.saturating_add(1));
+        }
+
+        let mut table_root = self.sb.security_lba();
+        if table_root == 0 {
+            let empty = BTreeNode::new(NodeType::Leaf);
+            table_root = self.write_node(&empty).ok_or(VfsError::NoSpace)?;
+            self.sb.set_security_lba(table_root);
+        }
+
+        let mut garbage = Vec::new();
+        let new_root = BTree::insert_tracked(
+            self,
+            table_root,
+            &id.to_le_bytes(),
+            bytes,
+            &mut garbage,
+        )
+        .ok_or_else(|| self.cow_error())?;
+        self.sb.set_security_lba(new_root);
+
+        // Publish security_id in the parent directory entry. The root has no
+        // parent entry: keep its id in the superblock instead of inserting a
+        // bogus "\\" child into the root tree (#792).
+        let Some(parent) = parent else {
+            self.sb.set_root_security_id(id);
+            for lba in garbage {
+                self.cow_garbage.push((lba, 1));
+            }
+            if let Some(c) = self.inode_cache.get_mut(inode as usize).and_then(|x| x.as_mut()) {
+                c.entry.security_id = id;
+            }
+            return self.save_sb().map_err(|_| VfsError::IOError);
+        };
+        // Resolve the parent's live root: another handle may have COW'd it
+        // since this inode was cached (#756). Refresh the entry too, so the
+        // insert does not resurrect an obsolete DirEntry.
+        let current_dir_root = self.live_dir_root(parent).ok_or(VfsError::IOError)?;
+        let name_str = core::str::from_utf8(&entry.name).map_err(|_| VfsError::InvalidPath)?;
+        let mut live = dir_lookup(self, current_dir_root, name_str).unwrap_or(entry);
+        live.security_id = id;
+        let mut tmp = [0u8; DIRENTRY_SIZE];
+        live.serialize(&mut tmp);
+        let mut dir_garbage = Vec::new();
+        let new_dir_root = BTree::insert_tracked(
+            self,
+            current_dir_root,
+            &live.name,
+            &tmp,
+            &mut dir_garbage,
+        )
+        .ok_or_else(|| self.cow_error())?;
+        // Only free the replaced nodes once the new root is published all the
+        // way to the volume root; otherwise the parent still references them.
+        if !self.propagate_dir_root(parent, new_dir_root) {
+            return Err(VfsError::IOError);
+        }
+        for lba in garbage.into_iter().chain(dir_garbage) {
+            self.cow_garbage.push((lba, 1));
+        }
+        if let Some(c) = self.inode_cache.get_mut(inode as usize).and_then(|x| x.as_mut()) {
+            // A directory's cached root is its own tree; only a file stores
+            // the parent directory's root. Repointing a directory at its
+            // parent's tree made later mkdir/create insert entries into the
+            // wrong directory and produced B-tree cycles (#792).
+            if !c.entry.is_dir() {
+                c.root = new_dir_root;
+            }
+            c.entry = live;
+        }
+        self.save_sb().map_err(|_| VfsError::IOError)
+    }
+
     pub fn new(io_stack: IoStack) -> Result<Self, ()> {
         // Leer el superblock directamente del dispositivo (sin page cache):
         // un remontaje tras escrituras COW no debe observar sectores cacheados.
@@ -147,7 +287,8 @@ impl NeoDosFsV2 {
             num_blocks, num_used, num_free, label_len, label, flags, freelist_lba, snapshot_table_lba, reserved };
 
         let mut inode_cache = Vec::new();
-        let root_entry = DirEntryV2::new_dir("\\");
+        let mut root_entry = DirEntryV2::new_dir("\\");
+        root_entry.security_id = sb.root_security_id();
         inode_cache.push(Some(CachedInode { root: sb.root_btree_lba, entry: root_entry, parent: None }));
         let snapshot_table = if sb.snapshot_table_lba > 0 {
             let mut node_buf = [0u8; NODE_SIZE];
@@ -184,7 +325,23 @@ impl NeoDosFsV2 {
         // persistida y es válida, se carga; en caso contrario se reconstruye
         // recorriendo el árbol de directorios.
         let head = fs.sb.freelist_lba;
-        if head == 0 || !fs.load_freelist(head) {
+        let mut loaded = head != 0 && fs.load_freelist(head);
+        if loaded {
+            // La lista persistida puede ser de un volumen que se quedó a medias
+            // (o de una versión anterior con corrupción): si da por libre un
+            // bloque que el árbol referencia, el siguiente `alloc` lo
+            // reasignaría y rompería un fichero. Reconstruir es barato y deja
+            // el volumen en un estado seguro (#753).
+            if let Some(b) = fs.first_inconsistent_free_block() {
+                kwarn!(
+                    crate::log::LogSubsys::Fs,
+                    "ne2: bloque {} vivo y marcado libre; reconstruyendo la free list",
+                    b
+                );
+                loaded = false;
+            }
+        }
+        if !loaded {
             fs.recover_freelist();
         }
 
@@ -282,10 +439,10 @@ impl NeoDosFsV2 {
     /// Persistir la tabla de snapshots (nodo tipo 4, una sola página) y
     /// actualizar `sb.snapshot_table_lba`. La tabla vacía se representa con
     /// `snapshot_table_lba = 0` (no ocupa bloque).
-    fn save_snapshot_table(&mut self) {
+    fn save_snapshot_table(&mut self) -> Result<(), ()> {
         // Sin cambios desde la última persistencia → nada que hacer.
         if !self.snapshot_dirty {
-            return;
+            return Ok(());
         }
         if self.snapshot_table.snapshot_count() == 0 {
             if self.sb.snapshot_table_lba != 0 {
@@ -293,7 +450,7 @@ impl NeoDosFsV2 {
                 self.sb.snapshot_table_lba = 0;
             }
             self.snapshot_dirty = false;
-            return;
+            return Ok(());
         }
         // Reutilizar el bloque actual (in-place) si ya existe.
         let lba = if self.sb.snapshot_table_lba != 0 {
@@ -301,18 +458,18 @@ impl NeoDosFsV2 {
         } else {
             match self.freelist.alloc(1) {
                 Some((lba, _)) => lba,
-                None => {
-                    self.snapshot_dirty = false;
-                    return;
-                }
+                // Keep the dirty flag: the table is retried by the next save.
+                None => return Err(()),
             }
         };
         let mut buf = [0u8; NODE_SIZE];
         self.snapshot_table.serialize(&mut buf);
-        if self.write_block_raw(lba, &buf) {
-            self.sb.snapshot_table_lba = lba;
+        if !self.write_block_raw(lba, &buf) {
+            return Err(());
         }
+        self.sb.snapshot_table_lba = lba;
         self.snapshot_dirty = false;
+        Ok(())
     }
 
 
@@ -327,23 +484,36 @@ impl NeoDosFsV2 {
             return;
         }
         let garbage = core::mem::take(&mut self.cow_garbage);
+        // Never hand the same range to the free list twice: duplicate entries
+        // in `cow_garbage` would create overlapping free regions and `alloc`
+        // could return one block to two files (#753). `FreeList::free` also
+        // ignores a range that is already free.
+        let mut seen: alloc::vec::Vec<(u64, u32)> = alloc::vec::Vec::new();
         for (lba, len) in garbage {
             // Los bloques 0 (superblock) y 1 (raíz inicial) están reservados:
             // no se reintroducen en la free list.
-            if lba >= 2 && len > 0 {
-                self.freelist.free(lba, len);
+            if lba < 2 || len == 0 || seen.contains(&(lba, len)) {
+                continue;
             }
+            seen.push((lba, len));
+            self.freelist.free(lba, len);
+            // Una página *sucia* cacheada para un bloque que acaba de
+            // liberarse puede volcarse más tarde —después de que la free list
+            // lo entregue a otro fichero— y sobrescribir sus datos. Al liberar,
+            // el contenido del bloque ya no importa: se descarta.
+            invalidate_cache(&self.io_stack, lba * 8, len as u64 * 8);
         }
     }
 
-    /// Reconstruir la free list recorriendo el árbol de directorios actual y los
-    /// de **todos los snapshots**, marcando como usados los nodos B-tree, los
-    /// extents de datos, los bloques 0/1 y el nodo de la tabla de snapshots.
-    /// Necesario porque la free list no se persiste en cada guardado (lazy).
-    fn recover_freelist(&mut self) {
-        let total = self.sb.num_blocks;
+    /// Todos los bloques alcanzables desde las raíces vivas (directorios,
+    /// extents de datos y árboles de snapshots), ordenados y sin duplicados.
+    fn live_blocks(&self) -> Vec<u64> {
         let mut used: Vec<u64> = alloc::vec![0, 1];
         let mut pending: Vec<u64> = Vec::new();
+        // Un árbol corrupto puede encadenar directorios en ciclo (`.`/`..` o
+        // una entrada que apunta a su propia raíz): sin este conjunto el
+        // recorrido no termina.
+        let mut visited: Vec<u64> = Vec::new();
         if self.sb.root_btree_lba != 0 {
             pending.push(self.sb.root_btree_lba);
         }
@@ -354,14 +524,52 @@ impl NeoDosFsV2 {
             }
         }
         while let Some(dir_root) = pending.pop() {
+            if dir_root == 0 || visited.contains(&dir_root) {
+                continue;
+            }
+            if visited.len() >= 65536 {
+                break;
+            }
+            visited.push(dir_root);
             self.collect_directory_blocks(dir_root, &mut used, &mut pending);
         }
         // El nodo de la tabla de snapshots también está en uso.
         if self.sb.snapshot_table_lba != 0 {
             used.push(self.sb.snapshot_table_lba);
         }
+        // La tabla de descriptores de seguridad tiene su propio B-tree y no es
+        // alcanzable desde la raíz de directorios. Si se omite aquí,
+        // `recover_freelist` la marca libre tras cualquier mutación (que deja
+        // `freelist_lba = 0`) y la primera asignación del siguiente montaje
+        // reutiliza sus bloques: los perfiles pierden su DACL.
+        let security_root = self.sb.security_lba();
+        if security_root != 0 {
+            BTree::walk_lbas(self, security_root, &mut |lba| used.push(lba));
+        }
         used.sort_unstable();
         used.dedup();
+        used
+    }
+
+    /// Primer bloque que el árbol referencia y la free list da por libre.
+    fn first_inconsistent_free_block(&self) -> Option<u64> {
+        for lba in self.live_blocks() {
+            if lba >= 2 && self.freelist.contains(lba) {
+                return Some(lba);
+            }
+        }
+        None
+    }
+
+    /// Reconstruir la free list como complemento de los bloques vivos.
+    ///
+    /// Marca como usados los nodos B-tree de **todos** los directorios, sus
+    /// extents de datos, los bloques 0/1, el nodo de la tabla de snapshots y
+    /// los árboles de los snapshots. Necesario porque la free list no se
+    /// persiste en cada guardado (lazy).
+    fn recover_freelist(&mut self) {
+        let total = self.sb.num_blocks;
+        let used = self.live_blocks();
         self.freelist = FreeList::from_used(&used, total);
         self.freelist_chain.clear();
         // Reconstruida: no hace falta persistirla (se reconstruirá al montar).
@@ -390,17 +598,106 @@ impl NeoDosFsV2 {
         let i = self.next_inode; self.next_inode += 1; i
     }
 
+    /// Live B-tree root of a directory inode (#756).
+    ///
+    /// The cached `root` can be stale after another handle COWs the directory.
+    /// Resolve the directory entry through the live tree of its parent,
+    /// recursively up to the volume root. Returns `None` for a deleted/
+    /// inconsistent inode.
+    fn live_dir_root(&self, inode: u32) -> Option<u64> {
+        self.live_dir_root_at(inode, 0)
+    }
+
+    fn live_dir_root_at(&self, inode: u32, depth: usize) -> Option<u64> {
+        if inode == 0 {
+            return Some(self.sb.root_btree_lba);
+        }
+        if depth > 64 {
+            return None;
+        }
+        let cached = self.inode_cache.get(inode as usize).and_then(|x| x.as_ref())?;
+        let parent = cached.parent?;
+        let parent_root = self.live_dir_root_at(parent, depth + 1)?;
+        let name = core::str::from_utf8(&cached.entry.name).ok()?;
+        let entry = dir_lookup(self, parent_root, name)?;
+        if !entry.is_dir() {
+            return None;
+        }
+        Some(entry.extent_lba)
+    }
+
+    /// Current on-disk entry for a file/directory inode (#756). File writes
+    /// must start from the live size/extent, not from the cached snapshot.
+    fn live_entry(&self, inode: u32) -> Option<DirEntryV2> {
+        if inode == 0 {
+            return None;
+        }
+        let cached = self.inode_cache.get(inode as usize).and_then(|x| x.as_ref())?;
+        let parent = cached.parent?;
+        let parent_root = self.live_dir_root(parent)?;
+        let name = core::str::from_utf8(&cached.entry.name).ok()?;
+        dir_lookup(self, parent_root, name)
+    }
+
+    /// Invalidate every cached inode for `(parent, name, is_dir)` after a
+    /// delete, so an old handle cannot resurrect the entry (#756).
+    fn invalidate_cached_child(&mut self, parent: u32, name: &[u8], is_dir: bool) {
+        for slot in self.inode_cache.iter_mut() {
+            if let Some(cached) = slot {
+                if cached.parent == Some(parent)
+                    && cached.entry.is_dir() == is_dir
+                    && cached.entry.name == name
+                {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    /// Update cached entries after a rename (the inode keeps its identity).
+    fn rename_cached_child(&mut self, parent: u32, old: &[u8], new: &[u8], is_dir: bool) {
+        for slot in self.inode_cache.iter_mut() {
+            if let Some(cached) = slot {
+                if cached.parent == Some(parent)
+                    && cached.entry.is_dir() == is_dir
+                    && cached.entry.name == old
+                {
+                    cached.entry.name = new.to_vec();
+                }
+            }
+        }
+    }
+
     /// Cachear una entrada. Para directorios, `root` es la raíz de su B-tree
     /// (`entry.extent_lba`); para ficheros, `fallback_root` (raíz del directorio
     /// padre). `parent` es el inode del directorio que la contiene.
     fn cache(&mut self, parent: u32, entry: DirEntryV2, fallback_root: u64) -> u32 {
-        let root = if entry.is_dir() && entry.extent_lba > 0 { entry.extent_lba } else { fallback_root };
-        if entry.is_dir() && entry.extent_lba > 0 {
-            for i in 0..self.inode_cache.len() {
-                if let Some(c) = &self.inode_cache[i] {
-                    if c.root == root && c.entry.name == entry.name {
-                        return i as u32;
+        // Un directorio sin árbol propio (`extent_lba == 0`, habitual en las
+        // imágenes para directorios vacíos como `\Users` o `\Program Files`)
+        // tiene una raíz **vacía**, no la del padre. Heredar `fallback_root`
+        // hacía que crear `\Users\algo` insertase la entrada en el árbol de
+        // la raíz del volumen y dejase `\Users` apuntando a una copia de ese
+        // árbol: dos directorios compartían raíz, cualquier liberación de un
+        // bloque rompía al otro y, en cascada, los datos de un fichero podían
+        // acabar siendo un nodo del árbol (#753).
+        let root = if entry.is_dir() { entry.extent_lba } else { fallback_root };
+        let is_dir = entry.is_dir();
+        // La identidad es (padre, nombre, tipo), no la raíz: el LBA cambia en
+        // cada COW y se reutiliza tras liberar. Esto vale también para
+        // ficheros: dos lookups del mismo nombre deben compartir inodo para
+        // que dos handles no diverjan tamaño/extent (#756).
+        for i in 0..self.inode_cache.len() {
+            if let Some(c) = &self.inode_cache[i] {
+                if c.parent == Some(parent)
+                    && c.entry.is_dir() == is_dir
+                    && c.entry.name == entry.name
+                {
+                    let i = i as u32;
+                    if let Some(c) = self.inode_cache[i as usize].as_mut() {
+                        c.root = root;
+                        c.entry = entry;
                     }
+                    return i;
                 }
             }
         }
@@ -414,37 +711,99 @@ impl NeoDosFsV2 {
     /// actualiza su `DirEntry.extent_lba` en el directorio padre, reinserta esa
     /// entrada en el árbol del padre (COW) y continúa con el abuelo. Para la
     /// raíz (inode 0) actualiza `sb.root_btree_lba`.
-    fn propagate_dir_root(&mut self, inode: u32, new_root: u64) {
+    ///
+    /// Devuelve `false` si algún eslabón no se pudo publicar. En ese caso el
+    /// llamante **no debe** liberar los nodos viejos: el padre sigue
+    /// apuntando a la raíz anterior. Se acumula toda la basura y solo se
+    /// entrega a `cow_garbage` si la cadena completa tuvo éxito.
+    fn propagate_dir_root(&mut self, inode: u32, new_root: u64) -> bool {
+        let mut garbage = Vec::new();
+        let ok = self.propagate_dir_root_inner(inode, new_root, &mut garbage);
+        if ok {
+            for lba in garbage {
+                self.cow_garbage.push((lba, 1));
+            }
+        }
+        ok
+    }
+
+    fn propagate_dir_root_inner(
+        &mut self,
+        inode: u32,
+        new_root: u64,
+        garbage: &mut Vec<u64>,
+    ) -> bool {
         if inode == 0 {
             self.sb.root_btree_lba = new_root;
             if let Some(c) = self.inode_cache.get_mut(0).and_then(|x| x.as_mut()) {
                 c.root = new_root;
             }
-            return;
+            return true;
         }
         let (name, mut entry, parent) = match self.inode_cache.get(inode as usize).and_then(|x| x.as_ref()) {
             Some(c) => (c.entry.name.clone(), c.entry.clone(), c.parent),
-            None => return,
+            None => return false,
         };
         entry.extent_lba = new_root;
         if let Some(c) = self.inode_cache.get_mut(inode as usize).and_then(|x| x.as_mut()) {
             c.root = new_root;
             c.entry.extent_lba = new_root;
         }
-        let parent = match parent { Some(p) => p, None => return };
-        let parent_root = match self.inode_cache.get(parent as usize).and_then(|x| x.as_ref()) {
-            Some(c) => c.root,
-            None => return,
+        let parent = match parent { Some(p) => p, None => return false };
+        // The parent's cached root can be stale if another handle COW'd it;
+        // always insert against its live tree (#756). Never fall back to
+        // `c.root`: it may point at an already-freed node.
+        let parent_root = match self.live_dir_root(parent) {
+            Some(root) => root,
+            None => return false,
         };
-        let mut garbage = Vec::new();
         let mut tmp = [0u8; DIRENTRY_SIZE];
         entry.serialize(&mut tmp);
-        let new_parent_root = match BTree::insert_tracked(self, parent_root, &name, &tmp.to_vec(), &mut garbage) {
+        let new_parent_root = match BTree::insert_tracked(self, parent_root, &name, &tmp.to_vec(), garbage) {
             Some(r) => r,
-            None => return,
+            None => return false,
         };
-        for lba in garbage { self.cow_garbage.push((lba, 1)); }
-        self.propagate_dir_root(parent, new_parent_root);
+        // Keep sibling caches coherent: files store the parent's root as their
+        // fallback, and duplicate directory inodes for this entry must point at
+        // the same live tree.
+        for slot in self.inode_cache.iter_mut() {
+            if let Some(c) = slot {
+                if c.entry.is_dir() {
+                    if c.parent == Some(parent) && c.entry.name == name {
+                        c.root = new_root;
+                        c.entry.extent_lba = new_root;
+                    }
+                } else if c.parent == Some(parent) {
+                    c.root = new_parent_root;
+                }
+            }
+        }
+        self.propagate_dir_root_inner(parent, new_parent_root, garbage)
+    }
+
+    /// Classify a failed COW B-tree operation (#760): a full volume is
+    /// `NoSpace`; anything else is an I/O or corruption error.
+    fn cow_error(&self) -> VfsError {
+        if self.freelist.total_free() == 0 { VfsError::NoSpace } else { VfsError::IOError }
+    }
+
+    /// Publish the root returned by a delete: `None` means the directory became
+    /// empty. Update the cached root and the parent entry (0 = empty dir) so a
+    /// later insert does not use the freed node (#844). The volume root keeps
+    /// an empty leaf instead of a null root.
+    fn publish_dir_root(&mut self, dir_inode: u32, new_root: Option<u64>) -> Result<(), VfsError> {
+        let root = match new_root {
+            Some(root) => root,
+            None if dir_inode == 0 => {
+                let empty = BTreeNode::new(NodeType::Leaf);
+                self.write_node(&empty).ok_or(VfsError::NoSpace)?
+            }
+            None => 0,
+        };
+        if !self.propagate_dir_root(dir_inode, root) {
+            return Err(VfsError::IOError);
+        }
+        Ok(())
     }
 
     /// Leer bytes de un `DirEntry` (inline o extents). Usado por `read` y por la
@@ -497,7 +856,7 @@ impl NeoDosFsV2 {
         self.sb.root_timestamp = crate::hal::get_ticks();
         // La tabla de snapshots se persiste antes que la free list: así el
         // bloque que ocupa queda excluido de la lista serializada.
-        self.save_snapshot_table();
+        self.save_snapshot_table()?;
         // Reclamar nodos COW reemplazados (solo si no hay snapshots).
         self.reclaim_cow_garbage();
         // Persistir la free list: actualiza `sb.freelist_lba`.
@@ -509,7 +868,9 @@ impl NeoDosFsV2 {
         let raw = unsafe { core::slice::from_raw_parts(&self.sb as *const _ as *const u8, 512) };
         let mut sector = [0u8; 512];
         sector.copy_from_slice(raw);
-        self.io_stack.write_sector(0, &sector).ok();
+        // A failed superblock write must reach the caller: reporting success
+        // would claim a commit that never hit the device (#757).
+        self.io_stack.write_sector(0, &sector).map_err(|_| ())?;
         invalidate_cache(&self.io_stack, 0, 1);
         Ok(())
     }
@@ -553,13 +914,32 @@ fn invalidate_cache(io_stack: &IoStack, start_sector: u64, count: u64) {
 
 impl FileSystem for NeoDosFsV2 {
     fn read(&mut self, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
-        let entry = self.inode_cache.get(inode as usize).and_then(|x| x.as_ref()).map(|c| c.entry.clone()).ok_or(VfsError::NotFound)?;
+        let entry = self
+            .live_entry(inode)
+            .or_else(|| self.inode_cache.get(inode as usize).and_then(|x| x.as_ref()).map(|c| c.entry.clone()))
+            .ok_or(VfsError::NotFound)?;
         self.read_entry_bytes(&entry, offset, buf)
     }
 
     fn write(&mut self, inode: u32, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
-        let (btree_root, entry, parent) = self.inode_cache.get(inode as usize).and_then(|x| x.as_ref())
-            .map(|c| (c.root, c.entry.clone(), c.parent)).ok_or(VfsError::NotFound)?;
+        let (parent, cached_entry) = self
+            .inode_cache
+            .get(inode as usize)
+            .and_then(|x| x.as_ref())
+            .map(|c| (c.parent, c.entry.clone()))
+            .ok_or(VfsError::NotFound)?;
+        // Resolve both the parent directory's live root and the file's live
+        // entry. Two handles (or a handle and a create) must never publish an
+        // obsolete branch (#756).
+        let insert_root = match parent {
+            Some(p) => self.live_dir_root(p).ok_or(VfsError::NotFound)?,
+            None => self.sb.root_btree_lba,
+        };
+        let entry = match self.live_entry(inode) {
+            Some(entry) => entry,
+            None if parent.is_none() => cached_entry,
+            None => return Err(VfsError::NotFound),
+        };
         let dev_id = self.io_stack.device_id;
         let part_base = self.io_stack.translate_lba(0);
         // Lock order: PAGE_CACHE before BLOCK_DEVICES (#343); the `with_*`
@@ -573,18 +953,23 @@ impl FileSystem for NeoDosFsV2 {
         })?;
 
         // Los extents antiguos del archivo quedan reemplazados por los nuevos
-        // bloques COW; se reclamarán cuando no haya snapshots.
+        // bloques COW; se reclamarán cuando no haya snapshots. No se encolan
+        // hasta que la entrada nueva esté publicada (si la propagación falla,
+        // el fichero sigue apuntando a ellos).
+        let mut garbage = Vec::new();
+        let new_root = BTree::insert_tracked(self, insert_root, &new_entry.name, &{
+            let mut tmp = [0u8; DIRENTRY_SIZE]; new_entry.serialize(&mut tmp); tmp.to_vec()
+        }, &mut garbage).ok_or_else(|| self.cow_error())?;
+
+        if let Some(p) = parent {
+            if !self.propagate_dir_root(p, new_root) {
+                return Err(VfsError::IOError);
+            }
+        }
         if entry.extent_lba != 0 && entry.extent_count > 0 {
             self.cow_garbage.push((entry.extent_lba, entry.extent_count));
         }
-
-        let mut garbage = Vec::new();
-        let new_root = BTree::insert_tracked(self, btree_root, &new_entry.name, &{
-            let mut tmp = [0u8; DIRENTRY_SIZE]; new_entry.serialize(&mut tmp); tmp.to_vec()
-        }, &mut garbage).ok_or(VfsError::IOError)?;
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
-
-        if let Some(p) = parent { self.propagate_dir_root(p, new_root); }
         if let Some(c) = self.inode_cache.get_mut(inode as usize).and_then(|x| x.as_mut()) {
             c.root = new_root;
             c.entry = new_entry;
@@ -597,8 +982,28 @@ impl FileSystem for NeoDosFsV2 {
         Ok(buf.len())
     }
 
+    fn flush(&mut self, inode: u32) -> Result<(), VfsError> {
+        let entry = self
+            .live_entry(inode)
+            .or_else(|| self.inode_cache.get(inode as usize).and_then(|c| c.as_ref()).map(|c| c.entry.clone()))
+            .ok_or(VfsError::NotFound)?;
+        if entry.extent_lba == 0 || entry.extent_count == 0 {
+            return Ok(());
+        }
+        let start = self.io_stack.translate_lba(entry.extent_lba * 8);
+        let end = start + entry.extent_count as u64 * 8;
+        let dev_id = self.io_stack.device_id;
+        crate::globals::with_page_cache(|pc| {
+            crate::globals::with_block_devices(|bdevs| {
+                let dev = bdevs.get(dev_id).ok_or(VfsError::IOError)?;
+                pc.flush_range(dev_id as u64, start, end, dev)
+                    .map_err(|_| VfsError::IOError)
+            })
+        })
+    }
+
     fn lookup(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {
-        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
+        let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         let entry = dir_lookup(self, btree_root, name).ok_or(VfsError::NotFound)?;
         let size = if entry.inline_len > 0 { entry.inline_len as u32 } else { entry.size as u32 };
         let mode = entry.mode;
@@ -607,7 +1012,7 @@ impl FileSystem for NeoDosFsV2 {
     }
 
     fn readdir(&mut self, dir_inode: u32, index: usize) -> Result<Option<DirEntry>, VfsError> {
-        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
+        let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         match dir_readdir(self, btree_root, index) {
             Some(e) => {
                 let inum = self.cache(dir_inode, e, btree_root);
@@ -621,10 +1026,9 @@ impl FileSystem for NeoDosFsV2 {
     }
 
     fn mkdir(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {
-        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
+        let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         let empty = BTreeNode::new(NodeType::Leaf);
-        let subdir_root = self.write_node(&empty);
-        if subdir_root == 0 { return Err(VfsError::IOError); }
+        let subdir_root = self.write_node(&empty).ok_or(VfsError::NoSpace)?;
 
         let mut entry = DirEntryV2::new_dir(name);
         entry.extent_lba = subdir_root;
@@ -633,78 +1037,116 @@ impl FileSystem for NeoDosFsV2 {
         let mut garbage = Vec::new();
         let new_root = BTree::insert_tracked(self, btree_root, name.as_bytes(), &{
             let mut tmp = [0u8; DIRENTRY_SIZE]; entry.serialize(&mut tmp); tmp.to_vec()
-        }, &mut garbage).ok_or(VfsError::IOError)?;
+        }, &mut garbage).ok_or_else(|| self.cow_error())?;
+        if !self.propagate_dir_root(dir_inode, new_root) {
+            return Err(VfsError::IOError);
+        }
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
 
-        self.propagate_dir_root(dir_inode, new_root);
         self.save_sb().map_err(|_| VfsError::IOError)?;
         let inum = self.cache(dir_inode, entry, new_root);
         Ok(VfsNode { inode: inum, mode: MODE_DIR | PERM_R | PERM_W | PERM_X | PERM_D, size: 0 })
     }
 
     fn create(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {
-        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
+        let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         let entry = DirEntryV2::new_file(name);
         let mut garbage = Vec::new();
         let new_root = BTree::insert_tracked(self, btree_root, name.as_bytes(), &{
             let mut tmp = [0u8; DIRENTRY_SIZE]; entry.serialize(&mut tmp); tmp.to_vec()
-        }, &mut garbage).ok_or(VfsError::IOError)?;
+        }, &mut garbage).ok_or_else(|| self.cow_error())?;
+        if !self.propagate_dir_root(dir_inode, new_root) {
+            return Err(VfsError::IOError);
+        }
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
-        self.propagate_dir_root(dir_inode, new_root);
         self.save_sb().map_err(|_| VfsError::IOError)?;
         let inum = self.cache(dir_inode, entry, new_root);
         Ok(VfsNode { inode: inum, mode: MODE_FILE | PERM_R | PERM_W | PERM_X | PERM_D, size: 0 })
     }
 
     fn stat(&mut self, inode: u32) -> Result<VfsNode, VfsError> {
-        let entry = self.inode_cache.get(inode as usize).and_then(|x| x.as_ref()).map(|c| c.entry.clone()).ok_or(VfsError::NotFound)?;
+        let entry = self
+            .live_entry(inode)
+            .or_else(|| self.inode_cache.get(inode as usize).and_then(|x| x.as_ref()).map(|c| c.entry.clone()))
+            .ok_or(VfsError::NotFound)?;
         let size = if entry.inline_len > 0 { entry.inline_len as u32 } else { entry.size as u32 };
         Ok(VfsNode { inode, mode: entry.mode, size })
     }
 
+    fn security_bytes(&mut self, inode: u32) -> Option<Vec<u8>> {
+        NeoDosFsV2::security_bytes(self, inode)
+    }
+
+    fn security_id(&mut self, inode: u32) -> u32 {
+        self.inode_cache
+            .get(inode as usize)
+            .and_then(|x| x.as_ref())
+            .map(|c| c.entry.security_id)
+            .unwrap_or(0)
+    }
+
+    fn set_security_bytes(&mut self, inode: u32, bytes: &[u8]) -> Result<(), VfsError> {
+        NeoDosFsV2::set_security_bytes(self, inode, bytes)
+    }
+
     fn remove_file(&mut self, dir_inode: u32, name: &str) -> Result<(), VfsError> {
-        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
+        let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         // Los extents se enrutan por la basura COW: si hay snapshots que
-        // los referencian, se retienen hasta PURGE (#569).
-        if let Some(e) = dir_lookup(self, btree_root, name) {
-            if e.extent_lba != 0 && e.extent_count > 0 { self.cow_garbage.push((e.extent_lba, e.extent_count)); }
-        }
+        // los referencian, se retienen hasta PURGE (#569). Se encolan solo
+        // después de publicar el borrado.
+        let removed_extent = dir_lookup(self, btree_root, name)
+            .filter(|e| e.extent_lba != 0 && e.extent_count > 0)
+            .map(|e| (e.extent_lba, e.extent_count));
         let mut garbage = Vec::new();
-        let nr = BTree::delete_tracked(self, btree_root, name.as_bytes(), &mut garbage).ok_or(VfsError::IOError)?;
+        let nr = BTree::delete_tracked(self, btree_root, name.as_bytes(), &mut garbage).ok_or_else(|| self.cow_error())?;
+        self.publish_dir_root(dir_inode, nr)?;
+        if let Some(extent) = removed_extent { self.cow_garbage.push(extent); }
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
-        if let Some(r) = nr { self.propagate_dir_root(dir_inode, r); }
+        self.invalidate_cached_child(dir_inode, name.as_bytes(), false);
         self.save_sb().map_err(|_| VfsError::IOError)
     }
 
     fn remove_dir(&mut self, dir_inode: u32, name: &str) -> Result<(), VfsError> {
-        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
+        let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
+        let mut removed_extent = None;
         if let Some(e) = dir_lookup(self, btree_root, name) {
             if e.is_dir() {
                 let count = dir_count(self, e.extent_lba);
                 if count > 0 { return Err(VfsError::NotAFile); }
+                // El directorio vacío conserva su hoja raíz: también se libera.
+                if e.extent_lba != 0 { removed_extent = Some((e.extent_lba, 1)); }
+            } else if e.extent_lba != 0 && e.extent_count > 0 {
+                removed_extent = Some((e.extent_lba, e.extent_count));
             }
-            if e.extent_lba != 0 && e.extent_count > 0 { self.cow_garbage.push((e.extent_lba, e.extent_count)); }
         }
         let mut garbage = Vec::new();
-        let nr = BTree::delete_tracked(self, btree_root, name.as_bytes(), &mut garbage).ok_or(VfsError::IOError)?;
+        let nr = BTree::delete_tracked(self, btree_root, name.as_bytes(), &mut garbage).ok_or_else(|| self.cow_error())?;
+        self.publish_dir_root(dir_inode, nr)?;
+        if let Some(extent) = removed_extent { self.cow_garbage.push(extent); }
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
-        if let Some(r) = nr { self.propagate_dir_root(dir_inode, r); }
+        self.invalidate_cached_child(dir_inode, name.as_bytes(), true);
         self.save_sb().map_err(|_| VfsError::IOError)
     }
 
+    /// Publish the root returned by a delete: `None` means the directory became
+    /// empty. See `NeoDosFsV2::publish_dir_root`.
     fn rename(&mut self, dir_inode: u32, old: &str, new: &str) -> Result<(), VfsError> {
-        let btree_root = self.inode_cache.get(dir_inode as usize).and_then(|x| x.as_ref()).map(|c| c.root).ok_or(VfsError::NotFound)?;
+        let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         let entry = dir_lookup(self, btree_root, old).ok_or(VfsError::NotFound)?;
         let entry_clone = entry.clone();
+        let is_dir = entry_clone.is_dir();
         let mut garbage = Vec::new();
-        let ad = BTree::delete_tracked(self, btree_root, old.as_bytes(), &mut garbage).ok_or(VfsError::IOError)?;
-        let ad = ad.unwrap_or(btree_root);
+        let ad = BTree::delete_tracked(self, btree_root, old.as_bytes(), &mut garbage).ok_or_else(|| self.cow_error())?;
+        let ad = ad.unwrap_or(0);
         let mut renamed = entry_clone; renamed.name = new.as_bytes().to_vec();
         let nr = BTree::insert_tracked(self, ad, new.as_bytes(), &{
             let mut tmp = [0u8; DIRENTRY_SIZE]; renamed.serialize(&mut tmp); tmp.to_vec()
-        }, &mut garbage).ok_or(VfsError::IOError)?;
+        }, &mut garbage).ok_or_else(|| self.cow_error())?;
+        if !self.propagate_dir_root(dir_inode, nr) {
+            return Err(VfsError::IOError);
+        }
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
-        self.propagate_dir_root(dir_inode, nr);
+        self.rename_cached_child(dir_inode, old.as_bytes(), new.as_bytes(), is_dir);
         self.save_sb().map_err(|_| VfsError::IOError)
     }
 
@@ -1053,6 +1495,260 @@ pub fn register_neodos_v2_tests() {
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 
+    crate::test_case!("neofs_v2_chunked_write_preserves_prefix", {
+        // #748: `libhttp` hands a body over in several `sys_write` calls (the
+        // syscall caps at 4 KiB). Every call after the first must preserve the
+        // bytes it does not overwrite; the preserve read used the raw block LBA
+        // instead of the sector LBA and kept garbage.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "C.BIN").unwrap();
+        let ino = fs.lookup(0, "C.BIN").unwrap().inode;
+
+        let head = [0xAAu8; 1024];
+        let tail = [0xBBu8; 367];
+        crate::test_eq!(fs.write(ino, 0, &head).unwrap(), head.len());
+        crate::test_eq!(fs.write(ino, 1024, &tail).unwrap(), tail.len());
+
+        let mut buf = [0u8; 1391];
+        let n = fs.read(ino, 0, &mut buf).unwrap();
+        crate::test_eq!(n, 1391);
+        crate::test_true!(buf[..1024].iter().all(|b| *b == 0xAA));
+        crate::test_true!(buf[1024..].iter().all(|b| *b == 0xBB));
+
+        // A third chunk at the end grows it again.
+        let extra = [0xCCu8; 100];
+        crate::test_eq!(fs.write(ino, 1391, &extra).unwrap(), extra.len());
+        let mut buf2 = [0u8; 1491];
+        let n2 = fs.read(ino, 0, &mut buf2).unwrap();
+        crate::test_eq!(n2, 1491);
+        crate::test_true!(buf2[..1024].iter().all(|b| *b == 0xAA));
+        crate::test_true!(buf2[1024..1391].iter().all(|b| *b == 0xBB));
+        crate::test_true!(buf2[1391..].iter().all(|b| *b == 0xCC));
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_inline_append_preserves_prefix", {
+        // #755: appending to an inline file (<= 16 B) panicked in Ring 0
+        // because `copy_from_slice` sliced `new_size` bytes from `data.len()`.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "I.TXT").unwrap();
+        let ino = fs.lookup(0, "I.TXT").unwrap().inode;
+
+        crate::test_eq!(fs.write(ino, 0, b"ab").unwrap(), 2);
+        crate::test_eq!(fs.write(ino, 2, b"cd").unwrap(), 2);
+
+        let mut buf = [0u8; 16];
+        let n = fs.read(ino, 0, &mut buf).unwrap();
+        crate::test_eq!(n, 4);
+        crate::test_eq!(&buf[..n], &b"abcd"[..]);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_inline_partial_overwrite_keeps_rest", {
+        // Overwriting the middle of an inline file must keep both sides.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "I.TXT").unwrap();
+        let ino = fs.lookup(0, "I.TXT").unwrap().inode;
+
+        crate::test_eq!(fs.write(ino, 0, b"abcdef").unwrap(), 6);
+        crate::test_eq!(fs.write(ino, 2, b"XY").unwrap(), 2);
+
+        let mut buf = [0u8; 16];
+        let n = fs.read(ino, 0, &mut buf).unwrap();
+        crate::test_eq!(n, 6);
+        crate::test_eq!(&buf[..n], &b"abXYef"[..]);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_inline_shorter_write_at_zero_keeps_rest", {
+        // A write shorter than the file, at offset 0: the exact shape that used
+        // to panic (`new_size == size`, `data.len() < new_size`).
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "I.TXT").unwrap();
+        let ino = fs.lookup(0, "I.TXT").unwrap().inode;
+
+        crate::test_eq!(fs.write(ino, 0, b"abcdefgh").unwrap(), 8);
+        crate::test_eq!(fs.write(ino, 0, b"XY").unwrap(), 2);
+
+        let mut buf = [0u8; 16];
+        let n = fs.read(ino, 0, &mut buf).unwrap();
+        crate::test_eq!(n, 8);
+        crate::test_eq!(&buf[..n], &b"XYcdefgh"[..]);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_inline_hole_reads_as_zero", {
+        // Writing past the current EOF leaves a zero-filled hole.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "I.TXT").unwrap();
+        let ino = fs.lookup(0, "I.TXT").unwrap().inode;
+
+        crate::test_eq!(fs.write(ino, 0, b"ab").unwrap(), 2);
+        crate::test_eq!(fs.write(ino, 6, b"gh").unwrap(), 2);
+
+        let mut buf = [0xFFu8; 16];
+        let n = fs.read(ino, 0, &mut buf).unwrap();
+        crate::test_eq!(n, 8);
+        crate::test_eq!(&buf[..n], &[b'a', b'b', 0, 0, 0, 0, b'g', b'h'][..]);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_inline_to_extents_preserves_content", {
+        // Crossing INLINE_MAX switches to extents; the inline prefix and the
+        // new bytes must both survive.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "G.BIN").unwrap();
+        let ino = fs.lookup(0, "G.BIN").unwrap().inode;
+
+        crate::test_eq!(fs.write(ino, 0, b"0123456789").unwrap(), 10);
+        let tail = [0xEEu8; 20];
+        crate::test_eq!(fs.write(ino, 10, &tail).unwrap(), tail.len());
+
+        let mut buf = [0u8; 30];
+        let n = fs.read(ino, 0, &mut buf).unwrap();
+        crate::test_eq!(n, 30);
+        crate::test_eq!(&buf[..10], &b"0123456789"[..]);
+        crate::test_true!(buf[10..].iter().all(|b| *b == 0xEE));
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_write_rejects_offset_overflow", {
+        // A write offset near u64::MAX must fail, not wrap and resize the file.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "O.TXT").unwrap();
+        let ino = fs.lookup(0, "O.TXT").unwrap().inode;
+
+        crate::test_eq!(fs.write(ino, 0, b"ab").unwrap(), 2);
+        crate::test_true!(fs.write(ino, u64::MAX, b"abcdefghij").is_err());
+
+        let mut buf = [0u8; 16];
+        let n = fs.read(ino, 0, &mut buf).unwrap();
+        crate::test_eq!(n, 2);
+        crate::test_eq!(&buf[..n], &b"ab"[..]);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_chunked_writes_many_files", {
+        // #753: the 1391-byte case is intermittent in the guest. Keep the exact
+        // shape (1024 + 367, offset 0 then 1024) but repeat it over several files
+        // so block reuse and the page cache are exercised, not just the first
+        // allocation.
+        let sectors = alloc::vec![[0u8; 512]; 4096];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 512, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        let mut names = alloc::vec::Vec::new();
+        for i in 0..8u8 {
+            let name = alloc::format!("F{}.BIN", i);
+            fs.create(0, &name).unwrap();
+            names.push(name);
+        }
+        for (i, name) in names.iter().enumerate() {
+            let ino = fs.lookup(0, name).unwrap().inode;
+            let head = [0xA0u8 + i as u8; 1024];
+            let tail = [0x10u8 + i as u8; 367];
+            crate::test_eq!(fs.write(ino, 0, &head).unwrap(), 1024);
+            crate::test_eq!(fs.write(ino, 1024, &tail).unwrap(), 367);
+        }
+        for (i, name) in names.iter().enumerate() {
+            let ino = fs.lookup(0, name).unwrap().inode;
+            let mut buf = [0u8; 1391];
+            let n = fs.read(ino, 0, &mut buf).unwrap();
+            crate::test_eq!(n, 1391);
+            crate::test_true!(buf[..1024].iter().all(|b| *b == 0xA0u8 + i as u8));
+            crate::test_true!(buf[1024..].iter().all(|b| *b == 0x10u8 + i as u8));
+        }
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_reused_blocks_do_not_leak_old_data", {
+        // #753: freeing a COW extent used to leave its cached pages around; a
+        // dirty one could be written back after the block had been handed to
+        // another file. Delete -> recreate -> flush -> read must return only the
+        // new file's bytes.
+        let sectors = alloc::vec![[0u8; 512]; 4096];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 512, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        for round in 0..4u8 {
+            let name = alloc::format!("R{}.BIN", round);
+            fs.create(0, &name).unwrap();
+            let ino = fs.lookup(0, &name).unwrap().inode;
+            let head = [0xEEu8; 1024];
+            let tail = [0xEEu8; 367];
+            fs.write(ino, 0, &head).unwrap();
+            fs.write(ino, 1024, &tail).unwrap();
+            let mut buf = [0u8; 1391];
+            let n = fs.read(ino, 0, &mut buf).unwrap();
+            crate::test_eq!(n, 1391);
+            crate::test_true!(buf.iter().all(|b| *b == 0xEE));
+
+            // Drop it so its blocks go back to the free list.
+            fs.remove_file(0, &name).unwrap();
+        }
+
+        // After the churn, a brand-new file must still read back cleanly.
+        fs.create(0, "LAST.BIN").unwrap();
+        let ino = fs.lookup(0, "LAST.BIN").unwrap().inode;
+        let head = [0x77u8; 1024];
+        let tail = [0x77u8; 367];
+        fs.write(ino, 0, &head).unwrap();
+        fs.write(ino, 1024, &tail).unwrap();
+        let mut buf = [0u8; 1391];
+        let n = fs.read(ino, 0, &mut buf).unwrap();
+        crate::test_eq!(n, 1391);
+        crate::test_true!(buf.iter().all(|b| *b == 0x77));
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
     crate::test_case!("neofs_v2_cow_reclaims_garbage", {
         let sectors = alloc::vec![[0u8; 512]; 4096];
         let dev_id = crate::fs::fsck::register_test_device(sectors);
@@ -1260,4 +1956,468 @@ pub fn register_neodos_v2_tests() {
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 
+
+    crate::test_case!("neofs_v2_fragmented_write_survives_remount", {
+        // #753: a body delivered in two sys_write calls must survive a reboot
+        // byte for byte, not only in the in-memory page cache.
+        let sectors = alloc::vec![[0u8; 512]; 4096];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 512, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "FRAG.BIN").unwrap();
+        let ino = fs.lookup(0, "FRAG.BIN").unwrap().inode;
+        let head = [0xA5u8; 1024];
+        let tail = [0x5Au8; 367];
+        crate::test_eq!(fs.write(ino, 0, &head).unwrap(), head.len());
+        crate::test_eq!(fs.write(ino, 1024, &tail).unwrap(), tail.len());
+        drop(fs);
+
+        let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
+        let ino2 = fs2.lookup(0, "FRAG.BIN").unwrap().inode;
+        let mut buf = [0u8; 1391];
+        let n = fs2.read(ino2, 0, &mut buf).unwrap();
+        crate::test_eq!(n, 1391);
+        crate::test_true!(buf[..1024].iter().all(|b| *b == 0xA5));
+        crate::test_true!(buf[1024..].iter().all(|b| *b == 0x5A));
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_repeated_chunked_writes_same_file", {
+        // Repeated partial overwrites on the same file, including the middle
+        // and a later append. The final bytes must survive a remount.
+        let sectors = alloc::vec![[0u8; 512]; 4096];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 512, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "REPEAT.BIN").unwrap();
+        let ino = fs.lookup(0, "REPEAT.BIN").unwrap().inode;
+
+        for round in 0..5u8 {
+            let first = [0x10u8 + round; 1024];
+            let second = [0x80u8 + round; 512];
+            crate::test_eq!(fs.write(ino, round as u64 * 64, &first).unwrap(), 1024);
+            crate::test_eq!(fs.write(ino, 1000, &second).unwrap(), 512);
+        }
+
+        let mut buf = [0u8; 2048];
+        let n = fs.read(ino, 0, &mut buf).unwrap();
+        crate::test_true!(n > 0);
+        // The last write at offset 1000 is the authoritative tail.
+        crate::test_true!(buf[1000..1512].iter().all(|b| *b == 0x84));
+        drop(fs);
+
+        let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
+        let ino2 = fs2.lookup(0, "REPEAT.BIN").unwrap().inode;
+        let mut buf2 = [0u8; 2048];
+        let n2 = fs2.read(ino2, 0, &mut buf2).unwrap();
+        crate::test_true!(n2 > 0);
+        crate::test_true!(buf2[1000..1512].iter().all(|b| *b == 0x84));
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_chunked_write_in_multi_entry_dir", {
+        // Several entries in one directory: a fragmented write to one file
+        // must not disturb its neighbours, before or after a remount.
+        let sectors = alloc::vec![[0u8; 512]; 4096];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 512, "TEST").map_err(|_| "MKFS")?;
+        let mut fs = NeoDosFsV2::new(io).map_err(|_| "MOUNT1")?;
+        fs.mkdir(0, "DIR").map_err(|_| "MKDIR")?;
+        let dir = fs.lookup(0, "DIR").map_err(|_| "LOOKUP_DIR")?.inode;
+        let names = ["A.BIN", "B.BIN", "C.BIN", "D.BIN", "E.BIN"];
+        for name in names {
+            fs.create(dir, name).map_err(|_| "CREATE")?;
+        }
+        let ino_a = fs.lookup(dir, "A.BIN").map_err(|_| "LOOKUP_A")?.inode;
+        let ino_c = fs.lookup(dir, "C.BIN").map_err(|_| "LOOKUP_C")?.inode;
+        let head = [0x11u8; 1024];
+        let tail = [0x22u8; 367];
+        crate::test_eq!(fs.write(ino_a, 0, &head).map_err(|_| "WRITE_A1")?, 1024);
+        crate::test_eq!(fs.write(ino_a, 1024, &tail).map_err(|_| "WRITE_A2")?, 367);
+        crate::test_eq!(fs.write(ino_c, 0, b"neighbour").map_err(|_| "WRITE_C")?, 9);
+        drop(fs);
+
+        let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).map_err(|_| "MOUNT2")?;
+        let dir2 = fs2.lookup(0, "DIR").map_err(|_| "LOOKUP_DIR2")?.inode;
+        let a2 = fs2.lookup(dir2, "A.BIN").map_err(|_| "LOOKUP_A2")?.inode;
+        let c2 = fs2.lookup(dir2, "C.BIN").map_err(|_| "LOOKUP_C2")?.inode;
+        let mut buf = [0u8; 1391];
+        let n = fs2.read(a2, 0, &mut buf).map_err(|_| "READ_A2")?;
+        crate::test_eq!(n, 1391);
+        crate::test_true!(buf[..1024].iter().all(|b| *b == 0x11));
+        crate::test_true!(buf[1024..].iter().all(|b| *b == 0x22));
+        let mut neighbour = [0u8; 16];
+        let nn = fs2.read(c2, 0, &mut neighbour).map_err(|_| "READ_C2")?;
+        crate::test_eq!(nn, 9);
+        crate::test_eq!(&neighbour[..9], &b"neighbour"[..]);
+        for name in ["B.BIN", "D.BIN", "E.BIN"] {
+            crate::test_eq!(fs2.lookup(dir2, name).map_err(|_| "LOOKUP_EMPTY")?.size, 0);
+        }
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_no_shared_blocks_between_files", {
+        // #753: two files must never reference overlapping block ranges, and
+        // the allocator must not consider a live block free.
+        let sectors = alloc::vec![[0u8; 512]; 4096];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 512, "TEST").map_err(|_| "NS_MKFS")?;
+
+        let mut fs = NeoDosFsV2::new(io).map_err(|_| "NS_MOUNT1")?;
+        fs.create(0, "ONE.BIN").map_err(|_| "NS_CREATE1")?;
+        fs.create(0, "TWO.BIN").map_err(|_| "NS_CREATE2")?;
+        let one = fs.lookup(0, "ONE.BIN").map_err(|_| "NS_LOOKUP1")?.inode;
+        let two = fs.lookup(0, "TWO.BIN").map_err(|_| "NS_LOOKUP2")?.inode;
+        let data = alloc::vec![0x3Cu8; 4096];
+        crate::test_eq!(fs.write(one, 0, &data).map_err(|_| "NS_WRITE1")?, data.len());
+        crate::test_eq!(fs.write(two, 0, &data).map_err(|_| "NS_WRITE2")?, data.len());
+
+        let range = |fs: &NeoDosFsV2, ino: u32| -> (u64, u64) {
+            let entry = &fs.inode_cache[ino as usize].as_ref().unwrap().entry;
+            (entry.extent_lba, entry.extent_count as u64)
+        };
+        let (a_lba, a_len) = range(&fs, one);
+        let (b_lba, b_len) = range(&fs, two);
+        crate::test_true!(a_len > 0 && b_len > 0);
+        let a_end = a_lba + a_len;
+        let b_end = b_lba + b_len;
+        crate::test_true!(a_end <= b_lba || b_end <= a_lba);
+        crate::test_true!(fs.freelist.is_valid(512));
+        drop(fs);
+
+        // Remount and repeat the invariant: the on-disk tree must keep them
+        // disjoint too.
+        let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).map_err(|_| "NS_MOUNT2")?;
+        let one2 = fs2.lookup(0, "ONE.BIN").map_err(|_| "NS_LOOKUP1B")?.inode;
+        let two2 = fs2.lookup(0, "TWO.BIN").map_err(|_| "NS_LOOKUP2B")?.inode;
+        let (a_lba2, a_len2) = range(&fs2, one2);
+        let (b_lba2, b_len2) = range(&fs2, two2);
+        let a_end2 = a_lba2 + a_len2;
+        let b_end2 = b_lba2 + b_len2;
+        crate::test_true!(a_end2 <= b_lba2 || b_end2 <= a_lba2);
+        crate::test_true!(fs2.freelist.is_valid(512));
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_security_descriptor_persists", {
+        use crate::security::acl::serialize_security_descriptor;
+        use crate::security::access::descriptor_for_token;
+        use crate::security::token::Token;
+
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "SEC.TXT").unwrap();
+        let ino = fs.lookup(0, "SEC.TXT").unwrap().inode;
+        crate::test_true!(fs.security_bytes(ino).is_none());
+
+        let sd = descriptor_for_token(&Token::new_admin());
+        let bytes = serialize_security_descriptor(&sd).unwrap();
+        fs.set_security_bytes(ino, &bytes).unwrap();
+        crate::test_eq!(fs.security_bytes(ino).unwrap(), bytes);
+        drop(fs);
+
+        // The security table and the entry's security_id must survive a remount.
+        let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
+        let ino2 = fs2.lookup(0, "SEC.TXT").unwrap().inode;
+        crate::test_eq!(fs2.security_bytes(ino2).unwrap(), bytes);
+
+        // `save_sb` invalidates the persisted free list (`freelist_lba = 0`), so
+        // the next mount rebuilds it by walking live blocks. The security table
+        // is not reachable from the directory tree and used to be marked free:
+        // force reuse with a batch of files/writes before reading it again.
+        for i in 0..48u32 {
+            let name = alloc::format!("FILL{}.BIN", i);
+            let node = fs2.create(0, &name).unwrap();
+            fs2.write(node.inode, 0, &[0xA5u8; 4096]).unwrap();
+        }
+        let ino3 = fs2.lookup(0, "SEC.TXT").unwrap().inode;
+        crate::test_eq!(fs2.security_bytes(ino3).unwrap(), bytes);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_security_keeps_directory_root", {
+        use crate::security::acl::serialize_security_descriptor;
+        use crate::security::access::descriptor_for_token;
+        use crate::security::token::Token;
+
+        // #792: publishing a DACL on a directory rewrote its cached root with
+        // the parent's tree, so later mkdir/create inserted entries into the
+        // wrong directory (e.g. `Desktop` appearing at the volume root).
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.mkdir(0, "USERS").unwrap();
+        let users = fs.lookup(0, "USERS").unwrap().inode;
+        fs.mkdir(users, "BOB").unwrap();
+        let bob = fs.lookup(users, "BOB").unwrap().inode;
+        fs.create(bob, "A.TXT").unwrap();
+
+        let bob_root_before = fs.inode_cache[bob as usize].as_ref().unwrap().root;
+        let sd = descriptor_for_token(&Token::new_admin());
+        let bytes = serialize_security_descriptor(&sd).unwrap();
+        fs.set_security_bytes(bob, &bytes).unwrap();
+        let bob_root_after = fs.inode_cache[bob as usize].as_ref().unwrap().root;
+        crate::test_eq!(bob_root_before, bob_root_after);
+        crate::test_true!(fs.lookup(bob, "A.TXT").is_ok());
+
+        // A new entry must land in BOB's tree, never in the volume root.
+        fs.create(bob, "B.TXT").unwrap();
+        crate::test_true!(fs.lookup(bob, "B.TXT").is_ok());
+        crate::test_true!(fs.lookup(0, "B.TXT").is_err());
+        crate::test_true!(fs.lookup(users, "B.TXT").is_err());
+
+        // Same for the directory created after the DACL was published.
+        fs.mkdir(bob, "SUB").unwrap();
+        crate::test_true!(fs.lookup(bob, "SUB").is_ok());
+        crate::test_true!(fs.lookup(0, "SUB").is_err());
+
+        // A root DACL is persisted in the superblock, not as a fake child.
+        fs.set_security_bytes(0, &bytes).unwrap();
+        crate::test_true!(fs.lookup(0, "\\").is_err());
+        drop(fs);
+        let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
+        crate::test_true!(fs2.security_bytes(0).is_some());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_write_survives_unordered_reset", {
+        // #757: data must reach the device before the superblock publishes the
+        // extents. Simulate a reset by dropping every cached page without a
+        // flush, then remount from the same device.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "CRASH.BIN").unwrap();
+        let ino = fs.lookup(0, "CRASH.BIN").unwrap().inode;
+        let data = [0xA5u8; 5000];
+        crate::test_eq!(fs.write(ino, 0, &data).unwrap(), data.len());
+
+        crate::globals::with_page_cache(|pc| pc.invalidate_device(dev_id as u64));
+        drop(fs);
+
+        let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
+        let ino2 = fs2.lookup(0, "CRASH.BIN").unwrap().inode;
+        let mut buf = [0u8; 5000];
+        let n = fs2.read(ino2, 0, &mut buf).unwrap();
+        crate::test_eq!(n, data.len());
+        crate::test_true!(buf.iter().all(|b| *b == 0xA5));
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_remove_one_of_many_keeps_dir", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.mkdir(0, "D").unwrap();
+        let d = fs.lookup(0, "D").unwrap().inode;
+        fs.create(d, "A.TXT").unwrap();
+        fs.create(d, "B.TXT").unwrap();
+        fs.remove_file(d, "A.TXT").unwrap();
+        let root = fs.inode_cache[d as usize].as_ref().unwrap().root;
+        crate::test_true!(root != 0);
+        crate::test_true!(fs.lookup(d, "B.TXT").is_ok());
+        fs.create(d, "C.TXT").unwrap();
+        crate::test_true!(fs.lookup(d, "C.TXT").is_ok());
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_write_after_sibling_create_survives", {
+        // #756: A's inode was cached before B existed. Writing through it must
+        // use the live directory root, not the old branch.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "A.TXT").unwrap();
+        let a = fs.lookup(0, "A.TXT").unwrap().inode;
+        fs.create(0, "B.TXT").unwrap();
+        let data = b"after B was created";
+        crate::test_eq!(fs.write(a, 0, data).unwrap(), data.len());
+        drop(fs);
+
+        let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
+        let a2 = fs2.lookup(0, "A.TXT").unwrap().inode;
+        crate::test_true!(fs2.lookup(0, "B.TXT").is_ok());
+        let mut buf = [0u8; 32];
+        let n = fs2.read(a2, 0, &mut buf).unwrap();
+        crate::test_eq!(&buf[..n], data);
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_two_handles_share_file_inode", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "A.TXT").unwrap();
+        let first = fs.lookup(0, "A.TXT").unwrap().inode;
+        fs.create(0, "B.TXT").unwrap();
+        let second = fs.lookup(0, "A.TXT").unwrap().inode;
+        crate::test_eq!(first, second);
+        crate::test_eq!(fs.write(first, 0, b"hello").unwrap(), 5);
+        crate::test_eq!(fs.write(second, 5, b" world").unwrap(), 6);
+        let mut buf = [0u8; 16];
+        let n = fs.read(second, 0, &mut buf).unwrap();
+        crate::test_eq!(&buf[..n], b"hello world");
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_interleaved_create_write_delete", {
+        let sectors = alloc::vec![[0u8; 512]; 4096];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        let mut live = alloc::vec::Vec::new();
+        for i in 0..100usize {
+            let name = alloc::format!("F{:03}.TXT", i);
+            fs.create(0, &name).unwrap();
+            let ino = fs.lookup(0, &name).unwrap().inode;
+            crate::test_eq!(fs.write(ino, 0, &[i as u8; 32]).unwrap(), 32);
+            live.push(i);
+            if i >= 3 && i % 3 == 0 {
+                let old = alloc::format!("F{:03}.TXT", i - 3);
+                fs.remove_file(0, &old).unwrap();
+                live.retain(|x| *x != i - 3);
+            }
+        }
+        drop(fs);
+        let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
+        for i in 0..100usize {
+            let name = alloc::format!("F{:03}.TXT", i);
+            let found = fs2.lookup(0, &name);
+            crate::test_eq!(found.is_ok(), live.contains(&i));
+        }
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_profiles_on_empty_users_container", {
+        use crate::security::access::descriptor_for_token;
+        use crate::security::acl::serialize_security_descriptor;
+        use crate::security::token::Token;
+
+        let sectors = alloc::vec![[0u8; 512]; 4096];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        // The builder leaves \Users as an empty directory (root lba 0).
+        fs.mkdir(0, "Users").unwrap();
+        let users = fs.lookup(0, "Users").unwrap().inode;
+        fs.create(users, ".empty").unwrap();
+        fs.remove_file(users, ".empty").unwrap();
+        crate::test_eq!(fs.inode_cache[users as usize].as_ref().unwrap().root, 0);
+
+        let sd = descriptor_for_token(&Token::new_admin());
+        let bytes = serialize_security_descriptor(&sd).unwrap();
+        for user in ["NeoDOS", "Guest"] {
+            fs.mkdir(users, user).unwrap();
+            let u = fs.lookup(users, user).unwrap().inode;
+            for sub in ["Desktop", "Documents", "AppData"] {
+                fs.mkdir(u, sub).unwrap();
+            }
+            fs.set_security_bytes(u, &bytes).unwrap();
+        }
+        for user in ["NeoDOS", "Guest"] {
+            let u = fs.lookup(users, user).expect("profile resolves").inode;
+            crate::test_true!(fs.security_bytes(u).is_some());
+        }
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_empty_dir_root_does_not_alias_parent", {
+        // #760: an empty directory has extent_lba = 0. Creating inside it must
+        // build its own tree, never insert into (or copy) the parent's.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.mkdir(0, "Empty").unwrap();
+        let empty = fs.lookup(0, "Empty").unwrap().inode;
+        fs.create(empty, "tmp").unwrap();
+        fs.remove_file(empty, "tmp").unwrap();
+        crate::test_eq!(fs.inode_cache[empty as usize].as_ref().unwrap().root, 0);
+
+        fs.create(empty, "child").unwrap();
+        crate::test_true!(fs.lookup(empty, "child").is_ok());
+        crate::test_true!(fs.lookup(0, "child").is_err());
+        crate::test_true!(fs.lookup(0, "Empty").is_ok());
+        // The parent's own tree is intact and independent.
+        fs.create(0, "sibling").unwrap();
+        crate::test_true!(fs.lookup(0, "sibling").is_ok());
+        crate::test_true!(fs.lookup(empty, "sibling").is_err());
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_full_volume_reports_no_space", {
+        // #760: exhausting the volume must surface NoSpace and never publish
+        // root 0 (which looked like an empty filesystem).
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 24, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        let mut last_ok = None;
+        let mut saw_nospace = false;
+        for i in 0..400usize {
+            let name = alloc::format!("F{:03}", i);
+            match fs.create(0, &name) {
+                Ok(node) => last_ok = Some(node.inode),
+                Err(crate::fs::vfs::VfsError::NoSpace) => { saw_nospace = true; break }
+                Err(_) => break,
+            }
+        }
+        crate::test_true!(saw_nospace);
+        crate::test_ne!(fs.sb.root_btree_lba, 0);
+        if let Some(ino) = last_ok {
+            crate::test_true!(fs.stat(ino).is_ok());
+        }
+        crate::test_true!(fs.lookup(0, "F000").is_ok());
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_directory_becomes_empty_then_grows", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.mkdir(0, "D").unwrap();
+        let d = fs.lookup(0, "D").unwrap().inode;
+        fs.create(d, "ONLY.TXT").unwrap();
+        fs.remove_file(d, "ONLY.TXT").unwrap();
+        crate::test_eq!(fs.inode_cache[d as usize].as_ref().unwrap().root, 0);
+        // The next insert must allocate a fresh leaf, not reuse a freed root.
+        fs.create(d, "AGAIN.TXT").unwrap();
+        crate::test_true!(fs.lookup(d, "AGAIN.TXT").is_ok());
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
 }

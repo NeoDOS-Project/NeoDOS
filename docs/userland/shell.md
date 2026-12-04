@@ -83,12 +83,45 @@ Built-in commands (CWD, SET, EXIT, CALL) are not pipeable and produce an error i
 | RD `<dir>` | `ob_destroy` (RAX 46) on directory ObObject | `sys_ob_destroy(path)` |
 | COPY `<src> <dst>` | `ob_query_info(ReadContent)` → buffer → `ob_set_info(WriteContent)` | read content, create/overwrite dst, write content |
 | TYPE `<path>` | `ob_query_info(ReadContent)` → `sys_write` stdout | read file content to buffer, print to stdout |
-| DIR `<path>` | `ob_enum` (RAX 44) on directory | `sys_ob_enum(dir, &entries)` → tabular output |
+| DIR `<path>` | `ob_enum` (RAX 44) on directory; per-entry `ObInfoClass::FileSecurity` (RAX 42, class 50) for the owner | `sys_ob_enum(dir, &entries)` + `sys_ob_query_info(fd, FileSecurity)` → tabla con columna `OWNER` (SID) |
 | TREE `<path>` | `ob_enum` recursive (depth-first) | `sys_ob_enum` called per subdirectory |
 | CD `<path>` | `ob_set_info(SetCwd)` via `ARGS_ADDR` field; the kernel VFS path resolver canonicalizes `.` / `..`, validates existence + directory type, then commits atomically | `sys_ob_set_info(cwd_handle, SetCwd, &path)` |
 | CLS | ANSI escape: `\x1B[2J\x1B[H` | `sys_write(1, escape, 7)` |
 | ECHO `<text>` | `sys_write` (RAX 20) to stdout | direct write |
 | MD `<dir>` | `ob_create(Directory)` (RAX 41) | `sys_ob_create(path, Directory)` |
+
+El shell interactivo arranca como la cuenta no privilegiada `NeoDOS` (SID
+`-1000`); los servicios y NeoInit siguen siendo SYSTEM.
+
+`LOGON` abre una sesión autenticada contra SAM y lanza un shell con ese token
+(por defecto `NeoDOS`; acepta cualquier cuenta, p. ej. `amartinper`). `RUNAS`
+hace lo mismo pero exige que la cuenta sea administradora (`Administrator`).
+Ambos ejecutan `neologon.nxe`; la contraseña se autentica en el kernel y el
+token se liga a la sesión, de modo que al salir (`EXIT`) la sesión se cierra y
+sus tokens dejan de ser válidos.
+
+`RUNAS /user:<cuenta> <comando>` ejecuta un `.NXE` concreto (resuelto en
+`C:\NeoDOS\System` y `C:\NeoDOS\System\Tools`, con argumentos) en una sesión
+autenticada; sin comando abre un shell. `WHO` enumera las sesiones
+(`\Session` + `SessionInfo`) y `LOGOFF` cierra la sesión del shell actual; el
+shell detecta la sesión cerrada y termina, volviendo al shell anterior.
+
+`NET USER` gestiona cuentas SAM al estilo NT (`net.nxe`, en
+`C:\NeoDOS\System\Tools`):
+
+| Comando | Efecto |
+| ------- | ------ |
+| `NET USER` | Lista las cuentas locales (nombre, nombre completo, grupo, estado) |
+| `NET USER <usuario>` | Muestra el detalle de una cuenta (SID, grupo, estado) |
+| `NET USER <usuario> [<password>] /ADD [/ADMIN]` | Crea la cuenta; `/ADMIN` la añade a Administradores |
+| `NET USER <usuario> [<password>] [/ADMIN\|/STANDARD]` | Cambia la contraseña y/o el grupo |
+| `NET USER <usuario> /DELETE` | Elimina la cuenta |
+
+Sin `<password>` se solicita por teclado (con confirmación). Crear, modificar y
+eliminar exigen una sesión de administrador; listar y consultar no. Las cuentas
+integradas y las de desarrollo (`Administrator`, `Guest`, `SYSTEM`, `NeoDOS`,
+`amartinper`) están protegidas: no se pueden borrar ni degradar. SAM es
+RAM-only, así que los cambios desaparecen al reiniciar.
 
 ## System Commands
 
@@ -134,7 +167,7 @@ All 42 user-mode binaries, each a standalone `.NXE` ELF file in `userbin/<name>/
 | neoedit | editor | Text editor |
 | neopkg | package | Package manager |
 | netcfg | network | Network configuration |
-| neocurl | network | HTTP/1.1 client (`neocurl URL`, `-I`, `-i`, `-d`, `-o`, `--max-time`, `--max-bytes`) |
+| neocurl | network | HTTP/1.1 client (`neocurl URL`, `/HEAD`, `/INCLUDE`, `/DATA:`, `/OUT:`, `/MAX-TIME:`, `/MAX-BYTES:`) |
 | neocfg | admin | Control panel (TUI): system info, keyboard, power/locale — modular, UI-agnostic core (`libneocfg`) |
 | dhcp | network | DHCP client |
 | cpuinfo | system | CPU information display |

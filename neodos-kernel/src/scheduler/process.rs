@@ -1,7 +1,7 @@
 //! Scheduler Eprocess impl — extracted from mod.rs
 use alloc::string::ToString;
-use crate::scheduler::types::{Eprocess, Kthread};
-use crate::scheduler::address_space;
+use crate::scheduler::types::{Eprocess, Kthread, MmapRegion};
+use crate::memory::address_space;
 
 impl Eprocess {
     pub fn new_idle(pid: u32) -> Self {
@@ -22,7 +22,7 @@ impl Eprocess {
             obj_id: None,
             ob_id: None,
             address_space: address_space::AddressSpace::new(),
-            token: crate::security::DEFAULT_ADMIN_TOKEN.clone(),
+            token: crate::security::DEFAULT_SYSTEM_TOKEN.clone(),
             vt_num: 0,
             args: [0u8; 256],
         }
@@ -46,7 +46,7 @@ impl Eprocess {
             obj_id: None,
             ob_id: None,
             address_space: address_space::AddressSpace::new(),
-            token: crate::security::DEFAULT_ADMIN_TOKEN.clone(),
+            token: crate::security::DEFAULT_SYSTEM_TOKEN.clone(),
             vt_num: 0,
             args: [0u8; 256],
         }
@@ -70,7 +70,7 @@ impl Eprocess {
             obj_id: None,
             ob_id: None,
             address_space: address_space::AddressSpace::new(),
-            token: crate::security::DEFAULT_ADMIN_TOKEN.clone(),
+            token: crate::security::DEFAULT_SYSTEM_TOKEN.clone(),
             vt_num: 0,
             args: [0u8; 256],
         }
@@ -80,4 +80,81 @@ impl Eprocess {
     pub fn name(&self) -> &str {
         self.name.as_str()
     }
+
+    /// Assign a base and register an mmap region (#763).
+    ///
+    /// `region.base == 0` means "allocate": the region lands at `mmap_next`
+    /// (or [`MMAP_BASE`] when the process has never mapped anything). A
+    /// non-zero base is honored only if it is page-aligned, inside the mmap
+    /// window and does not overlap an existing region. `region.len` is rounded
+    /// up to a page. Returns the base or `None` on exhaustion/overlap/invalid
+    /// input; the region is left untouched on failure.
+    pub fn mmap_add(&mut self, mut region: MmapRegion) -> Option<u64> {
+        use crate::arch::x64::paging::{MMAP_BASE, MMAP_TOTAL_SIZE, PAGE_4K};
+
+        let len = mmap_len_aligned(region.len)?;
+        let window_end = MMAP_BASE.checked_add(MMAP_TOTAL_SIZE)?;
+        let base = if region.base == 0 {
+            let next = self.mmap_next.max(MMAP_BASE);
+            next.checked_add(PAGE_4K - 1)? & !(PAGE_4K - 1)
+        } else {
+            region.base
+        };
+        if base < MMAP_BASE || base & (PAGE_4K - 1) != 0 {
+            return None;
+        }
+        let end = base.checked_add(len)?;
+        if end > window_end {
+            return None;
+        }
+        if self
+            .mmap_regions
+            .iter()
+            .any(|r| base < r.base.saturating_add(r.len) && r.base < end)
+        {
+            return None;
+        }
+        if self.mmap_regions.try_reserve(1).is_err() {
+            return None;
+        }
+
+        region.base = base;
+        region.len = len;
+        self.mmap_regions.push(region);
+        if end > self.mmap_next {
+            self.mmap_next = end;
+        }
+        Some(base)
+    }
+
+    /// Remove the mmap region that starts at `base` (#763).
+    ///
+    /// Rejects `base == 0` and unaligned bases. When the removed region is the
+    /// tail of the window, `mmap_next` rolls back so repeated mmap/munmap of the
+    /// same size does not exhaust the 32 MB window.
+    pub fn mmap_remove(&mut self, base: u64) -> Option<MmapRegion> {
+        use crate::arch::x64::paging::PAGE_4K;
+
+        if base == 0 || base & (PAGE_4K - 1) != 0 {
+            return None;
+        }
+        let idx = self.mmap_regions.iter().position(|r| r.base == base)?;
+        let region = self.mmap_regions.remove(idx);
+        if self.mmap_next == region.base.saturating_add(region.len) {
+            self.mmap_next = region.base;
+        }
+        Some(region)
+    }
+}
+
+/// Round a requested mmap length up to a page (#763).
+///
+/// Returns `None` for zero or for a length that overflows when rounded.
+pub(crate) fn mmap_len_aligned(len: u64) -> Option<u64> {
+    use crate::arch::x64::paging::PAGE_4K;
+
+    if len == 0 {
+        return None;
+    }
+    len.checked_add(PAGE_4K - 1).map(|v| v & !(PAGE_4K - 1))
 }

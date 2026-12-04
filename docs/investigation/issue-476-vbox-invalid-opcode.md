@@ -4,8 +4,7 @@
 **Branch:** `investigation/476-vbox-invalid-opcode` (from `develop` @ `f1b5bb3`)
 **Environment:** VirtualBox 7.2.20, EFI, SMP2, bridged (82540EM), 512 MB.
 **Related:** #474 (QEMU SMP2 `rip=0x148`, fixed), #383 (allocator free-list
-corruption, closed as not-reproducible), #384 (NeoInit user `#PF`, open),
-#346 / F-02 (kernel-stack reap lifetime).
+corruption, closed as not-reproducible), #384 (NeoInit user `#PF`, open), #346 / F-02 (kernel-stack reap lifetime).
 
 ---
 
@@ -14,8 +13,7 @@ corruption, closed as not-reproducible), #384 (NeoInit user `#PF`, open),
 **Root cause NOT demonstrated.** The panic is real and intermittent, but the
 first corrupt state could not be captured in a reproducible campaign. The
 evidence points to a **memory-corruption family shared with #383/#384** in the
-process lifecycle (kernel-stack reclaim / kernel-heap free-list), not to the
-#474 publication mechanism. No speculative fix is applied.
+process lifecycle (kernel-stack reclaim / kernel-heap free-list), not to the #474 publication mechanism. No speculative fix is applied.
 
 ---
 
@@ -275,8 +273,8 @@ Falsifiable experiment implemented on this branch (diagnostic only):
 
 Hypothesis decision rule:
 
-- **H1 CONFIRMED** if `[KSTACK_RECLAIM_CONFLICT]` is observed (CPU _x_ still owns
-  stack _S_ while another CPU tries to reclaim _S_).
+- **H1 CONFIRMED** if `[KSTACK_RECLAIM_CONFLICT]` is observed (CPU *x* still owns
+  stack *S* while another CPU tries to reclaim *S*).
 - **H1 REFUTED** if a sufficient termination-pressure campaign never produces a
   conflict.
 
@@ -321,5 +319,3 @@ context switch; `reclaim_conflict` was consulted for every reap
 
 No H1 fix is applied. The detector and all diagnostics are retained on the
 branch for future campaigns; `stress_spawn` is left disabled.
-
-

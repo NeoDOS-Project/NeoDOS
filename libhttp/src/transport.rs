@@ -37,6 +37,24 @@ impl Deadline {
     }
 }
 
+/// Deadline for one I/O operation: `idle_ms` from `now_ms`, capped by the
+/// whole-exchange deadline.
+///
+/// Keeping the arithmetic here lets the `no_std` userland transports share the
+/// same tested rules instead of re-deriving them (#867).
+pub fn io_deadline(now_ms: u64, total: Deadline, idle_ms: u32) -> Deadline {
+    let idle = Deadline::after(now_ms, idle_ms);
+    Deadline {
+        at_ms: idle.at_ms.min(total.at_ms),
+    }
+}
+
+/// Milliseconds to wait for an operation bounded by two deadlines (the
+/// earliest wins).
+pub fn remaining_min(now_ms: u64, a: Deadline, b: Deadline) -> u32 {
+    a.remaining_ms(now_ms).min(b.remaining_ms(now_ms))
+}
+
 /// Read half of a connection.
 pub trait Read {
     /// Read up to `buf.len()` bytes; `Ok(0)` means EOF. Blocks until data

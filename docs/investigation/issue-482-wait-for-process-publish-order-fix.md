@@ -20,7 +20,7 @@ KStack change.
 
 Instrumented QEMU SMP2 (`[WF]` markers):
 
-```
+```text
 [WF] published  if=false kprcb=Some(4) rsp=0x1fffda28   # IF=0, target on bootstrap stack
 [WF] post-block if=true  kprcb=Some(4) rsp=0x1fffdb28   # IF=1 window, target on bootstrap stack
 ```
@@ -45,7 +45,7 @@ benign**; it depends on `is_kernel_thread(target) == false` and
 Capture the target in the block, but **publish `KPRCB.current_thread` only after
 `disable_interrupts()`, immediately before the Ring-3 iretq**:
 
-```
+```text
 without_interrupts { block boot; s.current_tid = target; target.state = Running;
                      target_ptr_out = target; }   # KPRCB stays = boot
 disable_interrupts()
@@ -60,7 +60,7 @@ fix).
 
 Verified sequence after the fix:
 
-```
+```text
 [WF] post-block if=true  kprcb=Some(0) rsp=0x1fff...   # boot, matching the stack
 [WF] cli        if=true  kprcb=Some(0) rsp=0x1fff...
 [WF] published  if=false kprcb=Some(4) rsp=0x1fff...   # IF=0, just before iretq
@@ -68,19 +68,19 @@ Verified sequence after the fix:
 
 ## Regression
 
-* Deterministic boot-time contract check `[WF_ORDER_VIOLATION]`: at the publish
+- Deterministic boot-time contract check `[WF_ORDER_VIOLATION]`: at the publish
   point `KPRCB.current_thread` must still be `BOOT_TID`; publishing earlier
   (the defect) is detected.
-* The permanent #476 assertion `switch_out_clear_at` now reports **0** at all
+- The permanent #476 assertion `switch_out_clear_at` now reports **0** at all
   sites (previously site 0/3 per launch).
 
 The #478 `save_live_rsp_checked` guard and `switch_out_clear_at` are preserved.
 
 ## Validation
 
-* `neodev build --quick --image`: OK.
-* `neodev test`: **825/825**.
-* QEMU SMP1/2/4 ×2 (6 runs):
+- `neodev build --quick --image`: OK.
+- `neodev test`: **825/825**.
+- QEMU SMP1/2/4 ×2 (6 runs):
 
 | Env | tests | RSP_OWNER_MISMATCH | WF_ORDER_VIOLATION | RSP_FOREIGN | IRETQ_BAD | #PF | #GP | #UD | panic |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|

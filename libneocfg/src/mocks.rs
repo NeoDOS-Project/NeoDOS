@@ -9,8 +9,8 @@ use core::cell::{Cell, RefCell};
 use crate::i18n::Translator;
 use crate::model::{Intent, View};
 use crate::platform::{
-    AboutInfo, CfgError, CfgPlatform, CpuInfo, DriveInfo, LocaleOps, MemInfo, PowerOps, PowerPlan,
-    ServiceInfo, VersionInfo,
+    AboutInfo, CertEntry, CertImport, CertOps, CfgError, CfgPlatform, CpuInfo, DriveInfo, LocaleOps,
+    LocaleScope, LocaleSource, MemInfo, PowerOps, PowerPlan, ServiceInfo, VersionInfo,
 };
 use crate::ui::CfgUi;
 
@@ -39,6 +39,57 @@ impl MockTranslator {
 impl Translator for MockTranslator {
     fn tr(&self, id: u32) -> &str {
         self.table.get(&id).map(|s| s.as_str()).unwrap_or("?")
+    }
+}
+
+/// Trust-store double: an in-memory list plus a scripted import result.
+#[derive(Default)]
+pub struct MockCerts {
+    pub entries: RefCell<Vec<CertEntry>>,
+    pub import_result: RefCell<Vec<CertImport>>,
+    /// Fingerprints passed to `remove`, in order.
+    pub removed: RefCell<Vec<String>>,
+}
+
+impl MockCerts {
+    pub fn new(entries: Vec<CertEntry>) -> Self {
+        MockCerts {
+            entries: RefCell::new(entries),
+            import_result: RefCell::new(Vec::new()),
+            removed: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl CertOps for MockCerts {
+    fn entries(&self) -> Vec<CertEntry> {
+        self.entries.borrow().clone()
+    }
+
+    fn import_file(&self, _path: &str) -> Vec<CertImport> {
+        let outcomes = self.import_result.borrow().clone();
+        for outcome in &outcomes {
+            if let CertImport::Installed(fp) = outcome {
+                let mut entries = self.entries.borrow_mut();
+                entries.push(CertEntry {
+                    fingerprint: fp.clone(),
+                    subject: "CN=mock-imported".to_owned(),
+                    issuer: "CN=mock-imported".to_owned(),
+                    not_before: 0,
+                    not_after: 0,
+                    system: false,
+                });
+            }
+        }
+        outcomes
+    }
+
+    fn remove(&self, fingerprint: &str) -> Result<(), CfgError> {
+        self.removed.borrow_mut().push(fingerprint.to_owned());
+        self.entries
+            .borrow_mut()
+            .retain(|e| e.system || e.fingerprint != fingerprint);
+        Ok(())
     }
 }
 
@@ -97,6 +148,9 @@ pub struct MockLocale {
     active: RefCell<String>,
     available: Vec<String>,
     pub writes: RefCell<Vec<String>>,
+    user_active: RefCell<Option<String>>,
+    pub user_writes: RefCell<Vec<String>>,
+    pub user_clears: core::cell::Cell<u32>,
 }
 
 impl MockLocale {
@@ -105,6 +159,9 @@ impl MockLocale {
             active: RefCell::new(active.to_owned()),
             available: available.iter().map(|s| String::from(*s)).collect(),
             writes: RefCell::new(Vec::new()),
+            user_active: RefCell::new(None),
+            user_writes: RefCell::new(Vec::new()),
+            user_clears: core::cell::Cell::new(0),
         }
     }
 }
@@ -123,6 +180,42 @@ impl LocaleOps for MockLocale {
         self.writes.borrow_mut().push(tag.to_owned());
         Ok(())
     }
+
+    fn active_locale_for(&self, scope: LocaleScope) -> Result<String, CfgError> {
+        match scope {
+            LocaleScope::System => self.active_locale(),
+            LocaleScope::User => Ok(self
+                .user_active
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| self.active.borrow().clone())),
+        }
+    }
+
+    fn set_locale_for(&self, scope: LocaleScope, tag: &str) -> Result<(), CfgError> {
+        match scope {
+            LocaleScope::System => self.set_locale(tag),
+            LocaleScope::User => {
+                *self.user_active.borrow_mut() = Some(tag.to_owned());
+                self.user_writes.borrow_mut().push(tag.to_owned());
+                Ok(())
+            }
+        }
+    }
+
+    fn clear_user_locale(&self) -> Result<(), CfgError> {
+        *self.user_active.borrow_mut() = None;
+        self.user_clears.set(self.user_clears.get() + 1);
+        Ok(())
+    }
+
+    fn locale_source(&self) -> Result<LocaleSource, CfgError> {
+        Ok(if self.user_active.borrow().is_some() {
+            LocaleSource::User
+        } else {
+            LocaleSource::System
+        })
+    }
 }
 
 /// In-memory [`CfgPlatform`] with sensible defaults.
@@ -134,9 +227,11 @@ pub struct MockPlatform {
     pub drives: Vec<DriveInfo>,
     pub processes: u32,
     pub services: Vec<ServiceInfo>,
+    pub uptime_ms: Option<u64>,
     pub keyboard: RefCell<String>,
     pub power: Option<MockPower>,
     pub locale: Option<MockLocale>,
+    pub certs: Option<MockCerts>,
     /// When set, `version()` fails with this error (to exercise error paths).
     pub version_error: Option<CfgError>,
 }
@@ -172,6 +267,7 @@ impl Default for MockPlatform {
                 total_kib: 256 * 1024,
             }],
             processes: 7,
+            uptime_ms: Some(3_600_000),
             services: vec![ServiceInfo {
                 name: "mock-svc".to_owned(),
                 running: true,
@@ -179,6 +275,7 @@ impl Default for MockPlatform {
             keyboard: RefCell::new("us".to_owned()),
             power: None,
             locale: None,
+            certs: None,
             version_error: None,
         }
     }
@@ -194,6 +291,12 @@ impl MockPlatform {
     pub fn with_locale(active: &str, available: &[&str]) -> Self {
         let mut p = Self::default();
         p.locale = Some(MockLocale::new(active, available));
+        p
+    }
+
+    pub fn with_certs(certs: MockCerts) -> Self {
+        let mut p = Self::default();
+        p.certs = Some(certs);
         p
     }
 }
@@ -232,6 +335,10 @@ impl CfgPlatform for MockPlatform {
         Ok(self.services.clone())
     }
 
+    fn uptime_ms(&self) -> Result<u64, CfgError> {
+        self.uptime_ms.ok_or(CfgError::ModuleUnavailable)
+    }
+
     fn keyboard_layout(&self) -> Result<String, CfgError> {
         Ok(self.keyboard.borrow().clone())
     }
@@ -247,6 +354,10 @@ impl CfgPlatform for MockPlatform {
 
     fn locale(&self) -> Option<&dyn LocaleOps> {
         self.locale.as_ref().map(|l| l as &dyn LocaleOps)
+    }
+
+    fn certificates(&self) -> Option<&dyn CertOps> {
+        self.certs.as_ref().map(|c| c as &dyn CertOps)
     }
 }
 

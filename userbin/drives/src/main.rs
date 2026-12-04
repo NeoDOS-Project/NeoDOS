@@ -15,10 +15,10 @@ use libneodos::syscall::{ObInfoClass, ob_access};
 use libneodos::tr_id;
 
 const APP_NAME: &str = "drives";
-const IDS_ERR_LISTING: u32 = 1003;
-const IDS_ERR_NONE: u32 = 1004;
-const IDS_HEADER: u32 = 1005;
-const IDS_NO_LABEL: u32 = 1006;
+const IDS_ERR_LISTING: u32 = libneodos::i18n::key_id("drives.err.listing");
+const IDS_ERR_NONE: u32 = libneodos::i18n::key_id("drives.err.none");
+const IDS_HEADER: u32 = libneodos::i18n::key_id("drives.header");
+const IDS_NO_LABEL: u32 = libneodos::i18n::key_id("drives.no.label");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -64,6 +64,7 @@ fn print_help() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("drives");
     let _ = i18n::i18n_load(APP_NAME);
     if libneodos::args::is_help_flag(&libneodos::args::read_args()) {
         print_help();

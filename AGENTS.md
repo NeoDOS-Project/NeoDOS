@@ -1,6 +1,6 @@
 # NeoDOS — AI Agent Context
 
-**Version:** v0.52 | **Tests:** 997 (kernel) | **ABI:** v8 | **SSDT:** RAX 0-99 (37 assigned) | **Dev Server:** [neodos-dev-server](https://github.com/NeoDOS-Project/neodos-dev-server) | **NeoTools:** [NeoTools](https://github.com/NeoDOS-Project/NeoTools)
+**Version:** v0.56.1 | **Tests:** 1131 (kernel) | **ABI:** v8 | **SSDT:** RAX 0-99 (37 assigned) | **Dev Server:** [neodos-dev-server](https://github.com/NeoDOS-Project/neodos-dev-server) | **NeoTools:** [NeoTools](https://github.com/NeoDOS-Project/NeoTools)
 
 ## Permanent Rules (MUST always follow)
 
@@ -18,6 +18,48 @@
 12. **Module layout.** One directory = one subsystem, with dependencies flowing only downward (enforced by `neodev check-deps`). Never reuse a module name across layers. Use `mod.rs` for directory modules. During incremental moves, keep historical `crate::<name>` paths working via re-exports in the parent, and refresh `check-deps-baseline.txt` for the moved paths.
 13. **Issue acceptance criteria are the definition of done.** If an Issue has checkboxes (acceptance criteria), the work MUST satisfy **all** of them before it is considered complete — never close or claim an Issue done with unchecked criteria. When finished, **mark every satisfied checkbox in the Issue body** (e.g. `gh issue edit`, or edit the PR body if the checkboxes live there). If any criterion cannot be met, leave the Issue open (do not use `Closes #N`) and report the unmet item explicitly.
 14. **IRQ lock safety (INV-3 / Rule 3.5.1).** No interrupt handler may block waiting for a lock that interruptible (IF=1) code on the same CPU could hold. Every lock reachable from an IRQ handler MUST be IRQ-safe at **all** sites (`without_interrupts` / `IrqMutex` / IRQL ≥ `DISPATCH_LEVEL`) or acquired with `try_lock` in the handler. `preempt_disable()` is **not** sufficient. Details in `docs/architecture/source-of-truth.md`; checklist in `skills/review/SKILL.md`.
+15. **Userland binary versioning.** Every functional change or fix that ships in a userland binary MUST bump **that binary's** version, once per task or coherent set of changes — never per intermediate commit. The kernel, bootloader and project version follow the release process in [`skills/release/SKILL.md`](skills/release/SKILL.md); this rule covers the artifacts built from `userbin/` and `lib*-nxl/`:
+    - **`.NXE`**: `userbin/<name>/Cargo.toml` plus the NXE metadata (`NEM_PRODUCT_VER` / `NEM_FILE_VERSION`) when emitted.
+    - **`.NXL`**: `lib*-nxl/Cargo.toml`.
+
+    Criteria, per binary:
+    - **PATCH** (`0.1.0` → `0.1.1`): point fixes, small adjustments, limited improvements.
+    - **MINOR** (`0.1.1` → `0.2.0`): new capabilities, relevant features or structural changes; reset PATCH to `0`.
+    - **MAJOR**: reserved for future incompatible changes.
+
+    Classification follows technical and functional impact, not the number of changed lines. Docs-, test- or CI-only changes never bump a version. An NXL `AbiTable.version` is the ABI contract, not the binary version: bump it only when the contract itself changes.
+
+16. **Parallel agents (golden rule).** When a feature, fix or investigation has
+    independent parts — code, security review, tests, docs, cross-repo changes
+    (NeoDev, dev server) — split them across separate agents instead of doing
+    everything serially. Agents are a throughput tool, **not** a shortcut: every
+    change they produce must still satisfy rules 2, 3, 13 and 14 (tests, docs,
+    acceptance criteria, IRQ/scheduler safety), pass the `skills/review`
+    checklist, be reviewed against the code and be verified with the
+    repository's tooling before it is committed. Give each agent a single
+    read-only investigation or an isolated branch/worktree when its work could
+    collide with another agent's edits.
+
+    **Cross-repo work is allowed and expected.** If a NeoDOS feature or fix
+    needs changes in another repository (NeoDev, `neodos-dev-server`, NeoTools),
+    the agent may edit that repository directly instead of only reporting the
+    need. Each repository keeps its own branch, versioning (rule 15) and
+    verification: build/test the affected project with its own tooling, and
+    open a separate PR per repository when publishing.
+
+17. **NT-style command flags.** Every command exposed by NeoDOS userland
+    (`.NXE` binaries, shell built-ins, scripts) uses Windows NT switch syntax:
+    `/FLAG`, `/OPTION:value`, case-insensitive, with `/?` for help. Do not add
+    GNU `--long` / `-s` flags to guest commands; host tools (NeoDev, NeoTools,
+    dev server) keep their own CLI conventions.
+
+18. **Userland goes through syscalls.** `.NXE`/NXL code reaches the kernel only
+    through `libneodos` syscall wrappers (the Ob/syscall ABI) and the NXL
+    library ABI built on top of them. Do not access hardware, kernel structures
+    or kernel-internal helpers directly from userland, and do not duplicate
+    kernel logic there. Kernel internals are allowed in kernel tests and in the
+    kernel itself; a new kernel operation is exposed as an `sys_ob_*` syscall
+    (rule 6), never by linking userland to kernel code.
 
 ## Quick Reference
 
@@ -210,6 +252,21 @@ For every subsystem, consult its doc — not this file:
 | GitHub Sync | `scripts/sync-roadmap.sh` | Sync roadmap local ↔ GitHub Issues (idempotent) |
 | Roadmap Data | `roadmap/` | Labels, milestones, improvements.md, issue templates |
 | Docs Index | `docs/README.md` | Master documentation index |
+
+## NXP packages and `neoget` (pilot)
+
+- `.nxp` is the `NXP1` container implemented by `libneopkg` (header, TLV
+  manifest, file table, string pool, raw data; NXP-level signature reserved).
+- Build a generic package with `tools/nxpbuild <dir> <name> <version> <out.nxp>`;
+  a locale pack with `neolocale nxp-pack <locale-dir> <tag> <out.nxp>`.
+- Guest flow: `neocurl /OUT:<file> <url>` downloads; `neoget install <file.nxp>`
+  verifies CRCs and extracts. `app.<name>` installs under
+  `C:\Programs\<name>\`; `locale.<tag>` installs under
+  `C:\NeoDOS\System\Globalization`.
+- The image packs `data/packages/*.nxp` into `C:\Temp\Packages` (pilot).
+- Limits: unsigned NXP container (locale manifests can be Ed25519), no
+  repository/index/dependency resolution yet; base kernel/ABI updates still
+  need a reboot.
 
 ## Skills (specialized task checklists)
 

@@ -118,11 +118,106 @@ pub trait PowerOps {
     fn reboot(&self) -> Result<(), CfgError>;
 }
 
+/// Locale preference scope (design §9.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocaleScope {
+    System,
+    User,
+}
+
+/// Where the effective locale comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocaleSource {
+    Default,
+    System,
+    User,
+    App,
+}
+
 /// Optional locale/i18n operations. `None` while the runtime is absent.
 pub trait LocaleOps {
     fn active_locale(&self) -> Result<String, CfgError>;
     fn available_locales(&self) -> Result<Vec<String>, CfgError>;
     fn set_locale(&self, tag: &str) -> Result<(), CfgError>;
+
+    /// Active locale for `scope`. Defaults to the system value for existing
+    /// implementations that predate per-user preferences.
+    fn active_locale_for(&self, _scope: LocaleScope) -> Result<String, CfgError> {
+        self.active_locale()
+    }
+
+    /// Apply a locale in `scope`. Defaults to the system setter.
+    fn set_locale_for(&self, _scope: LocaleScope, tag: &str) -> Result<(), CfgError> {
+        self.set_locale(tag)
+    }
+
+    /// Remove the current user's preference (fall back to the system locale).
+    fn clear_user_locale(&self) -> Result<(), CfgError> {
+        Err(CfgError::ModuleUnavailable)
+    }
+
+    /// Origin of the effective locale.
+    fn locale_source(&self) -> Result<LocaleSource, CfgError> {
+        Ok(LocaleSource::System)
+    }
+}
+
+/// One trust anchor as the UI shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertEntry {
+    /// SHA-256 of the DER, lowercase hex (64 chars).
+    pub fingerprint: String,
+    pub subject: String,
+    pub issuer: String,
+    pub not_before: i64,
+    pub not_after: i64,
+    /// `true` for the read-only image bundle, `false` for an imported CA.
+    pub system: bool,
+}
+
+/// Why a certificate was rejected on import (mirrors the trust store rules).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertRejection {
+    /// Nothing usable in the file.
+    Empty,
+    /// DER/ASN.1 parse failure.
+    Malformed,
+    /// `basicConstraints.cA` is false or missing: a server certificate.
+    NotCa,
+    /// `keyUsage` is present but does not allow `keyCertSign`.
+    KeyUsage,
+    /// Outside its validity window.
+    Expired,
+    NotYetValid,
+    /// Unsupported algorithm or critical extension.
+    Unsupported,
+    /// The file could not be read.
+    Io,
+}
+
+/// Outcome of importing one certificate from a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertImport {
+    /// Stored now, with this fingerprint.
+    Installed(String),
+    /// Already imported by the user.
+    AlreadyUser(String),
+    /// Already shipped in the image bundle.
+    AlreadySystem(String),
+    /// Rejected; the reason says why.
+    Rejected(CertRejection),
+}
+
+/// Trust store operations (image bundle + imported CAs).
+pub trait CertOps {
+    /// Every anchor, system first then user (both sorted by subject).
+    fn entries(&self) -> Vec<CertEntry>;
+
+    /// Import every certificate in `path` (PEM with one or more, or DER).
+    fn import_file(&self, path: &str) -> Vec<CertImport>;
+
+    /// Remove an imported CA. System anchors are never touched.
+    fn remove(&self, fingerprint: &str) -> Result<(), CfgError>;
 }
 
 /// Everything NeoCfg needs from the host system.
@@ -135,6 +230,10 @@ pub trait CfgPlatform {
     fn drives(&self) -> Result<Vec<DriveInfo>, CfgError>;
     fn process_count(&self) -> Result<u32, CfgError>;
     fn services(&self) -> Result<Vec<ServiceInfo>, CfgError>;
+    /// Monotonic uptime in milliseconds, when the platform exposes it.
+    fn uptime_ms(&self) -> Result<u64, CfgError> {
+        Err(CfgError::ModuleUnavailable)
+    }
 
     fn keyboard_layout(&self) -> Result<String, CfgError>;
     fn set_keyboard_layout(&self, layout: &str) -> Result<(), CfgError>;
@@ -143,4 +242,8 @@ pub trait CfgPlatform {
     fn power(&self) -> Option<&dyn PowerOps>;
     /// Locale/i18n operations, or `None` when the runtime is not present.
     fn locale(&self) -> Option<&dyn LocaleOps>;
+    /// Trust store operations, or `None` when the trust store is absent.
+    fn certificates(&self) -> Option<&dyn CertOps> {
+        None
+    }
 }

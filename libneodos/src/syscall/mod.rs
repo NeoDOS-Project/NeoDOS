@@ -19,6 +19,7 @@ pub const EISDIR: i64 = -12;
 pub const EIO: i64 = -13;
 pub const ENODEV: i64 = -14;
 pub const EBUSY: i64 = -15;
+pub const EPERM: i64 = -16;
 
 fn ret(val: i64) -> Result<u64, i64> {
     if val < 0 { Err(val) } else { Ok(val as u64) }

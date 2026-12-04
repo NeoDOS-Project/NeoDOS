@@ -3,15 +3,16 @@
 //! This is the only place in the binary that talks to the kernel. Every call
 //! goes through the public `libneodos` wrappers — no raw `int 0x80`.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use core::mem::size_of;
 
 use libneocfg::{
-    AboutInfo, CfgError, CfgPlatform, CpuInfo, DriveInfo, LocaleOps, MemInfo, PowerOps, ServiceInfo,
-    VersionInfo,
+    AboutInfo, CertEntry, CertImport, CertOps, CertRejection, CfgError, CfgPlatform, CpuInfo,
+    DriveInfo, LocaleOps, LocaleScope, LocaleSource, MemInfo, PowerOps, ServiceInfo, VersionInfo,
 };
 use libneodos::i18n;
 use libneodos::keyboard;
+use libneodos::sysinfo;
 use libneodos::syscall::{
     self, ob_access, MemInfo as SysMemInfo, ObEnumEntry, ObInfoClass,
 };
@@ -30,6 +31,7 @@ struct Aligned<const N: usize>([u8; N]);
 /// NeoDOS-backed [`CfgPlatform`].
 pub struct NeodosPlatform {
     locale: Option<NeodosLocale>,
+    certs: NeodosCerts,
 }
 
 impl NeodosPlatform {
@@ -39,6 +41,7 @@ impl NeodosPlatform {
         // so `power()` stays `None` until #326 wires it.
         NeodosPlatform {
             locale: Some(NeodosLocale),
+            certs: NeodosCerts,
         }
     }
 }
@@ -67,17 +70,8 @@ fn trim(bytes: &[u8]) -> &[u8] {
 
 impl CfgPlatform for NeodosPlatform {
     fn version(&self) -> Result<VersionInfo, CfgError> {
-        let fd = syscall::sys_ob_open("\\Global\\Info\\Version", ob_access::READ)?;
-        let mut buf = [0u8; 256];
-        let n = match syscall::sys_ob_query_info(fd, ObInfoClass::Version, &mut buf) {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = syscall::sys_close(fd);
-                return Err(CfgError::from(e));
-            }
-        };
-        let _ = syscall::sys_close(fd);
-        let n = n.min(buf.len());
+        let buf = sysinfo::sys_version().map_err(CfgError::from)?;
+        let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
         Ok(VersionInfo {
             version: String::from_utf8_lossy(trim(&buf[..n])).into_owned(),
         })
@@ -97,20 +91,7 @@ impl CfgPlatform for NeodosPlatform {
     }
 
     fn memory(&self) -> Result<MemInfo, CfgError> {
-        let fd = syscall::sys_ob_open("\\Global\\Info\\Memory", ob_access::READ)?;
-        let mut buf = Aligned([0u8; 256]);
-        let n = match syscall::sys_ob_query_info(fd, ObInfoClass::Memory, &mut buf.0) {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = syscall::sys_close(fd);
-                return Err(CfgError::from(e));
-            }
-        };
-        let _ = syscall::sys_close(fd);
-        if n < size_of::<SysMemInfo>() {
-            return Err(CfgError::Io(-1));
-        }
-        let m = unsafe { core::ptr::read_unaligned(buf.0.as_ptr() as *const SysMemInfo) };
+        let m = sysinfo::sys_mem_info().map_err(CfgError::from)?;
         Ok(MemInfo {
             total_kib: m.total_kib,
             used_kib: m.used_kib,
@@ -119,20 +100,7 @@ impl CfgPlatform for NeodosPlatform {
     }
 
     fn cpu(&self) -> Result<CpuInfo, CfgError> {
-        let fd = syscall::sys_ob_open("\\Global\\Info\\CpuInfo", ob_access::READ)?;
-        let mut buf = Aligned([0u8; 256]);
-        let n = match syscall::sys_ob_query_info(fd, ObInfoClass::CpuInfo, &mut buf.0) {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = syscall::sys_close(fd);
-                return Err(CfgError::from(e));
-            }
-        };
-        let _ = syscall::sys_close(fd);
-        if n < size_of::<syscall::CpuInfoFull>() {
-            return Err(CfgError::Io(-1));
-        }
-        let c = unsafe { core::ptr::read_unaligned(buf.0.as_ptr() as *const syscall::CpuInfoFull) };
+        let c = sysinfo::sys_cpu_info().map_err(CfgError::from)?;
         Ok(CpuInfo {
             vendor: String::from(c.vendor_str()),
             brand: String::from(c.brand_str()),
@@ -143,24 +111,9 @@ impl CfgPlatform for NeodosPlatform {
     }
 
     fn drives(&self) -> Result<Vec<DriveInfo>, CfgError> {
-        let fd = syscall::sys_ob_open("\\Global\\Info\\Drives", ob_access::READ)?;
-        // 26 volumes × size_of::<DriveInfo>() (58 bytes).
-        let mut buf = Aligned([0u8; 58 * 26]);
-        let n = match syscall::sys_ob_query_info(fd, ObInfoClass::Drives, &mut buf.0) {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = syscall::sys_close(fd);
-                return Err(CfgError::from(e));
-            }
-        };
-        let _ = syscall::sys_close(fd);
-
-        let entry = size_of::<syscall::DriveInfo>();
-        let count = n / entry;
-        let slice =
-            unsafe { core::slice::from_raw_parts(buf.0.as_ptr() as *const syscall::DriveInfo, count) };
+        let drives = sysinfo::sys_drive_list().map_err(CfgError::from)?;
         let mut out = Vec::new();
-        for d in slice {
+        for d in drives {
             if d.present == 0 {
                 continue;
             }
@@ -198,15 +151,27 @@ impl CfgPlatform for NeodosPlatform {
         let mut out = Vec::new();
         for e in entries.iter().take(n.min(entries.len())) {
             if e.obj_type == syscall::ob_type::SERVICE {
+                let name = e.name_str();
+                let mut running = false;
+                let path = format!("\\Service\\{}", name);
+                if let Ok(sfd) = syscall::sys_ob_open(&path, ob_access::READ) {
+                    if let Ok(status) = sysinfo::sys_service_status(sfd) {
+                        // ServiceState::Running == 2 (services/manager.rs).
+                        running = status.state == 2;
+                    }
+                    let _ = syscall::sys_close(sfd);
+                }
                 out.push(ServiceInfo {
-                    name: String::from(e.name_str()),
-                    // Status query needs the service object fd; wired with the
-                    // System module (#323).
-                    running: false,
+                    name: String::from(name),
+                    running,
                 });
             }
         }
         Ok(out)
+    }
+
+    fn uptime_ms(&self) -> Result<u64, CfgError> {
+        libneodos::syscall::ob_uptime_ms().map_err(CfgError::from)
     }
 
     fn keyboard_layout(&self) -> Result<String, CfgError> {
@@ -220,13 +185,112 @@ impl CfgPlatform for NeodosPlatform {
     }
 
     fn power(&self) -> Option<&dyn PowerOps> {
-        // TODO(#326): probe `\System\PowerManager` once the plan API is in
-        // libneodos. Shutdown/reboot already exist (classes 37/38).
+        // The kernel registers `\System\PowerManager` and stores the active
+        // plan in the registry, but there is no Ob class to read or set the
+        // plan yet. The module's ready path is implemented in libneocfg over
+        // `PowerOps`; this seam stays `None` until that class lands (shutdown
+        // and reboot set classes 37/38 already exist).
         None
     }
 
     fn locale(&self) -> Option<&dyn LocaleOps> {
         self.locale.as_ref().map(|l| l as &dyn LocaleOps)
+    }
+
+    fn certificates(&self) -> Option<&dyn CertOps> {
+        Some(&self.certs)
+    }
+}
+
+/// Trust store operations over `libtrust` (image bundle + user registry store).
+struct NeodosCerts;
+
+fn entry(e: libtrust::Entry, system: bool) -> CertEntry {
+    CertEntry {
+        fingerprint: e.fingerprint,
+        subject: e.subject,
+        issuer: e.issuer,
+        not_before: e.not_before,
+        not_after: e.not_after,
+        system,
+    }
+}
+
+fn rejection(e: libtrust::validate::TrustError) -> CertRejection {
+    use libtrust::validate::TrustError as T;
+    match e {
+        T::Empty => CertRejection::Empty,
+        T::Malformed | T::TooLarge => CertRejection::Malformed,
+        T::NotACa => CertRejection::NotCa,
+        T::KeyUsageNotCertSign => CertRejection::KeyUsage,
+        T::Expired => CertRejection::Expired,
+        T::NotYetValid => CertRejection::NotYetValid,
+        T::Unsupported => CertRejection::Unsupported,
+    }
+}
+
+/// Read a whole file through the object manager (`ReadContent`).
+fn read_file(path: &str) -> Option<alloc::vec::Vec<u8>> {
+    let mut ob = [0u8; 256];
+    let prefix = b"\\Global\\FileSystem\\";
+    if ob.len() < prefix.len() {
+        return None;
+    }
+    ob[..prefix.len()].copy_from_slice(prefix);
+    let bytes = path.as_bytes();
+    if prefix.len() + bytes.len() > ob.len() {
+        return None;
+    }
+    ob[prefix.len()..prefix.len() + bytes.len()].copy_from_slice(bytes);
+    let len = prefix.len() + bytes.len();
+    let p = core::str::from_utf8(&ob[..len]).ok()?;
+    let fd = syscall::sys_ob_open(p, ob_access::READ).ok()?;
+    let mut buf = alloc::vec![0u8; 128 * 1024];
+    let n = match syscall::sys_ob_query_info(fd, ObInfoClass::ReadContent, &mut buf) {
+        Ok(n) => n,
+        Err(_) => {
+            let _ = syscall::sys_close(fd);
+            return None;
+        }
+    };
+    let _ = syscall::sys_close(fd);
+    buf.truncate(n);
+    Some(buf)
+}
+
+impl CertOps for NeodosCerts {
+    fn entries(&self) -> Vec<CertEntry> {
+        let mut out: Vec<CertEntry> = Vec::new();
+        for e in libtrust::store::system_entries() {
+            out.push(entry(e, true));
+        }
+        for e in libtrust::store::user_entries() {
+            out.push(entry(e, false));
+        }
+        out
+    }
+
+    fn import_file(&self, path: &str) -> Vec<CertImport> {
+        let Some(bytes) = read_file(path) else {
+            return alloc::vec![CertImport::Rejected(CertRejection::Io)];
+        };
+        let Ok(now) = libclock::system::unix_seconds() else {
+            // Without a trusted clock the validity window cannot be judged.
+            return alloc::vec![CertImport::Rejected(CertRejection::Unsupported)];
+        };
+        libtrust::store::import_all(&bytes, now)
+            .into_iter()
+            .map(|r| match r {
+                Ok(libtrust::store::Imported::Installed(fp)) => CertImport::Installed(fp),
+                Ok(libtrust::store::Imported::AlreadyUser(fp)) => CertImport::AlreadyUser(fp),
+                Ok(libtrust::store::Imported::AlreadySystem(fp)) => CertImport::AlreadySystem(fp),
+                Err(e) => CertImport::Rejected(rejection(e)),
+            })
+            .collect()
+    }
+
+    fn remove(&self, fingerprint: &str) -> Result<(), CfgError> {
+        libtrust::store::remove(fingerprint).map_err(|_| CfgError::ModuleUnavailable)
     }
 }
 
@@ -235,7 +299,7 @@ struct NeodosLocale;
 
 impl LocaleOps for NeodosLocale {
     fn active_locale(&self) -> Result<String, CfgError> {
-        Ok(String::from(i18n::i18n_active_locale()))
+        Ok(String::from(i18n::system::locale().language().as_str()))
     }
 
     fn available_locales(&self) -> Result<Vec<String>, CfgError> {
@@ -247,15 +311,39 @@ impl LocaleOps for NeodosLocale {
     }
 
     fn set_locale(&self, tag: &str) -> Result<(), CfgError> {
-        const LOCALE_KEY: &str =
-            "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Locale";
-        if let Ok(fd) = syscall::sys_cm_open_key(LOCALE_KEY) {
-            let _ = syscall::sys_cm_set_value(fd, "Language", syscall::REG_SZ, tag.as_bytes());
-            let _ = syscall::sys_cm_flush_key(fd);
-            let _ = syscall::sys_close(fd);
-        }
-        i18n::i18n_set_language(tag);
+        let tag = i18n::Tag::parse(tag).map_err(|_| CfgError::Io(-1))?;
+        i18n::system::write_system(&tag, None).map_err(CfgError::Io)?;
         i18n::i18n_reload_all();
         Ok(())
+    }
+
+    fn active_locale_for(&self, scope: LocaleScope) -> Result<String, CfgError> {
+        let locale = match scope {
+            LocaleScope::System => i18n::system::locale(),
+            LocaleScope::User => i18n::effective_locale(None).0,
+        };
+        Ok(String::from(locale.language().as_str()))
+    }
+
+    fn set_locale_for(&self, scope: LocaleScope, tag: &str) -> Result<(), CfgError> {
+        match scope {
+            LocaleScope::System => self.set_locale(tag),
+            LocaleScope::User => {
+                i18n::set_user_locale(tag).map_err(CfgError::Io)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn clear_user_locale(&self) -> Result<(), CfgError> {
+        i18n::clear_user_locale().map_err(CfgError::Io)
+    }
+
+    fn locale_source(&self) -> Result<LocaleSource, CfgError> {
+        Ok(match i18n::effective_locale(None).1 {
+            i18n::LocaleSource::App => LocaleSource::App,
+            i18n::LocaleSource::User => LocaleSource::User,
+            i18n::LocaleSource::System => LocaleSource::System,
+        })
     }
 }

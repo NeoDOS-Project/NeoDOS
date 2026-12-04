@@ -464,6 +464,7 @@ pub extern "sysv64" fn ap_entry(stack_top: u64) -> ! {
     // NEODOS-09 (#639): enable SMEP/SMAP/NXE on this AP too (BSP detected the
     // capabilities). Must run before any user-memory access on this CPU.
     unsafe { crate::arch::x64::features::enable_on_this_cpu(); }
+    crate::arch::x64::fpu::init();
 
     // Register this CPU's idle Kthread and install it as the KPRCB current
     // context BEFORE enabling interrupts. `stack_top` is this AP's own
@@ -482,14 +483,14 @@ pub extern "sysv64" fn ap_entry(stack_top: u64) -> ! {
     // Enable this CPU's local APIC and start its periodic timer, then enable
     // interrupts. Until `AP_SCHED_ACTIVE` the timer handler early-returns, so
     // the AP idles without touching the scheduler (deterministic test suite).
-    crate::timers::apic::init_apic_enable();
-    if !crate::timers::apic::init_apic_timer_ap() {
+    apic_enable_hook();
+    if !apic_timer_hook() {
         loop { unsafe { crate::hal::raw::raw_hlt_once(); } }
     }
-    crate::hal::enable_interrupts();
-
-    // Enter the idle Kthread via its fabricated Ring0 frame (idle_task). From
-    // here every timer switch has a valid saved frame, exactly like CPU0.
+    // Do NOT enable interrupts here: `ap_enter_idle` installs the per-CPU
+    // current thread and iretqs into `idle_task` with RFLAGS.IF=1. Enabling
+    // them earlier let a timer IRQ run on the ap_entry stack with a null
+    // current_thread, corrupting the AP frame (rip into the stack) (#844).
     unsafe { ap_enter_idle(idle_ptr) }
 }
 
@@ -696,7 +697,7 @@ pub fn init_smp() -> usize {
     crate::serial_println!("[SMP] KPRCB PTRS filled: [0]=0x{:x} [1]=0x{:x}", unsafe { AP_KPRCB_PTRS[0] }, unsafe { AP_KPRCB_PTRS[1] });
 
     crate::serial_println!("[SMP] calling dump_madt");
-    crate::timers::hpet::dump_madt();
+    madt_dump_hook();
     crate::serial_println!("[SMP] dump_madt done");
 
     // Step 2: Detect AP count by checking if we have any APs
@@ -842,53 +843,6 @@ pub fn is_bsp() -> bool {
     msr::is_bsp()
 }
 
-// ── IPI sending ──────────────────────────────────────────────────────────
-
-/// IPI vector for reschedule notification.
-pub const IPI_RESCHEDULE: u8 = 0xF0;
-
-/// IPI vector for TLB shootdown.
-pub const IPI_TLB_SHOOTDOWN: u8 = 0xF1;
-
-/// Send an IPI to a specific CPU by APIC ID.
-///
-/// # Safety
-/// The APIC ID must be valid and the IPI vector must have a registered handler.
-pub unsafe fn send_ipi(dest_apic_id: u32, vector: u8) {
-    lapic_write_icr(
-        ((dest_apic_id as u64) << 32)
-        | (vector as u64)
-        | (ICR_TRIGGER_EDGE as u64)
-        | (ICR_LEVEL_ASSERT as u64)
-    );
-}
-
-/// Send an IPI to all CPUs (including self).
-///
-/// # Safety
-/// Same requirements as `send_ipi`.
-pub unsafe fn send_ipi_all(vector: u8) {
-    lapic_write_icr(
-        (3u64 << 18) // shorthand: all including self
-        | (vector as u64)
-        | (ICR_TRIGGER_EDGE as u64)
-        | (ICR_LEVEL_ASSERT as u64)
-    );
-}
-
-/// Send an IPI to all CPUs excluding self.
-///
-/// # Safety
-/// Same requirements as `send_ipi`.
-pub unsafe fn send_ipi_all_excl_self(vector: u8) {
-    lapic_write_icr(
-        (ICR_SHORTHAND_ALL_EXCL_SELF as u64)
-        | (vector as u64)
-        | (ICR_TRIGGER_EDGE as u64)
-        | (ICR_LEVEL_ASSERT as u64)
-    );
-}
-
 // ── Tests ────────────────────────────────────────────────────────────────
 
 pub fn register_smp_tests() {
@@ -912,4 +866,28 @@ pub fn register_smp_tests() {
         }
         Ok(())
     });
+}
+
+// Timer hooks: arch must not depend on timers (INV-1). Boot registers these.
+static APIC_ENABLE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static APIC_TIMER_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static MADT_DUMP_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_timer_hooks(enable: fn() -> bool, timer: fn() -> bool, dump: fn()) {
+    APIC_ENABLE_HOOK.store(enable as usize, core::sync::atomic::Ordering::Release);
+    APIC_TIMER_HOOK.store(timer as usize, core::sync::atomic::Ordering::Release);
+    MADT_DUMP_HOOK.store(dump as usize, core::sync::atomic::Ordering::Release);
+}
+
+fn apic_enable_hook() {
+    let raw = APIC_ENABLE_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if raw != 0 { let f: fn() -> bool = unsafe { core::mem::transmute(raw) }; let _ = f(); }
+}
+fn apic_timer_hook() -> bool {
+    let raw = APIC_TIMER_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if raw != 0 { let f: fn() -> bool = unsafe { core::mem::transmute(raw) }; f() } else { false }
+}
+fn madt_dump_hook() {
+    let raw = MADT_DUMP_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if raw != 0 { let f: fn() = unsafe { core::mem::transmute(raw) }; f(); }
 }

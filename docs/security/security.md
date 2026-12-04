@@ -19,10 +19,12 @@ pub struct Sid {
 
 | Name | SID String | Usage |
 |------|------------|-------|
-| `sid_builtin_system()` / `sid_builtin_admin()` | `S-1-5-18` | NT AUTHORITY\SYSTEM (kernel/Idle/NeoInit) |
+| `sid_builtin_system()` | `S-1-5-18` | NT AUTHORITY\SYSTEM (kernel/Idle/NeoInit) |
 | `sid_builtin_administrator()` | `S-1-5-21-0-0-0-500` | Built-in Administrator account |
 | `sid_builtin_guest()` | `S-1-5-21-0-0-0-501` | Built-in Guest account |
 | `sid_builtin_user()` | `S-1-5-21-0-0-0-1000` | Default domain user |
+| `sid_builtin_administrators()` | `S-1-5-32-544` | Built-in Administrators group |
+| `sid_world()` | `S-1-1-0` | `Everyone`: read-only trustee for public data |
 
 `WELL_KNOWN_SIDS` (the `SeWellKnownSids` table) maps the canonical names
 (`SYSTEM`, `Administrator`, `Guest`, `Users`) to SIDs; look them up with
@@ -31,6 +33,73 @@ pub struct Sid {
 `sid_builtin_domain()` = `S-1-5-21-0-0-0`.
 
 `format_string()` produces the human-readable `S-R-I-S*` format. `from_parts()` constructs a Sid from raw components.
+
+## Token chain (v0.54)
+
+- Kernel/Idle/services/NeoInit use SYSTEM (`S-1-5-18`) via `Token::new_system()`.
+- The built-in `Administrator` account (`-500`) gets `new_admin()` with
+  `Users` + `Administrators` groups.
+- `Token::from_sam(entry, session_id)` issues a token from a SAM account;
+  ordinary accounts get `Users`; admin accounts also get `Administrators`.
+- The default interactive account is `NeoDOS` (`-1000`, non-admin). `NeoInit`
+  spawns the shell with this token through the `ObCreate(Process)` attrs
+  bit 32; only an admin/SYSTEM caller may request it.
+- Child processes inherit the parent token (`Token::inherit_from`), so shell
+  commands run unprivileged.
+- `ObInfoClass::TokenInfo` (51) exposes SID, groups, session and integrity.
+- Profiles (`C:\Users\<user>`) get an NT DACL: owner full, Administrators/
+  SYSTEM full, no Everyone access. New files inherit the parent DACL. The
+  shared `C:\Users` container stays owned by Administrators with `Users`
+  limited to read/traverse, so no account controls another's tree.
+- Logon binds a token to an `ObType::Session` object; `LOGON`/`RUNAS` spawn a
+  shell with that session token (bit 33). See "Sessions and logon" below.
+
+## Sessions and logon (v0.55)
+
+`security/session.rs` owns `SESSION_MANAGER`, a bounded table (16 slots) of
+login sessions. Real session ids start at 2: id 1 belongs to the phase-1
+interactive token (`Token::new_user()`), which has no registered session, so a
+logoff can never invalidate the wrong processes. `ObCreate(Session)` creates `\Session\{id}` (id auto-assigned
+when the path is `\Session`) in `LoggedOff` and returns a handle.
+
+- **Logon** — `ObSetInfo(SessionLogon)` with `ObSessionCredentials`
+  (`username[32]`, `password[64]`, NUL-terminated UTF-8) authenticates against
+  SAM and binds `Token::from_sam(entry, session_id)` to the session
+  (`Active`). Wrong credentials return `EPERM`; an already-active session
+  returns `EEXIST`.
+- **Lock / unlock / logoff** — `SessionLock`/`SessionLogoff` are restricted to
+  an administrator or the session's own identity. Logoff drops the token and
+  invalidates every copy already handed to processes: `SeAccessCheck` denies a
+  token whose registered session is no longer `Active` (`session_id == 0` and
+  unregistered ids are unaffected). `SessionUnlock` (59) re-authenticates the
+  session user's password and restores `Active` while keeping the token. A
+  logged-off session invalidates its tokens; a session-bound NeoShell notices
+  the closed session before its next command and exits, returning to the
+  previous shell.
+- **Process identity** — `ObCreate(Process)` bit 33 spawns the child with the
+  active token of the session in attrs bits 40..47; bit 32 keeps the phase-1
+  default-account path. Both bits together are rejected. Spawning into a
+  session requires being its creator (`Session.owner_pid`), an administrator,
+  or holding `SE_IMPERSONATE_PRIVILEGE` (bit 12).
+- **Query** — `ObInfoClass::SessionInfo` (52) returns id, state, VT, admin flag,
+  login sequence, username, user SID and the live process count.
+- **Credentials** — SAM stores `SHA-256(salt || password)` with a per-entry
+  salt; comparison is constant-time. SAM is RAM-only, so the demo credentials
+  are installed lazily on the first logon: `amartinper` / `neodos`
+  (non-admin, `-1001`) and `Administrator` / `neodos` (admin, `-500`).
+  `NeoDOS` (`-1000`) has no password and accepts the empty string. Change these
+  defaults before any real deployment.
+- **Account management** — `NET USER` (NT-style, `net.nxe`) lists and shows
+  accounts, creates them with `/ADD`, changes password/group, and deletes them
+  with `/DELETE`. The kernel exposes it as `ObInfoClass::SamUsers = 53` and
+  `ObSetInfoClass::{SamCreateUser=60, SamDeleteUser=61, SamSetUser=62}` on
+  `\Security\Sam`. Mutations require an administrator token; listing is
+  readable. New accounts get local RIDs from 1002 upwards with the
+  Administrators group when `/ADMIN` is used. Accounts below RID 1002 and
+  `SYSTEM` cannot be deleted or demoted. Changes are RAM-only until SAM gains
+  persistence.
+- **Userland** — `neologon.nxe` implements `LOGON` (any account) and
+  `RUNAS` (administrator only), then opens a shell in the new session.
 
 ## Token
 
@@ -194,14 +263,47 @@ pub fn se_access_check(
     sd: Option<&SecurityDescriptor>,
     desired_access: u32,
 ) -> bool
-
-pub fn se_access_check_sid(        // single SID, no group membership
-    token_sid: &Sid,
-    is_admin: bool,
-    dacl: Option<&Acl>,
-    desired_access: u32,
-) -> bool
 ```
+
+### Cm keys (Registry)
+
+Cm keys are persisted in hives, not held as long-lived Ob objects: every open
+creates a fresh `ObType::Key`, so `OB_SECURITY` cannot protect them. The
+authorization point is `cm/security.rs`:
+
+- `\Registry\Machine\Software\NeoDOS\Trust` has a DACL: `Everyone` reads,
+  Administrators/SYSTEM write.
+- `cm_create_key`, `cm_set_value`, `cm_delete_value` and `cm_delete_key` resolve
+  the full key path (`Hive::key_path`), call `se_access_check` and mutate the
+  same cell **while `CM_MANAGER` is held**.
+- The token is obtained before locking Cm; there is no authorization/mutation
+  TOCTOU window.
+- Deleting an ancestor of `Trust` is checked too, because `delete_key` is
+  recursive.
+- Denials map to `EPERM` and are logged with the path and SID.
+
+End-to-end enforcement still depends on #767 (non-admin identity) and #42/#43
+(VFS ACLs, so the hive file itself is not writable by unprivileged processes).
+
+### VFS files (NeoFS security_id)
+
+NeoFS stores a `security_id: u32` in the `DirEntryV2` padding (the entry stays
+128 bytes). It references a persisted `SecurityDescriptor` in the filesystem
+security table:
+
+- `security_id = 0` means the safe default: Everyone read/execute,
+  SYSTEM/Administrators full.
+- `ObOpen` checks the descriptor and stores the granted mask in `HandleEntry`.
+- `ReadContent`, `WriteContent`, `FileCreate`, `FileDelete`, `VfsRename` and
+  directory destroy check the same DACL; traversal checks `EXECUTE` per parent.
+- New files get an owner descriptor from the creating token.
+- Descriptor codec: `security/acl.rs` (`NDSD` v1), bounded to 1 KiB and 32 ACEs.
+- Only NT DACLs are used; there are no UNIX owner/group/mode bits.
+
+Ring 3 identity is no longer admin-only: NeoInit spawns the shell with the
+unprivileged `NeoDOS` account (ObCreate bit 32) and logon sessions bind their
+own tokens. Kernel tests still use synthetic SYSTEM/Administrators/user tokens
+to exercise both sides of each check.
 
 ### SACL and auditing (`ACE_TYPE_SYSTEM_AUDIT = 2`)
 

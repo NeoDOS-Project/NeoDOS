@@ -1,0 +1,25 @@
+# Phase 4 fixture (#886): ca-ES regional profile.
+[meta]
+app = "i18nregion"
+language = "ca-ES"
+
+[ids]
+HELLO = 1
+
+[strings]
+HELLO = "region"
+
+[region]
+decimal_separator = ","
+thousands_separator = "."
+currency_symbol = "€"
+date_short = "dd/MM/yyyy"
+date_long = "EEEE, d 'de' MMMM 'de' yyyy"
+time_pattern = "HH:mm:ss"
+time_24h = true
+currency_before = false
+group_thousands = true
+months_long = ["gener", "febrer", "març", "abril", "maig", "juny", "juliol", "agost", "setembre", "octubre", "novembre", "desembre"]
+months_short = ["gen", "febr", "març", "abr", "maig", "juny", "jul", "ag", "set", "oct", "nov", "des"]
+weekdays_long = ["dilluns", "dimarts", "dimecres", "dijous", "divendres", "dissabte", "diumenge"]
+weekdays_short = ["dl", "dt", "dc", "dj", "dv", "ds", "dg"]

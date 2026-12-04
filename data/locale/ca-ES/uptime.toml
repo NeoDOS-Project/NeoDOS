@@ -1,0 +1,31 @@
+[meta]
+app = "uptime"
+language = "ca-ES"
+
+[ids]
+"usage" = 1001
+"err.clock.unavailable" = 1002
+"up" = 1003
+"unit.days" = 1004
+"unit.hours" = 1005
+"unit.minutes" = 1006
+"unit.seconds" = 1007
+"monotonic.prefix" = 1008
+"tick" = 1009
+"hz.suffix" = 1010
+"highres.tsc" = 1011
+"highres.khz" = 1012
+
+[strings]
+"usage" = "ús: uptime [/RAW] [/VERBOSE]"
+"err.clock.unavailable" = "[uptime] rellotge monotònic no disponible"
+"up" = "actiu "
+"unit.days" = "d "
+"unit.hours" = "h "
+"unit.minutes" = "m "
+"unit.seconds" = "s"
+"monotonic.prefix" = " (monotònic "
+"tick" = " ms, tick "
+"hz.suffix" = " Hz)"
+"highres.tsc" = "alta resolució: tsc="
+"highres.khz" = " tsc_khz="

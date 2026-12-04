@@ -1,0 +1,17 @@
+[meta]
+app = "logoff"
+language = "ca-ES"
+
+[ids]
+"err.query.token" = 1001
+"err.no.session" = 1002
+"err.session.not.found" = 1003
+"msg.closing" = 1004
+"err.close.failed" = 1005
+
+[strings]
+"err.query.token" = "\r\nlogoff: no s'ha pogut consultar el token\r\n"
+"err.no.session" = "\r\nlogoff: la sessió actual no està registrada\r\n"
+"err.session.not.found" = "\r\nlogoff: sessió no trobada\r\n"
+"msg.closing" = "\r\nTancant la sessió "
+"err.close.failed" = "\r\nlogoff: no s'ha pogut tancar la sessió\r\n"

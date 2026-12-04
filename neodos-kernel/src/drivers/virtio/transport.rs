@@ -2,9 +2,9 @@
 // Supports legacy I/O BAR (PCI 0.95 / 1.0 transitional) and modern MMIO BAR (VirtIO 1.0+).
 
 use core::sync::atomic::{fence, Ordering};
-use crate::drivers::pci::pci_config_read_word;
-use crate::drivers::pci::pci_config_read_dword;
-use crate::drivers::pci::pci_config_write_word;
+use crate::hal::pci::pci_config_read_word;
+use crate::hal::pci::pci_config_read_dword;
+use crate::hal::pci::pci_config_write_word;
 use crate::log::LogSubsys;
 
 
@@ -135,16 +135,13 @@ impl VirtioTransport {
 
     // ── MMIO helpers ───────────────────────────────────────────────
     fn mmio_read32(&self, base: u64, offset: u64) -> u32 {
-        unsafe { (base as *const u32).add((offset / 4) as usize).read_volatile() }
+        unsafe { crate::hal::mmio::read32((base + offset) as usize) }
     }
     fn mmio_write32(&self, base: u64, offset: u64, val: u32) {
-        unsafe { (base as *mut u32).add((offset / 4) as usize).write_volatile(val) }
+        unsafe { crate::hal::mmio::write32((base + offset) as usize, val) }
     }
     fn mmio_write64(&self, base: u64, offset: u64, val: u64) {
-        unsafe {
-            let p = (base + offset) as *mut u64;
-            p.write_volatile(val);
-        }
+        unsafe { crate::hal::mmio::write64((base + offset) as usize, val) }
     }
     // ── High-level operations ──────────────────────────────────────
 

@@ -10,6 +10,8 @@ pub const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
 pub const HS_CERTIFICATE: u8 = 11;
 pub const HS_CERTIFICATE_VERIFY: u8 = 15;
 pub const HS_FINISHED: u8 = 20;
+pub const HS_NEW_SESSION_TICKET: u8 = 4;
+pub const HS_KEY_UPDATE: u8 = 24;
 
 pub const GROUP_X25519: u16 = 0x001d;
 pub const SUITE_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
@@ -27,9 +29,15 @@ pub const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
 pub const SIG_ECDSA_SECP384R1_SHA384: u16 = 0x0503;
 pub const SIG_RSA_PKCS1_SHA256: u16 = 0x0401;
 
+/// Global handshake limits (RFC 8446 sanity bounds, #769).
+pub const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
+pub const MAX_HANDSHAKE_MESSAGES: usize = 32;
+
 /// Reassembles handshake messages that may be split across records.
 pub struct HandshakeReader {
     buf: Vec<u8>,
+    total: usize,
+    messages: usize,
 }
 
 impl Default for HandshakeReader {
@@ -40,26 +48,39 @@ impl Default for HandshakeReader {
 
 impl HandshakeReader {
     pub fn new() -> Self {
-        HandshakeReader { buf: Vec::new() }
+        HandshakeReader { buf: Vec::new(), total: 0, messages: 0 }
     }
 
-    pub fn push(&mut self, data: &[u8]) {
+    /// Append record plaintext, enforcing the global handshake byte budget.
+    pub fn push(&mut self, data: &[u8]) -> Result<(), TlsError> {
+        self.total = self.total.saturating_add(data.len());
+        if self.total > MAX_HANDSHAKE_BYTES {
+            return Err(TlsError::Protocol);
+        }
         self.buf.extend_from_slice(data);
+        Ok(())
     }
 
-    /// Next complete message, or `None` when more bytes are needed.
-    pub fn next_message(&mut self) -> Option<(u8, Vec<u8>)> {
+    /// Next complete message, or `Ok(None)` when more bytes are needed.
+    pub fn next_message(&mut self) -> Result<Option<(u8, Vec<u8>)>, TlsError> {
         if self.buf.len() < 4 {
-            return None;
+            return Ok(None);
         }
         let len = ((self.buf[1] as usize) << 16) | ((self.buf[2] as usize) << 8) | self.buf[3] as usize;
-        if self.buf.len() < 4 + len {
-            return None;
+        if len > MAX_HANDSHAKE_BYTES {
+            return Err(TlsError::Protocol);
         }
+        if self.buf.len() < 4 + len {
+            return Ok(None);
+        }
+        if self.messages >= MAX_HANDSHAKE_MESSAGES {
+            return Err(TlsError::Protocol);
+        }
+        self.messages += 1;
         let msg_type = self.buf[0];
         let body = self.buf[4..4 + len].to_vec();
         self.buf.drain(..4 + len);
-        Some((msg_type, body))
+        Ok(Some((msg_type, body)))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -109,12 +130,11 @@ pub fn build_client_hello(
     push_ext(&mut ext, EXT_SUPPORTED_GROUPS, &groups);
 
     let mut sigs = Vec::new();
-    sigs.extend_from_slice(&8u16.to_be_bytes());
+    sigs.extend_from_slice(&6u16.to_be_bytes());
     for sig in [
         SIG_RSA_PSS_RSAE_SHA256,
         SIG_ECDSA_SECP256R1_SHA256,
         SIG_ECDSA_SECP384R1_SHA384,
-        SIG_RSA_PKCS1_SHA256,
     ] {
         sigs.extend_from_slice(&sig.to_be_bytes());
     }
@@ -160,6 +180,7 @@ fn read_u16(data: &[u8], pos: &mut usize) -> Result<u16, TlsError> {
 
 /// Parsed ServerHello.
 pub struct ServerHello {
+    pub session_id: Vec<u8>,
     pub random: [u8; 32],
     pub cipher_suite: u16,
     pub server_key_share: Option<[u8; 32]>,
@@ -178,6 +199,10 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello, TlsError> {
     random.copy_from_slice(&body[pos..pos + 32]);
     pos += 32;
     let sid_len = *body.get(pos).ok_or(TlsError::Protocol)? as usize;
+    if sid_len > 32 || pos + 1 + sid_len > body.len() {
+        return Err(TlsError::Protocol);
+    }
+    let session_id = body[pos + 1..pos + 1 + sid_len].to_vec();
     pos += 1 + sid_len;
     let cipher_suite = read_u16(body, &mut pos)?;
     let compression = *body.get(pos).ok_or(TlsError::Protocol)?;
@@ -228,6 +253,7 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello, TlsError> {
         return Err(TlsError::Protocol);
     }
     Ok(ServerHello {
+        session_id,
         random,
         cipher_suite,
         server_key_share,
@@ -295,13 +321,13 @@ mod tests {
     fn handshake_reader_reassembles_fragments() {
         let msg = handshake_message(HS_FINISHED, &[1, 2, 3]);
         let mut r = HandshakeReader::new();
-        r.push(&msg[..2]);
-        assert!(r.next_message().is_none());
-        r.push(&msg[2..]);
-        let (ty, body) = r.next_message().unwrap();
+        r.push(&msg[..2]).unwrap();
+        assert!(r.next_message().unwrap().is_none());
+        r.push(&msg[2..]).unwrap();
+        let (ty, body) = r.next_message().unwrap().unwrap();
         assert_eq!(ty, HS_FINISHED);
         assert_eq!(body, &[1, 2, 3]);
-        assert!(r.next_message().is_none());
+        assert!(r.next_message().unwrap().is_none());
     }
 
     #[test]

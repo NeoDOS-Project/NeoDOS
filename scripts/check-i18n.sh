@@ -40,8 +40,14 @@ for f in data/locale/en-US/*.toml; do
     app="$(basename "$f" .toml)"
     if [ "$app" = "neocfg" ] && [ -f libneocfg/src/i18n_keys.rs ]; then
         verify_bindings libneocfg/src/i18n_keys.rs "$f"
-    elif [ -f "userbin/$app/src/main.rs" ]; then
-        verify_bindings "userbin/$app/src/main.rs" "$f"
+    elif [ -d "userbin/$app/src" ]; then
+        # Constants may live in any module (e.g. neoshell/src/shell.rs), not
+        # only main.rs. Concatenate the crate sources and verify once so the
+        # unused-key warnings are not repeated per file.
+        src_tmp="$(mktemp)"
+        find "userbin/$app/src" -name '*.rs' -exec cat {} + > "$src_tmp"
+        verify_bindings "$src_tmp" "$f"
+        rm -f "$src_tmp"
     fi
 done
 

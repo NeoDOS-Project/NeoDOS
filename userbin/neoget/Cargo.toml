@@ -1,0 +1,21 @@
+[package]
+name = "neoget"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "neoget"
+path = "src/main.rs"
+
+[dependencies]
+libneodos = { path = "../../libneodos" }
+libneopkg = { path = "../../libneopkg" }
+libi18n-pack = { path = "../../libi18n-pack", features = ["signatures"] }
+libneoutil = { path = "../../libneoutil" }
+libntargs = { path = "../../libntargs" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+debug = false

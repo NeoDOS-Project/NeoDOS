@@ -1,6 +1,6 @@
 [package]
 name = "neocfg"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 description = "NeoCfg control panel — Ring 3 .NXE glue (CfgUi + CfgPlatform + Translator over libneocfg)"
 
@@ -13,6 +13,8 @@ test = false
 libneodos = { path = "../../libneodos" }
 libneocfg = { path = "../../libneocfg" }
 libneotui = { path = "../../libneotui" }
+libtrust = { path = "../../libtrust", features = ["store"] }
+libclock = { path = "../../libclock", features = ["sys"] }
 
 [profile.release]
 panic = "abort"

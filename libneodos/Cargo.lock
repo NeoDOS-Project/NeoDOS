@@ -9,10 +9,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1454db4f2edb7f0e8fe0c5b375b0c978fc63244cc9f010d160e417eb10139aa8"
 
 [[package]]
-name = "libneodos"
-version = "0.2.1"
+name = "libconsole-abi"
+version = "0.1.0"
+
+[[package]]
+name = "libi18n"
+version = "0.1.0"
 dependencies = [
+ "libi18n-abi",
  "libnlt",
+]
+
+[[package]]
+name = "libi18n-abi"
+version = "0.1.0"
+
+[[package]]
+name = "libi18n-core"
+version = "0.1.0"
+dependencies = [
+ "libi18n-abi",
+ "libnlt",
+]
+
+[[package]]
+name = "libneodos"
+version = "0.5.0"
+dependencies = [
+ "libconsole-abi",
+ "libi18n",
+ "libi18n-core",
+ "libnlt",
+ "libntargs",
 ]
 
 [[package]]
@@ -21,3 +49,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-compact",
 ]
+
+[[package]]
+name = "libntargs"
+version = "0.1.0"

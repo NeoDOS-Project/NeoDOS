@@ -141,6 +141,22 @@ pub extern "C" fn syscall_trace_frame(frame_rsp: u64, phase: u64) {
 
 #[no_mangle]
 pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
+    let old_thread = unsafe { crate::arch::x64::cpu_local::this_cpu_current_thread() };
+    // #902: a blocking syscall may have marked this thread Blocked. Its user
+    // `rsp` is stale; the context that must be resumed later is this syscall
+    // frame (15 GPRs + iret frame). Save it before any switch-away.
+    if !old_thread.is_null() {
+        let blocked = crate::hal::without_interrupts(|| {
+            let s = scheduler::current_scheduler();
+            let lock = s.lock();
+            lock.find_kthread(lock.current_tid_for_this_cpu())
+                .map(|k| matches!(k.state, ThreadState::Blocked { .. }))
+                .unwrap_or(false)
+        });
+        if blocked {
+            unsafe { (*old_thread).rsp = current_rsp; }
+        }
+    }
     if cfg!(feature = "validation") && crate::invariants::is_in_timer_irq() {
         kdebug!(LogSubsys::Syscall, "resched called from timer IRQ context!");
     }
@@ -251,7 +267,10 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
             // dispatched promptly instead of only via the starvation hand-off.
             let this_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
             let handoff = scheduler::Scheduler::take_kernel_handoff(this_cpu);
-            if scheduler::schedule::accept_non_ring3_dispatch(handoff, next) {
+            let fallback_ring3 = scheduler.select_fallback_ring3(this_cpu);
+            let accept_kernel = scheduler::schedule::accept_non_ring3_dispatch(handoff, next);
+            let prefer_ring3 = fallback_ring3.is_some();
+            if !prefer_ring3 && accept_kernel {
                 if handoff {
                     crate::serial_println!("[K355] resched handoff -> idle tid={}", next_tid);
                 } else {
@@ -265,7 +284,7 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
                     crate::arch::x64::cpu_local::this_cpu_inc_context_switch_count();
                 }
                 audit_iretq(&scheduler, next_rsp, next, "resched_kernel_dispatch");
-                return next_rsp;
+                { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
             }
             let current_is_blocked = scheduler.find_kthread(tid)
                 .map(|k| matches!(k.state, ThreadState::Blocked { .. }))

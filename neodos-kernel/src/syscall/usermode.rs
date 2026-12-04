@@ -151,15 +151,27 @@ pub fn create_process_from_ob_path(
                 if (node.mode & crate::fs::vfs::MODE_FILE) == 0 {
                     return 0;
                 }
+                // Silently truncating produced an `InvalidElf` far from the
+                // cause: flag a binary that does not fit the slot instead.
+                if node.size as usize > MAX_PROCESS_BIN {
+                    crate::serial_println!(
+                        "[INIT] binary '{}' is {} bytes, over the {}-byte slot limit",
+                        vfs_path,
+                        node.size,
+                        MAX_PROCESS_BIN
+                    );
+                    return usize::MAX;
+                }
                 match vfs.read(drive_idx, node.inode, 0, &mut buf) {
-                    Ok(n) => {
-                        if n > MAX_PROCESS_BIN { 0 } else { n }
-                    }
+                    Ok(n) => n,
                     Err(_) => 0,
                 }
             }
             Err(_) => 0,
         });
+        if bin_size == usize::MAX {
+            return Err(CreateProcessError::NoMemory);
+        }
         if bin_size < 4 {
             return Err(CreateProcessError::NotFound);
         }
@@ -172,7 +184,11 @@ pub fn create_process_from_ob_path(
         None => return Err(CreateProcessError::NoMemory),
     };
 
-    let result = match crate::elf::load_elf(&bin_data, None, slot.code_base) {
+    // #762: the image may only occupy this process's code region. The slot
+    // also carries the stack right after it, so the size bound is the code
+    // part only, not `USER_SLOT_SIZE`.
+    let region = crate::elf::LoadRegion::new(slot.code_base, MAX_PROCESS_BIN as u64);
+    let result = match crate::elf::load_elf(&bin_data, region, None, slot.code_base) {
         Ok(r) => r,
         Err(_) => {
             crate::arch::x64::paging::free_user_slot(slot.slot_idx);
@@ -267,7 +283,7 @@ pub fn spawn_usermode(entry: u64, stack_top: u64, slot_idx: u8, cwd_drive: u8, c
         let lock = scheduler::current_scheduler().lock();
         lock.find_eprocess(parent_pid)
             .map(|ep| ep.token.clone())
-            .unwrap_or(crate::security::DEFAULT_ADMIN_TOKEN.clone())
+            .unwrap_or(crate::security::DEFAULT_SYSTEM_TOKEN.clone())
     });
 
     // Single transactional critical section: pid/tid allocation, slot reservation,

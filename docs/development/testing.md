@@ -2,7 +2,7 @@
 
 ## Overview
 
-In-kernel test harness. No external test runner required. 890 tests across 50+ suites compiled directly into the kernel image. Tests execute in kernel mode and can exercise all subsystems including privileged operations.
+In-kernel test harness. No external test runner required. 1,042 tests across 50+ suites compiled directly into the kernel image. Tests execute in kernel mode and can exercise all subsystems including privileged operations.
 
 Two execution paths:
 
@@ -37,20 +37,46 @@ test_case!("my_test", {
 
 `neodev test` waits for a regex match on the final summary line, then exits with code 0 if 0 failures, code 1 otherwise.
 
+## Host tests (no kernel, no VM)
+
+Pure libraries are tested on the host with ordinary `cargo test`:
+
+```bash
+cargo test --manifest-path libtrust/Cargo.toml --lib
+cargo test --manifest-path libtls/Cargo.toml --lib
+```
+
+`libtrust`/`libtls` X.509 tests generate their PKI at test time with OpenSSL
+and fixed validity dates (`tools/x509-fixtures`). No certificate is committed;
+a missing `openssl` or a failed command is a test failure, never a skipped
+test. The `Host tests` CI job runs the same two commands.
+
 ## Harness caveats
 
-- **Disk image freshness.** Some kernel tests mutate the NeoFS volume (mkdir/rmdir,
-  unlink, rename, copy-on-write). After interactive boots (`neodev run`) the
-  `disk_image.img` may be left dirty, which produces false FS-test failures
-  (e.g. `752/754`) even though no code regressed. Rebuild the image before
-  measuring:
+- **Disk image freshness.** Kernel tests mutate the NeoFS volume (mkdir/rmdir,
+  unlink, rename, copy-on-write), and a panic can leave it inconsistent.
+  Current NeoDev rebuilds the test hive and the NE2/ESP/GPT images from the
+  build artifacts before every iteration, so `neodev test` always starts from
+  the same pristine disk. With an older NeoDev (or `--keep-disk`) rebuild it
+  yourself before measuring:
 
   ```bash
   neodev build --quick --image
   neodev test
   ```
 
-  Expected result is all tests passing (e.g. `890/890 PASS`); any failure is a regression.
+  `neodev image --no-build` is **not** equivalent: it may package the stale
+  NEM drivers in `data/nem_bin` (for example an old `rtc.nem` without
+  `EVENT_RTC_WRITE`, which fails `ob_set_datetime_rtc_write_acks`). Rebuilding
+  the drivers is part of the refresh.
+
+  Expected result is all tests passing (e.g. `1,114/1,114 PASS`); any failure
+  is a regression.
+- **1 vCPU / TCG timeout.** With a single vCPU under TCG the userland suites
+  (cmdtest, the network probes and shtest) can take longer than 150 s. Use
+  `neodev test --timeout 300`; otherwise the harness reaches the deadline while
+  shtest is still starting and reports the shell suite as not run. A 2-vCPU run
+  finishes in well under a minute.
 - **Serial log growth.** `neodev test` writes `qemu_output.log` (gitignored). Very
   large logs (hundreds of MB) can destabilise the run; rotate/delete it if a run
   exits early.

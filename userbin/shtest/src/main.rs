@@ -14,11 +14,11 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "shtest";
-const IDS_PASS: u32 = 1002;
-const IDS_FAIL: u32 = 1003;
-const IDS_ALL_PASSED: u32 = 1004;
-const IDS_SOME_FAILED: u32 = 1005;
-const IDS_COMPLETE: u32 = 1006;
+const IDS_PASS: u32 = libneodos::i18n::key_id("shtest.pass");
+const IDS_FAIL: u32 = libneodos::i18n::key_id("shtest.fail");
+const IDS_ALL_PASSED: u32 = libneodos::i18n::key_id("shtest.all.passed");
+const IDS_SOME_FAILED: u32 = libneodos::i18n::key_id("shtest.some.failed");
+const IDS_COMPLETE: u32 = libneodos::i18n::key_id("shtest.complete");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -48,6 +48,7 @@ fn parse_u32(s: &[u8]) -> Option<u32> {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("shtest");
     let _ = i18n::i18n_load(APP_NAME);
 
     let mut passed = 0u32;
@@ -82,11 +83,14 @@ pub extern "C" fn _start() -> ! {
     }
 
     if libneodos::args::is_help_flag(b"--help") {
-        test_result(true, b"is_help_long");
+        failed += 1;
+    } else {
+        passed += 1;
+    }
+    if libneodos::args::is_help_flag(b"/W /?") {
         passed += 1;
     } else {
-        test_result(true, b"is_help_long_default");
-        passed += 1;
+        failed += 1;
     }
 
     if parse_u32(b"42") == Some(42) {

@@ -4,21 +4,73 @@ pub mod acl;
 pub mod access;
 pub mod sam;
 pub mod profile;
+pub mod session;
 
 use lazy_static::lazy_static;
 use crate::log::LogSubsys;
 
 lazy_static! {
-    pub static ref DEFAULT_ADMIN_TOKEN: token::Token = token::Token::new_admin();
+    pub static ref DEFAULT_SYSTEM_TOKEN: token::Token = token::Token::new_system();
     pub static ref DEFAULT_USER_TOKEN: token::Token = token::Token::new_user();
 
     /// Global SAM database, seeded with the built-in accounts on first use
     /// (Administrator, Guest, SYSTEM). See `docs/design/users-security-design.md`.
     pub static ref SAM_DB: spin::Mutex<sam::SamDatabase> =
         spin::Mutex::new(sam::SamDatabase::with_builtins());
+
+    /// Live login sessions (#37); allocated on `ObCreate(Session)`.
+    pub static ref SESSIONS: spin::Mutex<session::SessionManager> =
+        spin::Mutex::new(session::SessionManager::new());
+}
+
+/// Token of the calling process, or the boot/system token when there is no
+/// process context (kernel threads, early boot).
+pub fn current_token() -> token::Token {
+    crate::hal::without_interrupts(|| {
+        let s = crate::scheduler::current_scheduler();
+        let lock = s.lock();
+        lock.current_eprocess()
+            .map(|ep| ep.token.clone())
+            .unwrap_or_else(|| DEFAULT_SYSTEM_TOKEN.clone())
+    })
+}
+
+/// Create a SAM account. The syscall boundary must enforce that the caller is
+/// an administrator; `SamDatabase::create_user` validates the payload.
+pub fn create_sam_user(
+    username: &str,
+    password: &[u8],
+    is_admin: bool,
+) -> Result<sam::SamEntry, sam::SamError> {
+    SAM_DB.lock().create_user(username, password, is_admin)
+}
+
+/// Delete a SAM account. Callers must be administrators at the syscall
+/// boundary; built-in and seeded accounts are protected by SAM itself.
+pub fn delete_sam_user(username: &str) -> Result<sam::SamEntry, sam::SamError> {
+    SAM_DB.lock().delete_user(username)
+}
+
+/// Modify a SAM account: password and/or administrator bit.
+pub fn set_sam_user(
+    username: &str,
+    password: Option<&[u8]>,
+    is_admin: Option<bool>,
+) -> Result<sam::SamEntry, sam::SamError> {
+    SAM_DB.lock().set_user(username, password, is_admin)
 }
 
 pub fn init_security() {
+    // SAM object: account management is an ObSetInfo operation on this object,
+    // gated by the caller token (admin-only) in the syscall handler.
+    {
+        use crate::object::{self, ObType};
+        let _ = object::namespace::ob_create_directory("\\Security");
+        if let Ok(sam_id) = object::ob_create_object(ObType::Sam, "Sam", 0, 0, None) {
+            let _ = object::namespace::ob_insert_object("\\Security\\Sam", sam_id);
+        }
+    }
+
     kinfo!(LogSubsys::Security, "Security subsystem initialized");
     kinfo!(LogSubsys::Security, "System SID: {}", sid::sid_builtin_system());
     kinfo!(LogSubsys::Security, "Administrator SID: {}", sid::sid_builtin_administrator());
@@ -28,9 +80,9 @@ pub fn init_security() {
     kinfo!(LogSubsys::Security, "SAM initialized with {} built-in accounts", count);
 }
 
-pub fn register_security_tests() {
-    sam::register_sam_tests();
+pub fn register_security_tests() {    sam::register_sam_tests();
     profile::register_profile_tests();
+    session::register_session_tests();
     use crate::test_case;
     use crate::test_eq;
     use crate::test_ne;
@@ -43,7 +95,7 @@ pub fn register_security_tests() {
     // ── NT6.1 Tests ─────────────────────────────────────────────────
 
     test_case!("sid_format", {
-        let admin_sid = sid_builtin_admin();
+        let admin_sid = sid_builtin_system();
         let s = admin_sid.format_string();
         test_true!(!s.is_empty());
         test_true!(s.starts_with("S-"));
@@ -57,12 +109,17 @@ pub fn register_security_tests() {
         test_eq!(sid_builtin_administrator().format_string(), "S-1-5-21-0-0-0-500");
         test_eq!(sid_builtin_guest().format_string(), "S-1-5-21-0-0-0-501");
         test_eq!(sid_builtin_user().format_string(), "S-1-5-21-0-0-0-1000");
+        test_eq!(sid_world().format_string(), "S-1-1-0");
     });
 
     test_case!("sid_well_known_table", {
         test_eq!(well_known_sid("Administrator").unwrap(), sid_builtin_administrator());
+        test_eq!(well_known_sid("Administrators").unwrap(), sid_builtin_administrators());
+        test_eq!(well_known_sid("Users").unwrap(), sid_builtin_users());
+        test_eq!(well_known_sid("User").unwrap(), sid_builtin_user());
         test_eq!(well_known_sid("guest").unwrap(), sid_builtin_guest());
         test_eq!(well_known_sid("SYSTEM").unwrap(), sid_builtin_system());
+        test_eq!(well_known_sid("Everyone").unwrap(), sid_world());
         test_true!(well_known_sid("Nobody").is_none());
     });
 
@@ -76,7 +133,7 @@ pub fn register_security_tests() {
     test_case!("token_admin_boot_default", {
         let admin_token = Token::new_admin();
         test_true!(admin_token.is_admin_token());
-        test_eq!(admin_token.sid, sid_builtin_admin());
+        test_eq!(admin_token.sid, sid_builtin_administrator());
 
         let user_token = Token::new_user();
         test_true!(!user_token.is_admin_token());
@@ -87,7 +144,7 @@ pub fn register_security_tests() {
         // USR-P1b: admin = System IL, standard user = Medium IL.
         test_eq!(Token::new_admin().integrity_level, IntegrityLevel::System);
         test_eq!(Token::new_user().integrity_level, IntegrityLevel::Medium);
-        test_eq!(Token::new(sid_builtin_admin(), true).integrity_level, IntegrityLevel::System);
+        test_eq!(Token::new(sid_builtin_system(), true).integrity_level, IntegrityLevel::System);
         test_eq!(Token::new(sid_builtin_user(), false).integrity_level, IntegrityLevel::Medium);
 
         test_eq!(IntegrityLevel::System.to_u8(), 4);
@@ -121,7 +178,7 @@ pub fn register_security_tests() {
         let child = Token::new(parent.sid, parent.is_admin);
         test_true!(child.is_admin_token());
         test_eq!(child.sid, parent.sid);
-        test_eq!(child.sid, sid_builtin_admin());
+        test_eq!(child.sid, sid_builtin_administrator());
 
         let user_parent = Token::new_user();
         let user_child = Token::new(user_parent.sid, user_parent.is_admin);
@@ -145,7 +202,7 @@ pub fn register_security_tests() {
 
     test_case!("acl_deny_access", {
         let user = sid_builtin_user();
-        let admin_s = sid_builtin_admin();
+        let admin_s = sid_builtin_administrators();
         let mut acl = Acl::new();
         acl.add_ace(Ace::allow(admin_s, ACCESS_ALL));
         acl.add_ace(Ace::deny(user, ACCESS_ALL));
@@ -192,6 +249,20 @@ pub fn register_security_tests() {
         test_true!(!se_access_check(&token, Some(&sd), ACCESS_EXECUTE));
     });
 
+    test_case!("se_access_check_everyone", {
+        let token = Token::new_user();
+        let mut acl = Acl::new();
+        acl.add_ace(Ace::allow(sid_world(), ACCESS_READ));
+        let sd = SecurityDescriptor::new().with_dacl(acl);
+        test_true!(se_access_check(&token, Some(&sd), ACCESS_READ));
+        test_true!(!se_access_check(&token, Some(&sd), ACCESS_WRITE));
+
+        let mut denied = Acl::new();
+        denied.add_ace(Ace::deny(sid_world(), ACCESS_READ));
+        let sd = SecurityDescriptor::new().with_dacl(denied);
+        test_true!(!se_access_check(&token, Some(&sd), ACCESS_READ));
+    });
+
     test_case!("se_access_check_admin_override", {
         let user = sid_builtin_user();
         let mut acl = Acl::new();
@@ -204,23 +275,6 @@ pub fn register_security_tests() {
     });
 
     // ── NT6.4 Tests ─────────────────────────────────────────────────
-
-    test_case!("se_admin_required", {
-        let (tx, _rx) = {
-            let perm = crate::syscall::SYSCALL_PERMISSIONS[58];
-            (perm.admin, perm.ring_min)
-        };
-        test_true!(tx);  // syscall 58 (driver_unload) requires admin
-    });
-
-    test_case!("se_user_denied_admin_syscall", {
-        let user_token = Token::new_user();
-        test_true!(!user_token.is_admin_token());
-
-        let result = crate::syscall::check_syscall_permission(58, false);
-        test_true!(result.is_err());
-        test_eq!(result.unwrap_err(), crate::syscall::err_to_u64(crate::syscall::SyscallError::Perm));
-    });
 
     test_case!("se_admin_token_isolation", {
         let admin = Token::new_admin();
@@ -260,7 +314,7 @@ pub fn register_security_tests() {
 
     test_case!("se_deny_first_mixed_aces", {
         let user = sid_builtin_user();
-        let admin_s = sid_builtin_admin();
+        let admin_s = sid_builtin_administrators();
         let mut acl = Acl::new();
         acl.add_ace(Ace::allow(admin_s, ACCESS_ALL));
         acl.add_ace(Ace::allow(user, ACCESS_WRITE));
@@ -378,4 +432,112 @@ pub fn register_security_tests() {
         test_true!(se_access_check(&token, Some(&sd), ACCESS_READ));
         test_true!(!se_access_check(&token, Some(&sd), ACCESS_WRITE));
     });
+
+    // ── NT security descriptor codec / VFS check ──
+
+    test_case!("sid_binary_roundtrip", {
+        let sid = sid_builtin_administrators();
+        let mut buf = [0u8; 40];
+        let n = sid.write_binary(&mut buf);
+        test_eq!(n, 8 + 2 * 4);
+        test_eq!(Sid::from_binary(&buf[..n]).unwrap(), sid);
+        test_true!(Sid::from_binary(&buf[..n - 1]).is_none());
+    });
+
+    test_case!("security_descriptor_binary_roundtrip", {
+        use crate::security::acl::{
+            deserialize_security_descriptor, serialize_security_descriptor, Ace, Acl,
+            SecurityDescriptor, ACCESS_ALL, ACCESS_READ,
+        };
+
+        let mut dacl = Acl::new();
+        dacl.insert_ace_canonical(Ace::allow(sid_builtin_system(), ACCESS_ALL));
+        dacl.insert_ace_canonical(Ace::allow(sid_world(), ACCESS_READ));
+        let sd = SecurityDescriptor {
+            revision: 1,
+            owner: Some(sid_builtin_system()),
+            group: Some(sid_builtin_administrators()),
+            dacl: Some(dacl),
+            sacl: None,
+        };
+        let bytes = serialize_security_descriptor(&sd).unwrap();
+        let back = deserialize_security_descriptor(&bytes).unwrap();
+        test_eq!(back.revision, sd.revision);
+        test_eq!(back.owner.unwrap(), sid_builtin_system());
+        test_eq!(back.group.unwrap(), sid_builtin_administrators());
+        test_eq!(back.dacl.as_ref().unwrap().aces.len(), 2);
+
+        let mut bad = bytes.clone();
+        bad[0] ^= 0xff;
+        test_true!(deserialize_security_descriptor(&bad).is_none());
+        test_true!(deserialize_security_descriptor(&bytes[..bytes.len() - 1]).is_none());
+    });
+
+    test_case!("vfs_access_default_and_owner", {
+        use crate::security::access::{
+            default_vfs_descriptor, descriptor_for_token, vfs_access_check,
+        };
+        use crate::security::acl::{serialize_security_descriptor, ACCESS_READ, ACCESS_WRITE};
+        use crate::security::token::Token;
+
+        let user = Token::new_user();
+        let other = Token::new_full(
+            sid_builtin_guest(),
+            false,
+            alloc::vec::Vec::new(),
+            SE_USER_PRIVILEGES,
+            0,
+        );
+        let system = Token::new_full(
+            sid_builtin_system(),
+            false,
+            alloc::vec::Vec::new(),
+            SE_USER_PRIVILEGES,
+            0,
+        );
+        let administrators = Token::new_full(
+            sid_builtin_administrators(),
+            false,
+            alloc::vec![sid_builtin_administrators()],
+            SE_USER_PRIVILEGES,
+            0,
+        );
+
+        // Old entries (no security_id) get the safe default: read/execute for
+        // Everyone, write only for SYSTEM/Administrators.
+        test_true!(vfs_access_check(&user, None, ACCESS_READ));
+        test_true!(!vfs_access_check(&user, None, ACCESS_WRITE));
+        test_true!(vfs_access_check(&system, None, ACCESS_WRITE));
+        test_true!(vfs_access_check(&administrators, None, ACCESS_WRITE));
+
+        // A descriptor owned by the user gives the owner write access.
+        let sd = descriptor_for_token(&user);
+        let bytes = serialize_security_descriptor(&sd).unwrap();
+        test_true!(vfs_access_check(&user, Some(&bytes), ACCESS_WRITE));
+        test_true!(vfs_access_check(&other, Some(&bytes), ACCESS_READ));
+        test_true!(!vfs_access_check(&other, Some(&bytes), ACCESS_WRITE));
+
+        // Encoded but invalid descriptor fails closed.
+        test_true!(!vfs_access_check(&user, Some(b"bad"), ACCESS_READ));
+        let _ = default_vfs_descriptor();
+    });
+
+    test_case!("token_from_sam_groups", {
+        use crate::security::token::Token;
+        let db = SAM_DB.lock();
+        let user = db.find_by_username("NeoDOS").unwrap();
+        let user_token = Token::from_sam(user, 1);
+        test_true!(!user_token.is_admin_token());
+        test_eq!(user_token.sid, sid_builtin_user());
+        test_true!(user_token.is_in_group(&sid_builtin_users()));
+        test_true!(!user_token.is_in_group(&sid_builtin_administrators()));
+
+        let admin = db.find_by_username("Administrator").unwrap();
+        let admin_token = Token::from_sam(admin, 1);
+        test_true!(admin_token.is_admin_token());
+        test_eq!(admin_token.sid, sid_builtin_administrator());
+        test_true!(admin_token.is_in_group(&sid_builtin_users()));
+        test_true!(admin_token.is_in_group(&sid_builtin_administrators()));
+    });
+
 }

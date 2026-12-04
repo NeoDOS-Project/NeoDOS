@@ -1,6 +1,6 @@
 [package]
 name = "libnet"
-version = "0.1.0"
+version = "0.2.3"
 edition = "2021"
 description = "NeoDOS networking user library — wraps net.nxl NXL"
 
@@ -14,9 +14,11 @@ test = false
 libneodos = { path = "../libneodos" }
 libdns = { path = "../libdns" }
 libhttp = { path = "../libhttp" }
+libnet-deadline = { path = "../libnet-deadline" }
 libnet-config = { path = "../libnet-config" }
 libclock = { path = "../libclock", features = ["sys"] }
 libtls = { path = "../libtls" }
+libtrust = { path = "../libtrust", features = ["store"] }
 libntp = { path = "../libntp" }
 
 [profile.release]

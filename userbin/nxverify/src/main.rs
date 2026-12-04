@@ -14,12 +14,12 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "nxverify";
-const IDS_ELF_NXE: u32 = 1006;
-const IDS_NXP: u32 = 1007;
-const IDS_UNKNOWN_FMT: u32 = 1008;
-const IDS_VALID: u32 = 1009;
-const IDS_CRC_OK: u32 = 1010;
-const IDS_VERIFY_ALL: u32 = 1011;
+const IDS_ELF_NXE: u32 = libneodos::i18n::key_id("nxverify.elf.nxe");
+const IDS_NXP: u32 = libneodos::i18n::key_id("nxverify.nxp");
+const IDS_UNKNOWN_FMT: u32 = libneodos::i18n::key_id("nxverify.unknown.fmt");
+const IDS_VALID: u32 = libneodos::i18n::key_id("nxverify.valid");
+const IDS_CRC_OK: u32 = libneodos::i18n::key_id("nxverify.crc.ok");
+const IDS_VERIFY_ALL: u32 = libneodos::i18n::key_id("nxverify.verify.all");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -60,6 +60,7 @@ fn read_magic(fd: u8) -> [u8; 4] {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("nxverify");
     let _ = i18n::i18n_load(APP_NAME);
     let raw = libneodos::args::read_args();
     if libneodos::args::is_help_flag(&raw) {
@@ -74,11 +75,11 @@ pub extern "C" fn _start() -> ! {
         syscall::sys_exit(1);
     }
 
-    if args.eq_ignore_ascii_case(b"--all") || args.eq_ignore_ascii_case(b"-a") {
+    if libntargs::eq_switch(args, b"/ALL") {
         write_str(b"\r\n");
         write_str(tr_id!(IDS_VERIFY_ALL).as_bytes());
         write_str(b"\r\n\r\n");
-        write_str(b"  --all not yet fully implemented\r\n\r\n");
+        write_str(b"  /ALL not yet fully implemented\r\n\r\n");
         syscall::sys_exit(0);
     }
 

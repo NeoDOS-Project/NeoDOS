@@ -126,7 +126,13 @@ impl RsaPublicKey {
     /// `signature^e mod n`, returned as exactly `key_len` big-endian bytes.
     fn modexp(&self, signature: &[u8], key_len: usize) -> Result<alloc::vec::Vec<u8>, RsaError> {
         let n = Big::from_be(&self.n);
-        if n.limbs.is_empty() || n.limbs.len() < 8 || n.limbs[0] & 1 == 0 {
+        // 256..=8192 bits: a bigger modulus is a CPU DoS for an unauthenticated
+        // peer and never appears in a sane certificate chain (#769).
+        if n.limbs.is_empty()
+            || n.limbs.len() < 8
+            || n.limbs.len() > 8192 / 32
+            || n.limbs[0] & 1 == 0
+        {
             return Err(RsaError::BadKey);
         }
         let sig = Big::from_be(signature);
@@ -134,7 +140,9 @@ impl RsaPublicKey {
             return Err(RsaError::BadSignature);
         }
         let e = Big::from_be(&self.e);
-        if e.limbs.is_empty() {
+        // Public exponents are tiny in practice; bound them to 64 bits and
+        // reject e < 3 before running the Montgomery exponentiation.
+        if e.limbs.is_empty() || e.limbs.len() > 2 || e.cmp(&Big::from_u32(3)) == core::cmp::Ordering::Less {
             return Err(RsaError::BadKey);
         }
         let mont = Mont::new(&n);
@@ -554,6 +562,25 @@ bea55afe0a8ebb664a9f7d09720351421984e58beac0bb043440788333bab4815ce590a9faf1fb1b
             key().verify_pss_sha256(MSG, &bad, 32),
             Err(RsaError::VerificationFailed)
         );
+    }
+
+    #[test]
+    fn rsa_rejects_oversized_modulus_and_exponent() {
+        // 16384 bits: bigger than any sane chain and a CPU DoS vector.
+        let oversized = RsaPublicKey::new(vec![0xffu8; 2048], vec![0x01, 0x00, 0x01]);
+        assert_eq!(
+            oversized.verify_pkcs1_sha256(MSG, &[0u8; 256]),
+            Err(RsaError::BadKey)
+        );
+        // 65-bit exponent.
+        let big_e = RsaPublicKey::new(unhex(N), vec![1u8; 9]);
+        assert_eq!(
+            big_e.verify_pkcs1_sha256(MSG, &unhex(PKCS1)),
+            Err(RsaError::BadKey)
+        );
+        // e = 1 is not a valid public exponent.
+        let one = RsaPublicKey::new(unhex(N), vec![1u8]);
+        assert_eq!(one.verify_pkcs1_sha256(MSG, &unhex(PKCS1)), Err(RsaError::BadKey));
     }
 
     #[test]

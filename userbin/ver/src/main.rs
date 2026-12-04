@@ -12,7 +12,7 @@ fn noop_test_runner(_tests: &[&dyn Fn()]) {
 use libneodos::i18n;
 use libneodos::syscall;
 use libneodos::syscall::ObInfoClass;
-use libneodos::tr;
+use libi18n::Context;
 
 const APP_NAME: &str = "ver";
 
@@ -20,11 +20,29 @@ fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
 }
 
-fn print_help() {
+// Migrated app: symbolic dotted keys (keymap) with stable numeric ids.
+const IDS_USAGE: u32 = libneodos::i18n::key_id("ver.usage.line1");
+const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("ver.usage.line2");
+const IDS_FALLBACK: u32 = libneodos::i18n::key_id("ver.fallback");
+
+fn load_context() -> Context<'static> {
+    let mut context = Context::new();
+    if let Some(bytes) = i18n::i18n_catalog_nlt(APP_NAME) {
+        let _ = context.init(i18n::i18n_language(), APP_NAME, bytes);
+    }
+    context
+}
+
+fn print_help(context: &mut Context<'_>) {
     write_str(b"\r\n");
-    write_str(tr!("ver.IDS_USAGE").as_bytes());
+    write_str(context.tr(IDS_USAGE).unwrap_or("VER").as_bytes());
     write_str(b"\r\n");
-    write_str(tr!("ver.IDS_USAGE_LINE2").as_bytes());
+    write_str(
+        context
+            .tr(IDS_USAGE_LINE2)
+            .unwrap_or("  Shows the NeoDOS kernel version.")
+            .as_bytes(),
+    );
     write_str(b"\r\n\r\n");
 }
 
@@ -39,9 +57,11 @@ fn get_version_via_ob(buf: &mut [u8]) -> Result<usize, i64> {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("ver");
     let _ = i18n::i18n_load(APP_NAME);
+    let mut context = load_context();
     if libneodos::args::is_help_flag(&libneodos::args::read_args()) {
-        print_help();
+        print_help(&mut context);
         syscall::sys_exit(0);
     }
     let mut buf = [0u8; 256];
@@ -53,7 +73,12 @@ pub extern "C" fn _start() -> ! {
         }
         _ => {
             write_str(b"\r\n");
-            write_str(tr!("ver.IDS_FALLBACK").as_bytes());
+            write_str(
+                context
+                    .tr(IDS_FALLBACK)
+                    .unwrap_or("NeoDOS Kernel")
+                    .as_bytes(),
+            );
             write_str(b"\r\n\r\n");
         }
     }

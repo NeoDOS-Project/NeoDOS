@@ -9,6 +9,7 @@ use super::super::{SYSCALL_TABLE, SYSCALL_PERMISSIONS, check_syscall_permission,
 pub fn register_syscall_table_tests() {
     use crate::test_case;
     use crate::test_eq;
+    use crate::test_false;
     use crate::test_true;
 
     test_case!("syscall_table_sparse_dispatch", {
@@ -29,6 +30,91 @@ pub fn register_syscall_table_tests() {
         test_true!(create_obj_type(0).is_none());
         test_true!(create_obj_type(3).is_none()); // Device (kernel only)
         test_true!(create_obj_type(99).is_none());
+    });
+
+    test_case!("driver_load_path_policy", {
+        use crate::syscall::ob::create::is_allowed_driver_path;
+
+        // Trusted driver directory, with either separator.
+        test_true!(is_allowed_driver_path(
+            "\\Global\\FileSystem\\C:\\System\\Drivers\\e1000.nem"
+        ));
+        test_true!(is_allowed_driver_path("C:\\System\\Drivers\\ata.nem"));
+        test_true!(is_allowed_driver_path("C:/System/Drivers/rtc.nem"));
+        test_true!(is_allowed_driver_path("c:\\system\\drivers\\x.NEM"));
+        test_true!(is_allowed_driver_path(
+            "C:\\NeoDOS\\System\\drivers\\e1000.nem"
+        ));
+
+        // Outside the trusted directory, traversal, or wrong extension.
+        test_true!(!is_allowed_driver_path(
+            "\\Global\\FileSystem\\C:\\Users\\me\\evil.nem"
+        ));
+        test_true!(!is_allowed_driver_path(
+            "C:\\System\\Drivers\\..\\..\\Users\\evil.nem"
+        ));
+        test_true!(!is_allowed_driver_path("C:\\System\\Drivers\\evil.dll"));
+        test_true!(!is_allowed_driver_path(""));
+    });
+
+    test_case!("object_name_protected_namespaces", {
+        use crate::object::namespace::is_protected_path;
+
+        test_true!(is_protected_path("\\Global\\FileSystem\\C:\\boot.cfg"));
+        test_true!(is_protected_path("\\Global\\FileSystem"));
+        test_true!(is_protected_path("\\Device\\Keyboard"));
+        test_true!(is_protected_path("\\Process\\12"));
+        test_true!(is_protected_path("\\Service\\NeoInit"));
+        test_true!(is_protected_path("\\Registry\\Machine"));
+        test_false!(is_protected_path("eproc/12"));
+        test_false!(is_protected_path("PIPE_R0"));
+    });
+
+    test_case!("ob_rename_and_privileged_set_policy", {
+        use crate::security::acl::ACCESS_WRITE;
+        use crate::syscall::ob::set::{object_rename_allowed, require_admin_for_set_info};
+
+        // Protected namespace objects cannot be renamed, even by an admin.
+        test_true!(object_rename_allowed(
+            true,
+            0,
+            "\\Global\\FileSystem\\C:\\boot.cfg",
+            "leaf"
+        )
+        .is_err());
+        // The new name must be a leaf, not a path.
+        test_true!(object_rename_allowed(true, 0, "eproc/1", "a\\b").is_err());
+        test_true!(object_rename_allowed(true, 0, "eproc/1", "C:\\x").is_err());
+        // Non-admin needs a writable handle.
+        test_true!(object_rename_allowed(false, 0, "eproc/1", "leaf").is_err());
+        test_true!(object_rename_allowed(false, ACCESS_WRITE, "eproc/1", "leaf").is_ok());
+        test_true!(object_rename_allowed(true, 0, "eproc/1", "leaf").is_ok());
+
+        // Privileged ObSetInfo classes (services, NIC, volume, fsck).
+        test_true!(require_admin_for_set_info(true).is_ok());
+        test_true!(require_admin_for_set_info(false).is_err());
+    });
+
+    test_case!("driver_load_authorization_policy", {
+        use crate::syscall::ob::create::authorize_driver_load;
+
+        let trusted = "\\Global\\FileSystem\\C:\\System\\Drivers\\e1000.nem";
+        test_true!(authorize_driver_load(true, trusted).is_ok());
+        test_true!(authorize_driver_load(true, "C:\\Users\\me\\evil.nem").is_err());
+        test_true!(authorize_driver_load(false, trusted).is_err());
+    });
+
+    test_case!("se_admin_required_syscall_gate", {
+        let perm = SYSCALL_PERMISSIONS[58];
+        test_true!(perm.admin); // driver_unload requires admin
+    });
+
+    test_case!("se_user_denied_admin_syscall", {
+        let user = crate::security::token::Token::new_user();
+        test_true!(!user.is_admin_token());
+        let result = check_syscall_permission(58, false);
+        test_true!(result.is_err());
+        test_eq!(result.unwrap_err(), err_to_u64(SyscallError::Perm));
     });
 
     test_case!("syscall_permission_admin_check", {
@@ -73,7 +159,7 @@ pub fn register_syscall_table_tests() {
         test_true!(SYSCALL_TABLE[0].is_some());
         test_true!(SYSCALL_TABLE[1].is_some());
 
-        test_eq!(SYSCALL_PERMISSIONS[0].ring_min, 3);
+        test_eq!(SYSCALL_PERMISSIONS[0].admin, false);
         test_eq!(SYSCALL_PERMISSIONS[35].admin, true);
 
         test_true!(SYSCALL_TABLE[46].is_some());
@@ -648,6 +734,19 @@ pub fn register_syscall_table_tests() {
         let (m1, hz1) = crate::hal::uptime_ms();
         test_true!(m1 >= m0);
         test_eq!(hz1, hz);
+    });
+
+    test_case!("vfs_revalidate_runtime_dacl", {
+        use crate::security::acl::{ACCESS_READ, ACCESS_WRITE};
+        use crate::security::token::Token;
+
+        let path = "C:\\NeoDOS\\System\\config\\roots.der";
+        let user = Token::new_user();
+        let admin = Token::new_admin();
+        test_eq!(crate::syscall::revalidate_path(&user, path, ACCESS_READ), Some(true));
+        test_eq!(crate::syscall::revalidate_path(&user, path, ACCESS_WRITE), Some(false));
+        test_eq!(crate::syscall::revalidate_path(&admin, path, ACCESS_WRITE), Some(true));
+        test_eq!(crate::syscall::revalidate_path(&user, "C:\\does\\not\\exist", ACCESS_WRITE), None);
     });
 
     test_case!("sys_highres_time_advances", {

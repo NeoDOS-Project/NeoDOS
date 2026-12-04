@@ -3,23 +3,23 @@ app = "hostname"
 language = "en-US"
 
 [ids]
-IDS_USAGE = 1001
-IDS_ERR_READ = 1002
-IDS_USAGE_LINE2 = 1003
-IDS_USAGE_LINE3 = 1004
-IDS_USAGE_LINE4 = 1005
-IDS_SET_OK = 1006
-IDS_ERR_SET = 1007
-IDS_ERR_INVALID = 1008
-IDS_ERR_PERM = 1009
+"usage" = 1001
+"err.read" = 1002
+"usage.line2" = 1003
+"usage.line3" = 1004
+"usage.line4" = 1005
+"set.ok" = 1006
+"err.set" = 1007
+"err.invalid" = 1008
+"err.perm" = 1009
 
 [strings]
-IDS_USAGE = "HOSTNAME [name]"
-IDS_ERR_READ = "hostname: could not read hostname from system."
-IDS_USAGE_LINE2 = "  Display or set the system hostname."
-IDS_USAGE_LINE3 = "  HOSTNAME           shows the current hostname"
-IDS_USAGE_LINE4 = "  HOSTNAME my-pc     sets the hostname to my-pc"
-IDS_SET_OK = "Hostname set to "
-IDS_ERR_SET = "hostname: could not set the system hostname."
-IDS_ERR_INVALID = "hostname: invalid name (letters, digits, '.', '-', '_'; max 63 chars)."
-IDS_ERR_PERM = "hostname: permission denied (administrator required)."
+"usage" = "HOSTNAME [name]"
+"err.read" = "hostname: could not read hostname from system."
+"usage.line2" = "  Display or set the system hostname."
+"usage.line3" = "  HOSTNAME           shows the current hostname"
+"usage.line4" = "  HOSTNAME my-pc     sets the hostname to my-pc"
+"set.ok" = "Hostname set to "
+"err.set" = "hostname: could not set the system hostname."
+"err.invalid" = "hostname: invalid name (letters, digits, '.', '-', '_'; max 63 chars)."
+"err.perm" = "hostname: permission denied (administrator required)."

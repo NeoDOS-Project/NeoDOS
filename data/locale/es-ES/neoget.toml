@@ -1,0 +1,25 @@
+[meta]
+app = "neoget"
+language = "es-ES"
+
+[ids]
+"usage" = 1001
+"verify.ok" = 1002
+"install.ok" = 1003
+"err.read" = 1004
+"err.parse" = 1005
+"err.verify" = 1006
+"err.name" = 1007
+"err.write" = 1008
+"list" = 1009
+
+[strings]
+"usage" = "Uso: neoget <install|verify|list> <paquete.nxp>"
+"verify.ok" = "Paquete verificado."
+"install.ok" = "Instalado"
+"err.read" = "No se puede leer el paquete"
+"err.parse" = "Paquete NXP no válido"
+"err.verify" = "Fallo de CRC del paquete"
+"err.name" = "Nombre de paquete no soportado (app.* o locale.*)"
+"err.write" = "No se puede escribir el fichero instalado"
+"list" = "Ficheros del paquete:"

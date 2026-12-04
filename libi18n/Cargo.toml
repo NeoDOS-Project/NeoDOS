@@ -1,0 +1,16 @@
+[package]
+name = "libi18n"
+version = "0.1.0"
+edition = "2021"
+description = "NeoDOS i18n client — loads i18n.nxl and falls back to legacy libneodos::i18n"
+
+[lib]
+name = "libi18n"
+path = "src/lib.rs"
+
+[dependencies]
+libi18n-abi = { path = "../libi18n-abi" }
+libnlt = { path = "../libnlt" }
+
+[dev-dependencies]
+libnlt = { path = "../libnlt" }

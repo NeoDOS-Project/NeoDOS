@@ -3,9 +3,8 @@
 > **Version:** v0.4 — M7–M11 landed (2026-11-16)
 > **Status:** All milestones implemented: M7 (trusted clock), M8 (Ring 3
 > CSPRNG), M9 (`libcrypto`), D1 (own TLS 1.3 over `libcrypto`), M10 (`libtls`:
-> TLS 1.3 client + X.509 chain/hostname/validity checks) and M11 (`neocurl
-> https://`). Notably missing: a production trust-anchor bundle (D8) — HTTPS
-> currently requires an explicit `--ca FILE`.
+> TLS 1.3 client + X.509 chain/hostname/validity checks), M11 (`neocurl
+> https://`) and **D8** (system trust store).
 > **Target Release:** v0.61–v0.62 — Security Hardening
 > **Related:** #89 (NXE signatures), #57 (module signing), #361 (NTP auth),
 > #467 (monotonic clock), #582 (NLT signatures), #696 (wait timeouts), #411;
@@ -348,6 +347,45 @@ Dependencies: M7 and M8 gate M10; M9 and the D1 spike gate the record layer. TLS
 must not start before the CSPRNG and the clock policy exist.
 
 ---
+
+### 3.6 Trust store (D8 — resolved)
+
+The image ships one **versioned DER bundle** at
+`\NeoDOS\System\config\roots.der`:
+
+```text
+"NDTB" | version u16 | reserved u16 | built u32 | cert_count u32 | certificate…
+```
+
+A bundle whose magic, version or certificate count does not check out is
+rejected (`libtls::der::parse_bundle`), so a truncated or hand-edited file
+cannot silently trust a subset. The build time comes from
+`SOURCE_DATE_EPOCH` when it is set (reproducible images).
+
+- NeoDev builds it at image time from the host's CA store
+  (`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, or `NEODOS_TRUST_BUNDLE`),
+  decoding each `CERTIFICATE` block and concatenating the DER. No source → no
+  bundle, and HTTPS fails closed.
+- `libnet::http_transport::system_roots(now)` reads it through `ReadContent`,
+  rejects a file larger than the read buffer instead of truncating it, and
+  splits it with `libtls::der::split_certificates` (the X.690 lengths delimit
+  each certificate, so no PEM parser is needed on the target). Every anchor is
+  revalidated at `now`: DER exact, CA, `keyCertSign`, fingerprint for user CAs
+  and validity window. A broken entry is skipped and reported.
+- `neocurl` uses the bundle when `--ca` is absent; `--ca` still overrides it.
+  With no anchors at all the client refuses to connect ("no trust anchors").
+- **User CAs.** `libtrust` adds a second store (registry, one key per imported
+  certificate) on top of the image bundle; `libnet` trusts the union. See
+  `docs/security/trust-store.md` for the validation rules and the
+  "CA vs server certificate" distinction.
+- **Freshness.** `libtls::der::bundle_freshness` compares the build time with
+  the trusted clock: a bundle dated in the future or older than two years is
+  reported (`neocurl: warning: trust bundle is N days old; rebuild the image`).
+  It is a warning, not a failure: the anchors are still verified normally and
+  an offline machine keeps working.
+
+Revocation (OCSP/CRL) remains out of scope; a compromised or removed root is
+handled by shipping a new image/bundle.
 
 ## 9. Open questions
 

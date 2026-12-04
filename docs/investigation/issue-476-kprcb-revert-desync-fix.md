@@ -10,6 +10,7 @@ develop + #474/#476 diagnostics; #477 untouched).
 ## 1. What was demonstrated (and what was not)
 
 **Demonstrated:**
+
 - `[IRETQ_BAD_FRAME]` reproducible on VBox SMP2 churn: the idle's saved `rsp`
   lies outside its `IDLE_STACK`.
 - `RSP_TRACE` / `KSTACK_RING` show the writer is a `k.rsp = current_rsp` save
@@ -18,10 +19,12 @@ develop + #474/#476 diagnostics; #477 untouched).
 - A corrupt frame (`cs=0x1e471820`) is then `iretq`'d → #GP/#PF/#UD.
 
 **Disproven:**
+
 - The `IF=1` window hypothesis. The syscall IDT entry is an interrupt gate
   (`idt[0x80].disable_interrupts(true)`); the syscall path runs with `IF=0`.
 
 **Not isolated:**
+
 - The exact code path that leaves `KPRCB.current_thread` pointing at the next
   thread while the CPU continues on the previous stack. The timer Ring-3-preempt
   revert *did* miss a `KPRCB` restore (a real coherence bug, fixed below), but a

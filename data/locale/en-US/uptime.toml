@@ -1,0 +1,31 @@
+[meta]
+app = "uptime"
+language = "en-US"
+
+[ids]
+"usage" = 1001
+"err.clock.unavailable" = 1002
+"up" = 1003
+"unit.days" = 1004
+"unit.hours" = 1005
+"unit.minutes" = 1006
+"unit.seconds" = 1007
+"monotonic.prefix" = 1008
+"tick" = 1009
+"hz.suffix" = 1010
+"highres.tsc" = 1011
+"highres.khz" = 1012
+
+[strings]
+"usage" = "usage: uptime [/RAW] [/VERBOSE]"
+"err.clock.unavailable" = "[uptime] monotonic clock unavailable"
+"up" = "up "
+"unit.days" = "d "
+"unit.hours" = "h "
+"unit.minutes" = "m "
+"unit.seconds" = "s"
+"monotonic.prefix" = " (monotonic "
+"tick" = " ms, tick "
+"hz.suffix" = " Hz)"
+"highres.tsc" = "high-res: tsc="
+"highres.khz" = " tsc_khz="

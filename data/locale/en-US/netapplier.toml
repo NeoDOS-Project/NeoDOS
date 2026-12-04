@@ -1,0 +1,13 @@
+[meta]
+app = "netapplier"
+language = "en-US"
+
+[ids]
+"startup" = 1001
+"notify.enabled" = 1002
+"applied" = 1003
+
+[strings]
+"startup" = "\r\n[netapplier] Network Configuration Applier started\r\n"
+"notify.enabled" = "[netapplier] config-change notifications enabled\r\n"
+"applied" = "[netapplier] applied Registry config to NIC "

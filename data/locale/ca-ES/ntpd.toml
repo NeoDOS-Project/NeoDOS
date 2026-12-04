@@ -1,0 +1,85 @@
+[meta]
+app = "ntpd"
+language = "ca-ES"
+
+[ids]
+"startup" = 1001
+"auth.enabled" = 1002
+"disabled" = 1003
+"network.waiting" = 1004
+"once.network" = 1005
+"resolve.failed" = 1006
+"querying" = 1007
+"cold.start" = 1008
+"synced" = 1009
+"ms.delay" = 1010
+"ms.stratum" = 1011
+"clock.set.failed" = 1012
+"sync.failed" = 1013
+"once.ok" = 1014
+"backoff" = 1015
+"backoff.suffix" = 1016
+"once.failed" = 1017
+"shutdown" = 1018
+"err.timeout" = 1019
+"err.send" = 1020
+"err.auth.missing" = 1021
+"err.auth.key" = 1022
+"err.auth.badmac" = 1023
+"err.invalid" = 1024
+"err.delay" = 1025
+"err.time" = 1026
+"err.range" = 1027
+"err.clock" = 1028
+"err.dns.config" = 1029
+"err.dns.server" = 1030
+"err.dns.hostname" = 1031
+"err.dns.timeout" = 1032
+"err.dns.unreachable" = 1033
+"err.dns.nxdomain" = 1034
+"err.dns.malformed" = 1035
+"err.dns.truncated" = 1036
+"err.dns.failure" = 1037
+"err.dns.noa" = 1038
+"err.dns.network" = 1039
+
+[strings]
+"startup" = "\r\n[ntpd] Servei NTP de NeoDOS v0.1\r\n"
+"auth.enabled" = "[ntpd] autenticació habilitada (MD5, id de clau "
+"disabled" = "[ntpd] NTP deshabilitat per configuració; en espera\r\n"
+"network.waiting" = "[ntpd] xarxa no disponible; esperant\r\n"
+"once.network" = "[ntpd] execució única: xarxa no disponible\r\n"
+"resolve.failed" = "[ntpd] error de resolució: "
+"querying" = "[ntpd] consultant "
+"cold.start" = "[ntpd] arrencada en fred: rellotge ajustat a "
+"synced" = "[ntpd] sincronitzat: offset="
+"ms.delay" = "ms delay="
+"ms.stratum" = "ms stratum="
+"clock.set.failed" = "[ntpd] fallada en ajustar el rellotge: "
+"sync.failed" = "[ntpd] fallada de sincronització: "
+"once.ok" = "[ntpd] sincronització única completada\r\n"
+"backoff" = "[ntpd] tots els servidors han fallat; retrocés "
+"backoff.suffix" = "s\r\n"
+"once.failed" = "[ntpd] fallada de sincronització única\r\n"
+"shutdown" = "[ntpd] aturada sol·licitada; bolcant estat i sortint\r\n"
+"err.timeout" = "temps esgotat"
+"err.send" = "enviament fallit"
+"err.auth.missing" = "resposta no autenticada"
+"err.auth.key" = "id de clau no coincideix"
+"err.auth.badmac" = "MAC incorrecta"
+"err.invalid" = "resposta NTP no vàlida"
+"err.delay" = "retard d'anada i tornada no utilitzable"
+"err.time" = "hora del servidor no plausible"
+"err.range" = "hora fora del rang representable"
+"err.clock" = "ajust de rellotge denegat"
+"err.dns.config" = "dns: sense configuració"
+"err.dns.server" = "dns: sense servidor"
+"err.dns.hostname" = "dns: nom d'amfitrió no vàlid"
+"err.dns.timeout" = "dns: temps esgotat"
+"err.dns.unreachable" = "dns: servidor inabastable"
+"err.dns.nxdomain" = "dns: nxdomain"
+"err.dns.malformed" = "dns: resposta malformada"
+"err.dns.truncated" = "dns: resposta truncada"
+"err.dns.failure" = "dns: fallada del servidor"
+"err.dns.noa" = "dns: sense registre A"
+"err.dns.network" = "dns: xarxa no disponible"

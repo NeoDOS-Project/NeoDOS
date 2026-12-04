@@ -3,7 +3,7 @@
 //! Compiles TOML sources to NLTv3 binaries. The binary format itself lives in
 //! the shared `libnlt` crate so the compiler and the runtime can never drift.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use libnlt::lang::{app_to_id, id_to_lang, lang_name, lang_to_id};
@@ -52,6 +52,17 @@ struct RegionSource {
     currency_before: bool,
     #[serde(default = "default_true")]
     group_thousands: bool,
+    #[serde(default)]
+    months_long: Vec<String>,
+    #[serde(default)]
+    months_short: Vec<String>,
+    #[serde(default)]
+    weekdays_long: Vec<String>,
+    #[serde(default)]
+    weekdays_short: Vec<String>,
+    /// Override the CLDR rule set used for the Plural block (`en`, `fr`, `ru`…).
+    #[serde(default)]
+    plural_rules: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -61,8 +72,14 @@ fn default_true() -> bool {
 // ── Compilation ────────────────────────────────────────────────────────
 
 enum CompiledEntry {
-    Single { id: u32, value: String },
-    Plural { id: u32, forms: [String; PLURAL_CATEGORIES] },
+    Single {
+        id: u32,
+        value: String,
+    },
+    Plural {
+        id: u32,
+        forms: [String; PLURAL_CATEGORIES],
+    },
 }
 
 impl CompiledEntry {
@@ -218,20 +235,109 @@ fn build_payload(entries: &[CompiledEntry], utf16: bool) -> Result<(Vec<u8>, u32
     Ok((out, count))
 }
 
-fn build_region(src: &RegionSource) -> Vec<u8> {
-    let mut buf = [0u8; 512];
-    let n = region::encode(
-        &src.decimal_separator,
-        &src.thousands_separator,
-        &src.currency_symbol,
-        &src.date_short,
-        &src.date_long,
-        &src.time_pattern,
-        src.time_24h,
-        src.currency_before,
-        src.group_thousands,
-        &mut buf,
-    )
+fn names12(values: &[String]) -> [&str; 12] {
+    let mut out = [""; 12];
+    for (slot, value) in out.iter_mut().zip(values.iter()) {
+        *slot = value.as_str();
+    }
+    out
+}
+
+fn names7(values: &[String]) -> [&str; 7] {
+    let mut out = [""; 7];
+    for (slot, value) in out.iter_mut().zip(values.iter()) {
+        *slot = value.as_str();
+    }
+    out
+}
+
+fn plural_program(name: &str) -> Option<&'static [(u8, &'static [u8])]> {
+    // Compact RPN: 0 push n, 1 mod, 2 eq, 3 neq, 4 range, 5 and, 6 or, 7 not.
+    const EN: &[(u8, &[u8])] = &[(1, &[0, 2, 1])];
+    const FR: &[(u8, &[u8])] = &[(1, &[0, 4, 0, 1])];
+    const RU: &[(u8, &[u8])] = &[
+        (1, &[0, 1, 10, 2, 1, 0, 1, 100, 3, 11, 5]),
+        (3, &[0, 1, 10, 4, 2, 4, 0, 1, 100, 4, 12, 14, 7, 5]),
+        (
+            4,
+            &[
+                0, 1, 10, 2, 0, 0, 1, 10, 4, 5, 9, 6, 0, 1, 100, 4, 11, 14, 6,
+            ],
+        ),
+    ];
+    const AR: &[(u8, &[u8])] = &[
+        (0, &[0, 2, 0]),
+        (1, &[0, 2, 1]),
+        (2, &[0, 2, 2]),
+        (3, &[0, 1, 100, 4, 3, 10]),
+        (4, &[0, 1, 100, 4, 11, 99]),
+    ];
+    match name.split(['-', '_']).next().unwrap_or(name) {
+        "fr" => Some(FR),
+        "ru" | "pl" | "cs" | "uk" => Some(RU),
+        "ar" => Some(AR),
+        "en" | "es" | "ca" | "de" | "it" | "pt" => Some(EN),
+        _ => None,
+    }
+}
+
+fn plural_payload(name: &str) -> Vec<u8> {
+    let Some(rules) = plural_program(name) else {
+        return Vec::new();
+    };
+    let mut out = vec![rules.len() as u8];
+    for (category, program) in rules {
+        out.push(*category);
+        out.push(program.len() as u8);
+        out.extend_from_slice(program);
+    }
+    out
+}
+
+fn build_region(src: &RegionSource, language: &str) -> Vec<u8> {
+    let mut buf = [0u8; 2048];
+    let has_names = !src.months_long.is_empty()
+        || !src.months_short.is_empty()
+        || !src.weekdays_long.is_empty()
+        || !src.weekdays_short.is_empty();
+    let rules_name = src.plural_rules.as_deref().unwrap_or(language);
+    let rules = plural_payload(rules_name);
+    let n = if has_names || !rules.is_empty() {
+        region::encode_v2(
+            &src.decimal_separator,
+            &src.thousands_separator,
+            &src.currency_symbol,
+            &src.date_short,
+            &src.date_long,
+            &src.time_pattern,
+            src.time_24h,
+            src.currency_before,
+            src.group_thousands,
+            &names12(&src.months_long),
+            &names12(&src.months_short),
+            &names7(&src.weekdays_long),
+            &names7(&src.weekdays_short),
+            if rules.is_empty() {
+                None
+            } else {
+                Some(&rules[..])
+            },
+            &mut buf,
+        )
+    } else {
+        region::encode(
+            &src.decimal_separator,
+            &src.thousands_separator,
+            &src.currency_symbol,
+            &src.date_short,
+            &src.date_long,
+            &src.time_pattern,
+            src.time_24h,
+            src.currency_before,
+            src.group_thousands,
+            &mut buf,
+        )
+    }
     .unwrap_or(0);
     buf[..n].to_vec()
 }
@@ -268,7 +374,11 @@ fn build_nlt(source: &NltSource, opts: &BuildOptions, verbose: bool) -> Result<V
         flags |= FLAG_COMPRESSED;
     }
 
-    let region_block = source.region.as_ref().map(build_region).unwrap_or_default();
+    let region_block = source
+        .region
+        .as_ref()
+        .map(|region| build_region(region, &source.meta.language))
+        .unwrap_or_default();
     if !region_block.is_empty() {
         flags |= FLAG_REGION;
     }
@@ -318,7 +428,10 @@ fn build_nlt(source: &NltSource, opts: &BuildOptions, verbose: bool) -> Result<V
 
     if verbose {
         eprintln!("  entries:    {count}");
-        eprintln!("  payload:    {payload_size} bytes (stored {})", stored.len());
+        eprintln!(
+            "  payload:    {payload_size} bytes (stored {})",
+            stored.len()
+        );
         eprintln!("  compressed: {compressed}");
         eprintln!("  utf16:      {}", opts.utf16);
         eprintln!("  region:     {} bytes", region_block.len());
@@ -331,6 +444,23 @@ fn build_nlt(source: &NltSource, opts: &BuildOptions, verbose: bool) -> Result<V
 }
 
 // ── Rust constants generation ─────────────────────────────────────────
+
+/// Rust identifier for a catalog key: `module.locale.name` and
+/// `MODULE_LOCALE_NAME` both map to `MODULE_LOCALE_NAME`.
+fn const_ident(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_uppercase());
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
+        out.insert(0, '_');
+    }
+    out
+}
 
 fn generate_rust_constants(source: &NltSource) -> Result<String, String> {
     let mut out = String::new();
@@ -347,12 +477,12 @@ fn generate_rust_constants(source: &NltSource) -> Result<String, String> {
         names.sort();
         let mut id = 1001u32;
         for name in names {
-            out.push_str(&format!("pub const {name}: u32 = {id};\n"));
+            out.push_str(&format!("pub const {}: u32 = {id};\n", const_ident(name)));
             id += 1;
         }
     } else {
         for (name, id) in &source.ids {
-            out.push_str(&format!("pub const {name}: u32 = {id};\n"));
+            out.push_str(&format!("pub const {}: u32 = {id};\n", const_ident(name)));
         }
     }
     out.push('\n');
@@ -408,6 +538,50 @@ fn parse_rust_u32_consts(text: &str) -> BTreeMap<String, u32> {
     out
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RustId {
+    Num(u32),
+    Key(String),
+}
+
+/// Parse `const NAME: u32 = N;` and `const NAME: u32 = key_id("app.key");`.
+fn parse_rust_id_consts(text: &str) -> BTreeMap<String, RustId> {
+    let mut out = BTreeMap::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        let line = line.strip_prefix("pub ").unwrap_or(line);
+        let Some(rest) = line.strip_prefix("const ") else {
+            continue;
+        };
+        let Some((name, rest)) = rest.split_once(':') else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix("u32") else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = rest.trim().trim_end_matches(';').trim();
+        if value.contains("key_id(") || value.contains("tr!(") {
+            if let Some(start) = value.find('"') {
+                if let Some(len) = value[start + 1..].find('"') {
+                    out.insert(
+                        name.trim().to_string(),
+                        RustId::Key(value[start + 1..start + 1 + len].to_string()),
+                    );
+                    continue;
+                }
+            }
+        }
+        let numeric = value.replace('_', "");
+        if let Ok(n) = numeric.parse::<u32>() {
+            out.insert(name.trim().to_string(), RustId::Num(n));
+        }
+    }
+    out
+}
+
 /// `--verify-bindings <rust.rs> <catalog.toml>` (#572).
 ///
 /// Fails when the Rust id constants and the catalog disagree. Extra Rust
@@ -426,33 +600,56 @@ fn cmd_verify_bindings(rust: &Path, catalog: &Path) {
         Err(_) => std::process::exit(2),
     };
     let catalog_ids = catalog_id_map(&source);
-    let rust_ids = parse_rust_u32_consts(&text);
-
+    let rust_ids = parse_rust_id_consts(&text);
+    // Catalog keys are dotted; generated Rust constants are `UPPER_SNAKE`.
+    let catalog_by_ident: BTreeMap<String, (&String, u32)> = catalog_ids
+        .iter()
+        .map(|(k, v)| (const_ident(k), (k, *v)))
+        .collect();
+    let mut covered: BTreeSet<String> = BTreeSet::new();
     let mut problems = 0usize;
-    // Direction 1 (errors): every id constant referenced in code must exist in
-    // the catalog with the same value. Candidate constants are those named
-    // `IDS_*` (the project convention) or already present in the catalog, so
-    // unrelated `u32` tuning constants are ignored.
-    for (name, id) in &rust_ids {
-        if !(name.starts_with("IDS_") || catalog_ids.contains_key(name)) {
+
+    for (name, value) in &rust_ids {
+        let is_candidate = name.starts_with("IDS_") || catalog_by_ident.contains_key(name);
+        if !is_candidate {
             continue;
         }
-        match catalog_ids.get(name) {
-            Some(c) if c == id => {}
-            Some(c) => {
-                eprintln!("MISMATCH {name}: rust={id} catalog={c}");
-                problems += 1;
-            }
-            None => {
-                eprintln!("MISSING  {name} (rust id {id}) not found in catalog {}", catalog.display());
-                problems += 1;
+        match value {
+            RustId::Num(id) => match catalog_by_ident.get(name) {
+                Some((key, c)) if c == id => {
+                    covered.insert((*key).clone());
+                }
+                Some((_, c)) => {
+                    eprintln!("MISMATCH {name}: rust={id} catalog={c}");
+                    problems += 1;
+                }
+                None => {
+                    eprintln!(
+                        "MISSING  {name} (rust id {id}) not found in catalog {}",
+                        catalog.display()
+                    );
+                    problems += 1;
+                }
+            },
+            RustId::Key(key) => {
+                // Keys are stored as `<app>.<context>`; the catalog holds the
+                // context part only.
+                let local = key.split_once('.').map(|(_, rest)| rest).unwrap_or(key);
+                if catalog_ids.contains_key(local) {
+                    covered.insert(local.to_string());
+                } else {
+                    eprintln!(
+                        "MISSING  {name} (key '{key}') not found in catalog {}",
+                        catalog.display()
+                    );
+                    problems += 1;
+                }
             }
         }
     }
-    // Direction 2 (warnings): catalog keys not referenced from this file are
-    // allowed (usage text may be unused or resolved elsewhere).
+
     for (name, id) in &catalog_ids {
-        if !rust_ids.contains_key(name) {
+        if !covered.contains(name) {
             eprintln!(
                 "UNUSED   {name} (catalog id {id}) has no matching constant in {} (warning)",
                 rust.display()
@@ -473,7 +670,6 @@ fn cmd_verify_bindings(rust: &Path, catalog: &Path) {
         std::process::exit(1);
     }
 }
-
 /// `--require-ids <toml>` (#573): fail when a shipping catalog omits `[ids]`.
 fn cmd_require_ids(input: &Path) {
     let source = match read_source(input) {
@@ -611,7 +807,10 @@ fn cmd_check_coverage(locale_dir: &Path, base_lang: &str) -> i32 {
         match all.keys().next() {
             Some(k) => k.clone(),
             None => {
-                eprintln!("ERROR: no locale directories under '{}'", locale_dir.display());
+                eprintln!(
+                    "ERROR: no locale directories under '{}'",
+                    locale_dir.display()
+                );
                 return 2;
             }
         }
@@ -812,7 +1011,12 @@ fn cmd_compile(input: &Path, output: &Path, opts: &BuildOptions) {
     }
     match build_nlt(&source, opts, true) {
         Ok(nlt) => match std::fs::write(output, &nlt) {
-            Ok(_) => eprintln!("OK  {} -> {} ({} bytes)", input.display(), output.display(), nlt.len()),
+            Ok(_) => eprintln!(
+                "OK  {} -> {} ({} bytes)",
+                input.display(),
+                output.display(),
+                nlt.len()
+            ),
             Err(e) => {
                 eprintln!("ERROR: cannot write '{}': {e}", output.display());
                 std::process::exit(1);
@@ -825,12 +1029,35 @@ fn cmd_compile(input: &Path, output: &Path, opts: &BuildOptions) {
     }
 }
 
+/// Key grammar: dotted identifiers are contexts (`menu.file`), `__` is reserved.
+fn valid_key(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with("__")
+        && name.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
 fn validate_source(source: &NltSource) -> Result<(), String> {
     if source.meta.app.is_empty() {
         return Err("[meta] app field is required".into());
     }
     if source.meta.language.is_empty() {
         return Err("[meta] language field is required".into());
+    }
+    for name in source.strings.keys().chain(source.plural.keys()) {
+        if !valid_key(name) {
+            return Err(format!("invalid key/context '{name}'"));
+        }
+    }
+    if let Some(rules) = source
+        .region
+        .as_ref()
+        .and_then(|r| r.plural_rules.as_deref())
+    {
+        if plural_program(rules).is_none() {
+            return Err(format!("unknown plural_rules '{rules}'"));
+        }
     }
     compile(source).map(|_| ())
 }
@@ -978,7 +1205,8 @@ fn cmd_info(path: &Path) {
     println!("  AppID:      {}", header.application_id);
     println!("  Entries:    {}", header.entry_count);
     println!("  Flags:      0x{:08X}", header.flags);
-    println!("    compressed={} utf16={} rtl={} signed={} region={} plural={}",
+    println!(
+        "    compressed={} utf16={} rtl={} signed={} region={} plural={}",
         header.is_compressed(),
         header.is_utf16(),
         header.is_rtl(),
@@ -986,7 +1214,10 @@ fn cmd_info(path: &Path) {
         header.has_region(),
         header.flags & libnlt::FLAG_PLURAL != 0,
     );
-    println!("  Payload:    {} bytes (stored {})", header.payload_size, header.payload_stored);
+    println!(
+        "  Payload:    {} bytes (stored {})",
+        header.payload_size, header.payload_stored
+    );
     println!("  Region:     {} bytes", header.region_size);
     println!("  Signature:  {} bytes", header.signature_size);
 
@@ -998,8 +1229,7 @@ fn cmd_info(path: &Path) {
         let show = (header.entry_count as usize).min(16);
         println!("  Entries (first {show}):");
         for i in 0..show {
-            if let Some((id, off, eflags)) =
-                libnlt::read_index(decoded.payload, header.version, i)
+            if let Some((id, off, eflags)) = libnlt::read_index(decoded.payload, header.version, i)
             {
                 if eflags & ENTRY_FLAG_PLURAL != 0 {
                     println!("    {id:6}: <plural group>");
@@ -1200,6 +1430,17 @@ mod tests {
         let m = catalog_id_map(&src);
         assert_eq!(m.get("A"), Some(&1001));
         assert_eq!(m.get("B"), Some(&1002));
+    }
+
+    #[test]
+    fn dotted_keys_are_contexts_and_reserved_prefix_is_rejected() {
+        assert!(valid_key("SIMPLE"));
+        assert!(valid_key("menu.file.open"));
+        assert!(!valid_key(""));
+        assert!(!valid_key("menu..file"));
+        assert!(!valid_key(".menu"));
+        assert!(!valid_key("menu file"));
+        assert!(!valid_key("__reserved"));
     }
 
     #[test]

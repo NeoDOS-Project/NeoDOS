@@ -14,10 +14,10 @@ use libneodos::i18n;
 use libneodos::tr_id;
 
 // ── String IDs (from TOML) ──
-const IDS_MISSING_SRC_DST: u32 = 1001;
-const IDS_READ_FAILED: u32 = 1002;
-const IDS_WRITE_FAILED: u32 = 1003;
-const IDS_OPEN_SRC_FAILED: u32 = 1004;
+const IDS_MISSING_SRC_DST: u32 = libneodos::i18n::key_id("corecopy.missing.src.dst");
+const IDS_READ_FAILED: u32 = libneodos::i18n::key_id("corecopy.read.failed");
+const IDS_WRITE_FAILED: u32 = libneodos::i18n::key_id("corecopy.write.failed");
+const IDS_OPEN_SRC_FAILED: u32 = libneodos::i18n::key_id("corecopy.open.src.failed");
 
 const APP_NAME: &str = "corecopy";
 
@@ -64,6 +64,7 @@ fn print_usage() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("corecopy");
     let _ = i18n::i18n_load(APP_NAME);
 
     let raw_args = libneodos::args::read_args();
@@ -112,7 +113,7 @@ pub extern "C" fn _start() -> ! {
     {
         let mut ob_buf2 = [0u8; 512];
         let ob_dst = to_ob_path(dst_path, &mut ob_buf2);
-        if let Ok(old_fd) = syscall::sys_ob_open(ob_dst, libneodos::syscall::ob_access::READ) {
+        if let Ok(old_fd) = syscall::sys_ob_open(ob_dst, libneodos::syscall::ob_access::READ | libneodos::syscall::ob_access::DELETE) {
             let _ = syscall::ob_file_delete(old_fd);
             let _ = syscall::sys_close(old_fd);
         }
