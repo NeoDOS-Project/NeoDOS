@@ -71,17 +71,6 @@ pub unsafe fn restore_from(area: &FxArea) {
     asm!("fxrstor [{}]", in(reg) area.bytes.as_ptr(), options(nostack, preserves_flags));
 }
 
-/// Save the live state into the current thread's area (no-op for idle/null).
-pub fn save_current() {
-    let k = unsafe { crate::arch::x64::cpu_local::this_cpu_current_thread() };
-    if k.is_null() {
-        return;
-    }
-    unsafe {
-        save_to(&mut (*k).fx);
-    }
-}
-
 /// Save `old` and restore `next`, immediately before switching RSP.
 pub unsafe fn switch_threads(
     old: *mut crate::scheduler::Kthread,

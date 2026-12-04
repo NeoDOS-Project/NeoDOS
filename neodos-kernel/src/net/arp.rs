@@ -219,7 +219,7 @@ pub fn arp_resolve_on(nic_id: u32, target_ip: Ipv4Addr) -> Option<MacAddr> {
         return Some(mac);
     }
     let (src_mac, src_ip) = {
-        let mut registry = crate::net::nic::NIC_REGISTRY.lock();
+        let mut registry = crate::net::nic::nic_registry();
         let nic = registry.get_mut(nic_id)?;
         (nic.mac_address(), nic.ip_address())
     };
@@ -247,7 +247,7 @@ pub fn arp_resolve(target_ip: Ipv4Addr) -> Option<MacAddr> {
 }
 
 pub fn send_gratuitous_arp(nic_id: u32) {
-    let mut registry = crate::net::nic::NIC_REGISTRY.lock();
+    let mut registry = crate::net::nic::nic_registry();
     let nic = match registry.get_mut(nic_id) {
         Some(n) => n,
         None => return,

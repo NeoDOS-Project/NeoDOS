@@ -229,7 +229,7 @@ pub(super) fn dispatch(
             let mut out = alloc::vec::Vec::new();
             for i in 0..count {
                 let nic_id = i as u32;
-                let mac = crate::net::nic::NIC_REGISTRY.lock().get(nic_id).map(|n| n.mac_address().0).unwrap_or([0; 6]);
+                let mac = crate::net::nic::nic_registry().get(nic_id).map(|n| n.mac_address().0).unwrap_or([0; 6]);
                 let ip = crate::net::nic::nic_get_ip(nic_id).unwrap_or(crate::net::types::Ipv4Addr::unspecified());
                 let vendor_id = crate::net::nic::nic_get_vendor_id(nic_id).unwrap_or(0);
                 let device_id = crate::net::nic::nic_get_device_id(nic_id).unwrap_or(0);
