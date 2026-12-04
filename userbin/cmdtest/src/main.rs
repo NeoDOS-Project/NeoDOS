@@ -165,6 +165,8 @@ const I18N_VER: &[u8] = include_bytes!("../../../data/locale/en-US/ver.nlt");
 const I18N_REGION_EN: &[u8] = include_bytes!("../../../libi18n/testdata/region-en.nlt");
 const I18N_REGION_ES: &[u8] = include_bytes!("../../../libi18n/testdata/region-es.nlt");
 const I18N_REGION_CA: &[u8] = include_bytes!("../../../libi18n/testdata/region-ca.nlt");
+/// #468: seek/read-at-offset probe.
+const SEEK_ARG: &[u8] = b"SEEKTEST";
 /// #92: per-user locale preference under the caller's SID.
 const USER_LOCALE_ARG: &[u8] = b"USERLOCALE";
 /// Phase 5b: pre-signed manifest (Ed25519 verification stays host-side so the
@@ -837,6 +839,56 @@ fn run_pack_probe() -> u32 {
     0
 }
 
+fn run_seek_probe() -> u32 {
+    let path = "C:\\NeoDOS\\System\\seekprobe.txt";
+    let fd = match syscall::ob_file_create(path) {
+        Ok(fd) => fd,
+        Err(_) => {
+            write_str(b"[SEEK] FAIL create\r\n");
+            return 1;
+        }
+    };
+    if syscall::sys_ob_set_info(fd, syscall::ObSetInfoClass::WriteContent, b"abcdef").is_err() {
+        let _ = syscall::ob_file_delete(fd);
+        write_str(b"[SEEK] FAIL write\r\n");
+        return 1;
+    }
+    let _ = syscall::sys_close(fd);
+    let mut file = match libneodos::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => {
+            write_str(b"[SEEK] FAIL open\r\n");
+            return 1;
+        }
+    };
+    if file.seek(2, 0).is_err() {
+        write_str(b"[SEEK] FAIL set\r\n");
+        return 1;
+    }
+    let mut buf = [0u8; 4];
+    let n = file.read(&mut buf).unwrap_or(0);
+    if &buf[..n] != b"cdef" {
+        write_str(b"[SEEK] FAIL set read\r\n");
+        return 1;
+    }
+    if file.seek(-1, 2).is_err() {
+        write_str(b"[SEEK] FAIL end\r\n");
+        return 1;
+    }
+    let n = file.read(&mut buf).unwrap_or(0);
+    if &buf[..n] != b"f" {
+        write_str(b"[SEEK] FAIL end read\r\n");
+        return 1;
+    }
+    drop(file);
+    let fd = syscall::ob_file_create(path).unwrap_or(0xFF);
+    if fd != 0xFF {
+        let _ = syscall::ob_file_delete(fd);
+    }
+    write_str(b"[SEEK] PASS set/current/end\r\n");
+    0
+}
+
 fn run_user_locale_probe() -> u32 {
     let current = i18n::i18n_language();
     if i18n::set_user_locale(current).is_err() {
@@ -845,6 +897,10 @@ fn run_user_locale_probe() -> u32 {
     }
     if !i18n::load_user_locale() {
         write_str(b"[USERLOCALE] FAIL cannot reload preference\r\n");
+        return 1;
+    }
+    if i18n::set_user_locale("../evil").is_ok() {
+        write_str(b"[USERLOCALE] FAIL invalid tag accepted\r\n");
         return 1;
     }
     // Creating another SID's subtree is denied by the Cm ACL.
@@ -1225,6 +1281,9 @@ pub extern "C" fn _start() -> ! {
     }
     if libneodos::args::trim_ascii(&raw_args) == I18N_ARG {
         syscall::sys_exit(run_i18n_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == SEEK_ARG {
+        syscall::sys_exit(run_seek_probe());
     }
     if libneodos::args::trim_ascii(&raw_args) == USER_LOCALE_ARG {
         syscall::sys_exit(run_user_locale_probe());

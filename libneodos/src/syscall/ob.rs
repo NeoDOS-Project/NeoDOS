@@ -170,6 +170,8 @@ pub enum ObSetInfoClass {
     /// Mark the target process object as the foreground process of the caller's
     /// VT (the Ctrl+C target). Used by the interactive shell.
     SetForegroundProcess = 51,
+    /// Reposition a file handle: i64 LE offset + u8 whence.
+    FileSeek = 52,
     /// Toggle raw keyboard mode for the caller's VT (#466). 1 byte: 0 = cooked,
     /// 1 = raw.
     KeyboardSetRawMode = 55,

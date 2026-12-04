@@ -6,6 +6,13 @@
 
 ### Added
 
+- **Pre-framebuffer hardening (#471, #468, #470, #888).** FPU/SSE state per
+  thread with FXSAVE/FXRSTOR; `File::seek` + `ObSetInfo(FileSeek)`; 1 MiB NXE
+  slot and 256 KiB user stack; locale tags from the Registry are canonicalized
+  and bounded; Cm rejects path-like key names; syscall return reschedules on
+  the per-CPU flag even if another CPU consumed the global one. Audit in
+  `docs/security/hardening-2026-12.md`; residual 1-vCPU stall tracked in #902.
+
 - **i18n: locale por usuario (#92).** Hive `USER.hiv` montado en
   `\Registry\User` (generado por `gen-hiv --user` y empaquetado como
   `USER.hiv`). La preferencia vive en

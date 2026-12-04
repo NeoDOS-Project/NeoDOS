@@ -60,6 +60,42 @@ pub(crate) fn prepare_test_schedule(sched: &mut Scheduler) {
 }
 
 pub fn register_tests() {
+    // #471: FXSAVE/FXRSTOR round-trip on the current CPU.
+    crate::test_case!("fpu_fxsave_restore_roundtrip", {
+        use core::arch::asm;
+        crate::arch::x64::fpu::init();
+        static mut AREA: crate::arch::x64::fpu::FxArea =
+            crate::arch::x64::fpu::FxArea::zeroed();
+        let area = unsafe { &mut *core::ptr::addr_of_mut!(AREA) };
+        *area = crate::arch::x64::fpu::FxArea::initial();
+        let pattern: u64 = 0x1122_3344_5566_7788;
+        let mut out: u64 = 0;
+        unsafe {
+            asm!("movq xmm0, {}", in(reg) pattern, options(nostack, preserves_flags));
+            crate::arch::x64::fpu::save_to(area);
+            asm!("pxor xmm0, xmm0", options(nostack, preserves_flags));
+            crate::arch::x64::fpu::restore_from(area);
+            asm!("movq {}, xmm0", out(reg) out, options(nostack, preserves_flags));
+        }
+        crate::test_eq!(out, pattern);
+
+        // Two independent areas keep independent XMM state.
+        static mut AREA_B: crate::arch::x64::fpu::FxArea =
+            crate::arch::x64::fpu::FxArea::zeroed();
+        let area_b = unsafe { &mut *core::ptr::addr_of_mut!(AREA_B) };
+        *area_b = crate::arch::x64::fpu::FxArea::initial();
+        let other: u64 = 0x99AA_BBCC_DDEE_FF00;
+        unsafe {
+            asm!("movq xmm0, {}", in(reg) other, options(nostack, preserves_flags));
+            crate::arch::x64::fpu::save_to(area_b);
+            crate::arch::x64::fpu::restore_from(area);
+            asm!("movq {}, xmm0", out(reg) out, options(nostack, preserves_flags));
+            crate::test_eq!(out, pattern);
+            crate::arch::x64::fpu::restore_from(area_b);
+            asm!("movq {}, xmm0", out(reg) out, options(nostack, preserves_flags));
+            crate::test_eq!(out, other);
+        }
+    });
 
     // Phase 15-A.1: CPU execution accounting units.
     crate::scheduler::accounting::register_tests();

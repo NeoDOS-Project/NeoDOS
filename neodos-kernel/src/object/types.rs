@@ -259,6 +259,8 @@ pub enum ObSetInfoClass {
     /// VT, i.e. the Ctrl+C target. Declared explicitly by the interactive shell
     /// for the child it is about to wait on; ignored for other callers.
     SetForegroundProcess = 51,
+    /// Reposition a file handle: i64 LE offset + u8 whence (0 set, 1 cur, 2 end).
+    FileSeek = 52,
     /// Toggle raw keyboard mode for the caller's VT (#466). 1 byte: 0 = cooked,
     /// 1 = raw. Idempotent; cleared when the VT's foreground process exits.
     KeyboardSetRawMode = 55,

@@ -15,7 +15,7 @@
     "syscalls": 37,
     "ob_types": 24,
     "ob_info_classes": 54,
-    "ob_set_info_classes": 54
+    "ob_set_info_classes": 55
   },
   "syscalls": [
     { "rax": 0, "name": "exit", "handler": "handler_exit", "permission": "user" },
@@ -184,6 +184,7 @@
     { "value": 49, "name": "SetHostname" },
     { "value": 50, "name": "DateTime" },
     { "value": 51, "name": "SetForegroundProcess" },
+    { "value": 52, "name": "FileSeek" },
     { "value": 55, "name": "KeyboardSetRawMode" },
     { "value": 56, "name": "SessionLogon" },
     { "value": 57, "name": "SessionLock" },

@@ -12,6 +12,7 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::WriteContent as u32
         || info_class == ObSetInfoClass::SetCwd as u32
         || info_class == ObSetInfoClass::SetVolumeLabel as u32
+        || info_class == ObSetInfoClass::FileSeek as u32
         || info_class == ObSetInfoClass::FileCreate as u32
         || info_class == ObSetInfoClass::FileDelete as u32
         || info_class == ObSetInfoClass::FsckRepair as u32
@@ -254,6 +255,49 @@ pub(super) fn dispatch(
                 Ok(_) => 0,
                 Err(_) => err_to_u64(SyscallError::Io),
             }
+        }
+        _ if info_class == ObSetInfoClass::FileSeek as u32 => {
+            if entry.obj_type() != Some(crate::object::ObType::Filesystem) {
+                return err_to_u64(SyscallError::Inval);
+            }
+            if entry.access & crate::security::acl::ACCESS_READ == 0 {
+                return err_to_u64(SyscallError::Perm);
+            }
+            let mut payload = [0u8; 9];
+            if copy_from_user(&mut payload, buf_ptr).is_err() {
+                return err_to_u64(SyscallError::Fault);
+            }
+            let offset = i64::from_le_bytes([
+                payload[0], payload[1], payload[2], payload[3],
+                payload[4], payload[5], payload[6], payload[7],
+            ]);
+            let whence = payload[8];
+            let drive = entry.drive().unwrap_or(0xFF);
+            let inode = entry.native_id().unwrap_or(0) as u32;
+            if drive == 0xFF {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let size = crate::globals::with_vfs(|vfs| vfs.stat(drive as usize, inode).ok())
+                .map(|n| n.size as u64)
+                .unwrap_or(0);
+            let base: i128 = match whence {
+                0 => 0,
+                1 => entry.offset as i128,
+                2 => size as i128,
+                _ => return err_to_u64(SyscallError::Inval),
+            };
+            let new = base + offset as i128;
+            if new < 0 || new > u64::MAX as i128 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            crate::hal::without_interrupts(|| {
+                let s = scheduler::current_scheduler();
+                let mut lock = s.lock();
+                if let Some(ep) = lock.current_eprocess_mut() {
+                    ep.handle_table[fd as usize].offset = new as u64;
+                }
+            });
+            0
         }
         _ if info_class == ObSetInfoClass::FileCreate as u32 => {
             if buf_size < 3 { return err_to_u64(SyscallError::Inval); }

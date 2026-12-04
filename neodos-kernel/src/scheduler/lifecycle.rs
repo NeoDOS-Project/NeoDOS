@@ -763,6 +763,7 @@ impl Scheduler {
             r14: 0, r15: 0, rbp: 0,
             rsp,
             rip: entry, rflags: 0x202,
+            fx: crate::arch::x64::fpu::FxArea::initial(),
             tid,
             pid: self.next_pid,
             state: ThreadState::Suspended,
