@@ -2,6 +2,36 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## v0.56.1 — 2026-12-04
+
+5 commits desde v0.56.0. NeoCFG v1 completo; kernel y bootloader 0.56.1
+(version code `0x3801`), ABI de syscalls sin cambios (v8).
+
+### NeoCFG v1
+
+- **System** (#323): vista de solo lectura con versión del kernel, uptime,
+  CPU/núcleos, memoria total/usada/libre, unidades, procesos y servicios
+  (total/en ejecución), todo a través de `CfgPlatform`.
+- **Keyboard** (#324): layout actual, menú `en-US`/`es-ES` y aplicación real
+  vía `set_keyboard_layout`; los atajos numéricos aplican la selección.
+- **Power** (#326): ruta completa preparada sobre `PowerOps` (planes, apagar,
+  reiniciar) y probada con mocks; el target sigue mostrando `not.available`
+  hasta que el kernel exponga lectura/escritura del plan activo.
+- **Locale**: `Intent::Select` aplica el idioma seleccionado.
+- `libneocfg` y `neocfg` 0.3.0; 27 tests de módulos y navegación.
+
+### libneodos
+
+- `libneodos::sysinfo` (#327): `sys_version`, `sys_mem_info`,
+  `sys_cpu_info`, `sys_drive_list`, `sys_date_time` y `sys_service_status`,
+  cerrando el handle en éxito y en error. `NeodosPlatform` ya los consume.
+- Versión 0.6.0 por la nueva API pública.
+
+### Documentación
+
+- Estado de implementación y matriz de pruebas §7 actualizados a los seis
+  módulos reales; `libneodos.md` documenta los helpers; ADM-5 cerrado.
+
 ## v0.56.0 — 2026-12-04
 
 43 commits desde v0.55.1. Kernel 1.131 tests, ABI de syscalls v8.
