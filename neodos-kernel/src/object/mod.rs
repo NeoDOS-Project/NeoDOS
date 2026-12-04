@@ -362,14 +362,30 @@ pub fn register_object_tests() {
         ob_destroy_object(id).unwrap();
     });
 
+    test_case!("vfs_trust_bundle_is_in_the_image", {
+        // #786: the image builder must ship the trust bundle where libtrust
+        // reads it, and the VFS must resolve it for every token.
+        let plain = "C:\\NeoDOS\\System\\config\\roots.der";
+        let resolved = crate::globals::with_vfs(|vfs| vfs.resolve_path(plain).ok());
+        match resolved {
+            Some((drive, node)) => crate::serial_println!(
+                "[TRUST] roots.der resolved drive={} inode={} size={}",
+                drive, node.inode, node.size
+            ),
+            None => crate::serial_println!("[TRUST] roots.der resolve FAILED"),
+        }
+        test_true!(resolved.is_some());
+        test_true!(resolved.map(|(_, n)| n.size > 16).unwrap_or(false));
+    });
+
     test_case!("ob_open_path_vfs_default_dacl", {
         // Image entries have security_id = 0, i.e. the safe default:
         // Everyone read/execute, SYSTEM/Administrators write. A user can read
-        // the system bundle but cannot open it for writing.
-        let path = "\\Global\\FileSystem\\C:\\NeoDOS\\System\\config\\roots.der";
+        // the system hive but cannot open it for writing.
+        let path = "\\Global\\FileSystem\\C:\\NeoDOS\\System\\config\\SYSTEM.hiv";
         let user = crate::security::token::Token::new_user();
         let id = ob_open_path(path, &user, crate::security::acl::ACCESS_READ)
-            .expect("user can read roots.der");
+            .expect("user can read SYSTEM.hiv");
         ob_close_object(id).unwrap();
 
         let denied = ob_open_path(path, &user, crate::security::acl::ACCESS_WRITE);
@@ -377,8 +393,29 @@ pub fn register_object_tests() {
 
         let admin = crate::security::token::Token::new_admin();
         let id = ob_open_path(path, &admin, crate::security::acl::ACCESS_WRITE)
-            .expect("admin can open roots.der for writing");
+            .expect("admin can open SYSTEM.hiv for writing");
         ob_close_object(id).unwrap();
+    });
+
+    test_case!("ob_open_path_trust_bundle_is_runtime_immutable", {
+        // #786: roots.der ships with the image; neither users nor admins may
+        // open it for writing or deleting at runtime.
+        use crate::security::acl::{ACCESS_DELETE, ACCESS_READ, ACCESS_WRITE};
+        use crate::security::token::Token;
+
+        let user = Token::new_user();
+        let admin = Token::new_admin();
+        for path in [
+            "\\Global\\FileSystem\\C:\\NeoDOS\\System\\config\\roots.der",
+        ] {
+            for token in [&user, &admin] {
+                let id = ob_open_path(path, token, ACCESS_READ)
+                    .expect("trust bundle is readable");
+                ob_close_object(id).unwrap();
+                test_eq!(ob_open_path(path, token, ACCESS_WRITE), Err(ObError::AccessDenied));
+                test_eq!(ob_open_path(path, token, ACCESS_DELETE), Err(ObError::AccessDenied));
+            }
+        }
     });
 
     test_case!("ob_open_path_protects_system_config_files", {
@@ -390,7 +427,7 @@ pub fn register_object_tests() {
 
         let user = Token::new_user();
         let admin = Token::new_admin();
-        for file in ["SYSTEM.hiv", "roots.der"] {
+        for file in ["SYSTEM.hiv", "SOFTWARE.hiv"] {
             let path = alloc::format!(
                 "\\Global\\FileSystem\\C:\\NeoDOS\\System\\config\\{}",
                 file

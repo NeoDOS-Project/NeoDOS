@@ -64,6 +64,28 @@ pub const TRUST_BUNDLE: &str = "C:\\NeoDOS\\System\\config\\roots.der";
 /// User profiles (#400).
 pub const USERS_ROOT: &str = "C:\\Users";
 
+/// Files that ship with the image and must never change at runtime, not even
+/// for administrators (#786). The trust bundle is replaced only by rebuilding
+/// the image; user CAs live in `SOFTWARE.hiv`.
+pub fn is_runtime_immutable(path: &str) -> bool {
+    let mut normalized = String::with_capacity(path.len());
+    let mut last_sep = false;
+    for ch in path.chars() {
+        let c = if ch == '/' { '\\' } else { ch };
+        if c == '\\' {
+            if last_sep {
+                continue;
+            }
+            last_sep = true;
+        } else {
+            last_sep = false;
+        }
+        normalized.push(c);
+    }
+    let canonical = canonicalize(&normalized).unwrap_or(normalized);
+    canonical.eq_ignore_ascii_case(TRUST_BUNDLE)
+}
+
 /// Legacy prefix → new prefix, longest first so `System\Libraries` is not
 /// shadowed by `System`.
 const LEGACY_MAP: [(&str, &str); 7] = [
@@ -165,7 +187,7 @@ fn strip_prefix_ci<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 pub fn register_tests() {
-    use crate::{test_case, test_eq};
+    use crate::{test_case, test_eq, test_true};
 
     test_case!("paths_legacy_mapping", {
         test_eq!(
@@ -226,6 +248,19 @@ pub fn register_tests() {
         test_eq!(parent_dir("C:x").as_deref(), Some("C:\\"));
         test_eq!(parent_dir("\\Global\\FileSystem\\C:\\x"), None);
         test_eq!(parent_dir(""), None);
+    });
+
+    test_case!("paths_runtime_immutable_trust_bundle", {
+        // #786: the image trust bundle cannot be modified at runtime.
+        test_true!(is_runtime_immutable(TRUST_BUNDLE));
+        test_true!(is_runtime_immutable("c:\\neodos\\system\\config\\ROOTS.DER"));
+        test_true!(is_runtime_immutable("C:/NeoDOS/System/config/roots.der"));
+        test_true!(is_runtime_immutable("C:\\NeoDOS\\System\\config\\\\roots.der"));
+        // Legacy spelling resolves to the same file.
+        test_true!(is_runtime_immutable("C:\\System\\config\\roots.der"));
+        test_true!(!is_runtime_immutable("C:\\NeoDOS\\System\\config\\SYSTEM.hiv"));
+        test_true!(!is_runtime_immutable("C:\\NeoDOS\\System\\config"));
+        test_true!(!is_runtime_immutable("C:\\NeoDOS\\System\\config\\roots.der.bak"));
     });
 
     test_case!("paths_candidates_put_canonical_first", {
