@@ -1,0 +1,59 @@
+[meta]
+app = "keyread"
+language = "es-ES"
+
+[ids]
+"msg.raw.on" = 1001
+"err.raw.on" = 1002
+"field.sc" = 1003
+"field.vk" = 1004
+"field.mod" = 1005
+"field.ext" = 1006
+"msg.down" = 1007
+"msg.up" = 1008
+"err.read" = 1009
+"msg.no.keys" = 1010
+"msg.raw.off" = 1011
+"key.up" = 1012
+"key.down" = 1013
+"key.left" = 1014
+"key.right" = 1015
+"key.home" = 1016
+"key.end" = 1017
+"key.pgup" = 1018
+"key.pgdn" = 1019
+"key.ins" = 1020
+"key.del" = 1021
+"key.esc" = 1022
+"key.enter" = 1023
+"key.space" = 1024
+"key.tab" = 1025
+"key.backspace" = 1026
+
+[strings]
+"msg.raw.on" = "[keyread] modo raw ACTIVADO; pulsa teclas (flechas/Ctrl/Esc/Espacio)...\r\n"
+"err.raw.on" = "[keyread] kbd_set_raw ha fallado\r\n"
+"field.sc" = "  sc="
+"field.vk" = " vk="
+"field.mod" = " mod="
+"field.ext" = " ext"
+"msg.down" = "abajo"
+"msg.up" = "arriba"
+"err.read" = "[keyread] error de lectura "
+"msg.no.keys" = "[keyread] (no se capturaron teclas)\r\n"
+"msg.raw.off" = "[keyread] modo raw DESACTIVADO, fin\r\n"
+"key.up" = "ARRIBA"
+"key.down" = "ABAJO"
+"key.left" = "IZQUIERDA"
+"key.right" = "DERECHA"
+"key.home" = "INICIO"
+"key.end" = "FIN"
+"key.pgup" = "RE PÁG"
+"key.pgdn" = "AV PÁG"
+"key.ins" = "INSERT"
+"key.del" = "SUPR"
+"key.esc" = "ESC"
+"key.enter" = "INTRO"
+"key.space" = "ESPACIO"
+"key.tab" = "TAB"
+"key.backspace" = "RETROCESO"

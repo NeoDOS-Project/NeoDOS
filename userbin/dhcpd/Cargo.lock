@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "dhcpd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libneodos",
  "libnet",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "libneodos"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libconsole-abi",
  "libi18n",

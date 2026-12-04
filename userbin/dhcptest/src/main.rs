@@ -14,13 +14,13 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "dhcptest";
-const IDS_HEADER: u32 = 1001;
-const IDS_PASS: u32 = 1002;
-const IDS_FAIL: u32 = 1003;
-const IDS_WARN: u32 = 1004;
-const IDS_ALL_PASSED: u32 = 1005;
-const IDS_SOME_FAILED: u32 = 1006;
-const IDS_COMPLETE: u32 = 1007;
+const IDS_HEADER: u32 = libneodos::i18n::key_id("dhcptest.header");
+const IDS_PASS: u32 = libneodos::i18n::key_id("dhcptest.pass");
+const IDS_FAIL: u32 = libneodos::i18n::key_id("dhcptest.fail");
+const IDS_WARN: u32 = libneodos::i18n::key_id("dhcptest.warn");
+const IDS_ALL_PASSED: u32 = libneodos::i18n::key_id("dhcptest.all.passed");
+const IDS_SOME_FAILED: u32 = libneodos::i18n::key_id("dhcptest.some.failed");
+const IDS_COMPLETE: u32 = libneodos::i18n::key_id("dhcptest.complete");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -49,6 +49,7 @@ fn test_skip(name: &[u8]) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("dhcptest");
     let _ = i18n::i18n_load(APP_NAME);
 
     let mut passed = 0u32;

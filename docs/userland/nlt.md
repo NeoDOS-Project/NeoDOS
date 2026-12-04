@@ -188,8 +188,13 @@ pub struct I18nKeyTranslator;   // symbolic-key helper
 ```
 
 Cargo features: `i18n-signatures` (verify Ed25519) and
-`i18n-require-signed` (implies the former; **rejects** unsigned/rejected tables —
-for hardened images, #582).
+`i18n-require-signed` (implies the former; **rejects** unsigned/rejected tables).
+Both are **opt-in**: the system/loader budget is not ready for Ed25519 in every
+Ring 3 binary, so the default build keeps the check for embedded signed packs
+only when the feature is enabled. Release provisioning: set
+`NLT_PUBLIC_KEY` to 64 hex characters at build time; without it the development
+key (`NLT_DEV_PUBLIC_KEY`) is used. #582 tracks turning enforcement on by
+default once the release key pipeline exists.
 
 ### Macros
 
@@ -282,7 +287,39 @@ HKLM\System\CurrentControlSet\Control\Locale
 (`ensure_language_default()`). Change it at runtime with `nxlocale set <tag>`
 or the shell built-in `LOCALE SET <tag>` (both trigger `i18n_reload_all()`).
 
-Future: `HKCU\Control\Locale\Language` for per-user locale (issue #92).
+Per-user preference (#92/#884):
+
+```text
+HKU\<SID>\Control Panel\International
+  Language  REG_SZ   "ca-ES"   (canonical; legacy "Locale" is still read)
+  Format    REG_SZ   "es-ES"   (optional; defaults to Language)
+```
+
+`libneodos::i18n::{load_user_locale,set_user_locale,set_user_locale_with_format,
+clear_user_locale}` read/write it; `i18n_init` applies user over system and
+`i18n_load` applies an optional per-app override
+(`HKU\<SID>\Software\<app>\International`). Scope precedence is
+app → user → system. `nxlocale set --user|--system|--app` and the NeoCfg
+Locale module expose it; the Cm ACL keeps each SID to its own key.
+
+## 7.1 Embedded catalogs
+
+User binaries can ship their own catalogs:
+
+```rust
+i18n::i18n_init();
+libneodos::embed_catalogs!("ver");   // en-US, es-ES, ca-ES .nlt in .rodata
+let _ = i18n::i18n_load("ver");
+```
+
+`i18n_load` prefers the embedded bytes (verified/decoded exactly like a file),
+then falls back to `C:\NeoDOS\System\Globalization\<locale>\<app>.nlt` for
+language packs. The image sets `[project] pack_locale_catalogs = false` because
+the base catalogs live inside the NXEs; installed packs still go to
+`Globalization`. `nxlocale list` unions embedded locales with installed packs.
+
+The initial-mode loader keeps a 64 KiB read buffer, so `neoinit.nxe` must stay
+below that; current NXEs with embedded catalogs do.
 
 ---
 
@@ -382,4 +419,6 @@ live in the NLT system and be translated to:
 | Regional formats               | Done   | numbers, currency, dates, times        |
 | RTL / bidi                     | Done   | run reordering for console display     |
 | Ed25519 signatures             | Done   | `libnlt/signatures`, optional at runtime |
-| Per-user locale (#92)          | Pending| Registry `HKCU` + login integration    |
+| Per-user locale (#92/#884)     | Done   | `HKU\<SID>`, inheritance, `nxlocale --user` |
+| Embedded catalogs               | Done   | `embed_catalogs!`, VFS fallback        |
+| Signature enforcement (#582)    | Opt-in | `i18n-require-signed` + `NLT_PUBLIC_KEY` |

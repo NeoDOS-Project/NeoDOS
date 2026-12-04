@@ -20,6 +20,7 @@ const APP_NAME: &str = "neoshell";
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("neoshell");
     let _ = i18n::i18n_load(APP_NAME);
     shell::Shell::new().run()
 }

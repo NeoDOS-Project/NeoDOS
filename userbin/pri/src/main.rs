@@ -14,16 +14,16 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "pri";
-const IDS_ERR_INVALID_PID: u32 = 1008;
-const IDS_ERR_INVALID_PRI: u32 = 1009;
-const IDS_ERR_PROCESS_NOT_FOUND: u32 = 1010;
-const IDS_MSG_SET: u32 = 1011;
-const IDS_MSG_TO: u32 = 1012;
-const IDS_PRI_HIGH: u32 = 1013;
-const IDS_PRI_ABOVE_NORMAL: u32 = 1014;
-const IDS_PRI_NORMAL: u32 = 1015;
-const IDS_PRI_IDLE: u32 = 1016;
-const IDS_ERR_FAILED: u32 = 1017;
+const IDS_ERR_INVALID_PID: u32 = libneodos::i18n::key_id("pri.err.invalid.pid");
+const IDS_ERR_INVALID_PRI: u32 = libneodos::i18n::key_id("pri.err.invalid.pri");
+const IDS_ERR_PROCESS_NOT_FOUND: u32 = libneodos::i18n::key_id("pri.err.process.not.found");
+const IDS_MSG_SET: u32 = libneodos::i18n::key_id("pri.msg.set");
+const IDS_MSG_TO: u32 = libneodos::i18n::key_id("pri.msg.to");
+const IDS_PRI_HIGH: u32 = libneodos::i18n::key_id("pri.pri.high");
+const IDS_PRI_ABOVE_NORMAL: u32 = libneodos::i18n::key_id("pri.pri.above.normal");
+const IDS_PRI_NORMAL: u32 = libneodos::i18n::key_id("pri.pri.normal");
+const IDS_PRI_IDLE: u32 = libneodos::i18n::key_id("pri.pri.idle");
+const IDS_ERR_FAILED: u32 = libneodos::i18n::key_id("pri.err.failed");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -120,6 +120,7 @@ fn split_whitespace(s: &[u8]) -> (&[u8], &[u8]) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("pri");
     let _ = i18n::i18n_load(APP_NAME);
     let raw = libneodos::args::read_args();
     if libneodos::args::is_help_flag(&raw) {

@@ -1,0 +1,59 @@
+[meta]
+app = "tcptest"
+language = "ca-ES"
+
+[ids]
+"fail.prefix" = 1001
+"wait.timeout.prefix" = 1002
+"selftest" = 1003
+"c2s.mismatch" = 1004
+"c2s.ok" = 1005
+"s2c.mismatch" = 1006
+"s2c.ok" = 1007
+"server.listen" = 1008
+"connection.echoing" = 1009
+"client.connect" = 1010
+"pass" = 1011
+"fail" = 1012
+"step.create" = 1013
+"step.bind.server" = 1014
+"step.listen.server" = 1015
+"step.bind.client" = 1016
+"step.connect.client" = 1017
+"step.accept.timeout" = 1018
+"step.server.bind" = 1019
+"step.server.listen" = 1020
+"step.client.bind" = 1021
+"step.client.connect" = 1022
+"usage.server.port" = 1023
+"usage.client.ip.port" = 1024
+"step.client" = 1025
+"step.server.conn" = 1026
+
+[strings]
+"fail.prefix" = "[tcptest] FAIL: "
+"wait.timeout.prefix" = "[tcptest] wait timeout: "
+"selftest" = "[tcptest] autoprova de client/servidor en bucle local"
+"c2s.mismatch" = "[tcptest] el contingut c2s no coincideix"
+"c2s.ok" = "[tcptest] client->servidor correcte"
+"s2c.mismatch" = "[tcptest] el contingut s2c no coincideix"
+"s2c.ok" = "[tcptest] servidor->client correcte"
+"server.listen" = "[tcptest] servidor escoltant :"
+"connection.echoing" = "[tcptest] connexió establerta, fent eco"
+"client.connect" = "[tcptest] connexió de client"
+"pass" = "[tcptest] PASS"
+"fail" = "[tcptest] FAIL"
+"step.create" = "ob_socket_create"
+"step.bind.server" = "bind server"
+"step.listen.server" = "listen server"
+"step.bind.client" = "bind client"
+"step.connect.client" = "connect client"
+"step.accept.timeout" = "accept timeout"
+"step.server.bind" = "server bind"
+"step.server.listen" = "server listen"
+"step.client.bind" = "client bind"
+"step.client.connect" = "client connect"
+"usage.server.port" = "server <port>"
+"usage.client.ip.port" = "client <ip> <port>"
+"step.client" = "client"
+"step.server.conn" = "server-conn"

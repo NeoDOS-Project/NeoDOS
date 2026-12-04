@@ -3,19 +3,19 @@ app = "dhcptest"
 language = "en-US"
 
 [ids]
-IDS_HEADER = 1001
-IDS_PASS = 1002
-IDS_FAIL = 1003
-IDS_WARN = 1004
-IDS_ALL_PASSED = 1005
-IDS_SOME_FAILED = 1006
-IDS_COMPLETE = 1007
+"header" = 1001
+"pass" = 1002
+"fail" = 1003
+"warn" = 1004
+"all.passed" = 1005
+"some.failed" = 1006
+"complete" = 1007
 
 [strings]
-IDS_HEADER = "[DHCPTEST] "
-IDS_PASS = "PASS"
-IDS_FAIL = "FAIL"
-IDS_WARN = "WARN"
-IDS_ALL_PASSED = "DHCPTEST_PASSED"
-IDS_SOME_FAILED = "DHCPTEST_FAILED"
-IDS_COMPLETE = "DHCPTEST_COMPLETE"
+"header" = "[DHCPTEST] "
+"pass" = "PASS"
+"fail" = "FAIL"
+"warn" = "WARN"
+"all.passed" = "DHCPTEST_PASSED"
+"some.failed" = "DHCPTEST_FAILED"
+"complete" = "DHCPTEST_COMPLETE"

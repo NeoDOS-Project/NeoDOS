@@ -5,6 +5,9 @@
 esp_size_mb = 100
 neodos_size_mb = 100
 gpt_padding_mb = 12
+# Catalogs are embedded in the NXEs (libneodos::embed_catalogs!). Language
+# packs installed at runtime still use /System/Globalization.
+pack_locale_catalogs = false
 kernel_target = "x86_64-unknown-none"
 bootloader_target = "x86_64-unknown-uefi"
 

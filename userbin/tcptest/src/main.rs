@@ -16,6 +16,7 @@ extern crate alloc;
 
 use core::alloc::{GlobalAlloc, Layout};
 use libneodos::syscall;
+use libneodos::{i18n, tr_id};
 use libneodos::syscall::{
     ob_socket_accept, ob_socket_bind, ob_socket_close, ob_socket_connect, ob_socket_create,
     ob_socket_listen, ob_socket_recv, ob_socket_send, sys_ob_query_info, sys_ob_wait, ObInfoClass,
@@ -40,6 +41,36 @@ const SOCK_TCP: u32 = 1;
 const TCP_ESTABLISHED: u32 = 4;
 const TCP_CLOSED: u32 = 0;
 
+const APP_NAME: &str = "tcptest";
+
+// NLT string IDs (must match data/locale/*/tcptest.toml).
+const IDS_FAIL_PREFIX: u32 = i18n::key_id("tcptest.fail.prefix");
+const IDS_WAIT_TIMEOUT_PREFIX: u32 = i18n::key_id("tcptest.wait.timeout.prefix");
+const IDS_SELFTEST: u32 = i18n::key_id("tcptest.selftest");
+const IDS_C2S_MISMATCH: u32 = i18n::key_id("tcptest.c2s.mismatch");
+const IDS_C2S_OK: u32 = i18n::key_id("tcptest.c2s.ok");
+const IDS_S2C_MISMATCH: u32 = i18n::key_id("tcptest.s2c.mismatch");
+const IDS_S2C_OK: u32 = i18n::key_id("tcptest.s2c.ok");
+const IDS_SERVER_LISTEN: u32 = i18n::key_id("tcptest.server.listen");
+const IDS_CONNECTION_ECHOING: u32 = i18n::key_id("tcptest.connection.echoing");
+const IDS_CLIENT_CONNECT: u32 = i18n::key_id("tcptest.client.connect");
+const IDS_PASS: u32 = i18n::key_id("tcptest.pass");
+const IDS_FAIL: u32 = i18n::key_id("tcptest.fail");
+const IDS_STEP_CREATE: u32 = i18n::key_id("tcptest.step.create");
+const IDS_STEP_BIND_SERVER: u32 = i18n::key_id("tcptest.step.bind.server");
+const IDS_STEP_LISTEN_SERVER: u32 = i18n::key_id("tcptest.step.listen.server");
+const IDS_STEP_BIND_CLIENT: u32 = i18n::key_id("tcptest.step.bind.client");
+const IDS_STEP_CONNECT_CLIENT: u32 = i18n::key_id("tcptest.step.connect.client");
+const IDS_STEP_ACCEPT_TIMEOUT: u32 = i18n::key_id("tcptest.step.accept.timeout");
+const IDS_STEP_SERVER_BIND: u32 = i18n::key_id("tcptest.step.server.bind");
+const IDS_STEP_SERVER_LISTEN: u32 = i18n::key_id("tcptest.step.server.listen");
+const IDS_STEP_CLIENT_BIND: u32 = i18n::key_id("tcptest.step.client.bind");
+const IDS_STEP_CLIENT_CONNECT: u32 = i18n::key_id("tcptest.step.client.connect");
+const IDS_USAGE_SERVER_PORT: u32 = i18n::key_id("tcptest.usage.server.port");
+const IDS_USAGE_CLIENT_IP_PORT: u32 = i18n::key_id("tcptest.usage.client.ip.port");
+const IDS_STEP_CLIENT: u32 = i18n::key_id("tcptest.step.client");
+const IDS_STEP_SERVER_CONN: u32 = i18n::key_id("tcptest.step.server.conn");
+
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
 }
@@ -56,9 +87,9 @@ fn write_dec(mut v: u32) {
     write_str(&b[i..]);
 }
 
-fn fail(what: &[u8]) -> ! {
-    write_str(b"[tcptest] FAIL: ");
-    write_str(what);
+fn fail(what: &str) -> ! {
+    write_str(tr_id!(IDS_FAIL_PREFIX).as_bytes());
+    write_str(what.as_bytes());
     write_str(b"\r\n");
     syscall::sys_exit(1)
 }
@@ -78,7 +109,7 @@ fn create_socket(prefix: &[u8]) -> u8 {
             return fd;
         }
     }
-    fail(b"ob_socket_create")
+    fail(tr_id!(IDS_STEP_CREATE))
 }
 
 fn tcp_state(fd: u8) -> u32 {
@@ -91,7 +122,7 @@ fn tcp_state(fd: u8) -> u32 {
 
 /// Block (via `ob_wait`) until the connection is Established. Bounded so a
 /// protocol bug shows up as a test failure instead of a hung test run.
-fn wait_established(fd: u8, what: &[u8]) -> bool {
+fn wait_established(fd: u8, what: &str) -> bool {
     for _ in 0..500_000u32 {
         match tcp_state(fd) {
             TCP_ESTABLISHED => return true,
@@ -101,8 +132,8 @@ fn wait_established(fd: u8, what: &[u8]) -> bool {
             }
         }
     }
-    write_str(b"[tcptest] wait timeout: ");
-    write_str(what);
+    write_str(tr_id!(IDS_WAIT_TIMEOUT_PREFIX).as_bytes());
+    write_str(what.as_bytes());
     write_str(b"\r\n");
     false
 }
@@ -140,23 +171,23 @@ fn send_all(fd: u8, data: &[u8]) -> bool {
 }
 
 fn run_self_test() -> bool {
-    write_str(b"[tcptest] loopback client/server self-test\r\n");
+    write_str(tr_id!(IDS_SELFTEST).as_bytes()); write_str(b"\r\n");
     const PORT: u16 = 46000;
     const C2S: &[u8] = b"hello-from-client";
     const S2C: &[u8] = b"hello-from-server";
 
     let server = create_socket(b"\\TcpSelfSrv");
-    ob_socket_bind(server, [127, 0, 0, 1], PORT).unwrap_or_else(|_| fail(b"bind server"));
-    ob_socket_listen(server).unwrap_or_else(|_| fail(b"listen server"));
+    ob_socket_bind(server, [127, 0, 0, 1], PORT).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_BIND_SERVER)));
+    ob_socket_listen(server).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_LISTEN_SERVER)));
 
     let client = create_socket(b"\\TcpSelfCli");
-    ob_socket_bind(client, [0, 0, 0, 0], 0).unwrap_or_else(|_| fail(b"bind client"));
-    ob_socket_connect(client, [127, 0, 0, 1], PORT).unwrap_or_else(|_| fail(b"connect client"));
+    ob_socket_bind(client, [0, 0, 0, 0], 0).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_BIND_CLIENT)));
+    ob_socket_connect(client, [127, 0, 0, 1], PORT).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_CONNECT_CLIENT)));
 
     // The listener stays listening; a distinct connection is queued and must be
     // accepted before it can be read.
     let conn = wait_accept(server);
-    if !wait_established(client, b"client") || !wait_established(conn, b"server-conn") {
+    if !wait_established(client, tr_id!(IDS_STEP_CLIENT)) || !wait_established(conn, tr_id!(IDS_STEP_SERVER_CONN)) {
         let _ = ob_socket_close(client);
         let _ = ob_socket_close(conn);
         let _ = ob_socket_close(server);
@@ -167,19 +198,19 @@ fn run_self_test() -> bool {
     if !send_all(client, C2S) { return false; }
     let mut buf = [0u8; 64];
     if !recv_exact(conn, &mut buf, C2S.len()) || &buf[..C2S.len()] != C2S {
-        write_str(b"[tcptest] c2s payload mismatch\r\n");
+        write_str(tr_id!(IDS_C2S_MISMATCH).as_bytes()); write_str(b"\r\n");
         return false;
     }
-    write_str(b"[tcptest] client->server ok\r\n");
+    write_str(tr_id!(IDS_C2S_OK).as_bytes()); write_str(b"\r\n");
 
     // server -> client
     if !send_all(conn, S2C) { return false; }
     let mut buf2 = [0u8; 64];
     if !recv_exact(client, &mut buf2, S2C.len()) || &buf2[..S2C.len()] != S2C {
-        write_str(b"[tcptest] s2c payload mismatch\r\n");
+        write_str(tr_id!(IDS_S2C_MISMATCH).as_bytes()); write_str(b"\r\n");
         return false;
     }
-    write_str(b"[tcptest] server->client ok\r\n");
+    write_str(tr_id!(IDS_S2C_OK).as_bytes()); write_str(b"\r\n");
 
     let _ = ob_socket_close(client);
     let _ = ob_socket_close(conn);
@@ -197,19 +228,19 @@ fn wait_accept(listener: u8) -> u8 {
             }
         }
     }
-    fail(b"accept timeout")
+    fail(tr_id!(IDS_STEP_ACCEPT_TIMEOUT))
 }
 
 fn run_server(port: u16) -> bool {
-    write_str(b"[tcptest] server listen :");
+    write_str(tr_id!(IDS_SERVER_LISTEN).as_bytes());
     write_dec(port as u32);
     write_str(b"\r\n");
     let server = create_socket(b"\\TcpSrv");
-    ob_socket_bind(server, [0, 0, 0, 0], port).unwrap_or_else(|_| fail(b"server bind"));
-    ob_socket_listen(server).unwrap_or_else(|_| fail(b"server listen"));
+    ob_socket_bind(server, [0, 0, 0, 0], port).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_SERVER_BIND)));
+    ob_socket_listen(server).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_SERVER_LISTEN)));
     let conn = wait_accept(server);
-    if !wait_established(conn, b"server-conn") { return false; }
-    write_str(b"[tcptest] connection established, echoing\r\n");
+    if !wait_established(conn, tr_id!(IDS_STEP_SERVER_CONN)) { return false; }
+    write_str(tr_id!(IDS_CONNECTION_ECHOING).as_bytes()); write_str(b"\r\n");
     let mut buf = [0u8; 256];
     if !recv_exact(conn, &mut buf, 5) { return false; }
     let _ = send_all(conn, &buf[..5]);
@@ -219,11 +250,11 @@ fn run_server(port: u16) -> bool {
 }
 
 fn run_client(ip: [u8; 4], port: u16) -> bool {
-    write_str(b"[tcptest] client connect\r\n");
+    write_str(tr_id!(IDS_CLIENT_CONNECT).as_bytes()); write_str(b"\r\n");
     let client = create_socket(b"\\TcpCli");
-    ob_socket_bind(client, [0, 0, 0, 0], 0).unwrap_or_else(|_| fail(b"client bind"));
-    ob_socket_connect(client, ip, port).unwrap_or_else(|_| fail(b"client connect"));
-    if !wait_established(client, b"client") { return false; }
+    ob_socket_bind(client, [0, 0, 0, 0], 0).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_CLIENT_BIND)));
+    ob_socket_connect(client, ip, port).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_CLIENT_CONNECT)));
+    if !wait_established(client, tr_id!(IDS_STEP_CLIENT)) { return false; }
     if !send_all(client, b"PING!") { return false; }
     let mut buf = [0u8; 16];
     if !recv_exact(client, &mut buf, 5) { return false; }
@@ -270,6 +301,9 @@ fn parse_ip(s: &[u8]) -> Option<[u8; 4]> {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    i18n::i18n_init();
+    libneodos::embed_catalogs!("tcptest");
+    let _ = i18n::i18n_load(APP_NAME);
     let args = libneodos::args::read_args();
     // Parse whitespace-separated tokens.
     let mut tok: [&[u8]; 4] = [&[]; 4];
@@ -283,22 +317,22 @@ pub extern "C" fn _start() -> ! {
     let ok = if tok[0] == &b"server"[..] {
         match tok.get(1).and_then(|s| parse_u16(*s)) {
             Some(p) => run_server(p),
-            None => fail(b"server <port>"),
+            None => fail(tr_id!(IDS_USAGE_SERVER_PORT)),
         }
     } else if tok[0] == &b"client"[..] {
         match (tok.get(1).and_then(|s| parse_ip(*s)), tok.get(2).and_then(|s| parse_u16(*s))) {
             (Some(ip), Some(p)) => run_client(ip, p),
-            _ => fail(b"client <ip> <port>"),
+            _ => fail(tr_id!(IDS_USAGE_CLIENT_IP_PORT)),
         }
     } else {
         run_self_test()
     };
 
     if ok {
-        write_str(b"[tcptest] PASS\r\n");
+        write_str(tr_id!(IDS_PASS).as_bytes()); write_str(b"\r\n");
         syscall::sys_exit(0)
     } else {
-        write_str(b"[tcptest] FAIL\r\n");
+        write_str(tr_id!(IDS_FAIL).as_bytes()); write_str(b"\r\n");
         syscall::sys_exit(1)
     }
 }

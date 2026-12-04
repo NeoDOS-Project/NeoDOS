@@ -14,6 +14,7 @@ extern crate alloc;
 
 use core::alloc::{GlobalAlloc, Layout};
 use libneodos::syscall;
+use libneodos::{i18n, tr_id};
 use libneodos::syscall::{
     ob_socket_accept, ob_socket_bind, ob_socket_close, ob_socket_connect, ob_socket_create,
     ob_socket_listen, ob_socket_recv, ob_socket_send, sys_ob_query_info,
@@ -37,6 +38,26 @@ const TCP_ESTABLISHED: u32 = 4;
 const TCP_CLOSED: u32 = 0;
 const TIMEOUT_MS: u64 = 3000;
 
+const APP_NAME: &str = "netcli";
+
+// NLT string IDs (must match data/locale/*/netcli.toml).
+const IDS_FAIL_PREFIX: u32 = i18n::key_id("netcli.fail.prefix");
+const IDS_TIMEOUT_PREFIX: u32 = i18n::key_id("netcli.timeout.prefix");
+const IDS_CONNECTING: u32 = i18n::key_id("netcli.connecting");
+const IDS_SELFTEST: u32 = i18n::key_id("netcli.selftest");
+const IDS_ACCEPT_TIMEOUT: u32 = i18n::key_id("netcli.accept.timeout");
+const IDS_PASS: u32 = i18n::key_id("netcli.pass");
+const IDS_FAIL: u32 = i18n::key_id("netcli.fail");
+const IDS_STEP_CREATE: u32 = i18n::key_id("netcli.step.create");
+const IDS_STEP_BIND: u32 = i18n::key_id("netcli.step.bind");
+const IDS_STEP_CONNECT: u32 = i18n::key_id("netcli.step.connect");
+const IDS_STEP_BIND_SRV: u32 = i18n::key_id("netcli.step.bind.srv");
+const IDS_STEP_LISTEN_SRV: u32 = i18n::key_id("netcli.step.listen.srv");
+const IDS_STEP_BIND_CLI: u32 = i18n::key_id("netcli.step.bind.cli");
+const IDS_STEP_CONNECT_CLI: u32 = i18n::key_id("netcli.step.connect.cli");
+const IDS_STEP_CLI: u32 = i18n::key_id("netcli.step.cli");
+const IDS_STEP_CONN: u32 = i18n::key_id("netcli.step.conn");
+
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
 }
@@ -47,9 +68,9 @@ fn write_dec(mut v: u32) {
     while v > 0 && i > 0 { i -= 1; b[i] = b'0' + (v % 10) as u8; v /= 10; }
     write_str(&b[i..]);
 }
-fn fail(what: &[u8]) -> ! {
-    write_str(b"[netcli] FAIL: ");
-    write_str(what);
+fn fail(what: &str) -> ! {
+    write_str(tr_id!(IDS_FAIL_PREFIX).as_bytes());
+    write_str(what.as_bytes());
     write_str(b"\r\n");
     syscall::sys_exit(1)
 }
@@ -64,7 +85,7 @@ fn create_socket(prefix: &[u8]) -> u8 {
         let path = core::str::from_utf8(&name[..len]).unwrap_or("\\NetCli-0");
         if let Ok(fd) = ob_socket_create(path, SOCK_TCP, 0) { return fd; }
     }
-    fail(b"create")
+    fail(tr_id!(IDS_STEP_CREATE))
 }
 
 fn tcp_state(fd: u8) -> u32 {
@@ -76,14 +97,14 @@ fn tcp_state(fd: u8) -> u32 {
 }
 
 /// Block (with a finite timeout) until `fd` reaches `want`.
-fn wait_state(fd: u8, want: u32, what: &[u8]) -> bool {
+fn wait_state(fd: u8, want: u32, what: &str) -> bool {
     for _ in 0..200u32 {
         let st = tcp_state(fd);
         if st == want { return true; }
         if st == TCP_CLOSED { return false; }
         let _ = sys_ob_wait_timeout(fd, TIMEOUT_MS);
     }
-    write_str(b"[netcli] timeout: "); write_str(what); write_str(b"\r\n");
+    write_str(tr_id!(IDS_TIMEOUT_PREFIX).as_bytes()); write_str(what.as_bytes()); write_str(b"\r\n");
     false
 }
 
@@ -115,11 +136,11 @@ fn send_all(fd: u8, data: &[u8]) -> bool {
 }
 
 fn run_client(ip: [u8; 4], port: u16) -> bool {
-    write_str(b"[netcli] connecting\r\n");
+    write_str(tr_id!(IDS_CONNECTING).as_bytes()); write_str(b"\r\n");
     let c = create_socket(b"\\NetCli");
-    ob_socket_bind(c, [0, 0, 0, 0], 0).unwrap_or_else(|_| fail(b"bind"));
-    ob_socket_connect(c, ip, port).unwrap_or_else(|_| fail(b"connect"));
-    if !wait_state(c, TCP_ESTABLISHED, b"connect") { let _ = ob_socket_close(c); return false; }
+    ob_socket_bind(c, [0, 0, 0, 0], 0).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_BIND)));
+    ob_socket_connect(c, ip, port).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_CONNECT)));
+    if !wait_state(c, TCP_ESTABLISHED, tr_id!(IDS_STEP_CONNECT)) { let _ = ob_socket_close(c); return false; }
     if !send_all(c, b"PING!") { return false; }
     let mut buf = [0u8; 8];
     if !recv_exact(c, &mut buf, 5) { return false; }
@@ -131,13 +152,13 @@ fn run_client(ip: [u8; 4], port: u16) -> bool {
 /// Loopback client+server round-trip in one process (exercises accept).
 fn run_selftest() -> bool {
     const PORT: u16 = 46101;
-    write_str(b"[netcli] selftest\r\n");
+    write_str(tr_id!(IDS_SELFTEST).as_bytes()); write_str(b"\r\n");
     let srv = create_socket(b"\\NetCliSrv");
-    ob_socket_bind(srv, [127, 0, 0, 1], PORT).unwrap_or_else(|_| fail(b"bind srv"));
-    ob_socket_listen(srv).unwrap_or_else(|_| fail(b"listen srv"));
+    ob_socket_bind(srv, [127, 0, 0, 1], PORT).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_BIND_SRV)));
+    ob_socket_listen(srv).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_LISTEN_SRV)));
     let cli = create_socket(b"\\NetCliCli");
-    ob_socket_bind(cli, [0, 0, 0, 0], 0).unwrap_or_else(|_| fail(b"bind cli"));
-    ob_socket_connect(cli, [127, 0, 0, 1], PORT).unwrap_or_else(|_| fail(b"connect cli"));
+    ob_socket_bind(cli, [0, 0, 0, 0], 0).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_BIND_CLI)));
+    ob_socket_connect(cli, [127, 0, 0, 1], PORT).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_CONNECT_CLI)));
 
     // Accept with a finite timeout.
     let mut conn = None;
@@ -145,8 +166,8 @@ fn run_selftest() -> bool {
         if let Ok(fd) = ob_socket_accept(srv) { conn = Some(fd); break; }
         let _ = sys_ob_wait_timeout(srv, TIMEOUT_MS);
     }
-    let conn = match conn { Some(c) => c, None => { write_str(b"[netcli] accept timeout\r\n"); return false; } };
-    if !wait_state(cli, TCP_ESTABLISHED, b"cli") || !wait_state(conn, TCP_ESTABLISHED, b"conn") {
+    let conn = match conn { Some(c) => c, None => { write_str(tr_id!(IDS_ACCEPT_TIMEOUT).as_bytes()); write_str(b"\r\n"); return false; } };
+    if !wait_state(cli, TCP_ESTABLISHED, tr_id!(IDS_STEP_CLI)) || !wait_state(conn, TCP_ESTABLISHED, tr_id!(IDS_STEP_CONN)) {
         return false;
     }
     let ok = send_all(cli, b"PING!") && {
@@ -180,6 +201,9 @@ fn parse_ip(s: &[u8]) -> Option<[u8; 4]> {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    i18n::i18n_init();
+    libneodos::embed_catalogs!("netcli");
+    let _ = i18n::i18n_load(APP_NAME);
     let args = libneodos::args::read_args();
     let mut tok: [&[u8]; 4] = [&[]; 4];
     let mut n = 0usize;
@@ -197,6 +221,6 @@ pub extern "C" fn _start() -> ! {
             _ => run_selftest(),
         }
     };
-    if ok { write_str(b"[netcli] PASS\r\n"); syscall::sys_exit(0) }
-    else { write_str(b"[netcli] FAIL\r\n"); syscall::sys_exit(1) }
+    if ok { write_str(tr_id!(IDS_PASS).as_bytes()); write_str(b"\r\n"); syscall::sys_exit(0) }
+    else { write_str(tr_id!(IDS_FAIL).as_bytes()); write_str(b"\r\n"); syscall::sys_exit(1) }
 }

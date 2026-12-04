@@ -1,0 +1,31 @@
+[meta]
+app = "neologon"
+language = "es-ES"
+
+[ids]
+"msg.usage" = 1001
+"msg.banner.runas" = 1002
+"msg.banner.logon" = 1003
+"err.create.session" = 1004
+"err.invalid.credentials" = 1005
+"prompt.user" = 1006
+"prompt.password" = 1007
+"err.auth.failed" = 1008
+"err.not.admin" = 1009
+"err.command.not.found" = 1010
+"err.exec.failed" = 1011
+"err.shell.failed" = 1012
+
+[strings]
+"msg.usage" = "uso: neologon [runas] [/USER:<cuenta>] [comando [args...]]\r\n"
+"msg.banner.runas" = "NeoDOS runas - ejecutar como otro usuario\r\n"
+"msg.banner.logon" = "NeoDOS Logon\r\n"
+"err.create.session" = "neologon: no se pudo crear la sesión\r\n"
+"err.invalid.credentials" = "Credenciales inválidas, inténtelo de nuevo.\r\n"
+"prompt.user" = "Usuario: "
+"prompt.password" = "Contraseña: "
+"err.auth.failed" = "neologon: autenticación fallida\r\n"
+"err.not.admin" = "runas: la cuenta no es administrador\r\n"
+"err.command.not.found" = "runas: comando no encontrado\r\n"
+"err.exec.failed" = "runas: no se pudo ejecutar el comando\r\n"
+"err.shell.failed" = "neologon: no se pudo iniciar el shell\r\n"

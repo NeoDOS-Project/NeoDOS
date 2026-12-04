@@ -14,11 +14,11 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "corerd";
-const IDS_USAGE: u32 = 1001;
-const IDS_USAGE_LINE2: u32 = 1002;
-const IDS_USAGE_LINE3: u32 = 1003;
-const IDS_ERR_CANNOT_REMOVE: u32 = 1004;
-const IDS_ERR_CANNOT_OPEN: u32 = 1005;
+const IDS_USAGE: u32 = libneodos::i18n::key_id("corerd.usage");
+const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("corerd.usage.line2");
+const IDS_USAGE_LINE3: u32 = libneodos::i18n::key_id("corerd.usage.line3");
+const IDS_ERR_CANNOT_REMOVE: u32 = libneodos::i18n::key_id("corerd.err.cannot.remove");
+const IDS_ERR_CANNOT_OPEN: u32 = libneodos::i18n::key_id("corerd.err.cannot.open");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -45,6 +45,7 @@ fn print_usage() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("corerd");
     let _ = i18n::i18n_load(APP_NAME);
     let raw_args = libneodos::args::read_args();
     let args = libneodos::args::trim_ascii(&raw_args);

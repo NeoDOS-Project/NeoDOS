@@ -6,7 +6,16 @@
 #![no_std]
 #![no_main]
 
+use libneodos::i18n;
 use libneodos::syscall;
+use libneodos::tr_id;
+
+const APP_NAME: &str = "logoff";
+const IDS_ERR_QUERY_TOKEN: u32 = i18n::key_id("logoff.err.query.token");
+const IDS_ERR_NO_SESSION: u32 = i18n::key_id("logoff.err.no.session");
+const IDS_ERR_SESSION_NOT_FOUND: u32 = i18n::key_id("logoff.err.session.not.found");
+const IDS_MSG_CLOSING: u32 = i18n::key_id("logoff.msg.closing");
+const IDS_ERR_CLOSE_FAILED: u32 = i18n::key_id("logoff.err.close.failed");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -29,15 +38,18 @@ fn write_dec(mut v: u64) {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    i18n::i18n_init();
+    libneodos::embed_catalogs!("logoff");
+    let _ = i18n::i18n_load(APP_NAME);
     let info = match syscall::ob_query_token_info() {
         Ok(info) => info,
         Err(_) => {
-            write_str(b"\r\nlogoff: no se pudo consultar el token\r\n");
+            write_str(tr_id!(IDS_ERR_QUERY_TOKEN).as_bytes());
             syscall::sys_exit(1);
         }
     };
     if info.session_id == 0 {
-        write_str(b"\r\nlogoff: la sesion actual no esta registrada\r\n");
+        write_str(tr_id!(IDS_ERR_NO_SESSION).as_bytes());
         syscall::sys_exit(1);
     }
     let mut path = [0u8; 32];
@@ -67,19 +79,19 @@ pub extern "C" fn _start() -> ! {
     let fd = match syscall::sys_ob_open(path, syscall::ob_access::READ) {
         Ok(fd) => fd,
         Err(_) => {
-            write_str(b"\r\nlogoff: sesion no encontrada\r\n");
+            write_str(tr_id!(IDS_ERR_SESSION_NOT_FOUND).as_bytes());
             syscall::sys_exit(1);
         }
     };
     match syscall::ob_session_logoff(fd) {
         Ok(()) => {
-            write_str(b"\r\nCerrando sesion ");
+            write_str(tr_id!(IDS_MSG_CLOSING).as_bytes());
             write_dec(info.session_id as u64);
             write_str(b"...\r\n");
         }
         Err(_) => {
             let _ = syscall::sys_close(fd);
-            write_str(b"\r\nlogoff: no se pudo cerrar la sesion\r\n");
+            write_str(tr_id!(IDS_ERR_CLOSE_FAILED).as_bytes());
             syscall::sys_exit(1);
         }
     }

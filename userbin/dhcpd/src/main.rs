@@ -30,7 +30,7 @@ const DHCP_SERVER_PORT: u16 = 67;
 #[allow(dead_code)]
 const DHCP_CLIENT_PORT: u16 = 68;
 const APP_NAME: &str = "dhcpd";
-const IDS_PREFIX: u32 = 1001;
+const IDS_PREFIX: u32 = libneodos::i18n::key_id("dhcpd.prefix");
 
 const DHCP_MAGIC_COOKIE: u32 = 0x63825363;
 const DHCP_OP_REQUEST: u8 = 1;
@@ -1051,6 +1051,7 @@ fn apply_hostname(dhcp_name: &[u8], mac: &[u8; 6]) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("dhcpd");
     let _ = i18n::i18n_load(APP_NAME);
     write_str(b"\r\n");
     write_str(tr_id!(IDS_PREFIX).as_bytes());

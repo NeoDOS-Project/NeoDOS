@@ -3,21 +3,21 @@ app = "kill"
 language = "en-US"
 
 [ids]
-IDS_USAGE = 1001
-IDS_USAGE_LINE2 = 1002
-IDS_USAGE_LINE3 = 1003
-IDS_ERR_INVALID_PID = 1004
-IDS_ERR_CANNOT_KILL_IDLE = 1005
-IDS_ERR_PROCESS_NOT_FOUND = 1006
-IDS_MSG_TERMINATED = 1007
-IDS_ERR_FAILED = 1008
+"usage" = 1001
+"usage.line2" = 1002
+"usage.line3" = 1003
+"err.invalid.pid" = 1004
+"err.cannot.kill.idle" = 1005
+"err.process.not.found" = 1006
+"msg.terminated" = 1007
+"err.failed" = 1008
 
 [strings]
-IDS_USAGE = "KILL <pid>"
-IDS_USAGE_LINE2 = "  Terminate a process by PID number."
-IDS_USAGE_LINE3 = "  Use PS to list running processes and their PIDs."
-IDS_ERR_INVALID_PID = "Invalid PID."
-IDS_ERR_CANNOT_KILL_IDLE = "Cannot kill the idle process."
-IDS_ERR_PROCESS_NOT_FOUND = "Process not found."
-IDS_MSG_TERMINATED = " terminated."
-IDS_ERR_FAILED = "Failed to terminate process."
+"usage" = "KILL <pid>"
+"usage.line2" = "  Terminate a process by PID number."
+"usage.line3" = "  Use PS to list running processes and their PIDs."
+"err.invalid.pid" = "Invalid PID."
+"err.cannot.kill.idle" = "Cannot kill the idle process."
+"err.process.not.found" = "Process not found."
+"msg.terminated" = " terminated."
+"err.failed" = "Failed to terminate process."

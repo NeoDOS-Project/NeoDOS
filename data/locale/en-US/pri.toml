@@ -3,39 +3,39 @@ app = "pri"
 language = "en-US"
 
 [ids]
-IDS_USAGE = 1001
-IDS_USAGE_LINE2 = 1002
-IDS_USAGE_LINE3 = 1003
-IDS_USAGE_LINE4 = 1004
-IDS_USAGE_LINE5 = 1005
-IDS_USAGE_LINE6 = 1006
-IDS_USAGE_LINE7 = 1007
-IDS_ERR_INVALID_PID = 1008
-IDS_ERR_INVALID_PRI = 1009
-IDS_ERR_PROCESS_NOT_FOUND = 1010
-IDS_MSG_SET = 1011
-IDS_MSG_TO = 1012
-IDS_PRI_HIGH = 1013
-IDS_PRI_ABOVE_NORMAL = 1014
-IDS_PRI_NORMAL = 1015
-IDS_PRI_IDLE = 1016
-IDS_ERR_FAILED = 1017
+"usage" = 1001
+"usage.line2" = 1002
+"usage.line3" = 1003
+"usage.line4" = 1004
+"usage.line5" = 1005
+"usage.line6" = 1006
+"usage.line7" = 1007
+"err.invalid.pid" = 1008
+"err.invalid.pri" = 1009
+"err.process.not.found" = 1010
+"msg.set" = 1011
+"msg.to" = 1012
+"pri.high" = 1013
+"pri.above.normal" = 1014
+"pri.normal" = 1015
+"pri.idle" = 1016
+"err.failed" = 1017
 
 [strings]
-IDS_USAGE = "PRI <pid> <priority>"
-IDS_USAGE_LINE2 = "  Set process scheduling priority."
-IDS_USAGE_LINE3 = "  Priority levels:"
-IDS_USAGE_LINE4 = "    0 = HIGH (400 ticks)"
-IDS_USAGE_LINE5 = "    1 = ABOVE_NORMAL (200 ticks)"
-IDS_USAGE_LINE6 = "    2 = NORMAL (100 ticks) - default"
-IDS_USAGE_LINE7 = "    3 = IDLE (50 ticks)"
-IDS_ERR_INVALID_PID = "Invalid PID."
-IDS_ERR_INVALID_PRI = "Invalid priority. Use 0-3."
-IDS_ERR_PROCESS_NOT_FOUND = "Process not found."
-IDS_MSG_SET = " priority set to "
-IDS_MSG_TO = " ("
-IDS_PRI_HIGH = "HIGH"
-IDS_PRI_ABOVE_NORMAL = "ABOVE_NORMAL"
-IDS_PRI_NORMAL = "NORMAL"
-IDS_PRI_IDLE = "IDLE"
-IDS_ERR_FAILED = "Failed to set priority."
+"usage" = "PRI <pid> <priority>"
+"usage.line2" = "  Set process scheduling priority."
+"usage.line3" = "  Priority levels:"
+"usage.line4" = "    0 = HIGH (400 ticks)"
+"usage.line5" = "    1 = ABOVE_NORMAL (200 ticks)"
+"usage.line6" = "    2 = NORMAL (100 ticks) - default"
+"usage.line7" = "    3 = IDLE (50 ticks)"
+"err.invalid.pid" = "Invalid PID."
+"err.invalid.pri" = "Invalid priority. Use 0-3."
+"err.process.not.found" = "Process not found."
+"msg.set" = " priority set to "
+"msg.to" = " ("
+"pri.high" = "HIGH"
+"pri.above.normal" = "ABOVE_NORMAL"
+"pri.normal" = "NORMAL"
+"pri.idle" = "IDLE"
+"err.failed" = "Failed to set priority."

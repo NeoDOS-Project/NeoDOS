@@ -3,11 +3,11 @@ app = "reboot"
 language = "es-ES"
 
 [ids]
-IDS_USAGE = 1001
-IDS_USAGE_LINE2 = 1002
-IDS_MSG = 1003
+"usage" = 1001
+"usage.line2" = 1002
+"msg" = 1003
 
 [strings]
-IDS_USAGE = "REBOOT"
-IDS_USAGE_LINE2 = "  Reinicia el sistema."
-IDS_MSG = "reiniciando..."
+"usage" = "REBOOT"
+"usage.line2" = "  Reinicia el sistema."
+"msg" = "reiniciando..."

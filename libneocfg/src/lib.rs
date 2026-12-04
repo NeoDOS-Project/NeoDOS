@@ -46,7 +46,8 @@ pub use model::{Field, FieldValue, Intent, MenuItem, Text, View};
 pub use module::{CfgModule, ModuleId, ModuleSession, Transition};
 pub use platform::{
     AboutInfo, CertEntry, CertImport, CertOps, CertRejection, CfgError, CfgPlatform, CpuInfo,
-    DriveInfo, LocaleOps, MemInfo, PowerOps, PowerPlan, ServiceInfo, VersionInfo,
+    DriveInfo, LocaleOps, LocaleScope, LocaleSource, MemInfo, PowerOps, PowerPlan, ServiceInfo,
+    VersionInfo,
 };
 pub use registry::MODULES;
 pub use ui::CfgUi;

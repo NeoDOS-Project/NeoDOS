@@ -8,7 +8,7 @@ use core::mem::size_of;
 
 use libneocfg::{
     AboutInfo, CertEntry, CertImport, CertOps, CertRejection, CfgError, CfgPlatform, CpuInfo,
-    DriveInfo, LocaleOps, MemInfo, PowerOps, ServiceInfo, VersionInfo,
+    DriveInfo, LocaleOps, LocaleScope, LocaleSource, MemInfo, PowerOps, ServiceInfo, VersionInfo,
 };
 use libneodos::i18n;
 use libneodos::keyboard;
@@ -333,7 +333,7 @@ struct NeodosLocale;
 
 impl LocaleOps for NeodosLocale {
     fn active_locale(&self) -> Result<String, CfgError> {
-        Ok(String::from(i18n::i18n_active_locale()))
+        Ok(String::from(i18n::system::locale().language().as_str()))
     }
 
     fn available_locales(&self) -> Result<Vec<String>, CfgError> {
@@ -345,15 +345,39 @@ impl LocaleOps for NeodosLocale {
     }
 
     fn set_locale(&self, tag: &str) -> Result<(), CfgError> {
-        const LOCALE_KEY: &str =
-            "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Locale";
-        if let Ok(fd) = syscall::sys_cm_open_key(LOCALE_KEY) {
-            let _ = syscall::sys_cm_set_value(fd, "Language", syscall::REG_SZ, tag.as_bytes());
-            let _ = syscall::sys_cm_flush_key(fd);
-            let _ = syscall::sys_close(fd);
-        }
-        i18n::i18n_set_language(tag);
+        let tag = i18n::Tag::parse(tag).map_err(|_| CfgError::Io(-1))?;
+        i18n::system::write_system(&tag, None).map_err(CfgError::Io)?;
         i18n::i18n_reload_all();
         Ok(())
+    }
+
+    fn active_locale_for(&self, scope: LocaleScope) -> Result<String, CfgError> {
+        let locale = match scope {
+            LocaleScope::System => i18n::system::locale(),
+            LocaleScope::User => i18n::effective_locale(None).0,
+        };
+        Ok(String::from(locale.language().as_str()))
+    }
+
+    fn set_locale_for(&self, scope: LocaleScope, tag: &str) -> Result<(), CfgError> {
+        match scope {
+            LocaleScope::System => self.set_locale(tag),
+            LocaleScope::User => {
+                i18n::set_user_locale(tag).map_err(CfgError::Io)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn clear_user_locale(&self) -> Result<(), CfgError> {
+        i18n::clear_user_locale().map_err(CfgError::Io)
+    }
+
+    fn locale_source(&self) -> Result<LocaleSource, CfgError> {
+        Ok(match i18n::effective_locale(None).1 {
+            i18n::LocaleSource::App => LocaleSource::App,
+            i18n::LocaleSource::User => LocaleSource::User,
+            i18n::LocaleSource::System => LocaleSource::System,
+        })
     }
 }

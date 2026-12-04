@@ -3,17 +3,17 @@ app = "drives"
 language = "ca-ES"
 
 [ids]
-IDS_USAGE = 1001
-IDS_USAGE_LINE2 = 1002
-IDS_ERR_LISTING = 1003
-IDS_ERR_NONE = 1004
-IDS_HEADER = 1005
-IDS_NO_LABEL = 1006
+"usage" = 1001
+"usage.line2" = 1002
+"err.listing" = 1003
+"err.none" = 1004
+"header" = 1005
+"no.label" = 1006
 
 [strings]
-IDS_USAGE = "DRIVES"
-IDS_USAGE_LINE2 = "  Llista totes les unitats muntades."
-IDS_ERR_LISTING = "Error en llistar les unitats"
-IDS_ERR_NONE = "No s'han trobat unitats"
-IDS_HEADER = "Unitats muntades:"
-IDS_NO_LABEL = "(sense etiqueta)"
+"usage" = "DRIVES"
+"usage.line2" = "  Llista totes les unitats muntades."
+"err.listing" = "Error en llistar les unitats"
+"err.none" = "No s'han trobat unitats"
+"header" = "Unitats muntades:"
+"no.label" = "(sense etiqueta)"

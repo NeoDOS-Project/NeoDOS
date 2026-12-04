@@ -10,7 +10,7 @@ use crate::i18n::Translator;
 use crate::model::{Intent, View};
 use crate::platform::{
     AboutInfo, CertEntry, CertImport, CertOps, CfgError, CfgPlatform, CpuInfo, DriveInfo, LocaleOps,
-    MemInfo, PowerOps, PowerPlan, ServiceInfo, VersionInfo,
+    LocaleScope, LocaleSource, MemInfo, PowerOps, PowerPlan, ServiceInfo, VersionInfo,
 };
 use crate::ui::CfgUi;
 
@@ -148,6 +148,9 @@ pub struct MockLocale {
     active: RefCell<String>,
     available: Vec<String>,
     pub writes: RefCell<Vec<String>>,
+    user_active: RefCell<Option<String>>,
+    pub user_writes: RefCell<Vec<String>>,
+    pub user_clears: core::cell::Cell<u32>,
 }
 
 impl MockLocale {
@@ -156,6 +159,9 @@ impl MockLocale {
             active: RefCell::new(active.to_owned()),
             available: available.iter().map(|s| String::from(*s)).collect(),
             writes: RefCell::new(Vec::new()),
+            user_active: RefCell::new(None),
+            user_writes: RefCell::new(Vec::new()),
+            user_clears: core::cell::Cell::new(0),
         }
     }
 }
@@ -173,6 +179,42 @@ impl LocaleOps for MockLocale {
         *self.active.borrow_mut() = tag.to_owned();
         self.writes.borrow_mut().push(tag.to_owned());
         Ok(())
+    }
+
+    fn active_locale_for(&self, scope: LocaleScope) -> Result<String, CfgError> {
+        match scope {
+            LocaleScope::System => self.active_locale(),
+            LocaleScope::User => Ok(self
+                .user_active
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| self.active.borrow().clone())),
+        }
+    }
+
+    fn set_locale_for(&self, scope: LocaleScope, tag: &str) -> Result<(), CfgError> {
+        match scope {
+            LocaleScope::System => self.set_locale(tag),
+            LocaleScope::User => {
+                *self.user_active.borrow_mut() = Some(tag.to_owned());
+                self.user_writes.borrow_mut().push(tag.to_owned());
+                Ok(())
+            }
+        }
+    }
+
+    fn clear_user_locale(&self) -> Result<(), CfgError> {
+        *self.user_active.borrow_mut() = None;
+        self.user_clears.set(self.user_clears.get() + 1);
+        Ok(())
+    }
+
+    fn locale_source(&self) -> Result<LocaleSource, CfgError> {
+        Ok(if self.user_active.borrow().is_some() {
+            LocaleSource::User
+        } else {
+            LocaleSource::System
+        })
     }
 }
 

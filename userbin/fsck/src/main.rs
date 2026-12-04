@@ -14,11 +14,11 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "fsck";
-const IDS_ERR_OPEN: u32 = 1004;
-const IDS_ERR_GENERIC: u32 = 1005;
-const IDS_INVALID: u32 = 1006;
-const IDS_CHECKING: u32 = 1007;
-const IDS_HEADER: u32 = 1008;
+const IDS_ERR_OPEN: u32 = libneodos::i18n::key_id("fsck.err.open");
+const IDS_ERR_GENERIC: u32 = libneodos::i18n::key_id("fsck.err.generic");
+const IDS_INVALID: u32 = libneodos::i18n::key_id("fsck.invalid");
+const IDS_CHECKING: u32 = libneodos::i18n::key_id("fsck.checking");
+const IDS_HEADER: u32 = libneodos::i18n::key_id("fsck.header");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -102,6 +102,7 @@ fn print_report(stats: &libneodos::syscall::FsckStats, drive: u8) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("fsck");
     let _ = i18n::i18n_load(APP_NAME);
     let args = libneodos::args::read_args();
     if libneodos::args::is_help_flag(&args) {

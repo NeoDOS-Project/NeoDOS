@@ -15,15 +15,15 @@ use libneodos::syscall::{MemInfo, ObInfoClass, ob_access};
 use libneodos::tr_id;
 
 const APP_NAME: &str = "neomem";
-const IDS_TOTAL: u32 = 1004;
-const IDS_USED: u32 = 1005;
-const IDS_FREE: u32 = 1006;
-const IDS_PHYSICAL: u32 = 1007;
-const IDS_KERNEL: u32 = 1008;
-const IDS_USER: u32 = 1009;
-const IDS_PAGING: u32 = 1010;
-const IDS_UNAVAIL: u32 = 1015;
-const IDS_READ_FAIL: u32 = 1016;
+const IDS_TOTAL: u32 = libneodos::i18n::key_id("neomem.total");
+const IDS_USED: u32 = libneodos::i18n::key_id("neomem.used");
+const IDS_FREE: u32 = libneodos::i18n::key_id("neomem.free");
+const IDS_PHYSICAL: u32 = libneodos::i18n::key_id("neomem.physical");
+const IDS_KERNEL: u32 = libneodos::i18n::key_id("neomem.kernel");
+const IDS_USER: u32 = libneodos::i18n::key_id("neomem.user");
+const IDS_PAGING: u32 = libneodos::i18n::key_id("neomem.paging");
+const IDS_UNAVAIL: u32 = libneodos::i18n::key_id("neomem.unavail");
+const IDS_READ_FAIL: u32 = libneodos::i18n::key_id("neomem.read.fail");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -87,6 +87,7 @@ fn print_help() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("neomem");
     let _ = i18n::i18n_load(APP_NAME);
     if libneodos::args::is_help_flag(&libneodos::args::read_args()) {
         print_help();

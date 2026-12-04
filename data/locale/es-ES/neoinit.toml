@@ -3,7 +3,7 @@ app = "neoinit"
 language = "es-ES"
 
 [ids]
-IDS_SHELL_SPAWN = 1001
+"shell.spawn" = 1001
 
 [strings]
-IDS_SHELL_SPAWN = "Iniciando el intérprete de comandos..."
+"shell.spawn" = "Iniciando el intérprete de comandos..."

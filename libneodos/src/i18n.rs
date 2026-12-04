@@ -14,6 +14,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use libnlt::{self, lang, plural, region, Header};
 
+pub use libi18n::locale::{Locale, Tag};
+
 use crate::{res, syscall};
 
 // ── Limits ─────────────────────────────────────────────────────────────
@@ -92,6 +94,47 @@ pub const NLT_DEV_PUBLIC_KEY: [u8; 32] = [
     0x37, 0x4E, 0xE5, 0x1C, 0xB9, 0x61, 0x89, 0xF8,
 ];
 
+/// Provisioning hook (#582): release builds can set `NLT_PUBLIC_KEY` to the
+/// 64-hex-character Ed25519 public key. Without it the development key is used;
+/// an invalid value falls back to the development key instead of panicking at
+/// compile time, but `i18n_verify_signature` will then reject release packs.
+#[cfg(feature = "i18n-signatures")]
+const fn hex_nibble(c: u8) -> u8 {
+    match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        b'A'..=b'F' => c - b'A' + 10,
+        _ => 0xFF,
+    }
+}
+
+#[cfg(feature = "i18n-signatures")]
+const fn key_from_hex(s: &str) -> [u8; 32] {
+    let bytes = s.as_bytes();
+    if bytes.len() != 64 {
+        return NLT_DEV_PUBLIC_KEY;
+    }
+    let mut out = [0u8; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        let hi = hex_nibble(bytes[i * 2]);
+        let lo = hex_nibble(bytes[i * 2 + 1]);
+        if hi == 0xFF || lo == 0xFF {
+            return NLT_DEV_PUBLIC_KEY;
+        }
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    out
+}
+
+/// Key used to verify NLT signatures: release provisioning or the dev key.
+#[cfg(feature = "i18n-signatures")]
+pub const NLT_PUBLIC_KEY: [u8; 32] = match option_env!("NLT_PUBLIC_KEY") {
+    Some(hex) => key_from_hex(hex),
+    None => NLT_DEV_PUBLIC_KEY,
+};
+
 // ── Static state ───────────────────────────────────────────────────────
 
 static mut NLT_NAMES: [[u8; MAX_APP_NAME]; MAX_TABLES] = [[0; MAX_APP_NAME]; MAX_TABLES];
@@ -103,6 +146,74 @@ static mut NLT_COUNT: usize = 0;
 static mut LOAD_RAW: [u8; MAX_FILE] = [0; MAX_FILE];
 static mut LOAD_SCRATCH: [u8; MAX_FILE] = [0; MAX_FILE];
 static mut LOAD_OUT: [u8; MAX_FILE] = [0; MAX_FILE];
+
+/// Canonical NLTv3 of the app catalog for the active **format** locale when it
+/// differs from the message language (design §8: language and format are
+/// independent). Empty means "use the language catalog for formatting".
+static mut FORMAT_NLT: [u8; MAX_FILE] = [0; MAX_FILE];
+static mut FORMAT_LEN: usize = 0;
+
+/// One embedded catalog (`.nlt` bytes shipped inside the NXE).
+pub struct EmbeddedCatalog {
+    pub locale: &'static str,
+    pub bytes: &'static [u8],
+}
+
+const MAX_EMBEDDED_APPS: usize = 8;
+static mut EMBEDDED_APPS: [Option<(&'static str, &'static [EmbeddedCatalog])>; MAX_EMBEDDED_APPS] =
+    [None; MAX_EMBEDDED_APPS];
+static mut EMBEDDED_COUNT: usize = 0;
+
+/// Register the catalogs embedded in the calling NXE (see
+/// [`crate::embed_catalogs!`]). Re-registering an app replaces its table.
+pub fn register_embedded(app: &'static str, catalogs: &'static [EmbeddedCatalog]) {
+    unsafe {
+        for slot in EMBEDDED_APPS.iter_mut().take(EMBEDDED_COUNT) {
+            if let Some((name, _)) = slot {
+                if *name == app {
+                    *slot = Some((app, catalogs));
+                    return;
+                }
+            }
+        }
+        if EMBEDDED_COUNT < MAX_EMBEDDED_APPS {
+            EMBEDDED_APPS[EMBEDDED_COUNT] = Some((app, catalogs));
+            EMBEDDED_COUNT += 1;
+        }
+    }
+}
+
+/// Number of apps whose catalogs are embedded in this NXE.
+pub fn embedded_catalog_count() -> usize {
+    unsafe { EMBEDDED_COUNT }
+}
+
+/// Number of locales embedded for `app` (0 when the app did not register any).
+pub fn embedded_locale_count(app: &str) -> usize {
+    embedded_for(app).map(|c| c.len()).unwrap_or(0)
+}
+
+fn embedded_for(app: &str) -> Option<&'static [EmbeddedCatalog]> {
+    unsafe {
+        for slot in EMBEDDED_APPS.iter().take(EMBEDDED_COUNT) {
+            if let Some((name, catalogs)) = slot {
+                if *name == app {
+                    return Some(catalogs);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn embedded_catalog<'a>(
+    catalogs: &'a [EmbeddedCatalog],
+    locale: &str,
+) -> Option<&'a EmbeddedCatalog> {
+    catalogs
+        .iter()
+        .find(|c| c.locale.eq_ignore_ascii_case(locale))
+}
 
 static mut LANG_BUF: [u8; MAX_LANG] = [0; MAX_LANG];
 static mut LANG_LEN: usize = 0;
@@ -189,58 +300,81 @@ fn put_u32(buf: &mut [u8], off: usize, value: u32) {
 /// Store a decoded table as canonical uncompressed UTF-8 NLTv3 in the next
 /// free slot. `libi18n` reads this single representation, so version, entry
 /// count, language and region are not duplicated in side arrays.
-fn store_table(app: &str, header: &Header, payload: &[u8], region_raw: Option<&[u8]>) -> bool {
+fn encode_table_into(
+    out: &mut [u8],
+    header: &Header,
+    payload: &[u8],
+    region_raw: Option<&[u8]>,
+) -> Option<usize> {
     use libnlt::{FLAG_COMPRESSED, FLAG_SIGNED, FLAG_UTF16, HEADER_V3_SIZE, VERSION_V3};
 
+    let region_len = region_raw.map(|r| r.len()).unwrap_or(0);
+    let total = HEADER_V3_SIZE + payload.len() + region_len;
+    if total > out.len() || total > MAX_FILE {
+        return None;
+    }
+
+    let out = &mut out[..total];
+    out.fill(0);
+    put_u32(out, 0, u32::from_le_bytes(*b"NLT3"));
+    put_u16(out, 4, VERSION_V3);
+    put_u32(out, 8, header.language_id);
+    put_u32(out, 12, header.application_id);
+    put_u32(out, 16, header.entry_count);
+    let flags = header.flags & !(FLAG_COMPRESSED | FLAG_UTF16 | FLAG_SIGNED);
+    put_u32(out, 20, flags);
+    put_u32(out, 24, HEADER_V3_SIZE as u32);
+    put_u32(out, 28, payload.len() as u32);
+    put_u32(out, 32, payload.len() as u32);
+    put_u32(out, 36, libnlt::crc32(payload));
+    let region_offset = if region_len > 0 {
+        put_u32(out, 40, (HEADER_V3_SIZE + payload.len()) as u32);
+        put_u32(out, 44, region_len as u32);
+        HEADER_V3_SIZE + payload.len()
+    } else {
+        0
+    };
+    put_u32(out, 48, 0);
+    put_u32(out, 52, 0);
+    out[HEADER_V3_SIZE..HEADER_V3_SIZE + payload.len()].copy_from_slice(payload);
+    if region_len > 0 {
+        out[region_offset..region_offset + region_len]
+            .copy_from_slice(region_raw.unwrap());
+    }
+    Some(total)
+}
+
+fn store_table(app: &str, header: &Header, payload: &[u8], region_raw: Option<&[u8]>) -> bool {
+    let app_bytes = app.as_bytes();
+    if app_bytes.len() > MAX_APP_NAME {
+        return false;
+    }
     unsafe {
         let idx = NLT_COUNT;
-        let region_len = region_raw.map(|r| r.len()).unwrap_or(0);
-        let total = HEADER_V3_SIZE + payload.len() + region_len;
-        if idx >= MAX_TABLES || total > MAX_FILE {
+        if idx >= MAX_TABLES {
             return false;
         }
-        let app_bytes = app.as_bytes();
-        if app_bytes.len() > MAX_APP_NAME {
+        let Some(total) = encode_table_into(&mut NLT_DATA[idx], header, payload, region_raw) else {
             return false;
-        }
-
-        let out = &mut NLT_DATA[idx][..total];
-        out.fill(0);
-        put_u32(out, 0, u32::from_le_bytes(*b"NLT3"));
-        put_u16(out, 4, VERSION_V3);
-        put_u32(out, 8, header.language_id);
-        put_u32(out, 12, header.application_id);
-        put_u32(out, 16, header.entry_count);
-        let flags = header.flags & !(FLAG_COMPRESSED | FLAG_UTF16 | FLAG_SIGNED);
-        put_u32(out, 20, flags);
-        put_u32(out, 24, HEADER_V3_SIZE as u32);
-        put_u32(out, 28, payload.len() as u32);
-        put_u32(out, 32, payload.len() as u32);
-        put_u32(out, 36, libnlt::crc32(payload));
-        let region_offset = if region_len > 0 {
-            put_u32(out, 40, (HEADER_V3_SIZE + payload.len()) as u32);
-            put_u32(out, 44, region_len as u32);
-            HEADER_V3_SIZE + payload.len()
-        } else {
-            0
         };
-        put_u32(out, 48, 0);
-        put_u32(out, 52, 0);
-        out[HEADER_V3_SIZE..HEADER_V3_SIZE + payload.len()].copy_from_slice(payload);
-        if region_len > 0 {
-            out[region_offset..region_offset + region_len]
-                .copy_from_slice(region_raw.unwrap());
-        }
         NLT_DATA_LENS[idx] = total;
-
         NLT_NAMES[idx][..app_bytes.len()].copy_from_slice(app_bytes);
         NLT_NAME_LENS[idx] = app_bytes.len();
         NLT_COUNT = idx + 1;
     }
     true
 }
-
-fn try_load_table(app: &str, locale: &str) -> Result<(), LoadError> {
+/// Read, verify and decode `<locale>/<app>.nlt`, then call `f` with the
+/// decoded payload and optional region. All scratch buffers are reused, so the
+/// slices are only valid for the duration of `f`.
+fn with_decoded_catalog<F, R>(
+    app: &str,
+    locale: &str,
+    f: F,
+) -> Result<R, LoadError>
+where
+    F: FnOnce(&Header, &[u8], Option<&[u8]>) -> R,
+{
     let path_buf = build_nlt_path(app, locale).map_err(|_| LoadError::NotFound)?;
     let path_str =
         str::from_utf8(&path_buf.0[..path_buf.1]).map_err(|_| LoadError::BadFormat)?;
@@ -292,12 +426,91 @@ fn try_load_table(app: &str, locale: &str) -> Result<(), LoadError> {
         .ok_or(LoadError::BadFormat)?
     };
 
-    if !store_table(app, &header, decoded.payload, decoded.region_raw) {
-        return Err(LoadError::TableFull);
-    }
-    Ok(())
+    Ok(f(&header, decoded.payload, decoded.region_raw))
 }
 
+fn try_load_table(app: &str, locale: &str) -> Result<(), LoadError> {
+    let stored = with_decoded_catalog(app, locale, |header, payload, region_raw| {
+        store_table(app, header, payload, region_raw)
+    })?;
+    if stored { Ok(()) } else { Err(LoadError::TableFull) }
+}
+
+/// Decode and verify an embedded catalog, then call `f`.
+fn with_decoded_embedded<F, R>(data: &[u8], f: F) -> Result<R, LoadError>
+where
+    F: FnOnce(&Header, &[u8], Option<&[u8]>) -> R,
+{
+    if !verify_if_signed(data) {
+        return Err(LoadError::Unsigned);
+    }
+    let header = libnlt::parse_header(data).ok_or(LoadError::BadFormat)?;
+    let decoded = unsafe {
+        libnlt::decode(
+            data,
+            &mut *core::ptr::addr_of_mut!(LOAD_SCRATCH),
+            &mut *core::ptr::addr_of_mut!(LOAD_OUT),
+        )
+        .ok_or(LoadError::BadFormat)?
+    };
+    Ok(f(&header, decoded.payload, decoded.region_raw))
+}
+
+fn try_load_embedded(app: &str, data: &[u8]) -> Result<(), LoadError> {
+    let stored = with_decoded_embedded(data, |header, payload, region_raw| {
+        store_table(app, header, payload, region_raw)
+    })?;
+    if stored { Ok(()) } else { Err(LoadError::TableFull) }
+}
+
+/// Load the app catalog for the active format locale into [`FORMAT_NLT`] when
+/// it differs from the message language. Best-effort: a missing region pack
+/// leaves `FORMAT_LEN == 0` and formatting falls back to the language catalog.
+fn try_load_format_table(app: &str, format: &str) {
+    unsafe { FORMAT_LEN = 0; }
+    if format.is_empty() || format == lang_str() {
+        return;
+    }
+    if let Some(catalogs) = embedded_for(app) {
+        if let Some(catalog) = embedded_catalog(catalogs, format) {
+            let stored = with_decoded_embedded(catalog.bytes, |header, payload, region_raw| unsafe {
+                match encode_table_into(
+                    &mut *core::ptr::addr_of_mut!(FORMAT_NLT),
+                    header,
+                    payload,
+                    region_raw,
+                ) {
+                    Some(n) => {
+                        FORMAT_LEN = n;
+                        true
+                    }
+                    None => false,
+                }
+            });
+            if matches!(stored, Ok(true)) {
+                return;
+            }
+            unsafe { FORMAT_LEN = 0; }
+        }
+    }
+    let stored = with_decoded_catalog(app, format, |header, payload, region_raw| unsafe {
+        match encode_table_into(
+            &mut *core::ptr::addr_of_mut!(FORMAT_NLT),
+            header,
+            payload,
+            region_raw,
+        ) {
+            Some(n) => {
+                FORMAT_LEN = n;
+                true
+            }
+            None => false,
+        }
+    });
+    if !matches!(stored, Ok(true)) {
+        unsafe { FORMAT_LEN = 0; }
+    }
+}
 fn build_nlt_path(app: &str, locale: &str) -> Result<([u8; 256], usize), ()> {
     let prefix = b"C:\\NeoDOS\\System\\Globalization\\";
     let sep = b"\\";
@@ -389,7 +602,8 @@ fn format_sid(bytes: &[u8], len: usize, out: &mut [u8; 48]) -> usize {
     p
 }
 
-fn user_locale_path(buf: &mut [u8; 192]) -> Option<&str> {
+/// Build `\Registry\User\<SID><suffix>` for the current token.
+fn sid_path<'a>(suffix: &str, buf: &'a mut [u8; 256]) -> Option<&'a str> {
     let info = syscall::ob_query_token_info().ok()?;
     let mut sid = [0u8; 48];
     let sid_len = format_sid(&info.sid, info.sid_len as usize, &mut sid);
@@ -397,54 +611,248 @@ fn user_locale_path(buf: &mut [u8; 192]) -> Option<&str> {
         return None;
     }
     let prefix = b"\\Registry\\User\\";
-    let suffix = b"\\Control Panel\\International";
     let total = prefix.len() + sid_len + suffix.len();
     if total > buf.len() {
         return None;
     }
     buf[..prefix.len()].copy_from_slice(prefix);
     buf[prefix.len()..prefix.len() + sid_len].copy_from_slice(&sid[..sid_len]);
-    buf[prefix.len() + sid_len..total].copy_from_slice(suffix);
+    buf[prefix.len() + sid_len..total].copy_from_slice(suffix.as_bytes());
     str::from_utf8(&buf[..total]).ok()
 }
 
-/// Apply the current user's `Locale` preference, falling back to the system
-/// locale when the value is absent. Returns `true` when a user value applied.
-pub fn load_user_locale() -> bool {
-    let mut path_buf = [0u8; 192];
-    let Some(path) = user_locale_path(&mut path_buf) else {
-        return false;
-    };
-    let Ok(key) = crate::registry::RegistryKey::open(path) else {
-        return false;
-    };
+const USER_SUFFIX: &str = "\\Control Panel\\International";
+const APP_SUFFIX: &str = "\\Software\\";
+
+fn read_tag(key: &crate::registry::RegistryKey, name: &str) -> Option<libi18n::locale::Tag> {
     let mut buf = [0u8; MAX_LANG];
-    let n = key.query_string("Locale", &mut buf);
-    if n == 0 {
-        return false;
+    let n = key.query_string(name, &mut buf);
+    if n == 0 || n > buf.len() {
+        return None;
     }
-    let Ok(tag) = str::from_utf8(&buf[..n]) else {
+    libi18n::locale::Tag::parse(str::from_utf8(&buf[..n]).ok()?).ok()
+}
+
+/// Read `Language` (or the legacy `Locale` value) plus `Format` from `key`.
+fn read_locale(key: &crate::registry::RegistryKey) -> Option<libi18n::locale::Locale> {
+    let language = read_tag(key, "Language").or_else(|| read_tag(key, "Locale"))?;
+    let format = read_tag(key, "Format").unwrap_or(language);
+    Some(libi18n::locale::Locale::from_tags(language, format))
+}
+
+fn write_locale(
+    key: &crate::registry::RegistryKey,
+    language: &libi18n::locale::Tag,
+    format: Option<&libi18n::locale::Tag>,
+) -> Result<(), i64> {
+    key.set_string("Language", language.as_bytes())?;
+    match format {
+        Some(tag) => key.set_string("Format", tag.as_bytes())?,
+        None => {
+            let _ = key.delete_value("Format");
+        }
+    }
+    // Drop the legacy value so the new schema is the single source of truth.
+    let _ = key.delete_value("Locale");
+    let _ = key.flush();
+    Ok(())
+}
+
+fn clear_locale(key: &crate::registry::RegistryKey) -> Result<(), i64> {
+    let _ = key.delete_value("Language");
+    let _ = key.delete_value("Format");
+    let _ = key.delete_value("Locale");
+    let _ = key.flush();
+    Ok(())
+}
+
+/// Per-user locale preference (`\Registry\User\<SID>\Control Panel\International`).
+pub mod user {
+    use super::*;
+
+    /// Current user's preference, or `None` when unset/invalid (inherit system).
+    pub fn locale() -> Option<libi18n::locale::Locale> {
+        let mut buf = [0u8; 256];
+        let path = sid_path(USER_SUFFIX, &mut buf)?;
+        let key = crate::registry::RegistryKey::open(path).ok()?;
+        read_locale(&key)
+    }
+
+    /// Persist the current user's language/format (`None` format = language).
+    pub fn write(
+        language: &libi18n::locale::Tag,
+        format: Option<&libi18n::locale::Tag>,
+    ) -> Result<(), i64> {
+        let mut buf = [0u8; 256];
+        let path = sid_path(USER_SUFFIX, &mut buf).ok_or(-1)?;
+        let key = crate::registry::RegistryKey::create_tree(path)?;
+        write_locale(&key, language, format)
+    }
+
+    /// Remove the current user's preference (fall back to the system locale).
+    pub fn clear() -> Result<(), i64> {
+        let mut buf = [0u8; 256];
+        let path = match sid_path(USER_SUFFIX, &mut buf) {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        match crate::registry::RegistryKey::open(path) {
+            Ok(key) => clear_locale(&key),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+/// Optional per-app locale preference (design §8.1, priority 2).
+pub mod app {
+    use super::*;
+
+    fn path<'a>(app: &str, buf: &'a mut [u8; 256]) -> Option<&'a str> {
+        if app.is_empty() || app.len() > MAX_APP_NAME || app.contains('\\') || app.contains('/') {
+            return None;
+        }
+        let mut suffix_buf = [0u8; 96];
+        let prefix = APP_SUFFIX.as_bytes();
+        let mid = b"\\International";
+        let app_bytes = app.as_bytes();
+        let total = prefix.len() + app_bytes.len() + mid.len();
+        if total > suffix_buf.len() {
+            return None;
+        }
+        suffix_buf[..prefix.len()].copy_from_slice(prefix);
+        suffix_buf[prefix.len()..prefix.len() + app_bytes.len()].copy_from_slice(app_bytes);
+        suffix_buf[prefix.len() + app_bytes.len()..total].copy_from_slice(mid);
+        let suffix = str::from_utf8(&suffix_buf[..total]).ok()?;
+        sid_path(suffix, buf)
+    }
+
+    /// Preference for `app`, or `None` when unset (inherit user/system).
+    pub fn locale(app: &str) -> Option<libi18n::locale::Locale> {
+        let mut buf = [0u8; 256];
+        let path = path(app, &mut buf)?;
+        let key = crate::registry::RegistryKey::open(path).ok()?;
+        read_locale(&key)
+    }
+
+    pub fn write(
+        app: &str,
+        language: &libi18n::locale::Tag,
+        format: Option<&libi18n::locale::Tag>,
+    ) -> Result<(), i64> {
+        let mut buf = [0u8; 256];
+        let path = path(app, &mut buf).ok_or(-1)?;
+        let key = crate::registry::RegistryKey::create_tree(path)?;
+        write_locale(&key, language, format)
+    }
+
+    pub fn clear(app: &str) -> Result<(), i64> {
+        let mut buf = [0u8; 256];
+        let path = match path(app, &mut buf) {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        match crate::registry::RegistryKey::open(path) {
+            Ok(key) => clear_locale(&key),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+/// Where the effective locale came from (design §8.1 precedence).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocaleSource {
+    App,
+    User,
+    System,
+}
+
+/// Effective locale: app → user → system (design §8.1).
+pub fn effective_locale(app: Option<&str>) -> (libi18n::locale::Locale, LocaleSource) {
+    if let Some(name) = app {
+        if let Some(locale) = app::locale(name) {
+            return (locale, LocaleSource::App);
+        }
+    }
+    if let Some(locale) = user::locale() {
+        return (locale, LocaleSource::User);
+    }
+    (system::locale(), LocaleSource::System)
+}
+
+/// Apply the effective locale's message language to this process.
+fn apply_effective_language(app: Option<&str>) {
+    let (locale, _) = effective_locale(app);
+    set_lang(locale.language().as_str());
+}
+
+/// Apply the current user's preference, falling back to the system locale when
+/// the value is absent. Returns `true` when a user value applied.
+pub fn load_user_locale() -> bool {
+    let Some(locale) = user::locale() else {
         return false;
     };
-    if tag.is_empty() {
-        return false;
-    }
-    set_lang(tag);
+    set_lang(locale.language().as_str());
     i18n_reload_all();
     true
 }
 
-/// Persist the current user's locale and apply it to this process.
+/// Persist the current user's locale (language only) and apply it.
 pub fn set_user_locale(tag: &str) -> Result<(), i64> {
-    let canonical = libi18n::locale::Tag::parse(tag).map_err(|_| -1)?;
-    let tag = canonical.as_str();
-    let mut path_buf = [0u8; 192];
-    let path = user_locale_path(&mut path_buf).ok_or(-1)?;
-    let key = crate::registry::RegistryKey::create_tree(path)?;
-    key.set_string("Locale", tag.as_bytes())?;
-    set_lang(tag);
+    set_user_locale_with_format(tag, None)
+}
+
+/// Persist the current user's language and optional format tag.
+pub fn set_user_locale_with_format(tag: &str, format: Option<&str>) -> Result<(), i64> {
+    let language = libi18n::locale::Tag::parse(tag).map_err(|_| -1)?;
+    let format = match format {
+        Some(raw) => Some(libi18n::locale::Tag::parse(raw).map_err(|_| -1)?),
+        None => None,
+    };
+    user::write(&language, format.as_ref())?;
+    set_lang(language.as_str());
     i18n_reload_all();
     Ok(())
+}
+
+/// Remove the current user's preference and fall back to the system locale.
+pub fn clear_user_locale() -> Result<(), i64> {
+    user::clear()?;
+    apply_effective_language(current_app_name());
+    i18n_reload_all();
+    Ok(())
+}
+
+/// Persist an app-scoped locale for the current user.
+pub fn set_app_locale(app: &str, tag: &str, format: Option<&str>) -> Result<(), i64> {
+    let language = libi18n::locale::Tag::parse(tag).map_err(|_| -1)?;
+    let format = match format {
+        Some(raw) => Some(libi18n::locale::Tag::parse(raw).map_err(|_| -1)?),
+        None => None,
+    };
+    app::write(app, &language, format.as_ref())?;
+    if current_app_name() == Some(app) {
+        set_lang(language.as_str());
+        i18n_reload_all();
+    }
+    Ok(())
+}
+
+/// Remove an app-scoped locale for the current user.
+pub fn clear_app_locale(app: &str) -> Result<(), i64> {
+    app::clear(app)?;
+    if current_app_name() == Some(app) {
+        apply_effective_language(Some(app));
+        i18n_reload_all();
+    }
+    Ok(())
+}
+
+/// Format tag for `app`: app → user → system (language-independent).
+fn active_format_for(app: &str) -> libi18n::locale::Tag {
+    app::locale(app)
+        .or_else(user::locale)
+        .map(|locale| *locale.format())
+        .unwrap_or_else(|| *system::locale().format())
 }
 
 /// Loader handed to `libi18n`: resolve `i18n.nxl` and return its export table.
@@ -481,9 +889,11 @@ pub fn i18n_init() {
             set_lang(DEFAULT_LANG);
         }
     }
-    // #92: a per-user preference wins over the system locale; absence keeps
-    // the system value already loaded above.
-    let _ = load_user_locale();
+    // #92/fase 2b: a per-user preference wins over the system locale; absence
+    // keeps the system value already loaded above.
+    if let Some(locale) = user::locale() {
+        set_lang(locale.language().as_str());
+    }
 }
 
 /// Current language tag, e.g. `"es-ES"`.
@@ -508,15 +918,42 @@ pub fn i18n_is_rtl() -> bool {
 /// region / signed).
 pub fn i18n_load(app: &str) -> Result<(), LoadError> {
     i18n_set_app_name(app);
+    // Per-app preference (design §8.1, priority 2) overrides user/system for
+    // message lookup. It is applied before the catalog is opened, so the
+    // negotiation chain and the format profile use the same tag.
+    if let Some(locale) = app::locale(app) {
+        let language = locale.language().as_str();
+        if language != lang_str() {
+            set_lang(language);
+        }
+    }
+    let format = active_format_for(app);
     if find_table_idx(app).is_some() {
+        try_load_format_table(app, format.as_str());
         return Ok(());
     }
     let (chain, n) = locale_chain(lang_str());
+    // Catalogs embedded in the NXE are the primary source: they travel with
+    // the binary and cannot disappear from the image. The VFS remains the
+    // fallback for language packs and locales not shipped in the NXE.
+    if let Some(catalogs) = embedded_for(app) {
+        for locale in chain.iter().take(n) {
+            if let Some(catalog) = embedded_catalog(catalogs, locale) {
+                if try_load_embedded(app, catalog.bytes).is_ok() {
+                    try_load_format_table(app, format.as_str());
+                    return Ok(());
+                }
+            }
+        }
+    }
     let mut last = LoadError::NotFound;
     let mut i = 0usize;
     while i < n {
         match try_load_table(app, chain[i]) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                try_load_format_table(app, format.as_str());
+                return Ok(());
+            }
             Err(e) => last = e,
         }
         i += 1;
@@ -572,6 +1009,19 @@ fn current_table_idx() -> Option<usize> {
 
 fn current_catalog() -> Option<libi18n::Catalog<'static>> {
     current_table_idx().and_then(table_catalog)
+}
+
+/// Catalog used for regional formatting: the format-locale profile when it
+/// differs from the message language, otherwise the active app catalog.
+fn format_catalog() -> Option<libi18n::Catalog<'static>> {
+    unsafe {
+        if FORMAT_LEN > 0 {
+            if let Ok(catalog) = libi18n::Catalog::open(&FORMAT_NLT[..FORMAT_LEN], "libneodos") {
+                return Some(catalog);
+            }
+        }
+    }
+    current_catalog()
 }
 
 /// Look up `id` in the **current application's** catalog. Returns `None` when
@@ -698,6 +1148,11 @@ pub fn i18n_plural(id: u32, n: u64) -> &'static str {
 
 /// Regional-format block of the current application's catalog.
 pub fn i18n_region() -> Option<region::Region<'static>> {
+    if let Some(catalog) = format_catalog() {
+        if let Some(region) = catalog.region() {
+            return Some(region);
+        }
+    }
     let idx = current_table_idx()?;
     unsafe {
         if let Some(catalog) = table_catalog(idx) {
@@ -810,7 +1265,7 @@ fn fallback_str(out: &[u8], len: Result<usize, libi18n_core::Error>) -> &str {
 ///
 /// Falls back to plain decimal when no region block is loaded.
 pub fn i18n_format_number(value: i64, out: &mut [u8]) -> &str {
-    if let Some(catalog) = current_catalog() {
+    if let Some(catalog) = format_catalog() {
         if let Ok(n) = catalog.format_number(value, out) {
             return str::from_utf8(&out[..n]).unwrap_or("?");
         }
@@ -821,7 +1276,7 @@ pub fn i18n_format_number(value: i64, out: &mut [u8]) -> &str {
 
 /// Format a currency amount (in minor units) using the active region (#579).
 pub fn i18n_format_currency(minor_units: i64, out: &mut [u8]) -> &str {
-    if let Some(catalog) = current_catalog() {
+    if let Some(catalog) = format_catalog() {
         if let Ok(n) = catalog.format_currency(minor_units, 2, out) {
             return str::from_utf8(&out[..n]).unwrap_or("?");
         }
@@ -832,7 +1287,7 @@ pub fn i18n_format_currency(minor_units: i64, out: &mut [u8]) -> &str {
 
 /// Format a date using the active region's short/long pattern (#579).
 pub fn i18n_format_date(year: i32, month: u8, day: u8, long: bool, out: &mut [u8]) -> &str {
-    if let Some(catalog) = current_catalog() {
+    if let Some(catalog) = format_catalog() {
         if let Ok(n) = catalog.format_date(year, month, day, long, out) {
             return str::from_utf8(&out[..n]).unwrap_or("?");
         }
@@ -843,7 +1298,7 @@ pub fn i18n_format_date(year: i32, month: u8, day: u8, long: bool, out: &mut [u8
 
 /// Format a time using the active region's time pattern (#579).
 pub fn i18n_format_time(hour: u8, minute: u8, second: u8, out: &mut [u8]) -> &str {
-    if let Some(catalog) = current_catalog() {
+    if let Some(catalog) = format_catalog() {
         if let Ok(n) = catalog.format_time(hour, minute, second, out) {
             return str::from_utf8(&out[..n]).unwrap_or("?");
         }
@@ -1103,17 +1558,43 @@ pub fn i18n_available_locales() -> &'static str {
     scan_locales_once();
     unsafe {
         let mut pos = 0usize;
-        let mut i = 0usize;
-        while i < LOCALE_COUNT {
-            if i > 0 && pos < CAP - 1 {
+        let mut push = |name: &[u8]| {
+            if name.is_empty() || pos + name.len() + 1 > CAP {
+                return;
+            }
+            // Deduplicate against the names already in the result.
+            let mut start = 0usize;
+            while start < pos {
+                let end = LOCALE_RESULT[start..pos]
+                    .iter()
+                    .position(|&b| b == b';')
+                    .map(|p| start + p)
+                    .unwrap_or(pos);
+                if &LOCALE_RESULT[start..end] == name {
+                    return;
+                }
+                start = end + 1;
+            }
+            if pos > 0 {
                 LOCALE_RESULT[pos] = b';';
                 pos += 1;
             }
-            let len = LOCALE_NAME_LENS[i];
-            let copy = len.min(CAP - pos);
-            LOCALE_RESULT[pos..pos + copy].copy_from_slice(&LOCALE_NAMES[i][..copy]);
-            pos += copy;
-            i += 1;
+            LOCALE_RESULT[pos..pos + name.len()].copy_from_slice(name);
+            pos += name.len();
+        };
+
+        // Locales shipped inside the NXE are always available, even when the
+        // image does not pack the base catalog tree (embedded catalogs).
+        for slot in EMBEDDED_APPS.iter().take(EMBEDDED_COUNT) {
+            if let Some((_, catalogs)) = slot {
+                for catalog in catalogs.iter() {
+                    push(catalog.locale.as_bytes());
+                }
+            }
+        }
+        // Installed language packs add their locales.
+        for i in 0..LOCALE_COUNT {
+            push(&LOCALE_NAMES[i][..LOCALE_NAME_LENS[i]]);
         }
         LOCALE_RESULT_LEN = pos;
         if pos == 0 {
@@ -1158,7 +1639,7 @@ pub fn i18n_verify_signature(data: &[u8], public_key: &[u8; 32]) -> bool {
 #[cfg(feature = "i18n-signatures")]
 fn verify_if_signed(data: &[u8]) -> bool {
     match libnlt::parse_header(data) {
-        Some(h) if h.is_signed() => i18n_verify_signature(data, &NLT_DEV_PUBLIC_KEY),
+        Some(h) if h.is_signed() => i18n_verify_signature(data, &NLT_PUBLIC_KEY),
         _ => !REQUIRE_SIGNED,
     }
 }

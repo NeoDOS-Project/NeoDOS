@@ -270,11 +270,6 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
             let fallback_ring3 = scheduler.select_fallback_ring3(this_cpu);
             let accept_kernel = scheduler::schedule::accept_non_ring3_dispatch(handoff, next);
             let prefer_ring3 = fallback_ring3.is_some();
-            if crate::arch::x64::cpu_local::cpu_count() == 1 && pid == 2 {
-                crate::serial_println!(
-                    "[RS3] next tid={} pid={} cs=0x{:x} accept_kernel={} ring3_fallback={} prefer={}",
-                    next_tid, next_pid, next_cs, accept_kernel, prefer_ring3, prefer_ring3);
-            }
             if !prefer_ring3 && accept_kernel {
                 if handoff {
                     crate::serial_println!("[K355] resched handoff -> idle tid={}", next_tid);

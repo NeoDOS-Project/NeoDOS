@@ -32,12 +32,12 @@ static ALLOC: SbrkAlloc = SbrkAlloc;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "cmdtest";
-const IDS_HEADER: u32 = 1001;
-const IDS_PASS: u32 = 1002;
-const IDS_FAIL: u32 = 1003;
-const IDS_ALL_PASSED: u32 = 1004;
-const IDS_SOME_FAILED: u32 = 1005;
-const IDS_COMPLETE: u32 = 1006;
+const IDS_HEADER: u32 = libneodos::i18n::key_id("cmdtest.header");
+const IDS_PASS: u32 = libneodos::i18n::key_id("cmdtest.pass");
+const IDS_FAIL: u32 = libneodos::i18n::key_id("cmdtest.fail");
+const IDS_ALL_PASSED: u32 = libneodos::i18n::key_id("cmdtest.all.passed");
+const IDS_SOME_FAILED: u32 = libneodos::i18n::key_id("cmdtest.some.failed");
+const IDS_COMPLETE: u32 = libneodos::i18n::key_id("cmdtest.complete");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -995,6 +995,13 @@ fn run_i18n_probe() -> u32 {
         return 1;
     }
 
+    if libneodos::i18n::embedded_catalog_count() == 0
+        || libneodos::i18n::embedded_locale_count("cmdtest") == 0
+    {
+        write_str(b"[I18N] FAIL catalogs are not embedded in the NXE\r\n");
+        return 1;
+    }
+
     let catalog = match libi18n::Catalog::open(I18N_HELLO, "cmdtest") {
         Ok(c) => c,
         Err(_) => {
@@ -1042,8 +1049,13 @@ fn run_i18n_probe() -> u32 {
         write_str(b"[I18N] FAIL current app not set\r\n");
         return 1;
     }
-    if i18n::i18n_load("ver").is_err() || i18n::current_app_name() != Some("ver") {
-        write_str(b"[I18N] FAIL app switch\r\n");
+    if let Err(e) = i18n::i18n_load("ver") {
+        write_str(b"[I18N] FAIL app switch ");
+        write_str(alloc::format!("{:?}\r\n", e).as_bytes());
+        return 1;
+    }
+    if i18n::current_app_name() != Some("ver") {
+        write_str(b"[I18N] FAIL app switch name\r\n");
         return 1;
     }
     if i18n::i18n_try_get_id(IDS_COMPLETE).is_some() {
@@ -1245,6 +1257,10 @@ fn run_i18n_probe() -> u32 {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("cmdtest");
+    // #888 app-switch probe: embed a second app's catalogs so the test also
+    // covers app-scoped isolation without relying on the image locale tree.
+    libneodos::embed_catalogs!("ver");
     let _ = i18n::i18n_load(APP_NAME);
 
     // AUDIT-001 / #809: dedicated E2E mode (see NeoInit's NEMAUTH spawns).

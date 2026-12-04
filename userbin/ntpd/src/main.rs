@@ -31,7 +31,48 @@ use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 
 use libneodos::syscall::{self, DateTime, ObInfoClass, ObSetInfoClass, REG_DWORD, REG_SZ};
-use libneodos::mem;
+use libneodos::{i18n, mem, tr_id};
+
+const APP_NAME: &str = "ntpd";
+const IDS_STARTUP: u32 = i18n::key_id("ntpd.startup");
+const IDS_AUTH_ENABLED: u32 = i18n::key_id("ntpd.auth.enabled");
+const IDS_DISABLED: u32 = i18n::key_id("ntpd.disabled");
+const IDS_NETWORK_WAITING: u32 = i18n::key_id("ntpd.network.waiting");
+const IDS_ONCE_NETWORK: u32 = i18n::key_id("ntpd.once.network");
+const IDS_RESOLVE_FAILED: u32 = i18n::key_id("ntpd.resolve.failed");
+const IDS_QUERYING: u32 = i18n::key_id("ntpd.querying");
+const IDS_COLD_START: u32 = i18n::key_id("ntpd.cold.start");
+const IDS_SYNCED: u32 = i18n::key_id("ntpd.synced");
+const IDS_MS_DELAY: u32 = i18n::key_id("ntpd.ms.delay");
+const IDS_MS_STRATUM: u32 = i18n::key_id("ntpd.ms.stratum");
+const IDS_CLOCK_SET_FAILED: u32 = i18n::key_id("ntpd.clock.set.failed");
+const IDS_SYNC_FAILED: u32 = i18n::key_id("ntpd.sync.failed");
+const IDS_ONCE_OK: u32 = i18n::key_id("ntpd.once.ok");
+const IDS_BACKOFF: u32 = i18n::key_id("ntpd.backoff");
+const IDS_BACKOFF_SUFFIX: u32 = i18n::key_id("ntpd.backoff.suffix");
+const IDS_ONCE_FAILED: u32 = i18n::key_id("ntpd.once.failed");
+const IDS_SHUTDOWN: u32 = i18n::key_id("ntpd.shutdown");
+const IDS_ERR_TIMEOUT: u32 = i18n::key_id("ntpd.err.timeout");
+const IDS_ERR_SEND: u32 = i18n::key_id("ntpd.err.send");
+const IDS_ERR_AUTH_MISSING: u32 = i18n::key_id("ntpd.err.auth.missing");
+const IDS_ERR_AUTH_KEY: u32 = i18n::key_id("ntpd.err.auth.key");
+const IDS_ERR_AUTH_BADMAC: u32 = i18n::key_id("ntpd.err.auth.badmac");
+const IDS_ERR_INVALID: u32 = i18n::key_id("ntpd.err.invalid");
+const IDS_ERR_DELAY: u32 = i18n::key_id("ntpd.err.delay");
+const IDS_ERR_TIME: u32 = i18n::key_id("ntpd.err.time");
+const IDS_ERR_RANGE: u32 = i18n::key_id("ntpd.err.range");
+const IDS_ERR_CLOCK: u32 = i18n::key_id("ntpd.err.clock");
+const IDS_ERR_DNS_CONFIG: u32 = i18n::key_id("ntpd.err.dns.config");
+const IDS_ERR_DNS_SERVER: u32 = i18n::key_id("ntpd.err.dns.server");
+const IDS_ERR_DNS_HOSTNAME: u32 = i18n::key_id("ntpd.err.dns.hostname");
+const IDS_ERR_DNS_TIMEOUT: u32 = i18n::key_id("ntpd.err.dns.timeout");
+const IDS_ERR_DNS_UNREACHABLE: u32 = i18n::key_id("ntpd.err.dns.unreachable");
+const IDS_ERR_DNS_NXDOMAIN: u32 = i18n::key_id("ntpd.err.dns.nxdomain");
+const IDS_ERR_DNS_MALFORMED: u32 = i18n::key_id("ntpd.err.dns.malformed");
+const IDS_ERR_DNS_TRUNCATED: u32 = i18n::key_id("ntpd.err.dns.truncated");
+const IDS_ERR_DNS_FAILURE: u32 = i18n::key_id("ntpd.err.dns.failure");
+const IDS_ERR_DNS_NOA: u32 = i18n::key_id("ntpd.err.dns.noa");
+const IDS_ERR_DNS_NETWORK: u32 = i18n::key_id("ntpd.err.dns.network");
 
 struct SbrkAlloc;
 
@@ -76,6 +117,38 @@ const YIELD_BATCH: u32 = 64;
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
+}
+
+/// Translate an internal error string for console output.
+///
+/// The canonical English text is still what `publish` stores in the Registry
+/// (`LastError`), so the status contract does not depend on the locale.
+fn err_tr(e: &str) -> &str {
+    let id = match e {
+        "timeout" => IDS_ERR_TIMEOUT,
+        "send failed" => IDS_ERR_SEND,
+        "unauthenticated reply" => IDS_ERR_AUTH_MISSING,
+        "key id mismatch" => IDS_ERR_AUTH_KEY,
+        "bad MAC" => IDS_ERR_AUTH_BADMAC,
+        "invalid NTP response" => IDS_ERR_INVALID,
+        "unusable round-trip delay" => IDS_ERR_DELAY,
+        "implausible server time" => IDS_ERR_TIME,
+        "time out of representable range" => IDS_ERR_RANGE,
+        "clock set denied" => IDS_ERR_CLOCK,
+        "dns: no config" => IDS_ERR_DNS_CONFIG,
+        "dns: no server" => IDS_ERR_DNS_SERVER,
+        "dns: invalid hostname" => IDS_ERR_DNS_HOSTNAME,
+        "dns: timeout" => IDS_ERR_DNS_TIMEOUT,
+        "dns: server unreachable" => IDS_ERR_DNS_UNREACHABLE,
+        "dns: nxdomain" => IDS_ERR_DNS_NXDOMAIN,
+        "dns: malformed response" => IDS_ERR_DNS_MALFORMED,
+        "dns: truncated response" => IDS_ERR_DNS_TRUNCATED,
+        "dns: server failure" => IDS_ERR_DNS_FAILURE,
+        "dns: no A record" => IDS_ERR_DNS_NOA,
+        "dns: network unavailable" => IDS_ERR_DNS_NETWORK,
+        _ => return e,
+    };
+    tr_id!(id)
 }
 
 fn write_u32(mut v: u32) {
@@ -162,7 +235,7 @@ fn wait_seconds(secs: u32) -> bool {
 /// handles (each operation opens and closes its own), so the cleanup is the
 /// status flush plus the final `sys_exit`.
 fn graceful_exit() -> ! {
-    write_str(b"[ntpd] shutdown requested; flushing status and exiting\r\n");
+    write_str(tr_id!(IDS_SHUTDOWN).as_bytes());
     publish("Stopped", "", 0, 0, 0, 0, "", 0);
     syscall::sys_exit(0);
 }
@@ -478,7 +551,10 @@ fn arg_once() -> bool {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    write_str(b"\r\n[ntpd] NeoDOS NTP Service v0.1\r\n");
+    i18n::i18n_init();
+    libneodos::embed_catalogs!("ntpd");
+    let _ = i18n::i18n_load(APP_NAME);
+    write_str(tr_id!(IDS_STARTUP).as_bytes());
 
     // `ntpd once` (or `-q`): synchronize a single time and exit — the `ntpdate`
     // role. Without it the daemon runs the periodic loop.
@@ -486,12 +562,12 @@ pub extern "C" fn _start() -> ! {
 
     let cfg = load_config();
     if !cfg.key.is_empty() {
-        write_str(b"[ntpd] authentication enabled (MD5, key id ");
+        write_str(tr_id!(IDS_AUTH_ENABLED).as_bytes());
         write_u32(cfg.key_id);
         write_str(b")\r\n");
     }
     if !cfg.enabled {
-        write_str(b"[ntpd] NTP disabled by configuration; idling\r\n");
+        write_str(tr_id!(IDS_DISABLED).as_bytes());
         if once {
             syscall::sys_exit(1);
         }
@@ -510,9 +586,9 @@ pub extern "C" fn _start() -> ! {
 
     loop {
         if !network_ready() {
-            write_str(b"[ntpd] network not ready; waiting\r\n");
+            write_str(tr_id!(IDS_NETWORK_WAITING).as_bytes());
             if once {
-                write_str(b"[ntpd] one-shot: network not ready\r\n");
+                write_str(tr_id!(IDS_ONCE_NETWORK).as_bytes());
                 syscall::sys_exit(1);
             }
             publish("WaitingNetwork", "", 0, 0, 0, 0, "network unavailable", sync_count);
@@ -528,15 +604,15 @@ pub extern "C" fn _start() -> ! {
             let ip = match resolve_server(server) {
                 Ok(ip) => ip,
                 Err(e) => {
-                    write_str(b"[ntpd] resolve failed: ");
-                    write_str(e.as_bytes());
+                    write_str(tr_id!(IDS_RESOLVE_FAILED).as_bytes());
+                    write_str(err_tr(e).as_bytes());
                     write_str(b"\r\n");
                     publish("Error", server, 0, 0, 0, 0, e, sync_count);
                     continue;
                 }
             };
 
-            write_str(b"[ntpd] querying ");
+            write_str(tr_id!(IDS_QUERYING).as_bytes());
             write_str(server.as_bytes());
             write_str(b" (");
             write_ip(ip);
@@ -551,15 +627,15 @@ pub extern "C" fn _start() -> ! {
                             sync_count += 1;
                             if r.cold {
                                 // No offset is measurable against an unset RTC.
-                                write_str(b"[ntpd] cold start: stepped clock to ");
+                                write_str(tr_id!(IDS_COLD_START).as_bytes());
                                 write_u32(r.unix_secs.max(0) as u32);
                                 write_str(b" stratum=");
                             } else {
-                                write_str(b"[ntpd] synced: offset=");
+                                write_str(tr_id!(IDS_SYNCED).as_bytes());
                                 write_i64(offset_ms);
-                                write_str(b"ms delay=");
+                                write_str(tr_id!(IDS_MS_DELAY).as_bytes());
                                 write_i64(delay_ms);
-                                write_str(b"ms stratum=");
+                                write_str(tr_id!(IDS_MS_STRATUM).as_bytes());
                             }
                             write_u32(r.stratum as u32);
                             write_str(b"\r\n");
@@ -570,8 +646,8 @@ pub extern "C" fn _start() -> ! {
                             break;
                         }
                         Err(e) => {
-                            write_str(b"[ntpd] clock set failed: ");
-                            write_str(e.as_bytes());
+                            write_str(tr_id!(IDS_CLOCK_SET_FAILED).as_bytes());
+                            write_str(err_tr(e).as_bytes());
                             write_str(b"\r\n");
                             publish("Error", server, offset_ms, delay_ms, r.stratum,
                                     r.unix_secs, e, sync_count);
@@ -579,8 +655,8 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 Err(e) => {
-                    write_str(b"[ntpd] sync failed: ");
-                    write_str(e.as_bytes());
+                    write_str(tr_id!(IDS_SYNC_FAILED).as_bytes());
+                    write_str(err_tr(e).as_bytes());
                     write_str(b"\r\n");
                     publish("Error", server, 0, 0, 0, 0, e, sync_count);
                 }
@@ -590,18 +666,18 @@ pub extern "C" fn _start() -> ! {
         if synced {
             backoff = INITIAL_BACKOFF_SECS;
             if once {
-                write_str(b"[ntpd] one-shot sync complete\r\n");
+                write_str(tr_id!(IDS_ONCE_OK).as_bytes());
                 syscall::sys_exit(0);
             }
             if wait_seconds(cfg.interval) {
                 graceful_exit();
             }
         } else {
-            write_str(b"[ntpd] all servers failed; backoff ");
+            write_str(tr_id!(IDS_BACKOFF).as_bytes());
             write_u32(backoff);
-            write_str(b"s\r\n");
+            write_str(tr_id!(IDS_BACKOFF_SUFFIX).as_bytes());
             if once {
-                write_str(b"[ntpd] one-shot sync failed\r\n");
+                write_str(tr_id!(IDS_ONCE_FAILED).as_bytes());
                 syscall::sys_exit(1);
             }
             if wait_seconds(backoff) {

@@ -57,6 +57,7 @@ fn get_version_via_ob(buf: &mut [u8]) -> Result<usize, i64> {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("ver");
     let _ = i18n::i18n_load(APP_NAME);
     let mut context = load_context();
     if libneodos::args::is_help_flag(&libneodos::args::read_args()) {

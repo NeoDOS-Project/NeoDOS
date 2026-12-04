@@ -118,11 +118,48 @@ pub trait PowerOps {
     fn reboot(&self) -> Result<(), CfgError>;
 }
 
+/// Locale preference scope (design §9.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocaleScope {
+    System,
+    User,
+}
+
+/// Where the effective locale comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocaleSource {
+    Default,
+    System,
+    User,
+    App,
+}
+
 /// Optional locale/i18n operations. `None` while the runtime is absent.
 pub trait LocaleOps {
     fn active_locale(&self) -> Result<String, CfgError>;
     fn available_locales(&self) -> Result<Vec<String>, CfgError>;
     fn set_locale(&self, tag: &str) -> Result<(), CfgError>;
+
+    /// Active locale for `scope`. Defaults to the system value for existing
+    /// implementations that predate per-user preferences.
+    fn active_locale_for(&self, _scope: LocaleScope) -> Result<String, CfgError> {
+        self.active_locale()
+    }
+
+    /// Apply a locale in `scope`. Defaults to the system setter.
+    fn set_locale_for(&self, _scope: LocaleScope, tag: &str) -> Result<(), CfgError> {
+        self.set_locale(tag)
+    }
+
+    /// Remove the current user's preference (fall back to the system locale).
+    fn clear_user_locale(&self) -> Result<(), CfgError> {
+        Err(CfgError::ModuleUnavailable)
+    }
+
+    /// Origin of the effective locale.
+    fn locale_source(&self) -> Result<LocaleSource, CfgError> {
+        Ok(LocaleSource::System)
+    }
 }
 
 /// One trust anchor as the UI shows it.

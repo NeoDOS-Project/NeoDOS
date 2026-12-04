@@ -14,18 +14,18 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "coreren";
-const IDS_USAGE: u32 = 1001;
-const IDS_USAGE_LINE2: u32 = 1002;
-const IDS_USAGE_LINE3: u32 = 1003;
-const IDS_ERR_MISSING_NAME: u32 = 1004;
-const IDS_ERR_CANNOT_RENAME: u32 = 1005;
-const IDS_ERR_FILE_NOT_FOUND: u32 = 1006;
-const IDS_ERR_EINVAL: u32 = 1007;
-const IDS_ERR_ENOENT: u32 = 1008;
-const IDS_ERR_EACCES: u32 = 1009;
-const IDS_ERR_EEXIST: u32 = 1010;
-const IDS_ERR_EIO: u32 = 1011;
-const IDS_ERR_UNKNOWN: u32 = 1012;
+const IDS_USAGE: u32 = libneodos::i18n::key_id("coreren.usage");
+const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("coreren.usage.line2");
+const IDS_USAGE_LINE3: u32 = libneodos::i18n::key_id("coreren.usage.line3");
+const IDS_ERR_MISSING_NAME: u32 = libneodos::i18n::key_id("coreren.err.missing.name");
+const IDS_ERR_CANNOT_RENAME: u32 = libneodos::i18n::key_id("coreren.err.cannot.rename");
+const IDS_ERR_FILE_NOT_FOUND: u32 = libneodos::i18n::key_id("coreren.err.file.not.found");
+const IDS_ERR_EINVAL: u32 = libneodos::i18n::key_id("coreren.err.einval");
+const IDS_ERR_ENOENT: u32 = libneodos::i18n::key_id("coreren.err.enoent");
+const IDS_ERR_EACCES: u32 = libneodos::i18n::key_id("coreren.err.eacces");
+const IDS_ERR_EEXIST: u32 = libneodos::i18n::key_id("coreren.err.eexist");
+const IDS_ERR_EIO: u32 = libneodos::i18n::key_id("coreren.err.eio");
+const IDS_ERR_UNKNOWN: u32 = libneodos::i18n::key_id("coreren.err.unknown");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -66,6 +66,7 @@ fn print_usage() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("coreren");
     let _ = i18n::i18n_load(APP_NAME);
     let raw_args = libneodos::args::read_args();
     let args = libneodos::args::trim_ascii(&raw_args);
