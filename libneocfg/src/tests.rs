@@ -121,17 +121,23 @@ fn power_stub_reports_not_available_without_power_manager() {
 }
 
 #[test]
-fn power_stub_switches_to_ready_path_when_power_manager_exists() {
+fn power_module_opens_plan_menu_when_manager_exists() {
     let tr = MockTranslator::new();
-    let mut ui = MockUi::new(vec![Intent::Select(1), Intent::Char('x')]);
+    let mut ui = MockUi::new(vec![Intent::Select(1), Intent::Back]);
     let platform = MockPlatform::with_power(PowerPlan::Performance);
     {
         let mut app = App::new(MODULES, &tr, &mut ui);
         app.run(&platform).unwrap();
     }
-    let body = message_body(&ui, 1);
-    assert!(!body.contains(&Text::Key(k::POWER_NOT_AVAILABLE)));
-    assert!(body.contains(&Text::Key(k::MODULE_PENDING)));
+    match &ui.views[1] {
+        View::Menu { title, items, selected, .. } => {
+            assert_eq!(*title, Text::Key(k::MODULE_POWER_NAME));
+            assert_eq!(items.len(), 5);
+            // Active plan (Performance) is preselected.
+            assert_eq!(*selected, 1);
+        }
+        other => panic!("expected Power menu, got {other:?}"),
+    }
 }
 
 #[test]

@@ -12,6 +12,7 @@ use libneocfg::{
 };
 use libneodos::i18n;
 use libneodos::keyboard;
+use libneodos::sysinfo;
 use libneodos::syscall::{
     self, ob_access, MemInfo as SysMemInfo, ObEnumEntry, ObInfoClass,
 };
@@ -69,17 +70,8 @@ fn trim(bytes: &[u8]) -> &[u8] {
 
 impl CfgPlatform for NeodosPlatform {
     fn version(&self) -> Result<VersionInfo, CfgError> {
-        let fd = syscall::sys_ob_open("\\Global\\Info\\Version", ob_access::READ)?;
-        let mut buf = [0u8; 256];
-        let n = match syscall::sys_ob_query_info(fd, ObInfoClass::Version, &mut buf) {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = syscall::sys_close(fd);
-                return Err(CfgError::from(e));
-            }
-        };
-        let _ = syscall::sys_close(fd);
-        let n = n.min(buf.len());
+        let buf = sysinfo::sys_version().map_err(CfgError::from)?;
+        let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
         Ok(VersionInfo {
             version: String::from_utf8_lossy(trim(&buf[..n])).into_owned(),
         })
@@ -99,20 +91,7 @@ impl CfgPlatform for NeodosPlatform {
     }
 
     fn memory(&self) -> Result<MemInfo, CfgError> {
-        let fd = syscall::sys_ob_open("\\Global\\Info\\Memory", ob_access::READ)?;
-        let mut buf = Aligned([0u8; 256]);
-        let n = match syscall::sys_ob_query_info(fd, ObInfoClass::Memory, &mut buf.0) {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = syscall::sys_close(fd);
-                return Err(CfgError::from(e));
-            }
-        };
-        let _ = syscall::sys_close(fd);
-        if n < size_of::<SysMemInfo>() {
-            return Err(CfgError::Io(-1));
-        }
-        let m = unsafe { core::ptr::read_unaligned(buf.0.as_ptr() as *const SysMemInfo) };
+        let m = sysinfo::sys_mem_info().map_err(CfgError::from)?;
         Ok(MemInfo {
             total_kib: m.total_kib,
             used_kib: m.used_kib,
@@ -121,20 +100,7 @@ impl CfgPlatform for NeodosPlatform {
     }
 
     fn cpu(&self) -> Result<CpuInfo, CfgError> {
-        let fd = syscall::sys_ob_open("\\Global\\Info\\CpuInfo", ob_access::READ)?;
-        let mut buf = Aligned([0u8; 256]);
-        let n = match syscall::sys_ob_query_info(fd, ObInfoClass::CpuInfo, &mut buf.0) {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = syscall::sys_close(fd);
-                return Err(CfgError::from(e));
-            }
-        };
-        let _ = syscall::sys_close(fd);
-        if n < size_of::<syscall::CpuInfoFull>() {
-            return Err(CfgError::Io(-1));
-        }
-        let c = unsafe { core::ptr::read_unaligned(buf.0.as_ptr() as *const syscall::CpuInfoFull) };
+        let c = sysinfo::sys_cpu_info().map_err(CfgError::from)?;
         Ok(CpuInfo {
             vendor: String::from(c.vendor_str()),
             brand: String::from(c.brand_str()),
@@ -145,24 +111,9 @@ impl CfgPlatform for NeodosPlatform {
     }
 
     fn drives(&self) -> Result<Vec<DriveInfo>, CfgError> {
-        let fd = syscall::sys_ob_open("\\Global\\Info\\Drives", ob_access::READ)?;
-        // 26 volumes × size_of::<DriveInfo>() (58 bytes).
-        let mut buf = Aligned([0u8; 58 * 26]);
-        let n = match syscall::sys_ob_query_info(fd, ObInfoClass::Drives, &mut buf.0) {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = syscall::sys_close(fd);
-                return Err(CfgError::from(e));
-            }
-        };
-        let _ = syscall::sys_close(fd);
-
-        let entry = size_of::<syscall::DriveInfo>();
-        let count = n / entry;
-        let slice =
-            unsafe { core::slice::from_raw_parts(buf.0.as_ptr() as *const syscall::DriveInfo, count) };
+        let drives = sysinfo::sys_drive_list().map_err(CfgError::from)?;
         let mut out = Vec::new();
-        for d in slice {
+        for d in drives {
             if d.present == 0 {
                 continue;
             }
@@ -204,14 +155,9 @@ impl CfgPlatform for NeodosPlatform {
                 let mut running = false;
                 let path = format!("\\Service\\{}", name);
                 if let Ok(sfd) = syscall::sys_ob_open(&path, ob_access::READ) {
-                    let mut status = [0u8; 29];
-                    if let Ok(sn) = syscall::sys_ob_query_info(
-                        sfd,
-                        ObInfoClass::ServiceStatus,
-                        &mut status,
-                    ) {
+                    if let Ok(status) = sysinfo::sys_service_status(sfd) {
                         // ServiceState::Running == 2 (services/manager.rs).
-                        running = sn >= 1 && status[0] == 2;
+                        running = status.state == 2;
                     }
                     let _ = syscall::sys_close(sfd);
                 }
@@ -239,8 +185,11 @@ impl CfgPlatform for NeodosPlatform {
     }
 
     fn power(&self) -> Option<&dyn PowerOps> {
-        // TODO(#326): probe `\System\PowerManager` once the plan API is in
-        // libneodos. Shutdown/reboot already exist (classes 37/38).
+        // The kernel registers `\System\PowerManager` and stores the active
+        // plan in the registry, but there is no Ob class to read or set the
+        // plan yet. The module's ready path is implemented in libneocfg over
+        // `PowerOps`; this seam stays `None` until that class lands (shutdown
+        // and reboot set classes 37/38 already exist).
         None
     }
 

@@ -650,7 +650,7 @@ pub fn i18n_reload_all();
 
 | # | Test | Expected |
 | --- | --- | --- |
-| 1 | NeoCfg inicia y muestra menú principal con módulos System, Power, Locale, Keyboard, About | 5 opciones numeradas visibles |
+| 1 | NeoCfg inicia y muestra menú principal con módulos System, Power, Locale, Keyboard, Certificates, About | 6 opciones numeradas visibles |
 | 2 | Pulsar `Q` o `Esc` en menú principal → NeoCfg termina con código 0 | `sys_exit(0)` |
 | 3 | Pulsar `1` (System) → se ejecuta módulo System → `Esc` vuelve al menú principal | Navegación correcta |
 
@@ -684,7 +684,7 @@ pub fn i18n_reload_all();
 
 | # | Test | Expected |
 | --- | --- | --- |
-| 15 | Power muestra mensaje "not available" cuando Power Manager no existe | El stub no crashea, muestra texto informativo |
+| 15 | Power muestra mensaje "not available" cuando Power Manager no existe | Sin crash; con Power Manager abre el menú de planes/apagar/reiniciar |
 | 16 | Locale muestra mensaje "not available" cuando i18n runtime no existe | El stub no crashea, muestra texto informativo |
 | 17 | `Esc` desde stub → vuelve al menú principal | Navegación correcta |
 
@@ -694,7 +694,7 @@ pub fn i18n_reload_all();
 | --- | --- | --- |
 | 18 | `tr!("neocfg.title")` devuelve string no vacío | `&str` con contenido |
 | 19 | `tr!("nonexistent.key")` devuelve `"nonexistent.key"` (fallback seguro) | Sin panic, sin crash |
-| 20 | Enumerar todas las claves i18n de neocfg → cada una tiene entrada en `en-US/neocfg.nlt` | No hay claves huérfanas |
+| 20 | Enumerar todas las claves i18n de neocfg → cada una tiene entrada en los catálogos `en-US/es-ES/ca-ES/neocfg.toml` | No hay claves huérfanas (`check-i18n.sh`) |
 
 ### 7.7 Tests de integración (invariante: el binario se construye y ejecuta correctamente)
 
@@ -703,7 +703,7 @@ pub fn i18n_reload_all();
 | 21 | `cargo build --release` en userbin/neocfg/ → `neocfg.nxe` generado | Exit code 0, archivo existe |
 | 22 | El binario se incluye en la imagen de disco vía `neodev/src/image.rs` | `'neocfg'` en la lista |
 | 23 | `NEOCFG` desde NeoShell → lanza NeoCfg | Proceso se ejecuta sin error |
-| 24 | NeoCfg usa solo libneodos (verificar imports) | No `core::` raw syscalls, solo `libneodos::*` |
+| 24 | NeoCfg usa solo libneodos (verificar imports) | No `core::` raw syscalls; `CfgPlatform` es la única costura con el kernel |
 
 ---
 
@@ -850,6 +850,20 @@ userbin/neocfg/
 ### Total estimated effort: ~5 days
 
 ---
+
+## Implementation status (v1)
+
+- **System**, **Keyboard**, **Locale**, **Certificates** and **About** are
+  implemented. **Power** is prepared: the full ready path (plan menu plus
+  shutdown/reboot) is implemented and tested in `libneocfg` behind `PowerOps`;
+  the target seam returns `None` until the kernel exposes plan read/set
+  classes, so the module shows the `power.not.available` message.
+- `libneocfg` is UI-agnostic and host-tested (27 module/navigation tests); the
+  NeoDOS target supplies data through `CfgPlatform`.
+- QEMU walkthrough: kernel 0.56.0, System detail (CPU/memory/drives/processes/
+  services) and Keyboard `es-ES` selection.
+- `libneodos::sysinfo` provides the high-level system-info helpers used by the
+  target.
 
 ## Appendix A: i18n keys for NeoCfg
 
