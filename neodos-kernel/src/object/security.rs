@@ -131,6 +131,16 @@ pub fn ob_open_path(
             });
             match result {
                 Ok((drive_idx, node, descriptor)) => {
+                    // Image-owned files (the trust bundle) are read-only at
+                    // runtime even for administrators (#786).
+                    if crate::paths::is_runtime_immutable(vfs_path)
+                        && desired_access
+                            & (crate::security::acl::ACCESS_WRITE
+                                | crate::security::acl::ACCESS_DELETE)
+                            != 0
+                    {
+                        return Err(ObError::AccessDenied);
+                    }
                     // NT DACL check at the access point, before creating a handle.
                     if !crate::security::access::vfs_access_check(
                         token,

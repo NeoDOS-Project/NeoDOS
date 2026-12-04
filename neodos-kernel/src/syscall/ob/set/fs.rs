@@ -70,6 +70,9 @@ pub(super) fn dispatch(
             if old_vfs_path.is_empty() {
                 return err_to_u64(SyscallError::Inval);
             }
+            if crate::paths::is_runtime_immutable(old_vfs_path) {
+                return err_to_u64(SyscallError::Perm);
+            }
             if revalidate_path(
                 &crate::security::current_token(),
                 old_vfs_path,
@@ -91,6 +94,9 @@ pub(super) fn dispatch(
             };
             if new_path.is_empty() {
                 return err_to_u64(SyscallError::Inval);
+            }
+            if crate::paths::is_runtime_immutable(&new_path) {
+                return err_to_u64(SyscallError::Perm);
             }
             // A rename must not replace a protected target without DELETE on
             // that target. Checking only the source handle would allow
@@ -137,6 +143,9 @@ pub(super) fn dispatch(
                 let name = obj.name_str();
                 if let Some(path) = name.strip_prefix("\\Global\\FileSystem\\") {
                     let token = crate::security::current_token();
+                    if crate::paths::is_runtime_immutable(path) {
+                        return err_to_u64(SyscallError::Perm);
+                    }
                     if revalidate_path(&token, path, crate::security::acl::ACCESS_WRITE) == Some(false) {
                         return err_to_u64(SyscallError::Perm);
                     }
@@ -306,6 +315,9 @@ pub(super) fn dispatch(
                 Err(_) => return err_to_u64(SyscallError::Fault),
             };
             if !path_str.contains(':') { return err_to_u64(SyscallError::Inval); }
+            if crate::paths::is_runtime_immutable(&path_str) {
+                return err_to_u64(SyscallError::Perm);
+            }
             let token = crate::security::current_token();
             // Accept `\` and `/` (the VFS treats them as equivalent) and check
             // the volume root when there is no separator (AUDIT-008 / #816).
@@ -400,6 +412,9 @@ pub(super) fn dispatch(
             let vfs_path = &obj_name["\\Global\\FileSystem\\".len()..];
             if vfs_path.is_empty() {
                 return err_to_u64(SyscallError::Inval);
+            }
+            if crate::paths::is_runtime_immutable(vfs_path) {
+                return err_to_u64(SyscallError::Perm);
             }
             if revalidate_path(
                 &crate::security::current_token(),
