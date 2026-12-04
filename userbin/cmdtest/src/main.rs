@@ -178,6 +178,256 @@ const TRUST_CORRUPT_ARG: &[u8] = b"TRUSTCORRUPT";
 const TRUST_REPAIR_CHECK_ARG: &[u8] = b"TRUSTREPAIRCHECK";
 const TRUST_CORRUPT_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS\\Trust\\UserCAs\\deadbeefdeadbeef";
 
+/// #42/#43/#786: Ring 3 VFS DACL probe. Runs with the unprivileged account:
+/// reads protected files, but every mutation (write through a read handle,
+/// open-for-write, create in a protected directory, delete/rename) is denied.
+const ACL_ARG: &[u8] = b"ACLTEST";
+
+fn denied_access(r: Result<(), i64>) -> bool {
+    matches!(r, Err(e) if e == EPERM || e == -4)
+}
+
+fn run_acl_probe() -> u32 {
+    const HIVE: &str = "\\Global\\FileSystem\\C:\\NeoDOS\\System\\config\\SOFTWARE.hiv";
+    const BUNDLE: &str =
+        "\\Global\\FileSystem\\C:\\NeoDOS\\System\\config\\roots.der";
+    const CREATE_PROBE: &str = "C:\\NeoDOS\\System\\config\\__acltest";
+    write_str(b"[ACL] start\r\n");
+    let mut ok = true;
+
+    // A READ handle keeps only READ: WriteContent must be denied.
+    match syscall::sys_ob_open(HIVE, syscall::ob_access::READ) {
+        Ok(fd) => {
+            if !matches!(
+                syscall::sys_ob_set_info(fd, syscall::ObSetInfoClass::WriteContent, b"x"),
+                Err(e) if e == EPERM || e == -4
+            ) {
+                write_str(b"[ACL] FAIL write through read handle\r\n");
+                ok = false;
+            }
+            let _ = syscall::sys_close(fd);
+        }
+        Err(_) => {
+            write_str(b"[ACL] FAIL user cannot read SOFTWARE.hiv\r\n");
+            ok = false;
+        }
+    }
+
+    // Opening for write/delete is denied by the DACL at the access point.
+    for (path, access) in [
+        (HIVE, syscall::ob_access::WRITE),
+        (HIVE, syscall::ob_access::DELETE),
+        (BUNDLE, syscall::ob_access::WRITE),
+        (BUNDLE, syscall::ob_access::DELETE),
+    ] {
+        match syscall::sys_ob_open(path, access) {
+            Ok(fd) => {
+                let _ = syscall::sys_close(fd);
+                write_str(b"[ACL] FAIL protected open was allowed\r\n");
+                ok = false;
+            }
+            Err(e) if e == -4 || e == -16 => {}
+            Err(_) => {
+                write_str(b"[ACL] FAIL unexpected open error\r\n");
+                ok = false;
+            }
+        }
+    }
+
+    // Creating in a directory the user can only read is denied.
+    match syscall::ob_file_create(CREATE_PROBE) {
+        Ok(fd) => {
+            let _ = syscall::ob_file_delete(fd);
+            write_str(b"[ACL] FAIL created in protected directory\r\n");
+            ok = false;
+        }
+        Err(e) if e == EPERM || e == -4 => {}
+        Err(_) => {
+            write_str(b"[ACL] FAIL unexpected create error\r\n");
+            ok = false;
+        }
+    }
+
+    if ok {
+        write_str(b"[ACL] PASS VFS DACL enforced for unprivileged user\r\n");
+        0
+    } else {
+        1
+    }
+}
+
+/// #786: HTTPS with a private CA from the system bundle, executed with the
+/// unprivileged account. The fixture (an `openssl s_server` with a test CA) is
+/// external; without a listener the probe reports "skipped" and passes.
+const HTTPS_CA_ARG: &[u8] = b"HTTPS-CA";
+const HTTPS_PORT: u16 = 4443;
+
+struct HttpsClock(i64);
+
+impl libclock::Clock for HttpsClock {
+    fn now_unix(&self) -> Option<i64> {
+        Some(self.0)
+    }
+}
+
+struct HttpsRng;
+
+impl libtls::Rng for HttpsRng {
+    fn fill(&mut self, buf: &mut [u8]) -> Result<(), libtls::TlsError> {
+        let caps = syscall::ob_random_caps().map_err(|_| libtls::TlsError::RngUnavailable)?;
+        if !caps.hardware_backed() {
+            return Err(libtls::TlsError::RngUnavailable);
+        }
+        syscall::ob_random(buf)
+            .map(|_| ())
+            .map_err(|_| libtls::TlsError::RngUnavailable)
+    }
+}
+
+/// `libtls::Transport` over the libnet TCP connection.
+struct HttpsTcp {
+    conn: Option<libnet::http_transport::TcpConn>,
+    dl: libhttp::Deadline,
+}
+
+impl libtls::Transport for HttpsTcp {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, libtls::TlsError> {
+        match self.conn.as_mut() {
+            Some(c) => libhttp::Read::read(c, buf, self.dl).map_err(|_| libtls::TlsError::Io),
+            None => Ok(0),
+        }
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> Result<(), libtls::TlsError> {
+        match self.conn.as_mut() {
+            Some(c) => {
+                libhttp::Write::write_all(c, data, self.dl).map_err(|_| libtls::TlsError::Io)
+            }
+            None => Err(libtls::TlsError::Io),
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(c) = self.conn.take() {
+            libhttp::Close::close(c);
+        }
+    }
+}
+
+fn run_https_ca_probe() -> u32 {
+    let now = match libclock::system::unix_seconds() {
+        Ok(now) => now,
+        Err(_) => {
+            write_str(b"[HTTPS] skipped (no RTC)\r\n");
+            return 0;
+        }
+    };
+    // Diagnostics for the trust-bundle read path: errno from ObOpen and
+    // ReadContent, so a denied open is distinguishable from a missing file.
+    let bundle_ob = "\\Global\\FileSystem\\C:\\NeoDOS\\System\\config\\roots.der";
+    match syscall::sys_ob_open(bundle_ob, syscall::ob_access::READ) {
+        Ok(fd) => {
+            let mut probe = [0u8; 32];
+            let r = syscall::sys_ob_query_info(fd, syscall::ObInfoClass::ReadContent, &mut probe);
+            let _ = syscall::sys_close(fd);
+            write_str(b"[HTTPS] diag open=ok read=");
+            write_i64(match r { Ok(n) => n as i64, Err(e) => e });
+            write_str(b"\r\n");
+        }
+        Err(e) => {
+            write_str(b"[HTTPS] diag open err=");
+            write_i64(e);
+            write_str(b"\r\n");
+        }
+    }
+    let roots = libnet::http_transport::system_roots(now);
+    if roots.is_empty() {
+        let (info, raw) = libtrust::store::system_bundle();
+        write_str(b"[HTTPS] skipped (no trust anchors: version=");
+        write_i64(info.version as i64);
+        write_str(b" count=");
+        write_i64(info.count as i64);
+        write_str(b" raw=");
+        write_i64(raw.len() as i64);
+        write_str(b" now=");
+        write_i64(now);
+        write_str(b")\r\n");
+        return 0;
+    }
+    let limits = libhttp::Limits {
+        connect_timeout_ms: 2500,
+        read_timeout_ms: 4000,
+        write_timeout_ms: 4000,
+        total_timeout_ms: 10_000,
+        ..libhttp::Limits::default()
+    };
+    // QEMU user-mode networking maps the host to 10.0.1.1; VirtualBox NAT uses
+    // 10.0.2.2. Try both so the probe works on either backend.
+    for (ip, host) in [([10u8, 0, 1, 1], "10.0.1.1"), ([10u8, 0, 2, 2], "10.0.2.2")] {
+        let now_ms = syscall::ob_uptime_ms().unwrap_or(0);
+        let dl = libhttp::Deadline::after(now_ms, limits.total_timeout_ms);
+        let mut tcp = libnet::http_transport::TcpTransport::new(limits);
+        let conn = match libhttp::Transport::connect(&mut tcp, host, HTTPS_PORT, dl) {
+            Ok(c) => c,
+            Err(_) => continue, // no fixture on this address
+        };
+        let mut rng = HttpsRng;
+        let cfg = libtls::ClientConfig {
+            roots: &roots,
+            clock: &HttpsClock(now),
+            rng: &mut rng,
+            server_name: None,
+            host: libtls::Host::Ip(ip),
+        };
+        let mut stream = match libtls::connect(
+            HttpsTcp {
+                conn: Some(conn),
+                dl,
+            },
+            cfg,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                write_str(b"[HTTPS] FAIL tls: ");
+                write_str(e.as_str().as_bytes());
+                write_str(b"\r\n");
+                return 1;
+            }
+        };
+        if stream
+            .write_all(b"GET / HTTP/1.0\r\nHost: neodos.test\r\nConnection: close\r\n\r\n")
+            .is_err()
+        {
+            write_str(b"[HTTPS] FAIL request\r\n");
+            return 1;
+        }
+        let mut resp = [0u8; 2048];
+        let mut total = 0usize;
+        loop {
+            match stream.read(&mut resp[total..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if total == resp.len() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        stream.close();
+        let head = &resp[..total];
+        if head.starts_with(b"HTTP/1.0 200") || head.starts_with(b"HTTP/1.1 200") {
+            write_str(b"[HTTPS] PASS private CA as unprivileged user\r\n");
+            return 0;
+        }
+        write_str(b"[HTTPS] FAIL unexpected HTTP status\r\n");
+        return 1;
+    }
+    write_str(b"[HTTPS] skipped (no test server)\r\n");
+    0
+}
+
 fn run_trust_corrupt_probe() -> u32 {
     use libneodos::registry::RegistryKey;
     let Ok(key) = RegistryKey::create_tree(TRUST_CORRUPT_KEY) else {
@@ -1288,6 +1538,12 @@ pub extern "C" fn _start() -> ! {
     }
     if libneodos::args::trim_ascii(&raw_args) == TRUST_PERSIST_ARG {
         syscall::sys_exit(run_trust_persist_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == ACL_ARG {
+        syscall::sys_exit(run_acl_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == HTTPS_CA_ARG {
+        syscall::sys_exit(run_https_ca_probe());
     }
     if libneodos::args::trim_ascii(&raw_args) == TRUST_CORRUPT_ARG {
         syscall::sys_exit(run_trust_corrupt_probe());

@@ -106,13 +106,24 @@ pub unsafe fn raw_write_cr4(val: u64) {
 /// not supported, so callers must gate on `features::smap_enabled()`.
 #[inline]
 pub unsafe fn raw_stac() {
-    asm!("stac", options(nomem, nostack, preserves_flags));
+    // No `nomem`: the compiler must not move user-memory accesses across the
+    // SMAP allow-window (stac/clac only change RFLAGS, but they gate whether a
+    // load/store may fault).
+    asm!("stac", options(nostack, preserves_flags));
 }
 
 /// Clear RFLAGS.AC (SMAP).
 #[inline]
 pub unsafe fn raw_clac() {
-    asm!("clac", options(nomem, nostack, preserves_flags));
+    asm!("clac", options(nostack, preserves_flags));
+}
+
+/// Whether RFLAGS.AC is currently set (SMAP allow-window active).
+#[inline]
+pub unsafe fn raw_has_ac() -> bool {
+    let flags: u64;
+    asm!("pushfq", "pop {}", out(reg) flags, options(nostack, preserves_flags));
+    flags & (1 << 18) != 0
 }
 
 #[inline]

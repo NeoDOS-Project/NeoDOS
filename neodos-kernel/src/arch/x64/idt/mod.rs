@@ -688,8 +688,10 @@ extern "x86-interrupt" fn page_fault_handler(
         PanicClass::PageFault
     };
     crate::raw_serial_println!(
-        "[FAULT] v=14 PAGE-FAULT user={} write={} np={} virt={:#x} rip={:#x} cs={:#x} rsp={:#x} cpu={}",
-        is_user, is_write, is_not_present, virt, rip, stack_frame.code_segment, rsp,
+        "[FAULT] v=14 PAGE-FAULT user={} write={} np={} err={:#x} id={} virt={:#x} rip={:#x} cs={:#x} rsp={:#x} cpu={}",
+        is_user, is_write, is_not_present, error_code.bits(),
+        error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH),
+        virt, rip, stack_frame.code_segment, rsp,
         unsafe { crate::arch::x64::cpu_local::this_cpu_id() },
     );
     crate::trace_event!(TraceEvent::Panic, 4, virt, rip, is_write as u64);

@@ -297,6 +297,9 @@ security table:
 - `ReadContent`, `WriteContent`, `FileCreate`, `FileDelete`, `VfsRename` and
   directory destroy check the same DACL; traversal checks `EXECUTE` per parent.
 - New files get an owner descriptor from the creating token.
+- The image trust bundle (`C:\NeoDOS\System\config\roots.der`) is
+  runtime-immutable: `ObOpen` for write/delete and every mutation handler
+  reject it by path, including for administrators (#786).
 - Descriptor codec: `security/acl.rs` (`NDSD` v1), bounded to 1 KiB and 32 ACEs.
 - Only NT DACLs are used; there are no UNIX owner/group/mode bits.
 

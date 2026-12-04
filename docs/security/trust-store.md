@@ -153,3 +153,14 @@ NXE. El NeoDev 0.3.0 instalado mantiene una lista fija de NXE que no incluye
   #772; las anclas y la cadena sí comprueban `keyCertSign`.
 - El bundle del sistema es de solo lectura; si se corrompe, `system_bundle()`
   no cae a una lista parcial: se considera ausente.
+- La inmutabilidad se aplica también en el VFS (#786):
+  `paths::is_runtime_immutable` compara la ruta (incluida la grafía heredada
+  `C:\System\...`) y `ObOpen`, `WriteContent`, `FileCreate`, `FileDelete` y
+  `VfsRename` la rechazan **incluso para administradores**. Solo se cambia
+  reconstruyendo la imagen; las CAs nuevas van al hive `SOFTWARE`.
+- Prueba de extremo a extremo con CA privada e identidad no privilegiada:
+  `scripts/https-ca-test.sh` genera una PKI efímera, sirve HTTPS con
+  `openssl s_server`, inyecta la CA con `NEODOS_TRUST_BUNDLE` y ejecuta
+  `neodev test` (`HTTPS_CA_BACKEND=virtualbox` para VirtualBox). NeoInit lanza
+  `cmdtest HTTPS-CA` con la cuenta de usuario; el invitado debe reportar
+  `[HTTPS] PASS private CA as unprivileged user`.

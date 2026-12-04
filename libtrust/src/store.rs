@@ -68,20 +68,39 @@ impl Imported {
 // ── System bundle ──
 
 fn read_file(path: &str) -> Option<Vec<u8>> {
-    // One extra byte lets us distinguish "exactly MAX_BUNDLE" from "larger
-    // than MAX_BUNDLE": ReadContent returns the buffer size when the file does
-    // not fit, so silently truncating here would trust a subset of the bundle.
-    let mut buf = alloc::vec![0u8; crate::store::MAX_BUNDLE + 1];
+    // `ObQueryInfo` rejects buffers above `MAX_OB_IO_BUF` (64 KiB) with EINVAL,
+    // so a single 256 KiB read always failed and every bundle looked empty
+    // (#786). Read in chunks below that limit; the kernel advances the handle
+    // offset and returns 0 at EOF.
+    const CHUNK: usize = 32 * 1024;
     let ob = alloc::format!("\\Global\\FileSystem\\{}", path);
     let fd = syscall::sys_ob_open(&ob, syscall::ob_access::READ).ok()?;
-    let n = syscall::sys_ob_query_info(fd, syscall::ObInfoClass::ReadContent, &mut buf);
+    let mut buf = alloc::vec![0u8; CHUNK];
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let n = match syscall::sys_ob_query_info(fd, syscall::ObInfoClass::ReadContent, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => {
+                let _ = syscall::sys_close(fd);
+                return None;
+            }
+        };
+        if n > buf.len() {
+            let _ = syscall::sys_close(fd);
+            return None;
+        }
+        out.extend_from_slice(&buf[..n]);
+        if out.len() > crate::store::MAX_BUNDLE {
+            let _ = syscall::sys_close(fd);
+            return None;
+        }
+    }
     let _ = syscall::sys_close(fd);
-    let n = n.ok()? as usize;
-    if n == 0 || n > crate::store::MAX_BUNDLE {
+    if out.is_empty() || out.len() > crate::store::MAX_BUNDLE {
         return None;
     }
-    buf.truncate(n);
-    Some(buf)
+    Some(out)
 }
 
 /// Largest system bundle we will read (a full public root store is ~150 KiB).

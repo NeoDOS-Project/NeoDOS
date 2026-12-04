@@ -67,9 +67,13 @@ pub fn scan_range_for_rsdp(start: u64, end: u64) -> Option<&'static Rsdp> {
     while addr + 16 <= end {
         let ptr = addr as *const Rsdp;
         unsafe {
-            if (*ptr).signature == RSDP_SIGNATURE
-                && checksum(core::slice::from_raw_parts(ptr as *const u8, 20))
-            {
+            // The low-memory scan can cross the user TEB page (0x7000): allow
+            // the supervisor read under SMAP (#639).
+            let found = crate::hal::safe::with_user_access(|| {
+                (*ptr).signature == RSDP_SIGNATURE
+                    && checksum(core::slice::from_raw_parts(ptr as *const u8, 20))
+            });
+            if found {
                 return Some(&*ptr);
             }
         }

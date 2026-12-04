@@ -2,6 +2,33 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## v0.56.2 — 2026-12-04
+
+2 commits desde v0.56.1. Endurecimiento de kernel y cierre del almacén de
+confianza (#639, #786). ABI de syscalls sin cambios (v8).
+
+### Kernel
+
+- **SMEP/SMAP/NX ejercitados**: NeoDev expone las features (`-cpu host` con
+  KVM, `Skylake-Client` con TCG). Todos los accesos del supervisor a páginas
+  `USER_ACCESSIBLE` van por la ventana SMAP (`with_user_access`), y
+  `stac`/`clac` dejan de ser `nomem` para que el compilador no mueva el acceso
+  fuera de la ventana. Tests nuevos de ejecución/lectura desde Ring 0 y
+  auditoría de `USER_ACCESSIBLE` (#639).
+
+### Seguridad y almacén de confianza
+
+- **DACL de VFS aplicada**: `ObOpen` conserva la máscara concedida y
+  `WriteContent`/`FileCreate`/`FileDelete`/`VfsRename` comprueban el handle y
+  revalidan la DACL actual. `SYSTEM.hiv`/`SOFTWARE.hiv` y `roots.der` solo los
+  escriben SYSTEM/Administrators (#42/#43).
+- **`roots.der` inmutable en runtime**, incluso para administradores; solo se
+  cambia reconstruyendo la imagen (o un paquete firmado futuro, #914).
+- **HTTPS con CA privada e identidad no privilegiada**: probe Ring 3 con TLS
+  1.3 y `GET /` contra un `openssl s_server` con CA efímera, más
+  `scripts/https-ca-test.sh` (QEMU/VirtualBox). Corregido `libtrust`, que pedía
+  256 KiB en un solo `ObQueryInfo` (límite 64 KiB) y leía el bundle vacío (#786).
+
 ## v0.56.1 — 2026-12-04
 
 5 commits desde v0.56.0. NeoCFG v1 completo; kernel y bootloader 0.56.1

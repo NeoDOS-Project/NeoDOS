@@ -102,10 +102,11 @@ pub fn register() {
             test_true!(e.flags().contains(PageTableFlags::NO_EXECUTE));
         }
         // #763: a writable mapping must be usable, not just present.
-        unsafe {
+        let val = crate::hal::safe::with_user_access(|| unsafe {
             (virt as *mut u8).write_volatile(0x5A);
-            test_eq!((virt as *const u8).read_volatile(), 0x5A);
-        }
+            (virt as *const u8).read_volatile()
+        });
+        test_eq!(val, 0x5A);
         crate::arch::x64::paging::mmap_free_page(virt);
     });
 
