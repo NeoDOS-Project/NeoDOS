@@ -91,6 +91,12 @@ language = "en-US"
 "keyboard.current" = 1085
 "keyboard.change.failed" = 1086
 "keyboard.not.available" = 1087
+"power.plan.balanced" = 1088
+"power.plan.performance" = 1089
+"power.plan.powersaver" = 1090
+"power.shutdown" = 1091
+"power.reboot" = 1092
+"power.plan.failed" = 1093
 
 [strings]
 "neocfg.title" = "NeoCfg - Control Panel"
@@ -180,3 +186,9 @@ language = "en-US"
 "keyboard.current" = "Current layout"
 "keyboard.change.failed" = "The keyboard layout was not applied."
 "keyboard.not.available" = "Keyboard information is not available."
+"power.plan.balanced" = "Balanced"
+"power.plan.performance" = "High performance"
+"power.plan.powersaver" = "Power saver"
+"power.shutdown" = "Shut down"
+"power.reboot" = "Reboot"
+"power.plan.failed" = "The power plan could not be changed."

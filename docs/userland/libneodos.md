@@ -336,6 +336,24 @@ itself never reads these values: `math.nxl`/`net.nxl`/`console.nxl` are userland
 libraries and are loaded on demand. Only `fs.nxl` (the syscall gateway) is
 boot-loaded, at a fixed path.
 
+## System information helpers (#327)
+
+`libneodos::sysinfo` wraps the `\Global\Info\*` objects so userland does not
+repeat `ob_open` + `ob_query_info` + `ob_close`:
+
+```rust
+pub fn sys_version() -> Result<[u8; 64], i64>;
+pub fn sys_mem_info() -> Result<MemInfo, i64>;
+pub fn sys_cpu_info() -> Result<CpuInfoFull, i64>;
+pub fn sys_drive_list() -> Result<[DriveInfo; 26], i64>;
+pub fn sys_date_time() -> Result<DateTime, i64>;
+pub fn sys_service_status(fd: u8) -> Result<ServiceStatus, i64>;
+```
+
+Every helper closes the handle on success and on error. `sys_service_status`
+takes an already-open service object fd and returns the 29-byte
+`ServiceStatus` layout (state, pid, exit counters, start tick).
+
 ## ABI Table (Version 8)
 
 Current ABI is **v8**. Key ABI structs (all `#[repr(C)]`, defined in `libneodos/src/syscall.rs`):

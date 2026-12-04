@@ -91,6 +91,12 @@ language = "ca-ES"
 "keyboard.current" = 1085
 "keyboard.change.failed" = 1086
 "keyboard.not.available" = 1087
+"power.plan.balanced" = 1088
+"power.plan.performance" = 1089
+"power.plan.powersaver" = 1090
+"power.shutdown" = 1091
+"power.reboot" = 1092
+"power.plan.failed" = 1093
 
 [strings]
 "neocfg.title" = "NeoCfg - Panell de Control"
@@ -180,3 +186,9 @@ language = "ca-ES"
 "keyboard.current" = "Distribució actual"
 "keyboard.change.failed" = "La distribució de teclat no s'ha aplicat."
 "keyboard.not.available" = "La informació de teclat no està disponible."
+"power.plan.balanced" = "Equilibrat"
+"power.plan.performance" = "Alt rendiment"
+"power.plan.powersaver" = "Estalvi d'energia"
+"power.shutdown" = "Apagar"
+"power.reboot" = "Reiniciar"
+"power.plan.failed" = "No s'ha pogut canviar el pla d'energia."
