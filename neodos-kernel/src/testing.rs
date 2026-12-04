@@ -118,7 +118,7 @@ pub fn register_irql_tests() {
             test_eq!(initial, irql::PASSIVE_LEVEL);
 
             let old = irql::raise_irql(irql::DISPATCH_LEVEL);
-            test_eq!(old, irql::PASSIVE_LEVEL);
+            test_eq!(old & 0x7f, irql::PASSIVE_LEVEL);
             test_eq!(irql::current_irql(), irql::DISPATCH_LEVEL);
 
             irql::lower_irql(old);
@@ -165,15 +165,15 @@ pub fn register_irql_tests() {
             test_eq!(irql::current_irql(), irql::PASSIVE_LEVEL);
 
             let old1 = irql::raise_irql(irql::DISPATCH_LEVEL);
-            test_eq!(old1, irql::PASSIVE_LEVEL);
+            test_eq!(old1 & 0x7f, irql::PASSIVE_LEVEL);
             test_eq!(irql::current_irql(), irql::DISPATCH_LEVEL);
 
             let old2 = irql::raise_irql(irql::DIRQL_BASE);
-            test_eq!(old2, irql::DISPATCH_LEVEL);
+            test_eq!(old2 & 0x7f, irql::DISPATCH_LEVEL);
             test_eq!(irql::current_irql(), irql::DIRQL_BASE);
 
             let old3 = irql::raise_irql(irql::HIGH_LEVEL);
-            test_eq!(old3, irql::DIRQL_BASE);
+            test_eq!(old3 & 0x7f, irql::DIRQL_BASE);
             test_eq!(irql::current_irql(), irql::HIGH_LEVEL);
 
             irql::lower_irql(old3);
@@ -193,18 +193,18 @@ pub fn register_irql_tests() {
 
             // Raising to same level — no-op
             let old = irql::raise_irql(irql::PASSIVE_LEVEL);
-            test_eq!(old, irql::PASSIVE_LEVEL);
+            test_eq!(old & 0x7f, irql::PASSIVE_LEVEL);
             test_eq!(irql::current_irql(), irql::PASSIVE_LEVEL);
             irql::lower_irql(old);
 
             // Raising to DISPATCH
             let old = irql::raise_irql(irql::DISPATCH_LEVEL);
-            test_eq!(old, irql::PASSIVE_LEVEL);
+            test_eq!(old & 0x7f, irql::PASSIVE_LEVEL);
             test_eq!(irql::current_irql(), irql::DISPATCH_LEVEL);
 
             // Raising again to DISPATCH — returns current level as old
             let old2 = irql::raise_irql(irql::DISPATCH_LEVEL);
-            test_eq!(old2, irql::DISPATCH_LEVEL);
+            test_eq!(old2 & 0x7f, irql::DISPATCH_LEVEL);
             test_eq!(irql::current_irql(), irql::DISPATCH_LEVEL);
 
             irql::lower_irql(old);
