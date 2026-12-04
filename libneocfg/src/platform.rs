@@ -230,6 +230,10 @@ pub trait CfgPlatform {
     fn drives(&self) -> Result<Vec<DriveInfo>, CfgError>;
     fn process_count(&self) -> Result<u32, CfgError>;
     fn services(&self) -> Result<Vec<ServiceInfo>, CfgError>;
+    /// Monotonic uptime in milliseconds, when the platform exposes it.
+    fn uptime_ms(&self) -> Result<u64, CfgError> {
+        Err(CfgError::ModuleUnavailable)
+    }
 
     fn keyboard_layout(&self) -> Result<String, CfgError>;
     fn set_keyboard_layout(&self, layout: &str) -> Result<(), CfgError>;
