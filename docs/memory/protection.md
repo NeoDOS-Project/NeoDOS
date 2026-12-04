@@ -67,15 +67,17 @@ Detection and enablement live in `arch/x64/features.rs`; the raw asm stays in
   pages are mapped `NO_EXECUTE` (`paging.rs heap_alloc_page`/`mmap_alloc_page` via
   `hal::map_page` bit 63). User code lives in the executable user window, so this
   is safe (`mmap` prot has no execute bit).
+- **Kernel-image W^X (#650)**: after the identity map is installed,
+  `paging::protect_kernel_image` splits the 2 MiB pages covering
+  `__kernel_start..__kernel_end` and sets `NO_EXECUTE` from
+  `__kernel_text_end` (data/bss/dbg) onwards; text and rodata stay executable.
+  Gated on `nx_enabled()`. Tests: a `ret` written into a kernel data page faults
+  on `call` (fault probe, `I/D` set) and a text function still executes.
 
 ## Remaining hardening (follow-up on #639)
 
-- **Kernel image W^X**: the kernel RW segment is still executable. Marking it NX
-  requires splitting its 2 MB huge pages and setting NX on the data range while
-  keeping the text range executable.
-- **Recoverable fault probe test**: `page_fault_handler` is fatal for kernel-mode
-  faults, so a "Ring-0 read of a user page traps" test needs a fixup/recovery
-  mechanism that does not exist yet. Until then, the property is verified by the
-  gated feature test plus the fault-safe copy helpers.
+- **Kernel text read-only**: NX is enforced on data, but text is still mapped
+  writable (CR0.WP is not managed explicitly yet). Marking it `R-X` is the next
+  W^X step.
 - **Per-process `PML4`/`CR3`**: `AddressSpace` tracks ELF segments only; real
   per-process address spaces are out of scope here.

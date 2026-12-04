@@ -494,6 +494,9 @@ pub unsafe fn init_custom_page_tables() {
          user window 0x{:x}..0x{:x}",
         USER_BASE, USER_LIMIT
     );
+
+    // #650: make the kernel image W^X now that the tables are active.
+    protect_kernel_image();
 }
 
 /// Map a physical range above 4 GiB using PML4[1] → PDPT_HIGH → PD_HIGH.
@@ -530,6 +533,52 @@ unsafe fn map_phys_range_above_4g(start: u64, end: u64, flags: PageTableFlags) {
 #[inline]
 fn is_user_range(addr: u64) -> bool {
     (USER_BASE..USER_LIMIT).contains(&addr)
+}
+
+/// Make the kernel image W^X when NX is available (#650).
+///
+/// The identity map covers the image with 2 MiB huge pages
+/// (`PRESENT|WRITABLE`). Split the pages that contain `__kernel_start..
+/// __kernel_end` and set `NO_EXECUTE` on everything from `__kernel_text_end`
+/// (data/bss/dbg) onwards; the text+rodata part stays executable.
+pub fn protect_kernel_image() {
+    if !crate::arch::x64::features::nx_enabled() {
+        return;
+    }
+    extern "C" {
+        static __kernel_start: u8;
+        static __kernel_text_end: u8;
+        static __kernel_end: u8;
+    }
+    let start = unsafe { &__kernel_start as *const u8 as u64 } & !(PAGE_4K - 1);
+    let text_end = unsafe { &__kernel_text_end as *const u8 as u64 };
+    let end = (unsafe { &__kernel_end as *const u8 as u64 } + PAGE_4K - 1) & !(PAGE_4K - 1);
+
+    // Split every huge page that covers the image so page granularity applies.
+    let mut huge = start & !(HUGE_PAGE_SIZE - 1);
+    while huge < end {
+        let _ = split_2mb_page(huge);
+        huge += HUGE_PAGE_SIZE;
+    }
+
+    let mut addr = start;
+    while addr < end {
+        if let Some(entry) = crate::hal::walk_ptes_4k(addr) {
+            let phys = entry.addr();
+            let mut flags = entry.flags();
+            if addr < text_end {
+                flags.remove(PageTableFlags::NO_EXECUTE);
+            } else {
+                flags |= PageTableFlags::NO_EXECUTE;
+            }
+            entry.set_addr(phys, flags);
+            crate::hal::flush_tlb(addr);
+        }
+        addr += PAGE_4K;
+    }
+    kdebug!(crate::log::LogSubsys::Memory,
+        "Kernel image W^X: text 0x{:x}..0x{:x}, data NX up to 0x{:x}",
+        start, text_end, end);
 }
 
 /// Walk the active page tables and report the first leaf that is
