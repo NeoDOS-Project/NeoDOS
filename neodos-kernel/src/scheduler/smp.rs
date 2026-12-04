@@ -91,8 +91,20 @@ impl Scheduler {
             if crate::scheduler::schedule::candidate_owned_elsewhere(kptr, thief as u32) {
                 break;
             }
-            // Pop victim
-            let tid_popped = victim_rq.pop().unwrap();
+            // Pop victim. `peek_highest` and `pop` run under the same
+            // runqueue locks, so a `None` here means a broken queue invariant
+            // (stale bitmap/count), not normal contention. Never panic the
+            // whole kernel from the work-stealing fast path (#603/#490).
+            let tid_popped = match victim_rq.pop() {
+                Some(t) => t,
+                None => {
+                    if crate::scheduler::sched_forensic_verbose() {
+                        crate::serial_println!(
+                            "[KCPU] steal-pop-empty victim={} peeked_tid={}", victim, tid);
+                    }
+                    break;
+                }
+            };
             debug_assert_eq!(tid, tid_popped);
             let prio = self
                 .find_kthread(tid_popped)
