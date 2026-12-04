@@ -151,6 +151,50 @@ pub fn register_sync_tests() {
         test_true!(probe_read_u8(0x1_0000_0000).is_none());
         test_true!(!probe_armed());
     });
+    // ── NEODOS-09 (#639): SMEP blocks Ring-0 execution of user pages ─────────
+    test_case!("neodos09_smep_blocks_ring0_execution_of_user_page", {
+        use crate::arch::x64::probe::{probe_exec, probe_last_error};
+        use crate::arch::x64::paging::USER_BASE;
+        use x86_64::structures::idt::PageFaultErrorCode;
+        // Only meaningful when the CPU exposes SMEP and the kernel enabled it:
+        // without it the probe would actually execute the user page.
+        if crate::arch::x64::features::smep_enabled() {
+            test_true!(probe_exec(USER_BASE).is_none());
+            let e = probe_last_error();
+            // The user page is present and executable (no NX), so an
+            // instruction-fetch protection fault can only be SMEP.
+            test_true!(e & PageFaultErrorCode::INSTRUCTION_FETCH.bits() != 0);
+            test_true!(e & PageFaultErrorCode::PROTECTION_VIOLATION.bits() != 0);
+        }
+    });
+
+    // ── NEODOS-09 (#639): SMAP blocks Ring-0 data access to user pages ───────
+    test_case!("neodos09_smap_blocks_ring0_read_of_user_page", {
+        use crate::arch::x64::probe::{probe_last_error, probe_read_u8};
+        use crate::arch::x64::paging::USER_BASE;
+        use x86_64::structures::idt::PageFaultErrorCode;
+        if crate::arch::x64::features::smap_enabled() {
+            test_true!(probe_read_u8(USER_BASE).is_none());
+            let e = probe_last_error();
+            // Present user page, supervisor read: SMAP raises a protection
+            // fault on the data access (not an instruction fetch).
+            test_true!(e & PageFaultErrorCode::PROTECTION_VIOLATION.bits() != 0);
+            test_true!(e & PageFaultErrorCode::INSTRUCTION_FETCH.bits() == 0);
+        }
+    });
+
+    // ── NEODOS-09 (#639): no kernel mapping is reachable from Ring 3 ─────────
+    test_case!("neodos09_no_kernel_mapping_is_user_accessible", {
+        use crate::arch::x64::paging::user_accessible_kernel_mapping;
+        let leak = user_accessible_kernel_mapping();
+        if let Some((virt, size)) = leak {
+            crate::serial_println!(
+                "[SEC] user-accessible kernel mapping: 0x{:x}..0x{:x}",
+                virt, virt + size);
+        }
+        test_true!(leak.is_none());
+    });
+
     test_case!("syscall_io_buffer_zero_and_large_lengths", {
         use crate::syscall::handlers::clamp_io_len;
         test_eq!(clamp_io_len(0), 0);

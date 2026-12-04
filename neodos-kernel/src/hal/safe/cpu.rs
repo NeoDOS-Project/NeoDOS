@@ -56,7 +56,10 @@ pub fn smap_is_active() -> bool {
 /// performs validation + the user access, and the AC window is handled here.
 #[inline]
 pub fn with_user_access<R>(f: impl FnOnce() -> R) -> R {
-    if smap_is_active() {
+    // Nesting-safe: if AC is already set (an outer window is open) leave it
+    // alone, so the inner window does not close the outer one early.
+    let already = unsafe { raw::raw_has_ac() };
+    if smap_is_active() && !already {
         unsafe { stac(); }
         let r = f();
         unsafe { clac(); }

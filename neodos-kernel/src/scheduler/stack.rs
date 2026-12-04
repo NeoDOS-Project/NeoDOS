@@ -137,7 +137,9 @@ pub fn spawn_net_kthread(entry: u64) -> Option<u32> {
 // Frame init helpers — preserved exactly (unsafe boundaries, alignment, layout)
 pub(crate) fn init_ring0_frame(kernel_stack_top: u64, entry: u64) -> u64 {
     let mut sp = kernel_stack_top & !0xF;
-    unsafe {
+    // Tests may hand a USER_ACCESSIBLE address as the synthetic stack; the
+    // SMAP allow-window keeps the store legal on SMAP hardware (#639).
+    crate::hal::safe::with_user_access(|| unsafe {
         let stack = sp as *mut u64;
         stack.offset(-1).write(0x10);
         stack.offset(-2).write(kernel_stack_top);
@@ -148,13 +150,15 @@ pub(crate) fn init_ring0_frame(kernel_stack_top: u64, entry: u64) -> u64 {
             stack.offset(-(j as isize)).write(0);
         }
         sp -= 20 * 8;
-    }
+    });
     sp
 }
 
 pub fn init_ring3_frame(kernel_stack_top: u64, entry: u64, user_stack_top: u64) -> u64 {
     let mut sp = kernel_stack_top & !0xF;
-    unsafe {
+    // Tests (and the first process stack) may place this frame in the
+    // USER_ACCESSIBLE window; Ring-0 stores need the SMAP allow-window (#639).
+    crate::hal::safe::with_user_access(|| unsafe {
         let stack = sp as *mut u64;
         stack.offset(-1).write(0x23);
         stack.offset(-2).write(user_stack_top);
@@ -165,7 +169,7 @@ pub fn init_ring3_frame(kernel_stack_top: u64, entry: u64, user_stack_top: u64) 
             stack.offset(-(j as isize)).write(0);
         }
         sp -= 20 * 8;
-    }
+    });
     sp
 }
 

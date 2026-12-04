@@ -46,7 +46,11 @@ pub fn register() {
         {
             let k = sched.find_kthread_mut(3).unwrap();
             let cs_slot = (k.rsp + 15 * 8 + 8) as *mut u64;
-            unsafe { core::ptr::write_volatile(cs_slot, 0x08); }
+            // The synthetic frame lives in the USER_ACCESSIBLE window; writing
+            // it from Ring 0 needs the SMAP allow-window (#639).
+            crate::hal::safe::with_user_access(|| unsafe {
+                core::ptr::write_volatile(cs_slot, 0x08);
+            });
         }
         // Publish Ready as `on_timer_tick` does on timeslice expiry.
         {

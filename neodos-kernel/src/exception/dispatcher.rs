@@ -370,8 +370,9 @@ pub fn register_exception_tests() {
 /// Initialize the TEB contents at `addr` (mapped by arch/paging).
 pub fn init_teb_at(addr: u64) {
     let teb_ptr = addr as *mut Teb;
-    unsafe {
+    // The TEB is mapped USER_ACCESSIBLE; initialise it under SMAP (#639).
+    crate::hal::safe::with_user_access(|| unsafe {
         core::ptr::write(teb_ptr, Teb::new());
         (*teb_ptr).teb_self = addr;
-    }
+    });
 }
