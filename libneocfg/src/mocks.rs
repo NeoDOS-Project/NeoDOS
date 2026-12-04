@@ -227,6 +227,7 @@ pub struct MockPlatform {
     pub drives: Vec<DriveInfo>,
     pub processes: u32,
     pub services: Vec<ServiceInfo>,
+    pub uptime_ms: Option<u64>,
     pub keyboard: RefCell<String>,
     pub power: Option<MockPower>,
     pub locale: Option<MockLocale>,
@@ -266,6 +267,7 @@ impl Default for MockPlatform {
                 total_kib: 256 * 1024,
             }],
             processes: 7,
+            uptime_ms: Some(3_600_000),
             services: vec![ServiceInfo {
                 name: "mock-svc".to_owned(),
                 running: true,
@@ -331,6 +333,10 @@ impl CfgPlatform for MockPlatform {
 
     fn services(&self) -> Result<Vec<ServiceInfo>, CfgError> {
         Ok(self.services.clone())
+    }
+
+    fn uptime_ms(&self) -> Result<u64, CfgError> {
+        self.uptime_ms.ok_or(CfgError::ModuleUnavailable)
     }
 
     fn keyboard_layout(&self) -> Result<String, CfgError> {
