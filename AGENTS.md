@@ -253,6 +253,21 @@ For every subsystem, consult its doc — not this file:
 | Roadmap Data | `roadmap/` | Labels, milestones, improvements.md, issue templates |
 | Docs Index | `docs/README.md` | Master documentation index |
 
+## NXP packages and `neoget` (pilot)
+
+- `.nxp` is the `NXP1` container implemented by `libneopkg` (header, TLV
+  manifest, file table, string pool, raw data; NXP-level signature reserved).
+- Build a generic package with `tools/nxpbuild <dir> <name> <version> <out.nxp>`;
+  a locale pack with `neolocale nxp-pack <locale-dir> <tag> <out.nxp>`.
+- Guest flow: `neocurl /OUT:<file> <url>` downloads; `neoget install <file.nxp>`
+  verifies CRCs and extracts. `app.<name>` installs under
+  `C:\Programs\<name>\`; `locale.<tag>` installs under
+  `C:\NeoDOS\System\Globalization`.
+- The image packs `data/packages/*.nxp` into `C:\Temp\Packages` (pilot).
+- Limits: unsigned NXP container (locale manifests can be Ed25519), no
+  repository/index/dependency resolution yet; base kernel/ABI updates still
+  need a reboot.
+
 ## Skills (specialized task checklists)
 
 | Skill | When to use | File |

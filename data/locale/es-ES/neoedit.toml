@@ -1,0 +1,23 @@
+[meta]
+app = "neoedit"
+language = "es-ES"
+
+[ids]
+"usage" = 1001
+"prompt" = 1002
+"help" = 1003
+"saved" = 1004
+"read.error" = 1005
+"write.error" = 1006
+"no.file" = 1007
+"line" = 1008
+
+[strings]
+"usage" = "Uso: NEOEDIT <fichero>"
+"prompt" = "neoedit"
+"help" = "Comandos: l listar, a <texto> añadir, d <n> borrar, s guardar, q salir"
+"saved" = "Guardado."
+"read.error" = "No se puede leer el fichero"
+"write.error" = "No se puede escribir el fichero"
+"no.file" = "Editando"
+"line" = "Línea"

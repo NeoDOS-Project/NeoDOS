@@ -1,0 +1,25 @@
+[meta]
+app = "neoget"
+language = "en-US"
+
+[ids]
+"usage" = 1001
+"verify.ok" = 1002
+"install.ok" = 1003
+"err.read" = 1004
+"err.parse" = 1005
+"err.verify" = 1006
+"err.name" = 1007
+"err.write" = 1008
+"list" = 1009
+
+[strings]
+"usage" = "Usage: neoget <install|verify|list> <package.nxp>"
+"verify.ok" = "Package verified."
+"install.ok" = "Installed"
+"err.read" = "Cannot read package"
+"err.parse" = "Invalid NXP package"
+"err.verify" = "Package CRC verification failed"
+"err.name" = "Unsupported package name (expected app.* or locale.*)"
+"err.write" = "Cannot write installed file"
+"list" = "Package files:"

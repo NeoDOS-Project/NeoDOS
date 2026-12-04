@@ -1,0 +1,23 @@
+[meta]
+app = "neoedit"
+language = "en-US"
+
+[ids]
+"usage" = 1001
+"prompt" = 1002
+"help" = 1003
+"saved" = 1004
+"read.error" = 1005
+"write.error" = 1006
+"no.file" = 1007
+"line" = 1008
+
+[strings]
+"usage" = "Usage: NEOEDIT <file>"
+"prompt" = "neoedit"
+"help" = "Commands: l list, a <text> append, d <n> delete, s save, q quit"
+"saved" = "Saved."
+"read.error" = "Cannot read file"
+"write.error" = "Cannot write file"
+"no.file" = "Editing"
+"line" = "Line"

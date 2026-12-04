@@ -1,0 +1,18 @@
+[package]
+name = "libneopkg"
+version = "0.1.0"
+edition = "2021"
+description = "NXP package container v1 (parser, verifier and builder)"
+
+[lib]
+name = "libneopkg"
+path = "src/lib.rs"
+
+[dependencies]
+libnlt = { path = "../libnlt" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+debug = false

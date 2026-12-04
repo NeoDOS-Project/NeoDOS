@@ -1,6 +1,6 @@
 [package]
 name = "neolocale"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "NLT file validator and inspector (host tool)"
 
@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 libnlt = { path = "../../libnlt", features = ["signatures"] }
 libi18n-pack = { path = "../../libi18n-pack", features = ["signatures"] }
+libneopkg = { path = "../../libneopkg" }
 
 [profile.release]
 panic = "abort"
