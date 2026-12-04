@@ -821,6 +821,60 @@ pub fn current_teb_base() -> u64 {
 
 // ── Convenience: current PID/TID (F-01: per-CPU via KPRCB, fallback to global) ──
 
+/// Print and repair scheduler/timer state after the boot test suite (#902).
+///
+/// Tests wrap bodies in `without_interrupts` and some toggle preemption;
+/// a stale per-CPU preempt count or NEED_RESCHED can prevent the first
+/// NeoInit dispatch on a 1-vCPU boot.
+pub fn recover_after_boot_tests() {
+    use core::sync::atomic::Ordering;
+    let if_enabled = x86_64::instructions::interrupts::are_enabled();
+    let mode = SCHED_TEST_MODE.load(Ordering::SeqCst);
+    let (pid, tid) = {
+        let s = current_scheduler();
+        let lock = s.lock();
+        (lock.current_pid(), lock.current_tid_for_this_cpu())
+    };
+    crate::serial_println!(
+        "[POST_TESTS] if={} sched_test_mode={} pid={} tid={}",
+        if_enabled, mode, pid, tid);
+    for cpu in 0..crate::arch::x64::cpu_local::MAX_CPUS {
+        let page = unsafe { crate::arch::x64::cpu_local::KPRCB_PAGES[cpu] };
+        if page == 0 {
+            continue;
+        }
+        let need = unsafe {
+            *((page + crate::arch::x64::cpu_local::OFFSET_NEED_RESCHED as u64) as *const u8)
+        };
+        let preempt = PREEMPT_COUNT[cpu].load(Ordering::Acquire);
+        let qlen = crate::arch::x64::cpu_local::with_runqueue(cpu, |rq| rq.len());
+        if need != 0 || preempt != 0 || qlen != 0 {
+            crate::serial_println!(
+                "[POST_TESTS] cpu={} need_resched={} preempt={} qlen={}",
+                cpu, need, preempt, qlen);
+        }
+        PREEMPT_COUNT[cpu].store(0, Ordering::Release);
+        unsafe {
+            *((page + crate::arch::x64::cpu_local::OFFSET_NEED_RESCHED as u64) as *mut u8) = 0;
+        }
+    }
+    SCHED_TEST_MODE.store(false, Ordering::SeqCst);
+    {
+        let s = current_scheduler();
+        let mut lock = s.lock();
+        if let Some(k) = lock.current_kthread_mut() {
+            k.state = ThreadState::Running;
+            k.yield_requested = false;
+            k.waiting_for = None;
+            k.ticks_since_scheduled = 0;
+        }
+    }
+    if !if_enabled {
+        x86_64::instructions::interrupts::enable();
+    }
+    crate::serial_println!("[POST_TESTS] recovered (preempt=0, need_resched=0, IF=1)");
+}
+
 pub fn current_pid() -> u32 {
     if let Some(pid) = crate::arch::x64::cpu_local::try_per_cpu_pid() {
         return pid;

@@ -727,6 +727,8 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     };
     boot_benchmark::print_report(driver_name);
 
+    crate::scheduler::recover_after_boot_tests();
+
     // ── PHASE 4: NeoInit (PID 1, Ring 3) ──
     // Loads NEOINIT.NXE as the init process. NeoInit spawns NEOSHELL.NXE
     // via sys_spawn (RAX=7). When the shell exits, sys_spawn restores
