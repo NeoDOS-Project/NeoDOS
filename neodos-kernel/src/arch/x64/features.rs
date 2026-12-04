@@ -71,6 +71,24 @@ pub fn refresh_state() {
         s & F_SMEP_ON != 0, s & F_SMAP_ON != 0, s & F_NXE != 0);
 }
 
+/// Run `f` with CR4.SMEP temporarily clear (kernel tests that deliberately
+/// execute user-mapped NXL code from Ring 0), restoring it afterwards.
+///
+/// Per-CPU: callers run with interrupts disabled so the thread cannot migrate
+/// with SMEP off.
+pub fn without_smep<R>(f: impl FnOnce() -> R) -> R {
+    if !smep_enabled() {
+        return f();
+    }
+    crate::hal::without_interrupts(|| {
+        let cr4 = read_cr4();
+        unsafe { write_cr4(cr4 & !CR4_SMEP); }
+        let r = f();
+        unsafe { write_cr4(cr4); }
+        r
+    })
+}
+
 /// Enable SMEP / SMAP / EFER.NXE on the current CPU, gated by CPUID support.
 /// Safe to call on BSP and on each AP after it reaches long mode.
 pub unsafe fn enable_on_this_cpu() {

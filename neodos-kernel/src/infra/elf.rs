@@ -473,29 +473,33 @@ pub fn load_elf(
             return Err(ElfLoadError::SegmentDataOutOfBounds);
         }
 
-        // Copy file data to virtual address
+        // Copy file data to virtual address. The destination may be a page
+        // mapped USER_ACCESSIBLE (NXE user window, NXL slot), so the copy runs
+        // with RFLAGS.AC set when SMAP is active (#639).
         if filesz > 0 {
             // SAFETY: offsets validated above; caller guarantees vaddr is mapped+writable.
-            unsafe {
+            crate::hal::safe::with_user_access(|| unsafe {
                 let src = data.as_ptr().add(offset);
                 let dst = vaddr as *mut u8;
                 copy_nonoverlapping(src, dst, filesz);
-            }
+            });
         }
 
         // Zero-fill .bss (memsz > filesz)
         if memsz > filesz {
             // SAFETY: caller guarantees vaddr..vaddr+memsz is mapped+writable.
-            unsafe {
+            crate::hal::safe::with_user_access(|| unsafe {
                 let zero_start = (vaddr + filesz as u64) as *mut u8;
                 core::ptr::write_bytes(zero_start, 0u8, memsz - filesz);
-            }
+            });
         }
     }
 
     // ── Apply RELA relocations (for PIE/DYN binaries) ──
     if load_offset != 0 {
-        apply_rela_relocations(data, phdrs, &segments, load_offset)?;
+        crate::hal::safe::with_user_access(|| {
+            apply_rela_relocations(data, phdrs, &segments, load_offset)
+        })?;
     }
 
     Ok(ElfLoadResult { entry, segments })

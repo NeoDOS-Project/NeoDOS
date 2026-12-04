@@ -532,6 +532,68 @@ fn is_user_range(addr: u64) -> bool {
     (USER_BASE..USER_LIMIT).contains(&addr)
 }
 
+/// Walk the active page tables and report the first leaf that is
+/// `USER_ACCESSIBLE` but lies outside the Ring-3 user window.
+///
+/// Returns `(virt, size)` of the offending mapping, or `None` when the audit
+/// passes. Intermediate tables are `USER_ACCESSIBLE` by construction (they gate
+/// the whole 4 GiB identity map), so only present 4 KiB / 2 MiB / 1 GiB leaves
+/// are inspected. NEODOS-09 / #639.
+pub fn user_accessible_kernel_mapping() -> Option<(u64, u64)> {
+    /// Ranges that legitimately belong to Ring 3: the user window (code,
+    /// data, stacks), the per-process heaps, the mmap region, the TEB page and
+    /// the NXL library slots.
+    fn is_user_owned(virt: u64, size: u64) -> bool {
+        let end = virt + size;
+        let within = |base: u64, len: u64| virt >= base && end <= base + len;
+        within(0x7000, 0x1000) // TEB
+            || within(USER_BASE, USER_LIMIT - USER_BASE)
+            || within(PROCESS_HEAP_BASE, MAX_HEAP_SLOTS as u64 * PROCESS_HEAP_SIZE)
+            || within(MMAP_BASE, MMAP_TOTAL_SIZE)
+            || within(0x1e00_0000, 0x20_0000) // NXL slots
+    }
+
+    #[inline]
+    fn check(virt: u64, size: u64, flags: PageTableFlags, out: &mut Option<(u64, u64)>) {
+        if out.is_some() { return; }
+        if !flags.contains(PageTableFlags::PRESENT) { return; }
+        if !flags.contains(PageTableFlags::USER_ACCESSIBLE) { return; }
+        if is_user_owned(virt, size) { return; }
+        *out = Some((virt, size));
+    }
+
+    let mut out: Option<(u64, u64)> = None;
+    let pml4_base = crate::hal::read_cr3() & !0xFFF;
+    unsafe {
+        let pml4 = &*(pml4_base as *const PageTable);
+        for (i, pml4e) in pml4.iter().enumerate() {
+            if !pml4e.flags().contains(PageTableFlags::PRESENT) { continue; }
+            let pdpt = &*(pml4e.addr().as_u64() as *const PageTable);
+            for (j, pdpte) in pdpt.iter().enumerate() {
+                if !pdpte.flags().contains(PageTableFlags::PRESENT) { continue; }
+                if pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
+                    check(((i << 39) | (j << 30)) as u64, 1 << 30, pdpte.flags(), &mut out);
+                    continue;
+                }
+                let pd = &*(pdpte.addr().as_u64() as *const PageTable);
+                for (k, pde) in pd.iter().enumerate() {
+                    if !pde.flags().contains(PageTableFlags::PRESENT) { continue; }
+                    if pde.flags().contains(PageTableFlags::HUGE_PAGE) {
+                        check(((i << 39) | (j << 30) | (k << 21)) as u64, 1 << 21, pde.flags(), &mut out);
+                        continue;
+                    }
+                    let pt = &*(pde.addr().as_u64() as *const PageTable);
+                    for (l, pte) in pt.iter().enumerate() {
+                        let virt = ((i << 39) | (j << 30) | (k << 21) | (l << 12)) as u64;
+                        check(virt, 1 << 12, pte.flags(), &mut out);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 // Extend the user-accessible window to cover `base..base+size`.
 //
 // Both `base` and `base+size` must be 2 MB-aligned and within 0..4 GiB.

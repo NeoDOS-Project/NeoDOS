@@ -325,7 +325,10 @@ pub(super) fn handler_brk(regs: super::Registers) -> u64 {
             while page < end_page {
                 match crate::arch::x64::paging::heap_alloc_page(page) {
                     Some(_) => {
-                        unsafe { core::ptr::write_volatile(page as *mut u8, 0); }
+                        // Heap pages are USER_ACCESSIBLE: zero under SMAP (#639).
+                        crate::hal::safe::with_user_access(|| unsafe {
+                            core::ptr::write_volatile(page as *mut u8, 0);
+                        });
                     }
                     None => {
                         // Serialize page frees with user copies (NEODOS-04 / #634).
@@ -339,10 +342,10 @@ pub(super) fn handler_brk(regs: super::Registers) -> u64 {
                 page += crate::arch::x64::paging::PAGE_4K;
             }
         }
-        unsafe {
+        crate::hal::safe::with_user_access(|| unsafe {
             core::ptr::write_bytes(current_break as *mut u8, 0,
                 (new_break - current_break) as usize);
-        }
+        });
     } else if new_break < current_break {
         // Freeing user pages while a concurrent copy holds a validated pointer
         // would be a TOCTOU → Ring-0 #PF. Serialize with USER_MEMORY_LOCK; the
@@ -534,9 +537,10 @@ pub(super) fn handler_set_exception_handler(regs: super::Registers) -> u64 {
             return (-1i64) as u64;
         }
         let teb = teb_base as *mut crate::exception::Teb;
-        unsafe {
+        // The TEB is a user page; clear it under the SMAP allow-window (#639).
+        crate::hal::safe::with_user_access(|| unsafe {
             (*teb).exception_list = None;
-        }
+        });
         return 0;
     }
 

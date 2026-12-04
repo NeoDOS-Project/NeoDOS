@@ -115,7 +115,11 @@ pub fn load_nxl() -> bool {
 
 /// Read the leading `version: u32` of an NXL export table (version-first ABI).
 fn nxl_abi_version(export_addr: u64) -> u32 {
-    unsafe { core::ptr::read_volatile(export_addr as *const u32) }
+    // The export table lives in a USER_ACCESSIBLE slot, so the kernel read
+    // needs an SMAP allow-window (#639).
+    crate::hal::safe::with_user_access(|| unsafe {
+        core::ptr::read_volatile(export_addr as *const u32)
+    })
 }
 
 /// Dump key entries from the NXL AbiTable at `base`.
@@ -141,7 +145,9 @@ fn dump_abi_table(base: u64) {
     // version: u32 + 4 bytes padding precede the pointer table.
     let tbl = unsafe { (base as *const u64).add(1) };
     for (i, name) in names.iter().enumerate() {
-        let val = unsafe { core::ptr::read_volatile(tbl.add(i)) };
+        let val = crate::hal::safe::with_user_access(|| unsafe {
+            core::ptr::read_volatile(tbl.add(i))
+        });
         let in_nxl_region = (0x1e00_0000..0x1e20_0000).contains(&val);
         // `err_*` entries are i64 constants, not pointers.
         let status = if val == 0 {
@@ -560,7 +566,10 @@ fn resolve_nxl_imports(data: &[u8], load_offset: u64) {
                     // S + A for R_X86_64_64; A is normally 0 for GLOB_DAT/JUMP_SLOT.
                     let value = target.wrapping_add(rela.r_addend as u64);
                     let slot = load_offset.wrapping_add(rela.r_offset);
-                    unsafe { core::ptr::write_volatile(slot as *mut u64, value) };
+                    // GOT slots are in the USER_ACCESSIBLE NXL image (#639).
+                    crate::hal::safe::with_user_access(|| unsafe {
+                        core::ptr::write_volatile(slot as *mut u64, value)
+                    });
                     kdebug!(LogSubsys::Nxl, "resolved NXL import {:?} -> 0x{:x}", name, value);
                 }
                 None => {
@@ -917,10 +926,16 @@ pub fn register_nxl_tests() {
 
         // MathAbiTable: version: u32 @ 0, add: fn(i64,i64)->i64 @ 8.
         let add: extern "C" fn(i64, i64) -> i64 = unsafe {
-            core::mem::transmute(*(base.wrapping_add(8) as *const u64))
+            core::mem::transmute(crate::hal::safe::with_user_access(|| {
+                core::ptr::read_volatile(base.wrapping_add(8) as *const u64)
+            }))
         };
-        test_eq!(add(2, 3), 5);
-        test_eq!(add(-4, 1), -3);
+        // The test executes user-mapped NXL code from Ring 0 on purpose.
+        let (r1, r2) = crate::arch::x64::features::without_smep(|| {
+            crate::hal::safe::with_user_access(|| (add(2, 3), add(-4, 1)))
+        });
+        test_eq!(r1, 5);
+        test_eq!(r2, -3);
     });
 
     // B2: named symbol resolution from the library's `.dynsym`.
@@ -934,8 +949,11 @@ pub fn register_nxl_tests() {
             None => return Err("math_add not exported in .dynsym"),
         };
         let add: extern "C" fn(i64, i64) -> i64 = unsafe { core::mem::transmute(addr) };
-        test_eq!(add(2, 3), 5);
-        test_eq!(add(40, 2), 42);
+        let (r1, r2) = crate::arch::x64::features::without_smep(|| {
+            crate::hal::safe::with_user_access(|| (add(2, 3), add(40, 2)))
+        });
+        test_eq!(r1, 5);
+        test_eq!(r2, 42);
 
         // The exported object symbol must match the export-table address.
         test_eq!(nxl_lookup_symbol("MATH_EXPORT_TABLE"), Some(base));
@@ -977,10 +995,16 @@ pub fn register_nxl_tests() {
             None => return Err("failed to load arith fixture"),
         };
         // ArithAbiTable: version: u32 @ 0, sum3: fn(i64,i64,i64)->i64 @ 8.
-        let sum3: extern "C" fn(i64, i64, i64) -> i64 =
-            unsafe { core::mem::transmute(*(base.wrapping_add(8) as *const u64)) };
-        test_eq!(sum3(1, 2, 3), 6);
-        test_eq!(sum3(10, -4, 1), 7);
+        let sum3: extern "C" fn(i64, i64, i64) -> i64 = unsafe {
+            core::mem::transmute(crate::hal::safe::with_user_access(|| {
+                core::ptr::read_volatile(base.wrapping_add(8) as *const u64)
+            }))
+        };
+        let (r1, r2) = crate::arch::x64::features::without_smep(|| {
+            crate::hal::safe::with_user_access(|| (sum3(1, 2, 3), sum3(10, -4, 1)))
+        });
+        test_eq!(r1, 6);
+        test_eq!(r2, 7);
     });
 
     // ABI freeze: the core `libneodos.nxl` AbiTable must keep its version and
@@ -989,13 +1013,19 @@ pub fn register_nxl_tests() {
         let base = CORE_EXPORT_BASE.load(Ordering::Relaxed);
         test_true!(base != 0);
         // Version is the first field now (uniform version-first convention).
-        let version = unsafe { core::ptr::read_volatile(base as *const u32) };
+        let version = crate::hal::safe::with_user_access(|| unsafe {
+            core::ptr::read_volatile(base as *const u32)
+        });
         test_eq!(version, 8);
         // Pointer table follows `version: u32` + 4 bytes padding; sys_exit is
         // first (offset 8), sys_write second (offset 16).
-        let sys_exit = unsafe { core::ptr::read_volatile((base + 8) as *const u64) };
+        let sys_exit = crate::hal::safe::with_user_access(|| unsafe {
+            core::ptr::read_volatile((base + 8) as *const u64)
+        });
         test_true!(sys_exit >= 0x1e00_0000 && sys_exit < 0x1e20_0000);
-        let sys_write = unsafe { core::ptr::read_volatile((base + 16) as *const u64) };
+        let sys_write = crate::hal::safe::with_user_access(|| unsafe {
+            core::ptr::read_volatile((base + 16) as *const u64)
+        });
         test_true!(sys_write >= 0x1e00_0000 && sys_write < 0x1e20_0000);
     });
 
@@ -1007,7 +1037,9 @@ pub fn register_nxl_tests() {
             Some(b) => b,
             None => return Err("console.nxl not loaded"),
         };
-        let v = unsafe { core::ptr::read_volatile(base as *const u32) };
+        let v = crate::hal::safe::with_user_access(|| unsafe {
+            core::ptr::read_volatile(base as *const u32)
+        });
         test_eq!(v, 3);
     });
 
@@ -1016,7 +1048,9 @@ pub fn register_nxl_tests() {
             Some(b) => b,
             None => return Err("net.nxl not loaded"),
         };
-        let v = unsafe { core::ptr::read_volatile(base as *const u32) };
+        let v = crate::hal::safe::with_user_access(|| unsafe {
+            core::ptr::read_volatile(base as *const u32)
+        });
         test_eq!(v, 1);
     });
 
@@ -1031,8 +1065,11 @@ pub fn register_nxl_tests() {
                 nxl_lookup_symbol("math_kib_to_bytes").ok_or("math_kib_to_bytes missing")?,
             )
         };
-        test_eq!(kib_to_bytes(2), 2048);
-        test_eq!(kib_to_bytes(0), 0);
+        let (r1, r2) = crate::arch::x64::features::without_smep(|| {
+            crate::hal::safe::with_user_access(|| (kib_to_bytes(2), kib_to_bytes(0)))
+        });
+        test_eq!(r1, 2048);
+        test_eq!(r2, 0);
 
         let bytes = 13_690_208_256u64;
         let scale: extern "C" fn(u64) -> u64 = unsafe {
@@ -1040,7 +1077,9 @@ pub fn register_nxl_tests() {
                 nxl_lookup_symbol("math_scale_size").ok_or("math_scale_size missing")?,
             )
         };
-        let packed = scale(bytes);
+        let packed = crate::arch::x64::features::without_smep(|| {
+            crate::hal::safe::with_user_access(|| scale(bytes))
+        });
         test_eq!(packed >> 32, 3); // GB
         test_eq!(packed & 0xFFFF_FFFF, 1275); // 12.75 * 100
 
@@ -1050,7 +1089,9 @@ pub fn register_nxl_tests() {
             )
         };
         let mut buf = [0u8; 16];
-        let n = fmt(bytes, buf.as_mut_ptr(), buf.len());
+        let n = crate::arch::x64::features::without_smep(|| {
+            crate::hal::safe::with_user_access(|| fmt(bytes, buf.as_mut_ptr(), buf.len()))
+        });
         test_eq!(&buf[..n], &b"12.75 GB"[..]);
     });
 }

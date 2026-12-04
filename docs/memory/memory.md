@@ -118,8 +118,29 @@ not general-purpose memory.
 
 This closes the physical aliasing bug, but **not** process-to-process isolation:
 all slots are still mapped in the same address space and a process can read or
-write another process's slot. Per-process page tables (and SMEP/SMAP/NX) remain
-tracked separately (#639 and the process-isolation work).
+write another process's slot. Per-process page tables remain tracked separately
+(the process-isolation work).
+
+### SMEP/SMAP/NX y auditoría de `USER_ACCESSIBLE` (#639)
+
+- `arch::x64::features` detects SMEP/SMAP/NX with CPUID and enables
+  `CR4.SMEP`, `CR4.SMAP` and `EFER.NXE` on the BSP and on every AP, gated by
+  support so unsupported hardware still boots.
+- The supervisor only touches user pages inside `hal::safe::with_user_access`,
+  which sets `RFLAGS.AC` (`stac`/`clac`) and is nesting-safe. It covers the
+  syscall copies, user-page zeroing (`brk`, TEB init), NXE/NXL ELF loading,
+  relocation patching and the low-memory ACPI scan that can cross the TEB page.
+  `stac`/`clac` asm is not `nomem`, so the compiler cannot move a user access
+  outside the window.
+- Boot tests exercise the hardware: `neodos09_smep_blocks_ring0_execution_of_user_page`
+  (instruction fetch from the user window faults with `PROTECTION_VIOLATION|I/D`),
+  `neodos09_smap_blocks_ring0_read_of_user_page` (data read faults without
+  `I/D`) and `neodos09_no_kernel_mapping_is_user_accessible`, which walks the
+  active page tables and rejects any `USER_ACCESSIBLE` leaf outside the ranges
+  owned by Ring 3 (user window, TEB, heap, mmap, NXL slots).
+- QEMU must expose the features for the tests to run: NeoDev uses `-cpu host`
+  with KVM and `-cpu Skylake-Client` with TCG, so the boot log shows
+  `SMEP=true/true SMAP=true/true` instead of the old `false/false`.
 
 ## Kernel Slab Allocator
 
