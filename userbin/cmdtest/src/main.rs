@@ -840,7 +840,7 @@ fn run_pack_probe() -> u32 {
 }
 
 fn run_seek_probe() -> u32 {
-    let path = "C:\\NeoDOS\\System\\Temp\\seekprobe.txt";
+    let path = "C:\\NeoDOS\\System\\seekprobe.txt";
     let fd = match syscall::ob_file_create(path) {
         Ok(fd) => fd,
         Err(_) => {
