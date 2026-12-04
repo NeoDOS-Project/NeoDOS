@@ -150,6 +150,22 @@ impl ModuleSession for LocaleSession {
                 self.clear_user(env);
                 Transition::Stay
             }
+            Intent::Select(index) => {
+                self.notice = None;
+                self.selected = Some(index);
+                let tag = env.locale().and_then(|ops| {
+                    ops.available_locales()
+                        .ok()
+                        .and_then(|list| list.get(index).cloned())
+                });
+                if let (Some(ops), Some(tag)) = (env.locale(), tag) {
+                    self.notice = match ops.set_locale_for(self.scope, &tag) {
+                        Ok(()) => None,
+                        Err(_) => Some(k::LOCALE_SET_FAILED),
+                    };
+                }
+                Transition::Stay
+            }
             Intent::Activate => {
                 if self.notice.is_some() {
                     self.notice = None;

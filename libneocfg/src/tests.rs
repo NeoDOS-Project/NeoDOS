@@ -78,25 +78,31 @@ fn selecting_system_runs_it_and_back_returns_to_menu() {
     assert_eq!(ui.views.len(), 3);
     assert!(matches!(ui.views[0], View::Menu { .. }));
     match &ui.views[1] {
-        View::Message { title, .. } => assert_eq!(*title, Text::Key(k::MODULE_SYSTEM_NAME)),
-        other => panic!("expected System message, got {other:?}"),
+        View::Detail { title, fields, .. } => {
+            assert_eq!(*title, Text::Key(k::MODULE_SYSTEM_NAME));
+            assert!(!fields.is_empty());
+        }
+        other => panic!("expected System detail, got {other:?}"),
     }
     assert!(matches!(ui.views[2], View::Menu { .. }));
 }
 
 #[test]
-fn keyboard_stub_is_reachable_by_letter_shortcut() {
+fn keyboard_module_is_reachable_by_letter_shortcut() {
     // Index 3 -> the fourth entry; the UI would map '4' to Select(3).
     let tr = MockTranslator::new();
-    let mut ui = MockUi::new(vec![Intent::Select(3), Intent::Char('x')]);
+    let mut ui = MockUi::new(vec![Intent::Select(3), Intent::Back]);
     let platform = MockPlatform::default();
     {
         let mut app = App::new(MODULES, &tr, &mut ui);
         app.run(&platform).unwrap();
     }
     match &ui.views[1] {
-        View::Message { title, .. } => assert_eq!(*title, Text::Key(k::MODULE_KEYBOARD_NAME)),
-        other => panic!("expected Keyboard message, got {other:?}"),
+        View::Menu { title, items, .. } => {
+            assert_eq!(*title, Text::Key(k::MODULE_KEYBOARD_NAME));
+            assert_eq!(items.len(), 2);
+        }
+        other => panic!("expected Keyboard menu, got {other:?}"),
     }
 }
 

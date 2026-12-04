@@ -3,7 +3,7 @@
 //! This is the only place in the binary that talks to the kernel. Every call
 //! goes through the public `libneodos` wrappers — no raw `int 0x80`.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use core::mem::size_of;
 
 use libneocfg::{
@@ -200,15 +200,32 @@ impl CfgPlatform for NeodosPlatform {
         let mut out = Vec::new();
         for e in entries.iter().take(n.min(entries.len())) {
             if e.obj_type == syscall::ob_type::SERVICE {
+                let name = e.name_str();
+                let mut running = false;
+                let path = format!("\\Service\\{}", name);
+                if let Ok(sfd) = syscall::sys_ob_open(&path, ob_access::READ) {
+                    let mut status = [0u8; 29];
+                    if let Ok(sn) = syscall::sys_ob_query_info(
+                        sfd,
+                        ObInfoClass::ServiceStatus,
+                        &mut status,
+                    ) {
+                        // ServiceState::Running == 2 (services/manager.rs).
+                        running = sn >= 1 && status[0] == 2;
+                    }
+                    let _ = syscall::sys_close(sfd);
+                }
                 out.push(ServiceInfo {
-                    name: String::from(e.name_str()),
-                    // Status query needs the service object fd; wired with the
-                    // System module (#323).
-                    running: false,
+                    name: String::from(name),
+                    running,
                 });
             }
         }
         Ok(out)
+    }
+
+    fn uptime_ms(&self) -> Result<u64, CfgError> {
+        libneodos::syscall::ob_uptime_ms().map_err(CfgError::from)
     }
 
     fn keyboard_layout(&self) -> Result<String, CfgError> {
