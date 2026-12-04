@@ -154,7 +154,12 @@ pub fn preempt_enable() {
     }
     let cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as usize;
     if cpu < PREEMPT_COUNT.len() {
-        PREEMPT_COUNT[cpu].fetch_sub(1, Ordering::AcqRel);
+        // Saturating: a guard acquired before tracking was enabled (where
+        // `preempt_disable` was a no-op) must not underflow the counter and
+        // leave this CPU permanently non-preemptible (#902).
+        if PREEMPT_COUNT[cpu].load(Ordering::Acquire) > 0 {
+            PREEMPT_COUNT[cpu].fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 

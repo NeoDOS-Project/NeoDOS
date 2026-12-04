@@ -844,7 +844,13 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
     });
 
     if is_user_mode && !current_is_idle {
-        let should_preempt = current_state == Some(ThreadState::Ready) || current_yield;
+        // #902: `preempt_disable` must be authoritative. `on_timer_tick`
+        // already refuses to publish an expired thread as Ready while a
+        // spinlock critical section is active, but a `yield_requested` set
+        // before entering the section would still force a switch-out. Never
+        // deschedule a thread that holds a non-IRQ-safe lock.
+        let should_preempt = (current_state == Some(ThreadState::Ready) || current_yield)
+            && !crate::scheduler::preempt_disabled();
 
         crate::trace_timer_irq!(
             if should_preempt { 1u8 } else { 3u8 },
@@ -1171,7 +1177,8 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
         let should_preempt = crate::scheduler::schedule::ring0_publish_is_dispatchable(
             interrupted_cs,
             current_is_kernel_thread,
-        ) && (current_state == Some(ThreadState::Ready) || current_yield);
+        ) && (current_state == Some(ThreadState::Ready) || current_yield)
+            && !crate::scheduler::preempt_disabled();
 
         crate::trace_timer_irq!(if should_preempt { 2u8 } else { 0u8 },
             tid, interrupted_cs, has_non_idle as u8);
