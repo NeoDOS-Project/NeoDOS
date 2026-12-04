@@ -9,6 +9,7 @@ SECTIONS
         *(.text*)
         *(.rodata*)
     }
+    __kernel_text_end = .;
     
     .data : {
         *(.data*)
