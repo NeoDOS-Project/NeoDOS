@@ -732,8 +732,8 @@ v0.56–v0.60 y se publica como v0.51.3. Formato compartido en `libnlt`.
   state: open
 
 - **ADM-5**: neocfg (Panel de Control) `priority/medium` `area/tools` `type/feature` `v0.57 — Executive Manager`
-  Panel de control modular con CfgModule trait. Módulos: System, Keyboard, About, Power (stub), Locale (stub).
-  state: open
+  Panel de control modular con CfgModule trait. Módulos: System, Keyboard, About, Power (stub), Locale, Certificates.
+  state: closed
 
 - **ADM-6**: neofs `priority/medium` `area/tools` `type/feature` `v0.58 — Official Tools`
   Estadísticas de volumen, fsck, cambiar label, listar montajes.

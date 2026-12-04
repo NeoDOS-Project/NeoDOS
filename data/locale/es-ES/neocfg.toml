@@ -91,6 +91,12 @@ language = "es-ES"
 "keyboard.current" = 1085
 "keyboard.change.failed" = 1086
 "keyboard.not.available" = 1087
+"power.plan.balanced" = 1088
+"power.plan.performance" = 1089
+"power.plan.powersaver" = 1090
+"power.shutdown" = 1091
+"power.reboot" = 1092
+"power.plan.failed" = 1093
 
 [strings]
 "neocfg.title" = "NeoCfg - Panel de Control"
@@ -180,3 +186,9 @@ language = "es-ES"
 "keyboard.current" = "Distribución actual"
 "keyboard.change.failed" = "La distribución de teclado no se aplicó."
 "keyboard.not.available" = "La información de teclado no está disponible."
+"power.plan.balanced" = "Equilibrado"
+"power.plan.performance" = "Alto rendimiento"
+"power.plan.powersaver" = "Ahorro de energía"
+"power.shutdown" = "Apagar"
+"power.reboot" = "Reiniciar"
+"power.plan.failed" = "No se pudo cambiar el plan de energía."
