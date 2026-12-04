@@ -142,6 +142,21 @@ pub extern "C" fn syscall_trace_frame(frame_rsp: u64, phase: u64) {
 #[no_mangle]
 pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
     let old_thread = unsafe { crate::arch::x64::cpu_local::this_cpu_current_thread() };
+    // #902: a blocking syscall may have marked this thread Blocked. Its user
+    // `rsp` is stale; the context that must be resumed later is this syscall
+    // frame (15 GPRs + iret frame). Save it before any switch-away.
+    if !old_thread.is_null() {
+        let blocked = crate::hal::without_interrupts(|| {
+            let s = scheduler::current_scheduler();
+            let lock = s.lock();
+            lock.find_kthread(lock.current_tid_for_this_cpu())
+                .map(|k| matches!(k.state, ThreadState::Blocked { .. }))
+                .unwrap_or(false)
+        });
+        if blocked {
+            unsafe { (*old_thread).rsp = current_rsp; }
+        }
+    }
     if cfg!(feature = "validation") && crate::invariants::is_in_timer_irq() {
         kdebug!(LogSubsys::Syscall, "resched called from timer IRQ context!");
     }
