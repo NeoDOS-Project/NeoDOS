@@ -2,298 +2,67 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
-## Unreleased
+## v0.56.0 — 2026-12-04
 
-### Added
+43 commits desde v0.55.1. Kernel 1.131 tests, ABI de syscalls v8.
 
-- **i18n completa: fases 2b y 6 (#884, #888).** Locale por usuario en
-  `USER.hiv` (`Language`/`Format`, `Locale` legacy), herencia sistema → usuario,
-  precedencia app → usuario → sistema, `set_user_locale_with_format`,
-  `clear_user_locale` y ámbito de usuario en NeoCfg. `nxlocale` completo
-  (`set --system|--user|--app`, `clear`, `validate`, origen). Migración de las
-  58 apps a claves punteadas y `key_id`; 12 apps sin i18n recibieron catálogo;
-  `check-i18n.sh` valida bindings simbólicos y todas las fuentes. Catálogos
-  embebidos en el NXE (`embed_catalogs!`) con el VFS como fallback para packs;
-  la imagen deja de empaquetar los catálogos base
-  (`pack_locale_catalogs = false`). Firmas NLT: catálogos firmados por `nltc`
-  y enforcement opt-in (`i18n-require-signed`, `NLT_PUBLIC_KEY`, #582) hasta
-  que el sistema esté preparado para su coste. Evidencia: host tests
-  `libi18n*`/`libneocfg`/`nltc` y QEMU 1/2/4 (kernel 1131 + command + shell).
+### Kernel y sistema base
 
-- **Pre-framebuffer hardening (#471, #468, #470, #888).** FPU/SSE state per
-  thread with FXSAVE/FXRSTOR; `File::seek` + `ObSetInfo(FileSeek)`; 1 MiB NXE
-  slot and 256 KiB user stack; locale tags from the Registry are canonicalized
-  and bounded; Cm rejects path-like key names; syscall return reschedules on
-  the per-CPU flag even if another CPU consumed the global one. Audit in
-  `docs/security/hardening-2026-12.md`; residual 1-vCPU stall tracked in #902.
+- FPU/SSE por hilo: FXSAVE/FXRSTOR en timer, syscall y excepciones; CR0/CR4
+  preparados y prueba `fpu_fxsave_restore_roundtrip`.
+- `FileSeek`/`File::seek`, IO parcial de 4 KiB en lugar de `EFAULT`, y slot NXE
+  de 1 MiB con pila de usuario de 256 KiB (#468, #470, #873).
+- Scheduler: cierre del cuelgue a 1 vCPU (#902) guardando el frame de syscall
+  bloqueado, prefiriendo un hijo Ring 3 y respetando `preempt_disable`; sin
+  panic en work-stealing (`pop()` vacío) y reclaim de pilas terminadas.
+- Reschedule por CPU/IPI y auditoría de frames; `NEODEV_STALL_SECS` en NeoDev
+  detecta cuelgues en lugar de esperar el timeout completo.
 
-- **i18n: locale por usuario (#92).** Hive `USER.hiv` montado en
-  `\Registry\User` (generado por `gen-hiv --user` y empaquetado como
-  `USER.hiv`). La preferencia vive en
-  `\Registry\User\<SID>\Control Panel\International\Locale`; la ACL de Cm deja
-  al usuario su propio SID (lectura del listado raíz, escritura solo propia o
-  admin). `libneodos::i18n::{load_user_locale,set_user_locale}` leen/escriben y
-  `i18n_init` aplica la preferencia del token con fallback al locale de
-  sistema; la sonda `USERLOCALE` valida almacenamiento, recarga y aislamiento
-  entre SIDs.
+### Userland y herramientas
 
-- **neocfg: módulo Locale real (#888).** Lista los locales del runtime,
-  resalta el activo y aplica el seleccionado vía `LocaleOps`; degrada a “no
-  disponible” sin locale ops. El ámbito de usuario sigue pendiente del hive
-  por SID (#92). Los fallbacks de número/moneda/fecha/hora usan el perfil
-  neutro de `libi18n-core` en vez de formateadores locales duplicados.
+- Sintaxis NT (`/FLAG`, `/?`) en todo el userland, parser compartido y
+  migración de los flags GNU restantes.
+- `neocfg` con Locale real (sistema/usuario), `nxlocale` completo
+  (`set --system|--user|--app`, `clear`, `validate`, origen), `datetime` y
+  `ver` sobre la fachada i18n.
+- `certctl` lee importaciones por la API VFS; fechas/zonas y formato regional
+  unificados; correcciones de TLS (`close_notify`, registros de 16 KiB,
+  validación X.509 y timeouts reales).
 
-- **SOFTWARE.hiv generado externamente (#786).** `gen-hiv --software` crea el
-  hive de configuración de aplicaciones (raíz `SOFTWARE`, `NeoDOS\Trust`) y
-  NeoDev lo empaqueta como `/NeoDOS/System/config/SOFTWARE.hiv`, igual que
-  `SYSTEM.hiv`. El primer flush sigue sirviendo de fallback en imágenes
-  antiguas y el test de DACL se mantiene.
+### NXL y NXP (experimental)
 
-- **i18n: reglas de plural como datos, contextos y app piloto (#885).** El
-  perfil regional v2 incluye un bloque Plural con bytecode RPN compacto
-  (push n, mod, eq/neq/range, and/or/not) generado por `nltc`; `plural_rules`
-  permite sustituir el idioma del catálogo y las reglas se evalúan en runtime
-  con fallback al `language_id`. Las claves admiten contextos punteados
-  (`menu.file`) y `__` queda reservado, validado por `nltc --check`. `ver` es
-  la app piloto migrada a `libi18n::Context` (QEMU: "Muestra la versión del
-  kernel de NeoDOS."). La sonda Ring 3 comprueba reglas rusas en un catálogo
-  en-US (`few`/`many`).
+- NXL: reutilización de PIE por hash de ruta canónica.
+- **Piloto experimental, no producción:** contenedor `NXP1` y `libneopkg`,
+  `tools/nxpbuild`, `neolocale nxp-pack/verify/install`, `neoget` y el editor
+  `neoedit`; `data/packages/*.nxp` se empaqueta en `C:\Temp\Packages`.
+  Quedan firma NXP, SHA-256, repositorios, dependencias, transacciones e
+  instalación guest validada (#910).
 
-- **i18n: perfil regional v2 con nombres de mes/día (#886).** El bloque
-  regional admite la variante TLV v2 (bloques Number/Currency/Date/Time con
-  CRC32) manteniendo la lectura v1. Los perfiles en-US/es-ES/ca-ES incluyen
-  nombres largos y cortos de mes y día; los patrones respetan literales entre
-  comillas (`'de'`) y `format_date_weekday` renderiza `EEE`/`EEEE`. La sonda
-  Ring 3 valida fecha larga (`Thursday, December 3, 2026`, `jueves, 3 de
-  diciembre de 2026`, `dijous, 3 de desembre de 2026`) además del perfil
-  numérico. Tests host de v2 (parseo, corrupción por CRC, vectores CLDR).
+### Internacionalización
 
-- **i18n: firma, reparto y desinstalación de packs (#887).** El manifiesto
-  admite `signature` Ed25519 sobre los campos canónicos (tag, versión, ABI y
-  path/size/crc de cada catálogo); `neolocale verify/install` exigen clave
-  pública si el pack está firmado y `pack` acepta una semilla. Las rutas
-  pueden usar `<locale>/` o `<lang>/` (reparto del runtime) y `neolocale
-  uninstall` elimina los archivos instalados y los directorios vacíos. La
-  sonda Ring 3 parsea un manifiesto firmado, rechaza firmas mal formadas y
-  mantiene instalación/corrupción/traversal sin pagar el coste de Ed25519.
+- Fases 1–6 completas: ABI versionada y motor `i18n.nxl`, modelo de locale,
+  preferencias de sistema y por usuario (`USER.hiv`), herencia
+  sistema → usuario y precedencia app → usuario → sistema.
+- 58 apps × 3 locales (en-US, es-ES, ca-ES), 801 claves, claves punteadas y
+  `key_id`; plurales CLDR como datos, perfiles regionales v2 con meses/días,
+  packs de idioma firmados y `check-i18n.sh` con bindings simbólicos.
+- Catálogos embebidos en el NXE (`embed_catalogs!`) con el VFS como fallback
+  para packs; la imagen deja de empaquetar los catálogos base. Firmas NLT
+  opt-in (`i18n-require-signed`, `NLT_PUBLIC_KEY`, #582).
 
-- **i18n: `libneodos::i18n` como fachada de `libi18n` (#888).** El facade
-  registra el loader de `i18n.nxl` (sin dependencia circular), guarda cada
-  catálogo como NLTv3 canónico y enruta lookups, plurales y región por el
-  motor, con fallback local. Se eliminan los arrays duplicados de
-  versión/entradas/idioma/región y las preferencias del sistema pasan a
-  `libneodos::i18n::system`. Los IDs ya no se buscan globalmente: solo se
-  consulta el catálogo de la app cargada; número/moneda/fecha/hora usan
-  `Catalog::format_*`. QEMU: kernel 1127, command/shell PASS, traducciones de
-  apps y shell intactas, `[I18N] PASS ...facade/per-app`.
+### Seguridad y estabilidad
 
-- **i18n: packs de idioma (`locale-pack.toml`, #887).** Nuevo crate
-  `libi18n-pack` con parser/builder del manifiesto, validación de rutas
-  (`<tag>/<app>.nlt`, sin `..` ni rutas absolutas), CRC32 por archivo y
-  verificación del header NLT. `neolocale pack/verify/install` empaqueta un
-  directorio, verifica e instala en `NeoDOS/System/Globalization`. Sonda Ring 3
-  `PACKTEST`: manifiesto de dos catálogos, instalación y relectura, rechazo de
-  catálogo corrupto y de ruta con traversal. Tests host del manifiesto,
-  duplicados, CRC inválido, ABI futura y corrupción.
+- Revalidación de DACL VFS en write/delete/rename; `SOFTWARE.hiv` externo y
+  ACL de confianza probada en Ring 3; Cm rechaza nombres de clave con rutas.
+- Canonicalización y límites de tags de locale; pruebas de autorización y
+  mutación Cm entre CPUs; endurecimiento del parser TLS y límites de syscalls.
 
-- **i18n: formatos regionales en `i18n.nxl` (#886).** `format_number`,
-  `format_currency`, `format_percent`, `format_date`, `format_time` y
-  `format_unit` usan el bloque regional del catálogo (separadores, agrupación,
-  símbolo y posición de moneda, patrones de fecha/hora, 12/24h y unidades
-  acotadas). `libi18n` expone los métodos, `libi18n-core` concentra el
-  formateo con vectores CLDR en/es/ca, y la sonda Ring 3 decodifica perfiles
-  en-US/es-ES/ca-ES y valida número/moneda/porcentaje/fecha/hora/unidad.
-  `datetime` y `nxlocale region` usan el perfil real de su catálogo
-  (`[DATETIME] PASS date=03/12/2026 time=13:05:09`, `sample number:
-  1.234.567`).
+### Correcciones y mejoras
 
-- **i18n: decodificación, plurales y formato de mensajes (#885).**
-  `catalog_decode` materializa NLTv3 comprimido y UTF-16LE como NLTv3 UTF-8
-  canónico en buffers del llamante (sin estado en la NXL); `catalog_get_plural`
-  selecciona la forma CLDR y `message_format` sustituye `{0}`, `{1:d}` y
-  `{2:x}` con argumentos tipados. `libi18n` expone `Catalog::decode`,
-  `get_plural`, `format`/`Arg` y `Context::plural/format`; `libi18n-core`
-  concentra la lógica pura con tests host. Corregido el rewrite UTF-16 de
-  `libnlt` (terminadores NUL y offsets de grupos plurales) y ajustada la regla
-  árabe (100/101 → other). Sonda Ring 3: `[I18N] PASS
-  tag/caps/catalog/context/decode/plural/format/legacy`. Vectores CLDR
-  en/es/ca/fr/ru/pl/ar. La ABI v1 exige ahora la tabla completa (un motor de
-  fase 1 se rechaza y cae al fallback legacy).
-
-- **i18n: modelo de locale y preferencias del sistema (#883).** Fase 2a:
-  `libi18n::locale` con `Tag`/`Locale` canónicos (Language y Format separados)
-  y cadena de fallback exacta → sin extensiones → sin variantes → `lang-Script`
-  → `lang` → `en-US`; `libi18n::system` lee y escribe `Language`/`Format` del
-  registro. `nxlocale current/region/set` usa el cliente, valida los tags y
-  admite `/FORMAT:<locale>`. Sondas QEMU: `NXLOCALE` (usuario), `NXLOCALE-ADMIN`
-  (escritura y relectura) y `LOCALEAUTH-USER/ADMIN`. Tests host de tags y
-  fallback en `libi18n`.
-
-- **i18n: motor `i18n.nxl` y cliente `libi18n` (#882).** Fase 1 completa:
-  motor sin estado (`.data`/`.bss` vacíos) con `tag_parse`, `catalog_open`,
-  `catalog_info`, `catalog_get` y `capabilities`; cliente con carga perezosa
-  vía `library_path("i18n")`/`loadlib`, `Context`/`tr`, errores tipados y
-  fallback a `libneodos::i18n`. Empaquetado como `i18n.nxl` (10 128 bytes) y
-  sonda Ring 3 `I18NTEST`: tag, capacidades, catálogo, buffer corto, catálogo
-  truncado, contexto y fallback. 8 tests host de `libi18n` + 4 de ABI.
-  Limitación de fase 1: NLTv3 sin comprimir y UTF-8.
-
-- **i18n: ABI compartida de `i18n.nxl` (#848/#882).** Nuevo crate
-  `libi18n-abi` con la tabla *version-first* (`version` + `struct_size`),
-  `I18N_ABI_MIN_SIZE`, tipos `#[repr(C)]` (tag, catálogo, capabilities) y tests
-  host de layout/compatibilidad. Diseño revisado y fases desglosadas en
-  #882–#888.
-
-### Security
-
-- **Escritura del locale del sistema solo para administradores (#883).**
-  `\Registry\Machine\System\CurrentControlSet\Control\Locale` es legible por
-  todos pero escribir/borrar requiere SYSTEM o Administrators; un proceso
-  no-admin recibe `EPERM` (verificado en Ring 3).
-
-- **TLS 1.3 conforme a RFC 8446 y timeouts reales (#773).**
-  `connect_timeout_ms` limita solo el connect (derivado del deadline total) y
-  el plazo total se comprueba en cada lectura/escritura, no solo en `EAGAIN`.
-  Se rechaza `rsa_pkcs1_sha256` en `CertificateVerify` y deja de ofertarse.
-  `EncryptedExtensions` valida ALPN (`http/1.1`; `h2` → `Protocol`) y rechaza
-  extensiones no solicitadas (salvo `server_name` vacío y `supported_groups`).
-  El `session_id` del ServerHello debe ecoar el del cliente. `KeyUpdate` rota
-  las claves de lectura y responde al `update_requested`. Tests con transporte
-  guionizado para ALPN, extensión desconocida, session_id, PKCS#1 y KeyUpdate;
-  deadline de connect en `libhttp`.
-
-- **Validación X.509 completa (#772).** Se rechaza una hoja con `CA:TRUE` y un
-  intermedio cuyo `extKeyUsage` excluye `serverAuth`; las hojas con
-  `TLS Feature: status_request` (must-staple) se rechazan porque no se valida
-  OCSP. La cadena se limita también por bytes totales (128 KiB, además de 8
-  certs/48 KiB). `pathLen` ya se parseaba como entero real (tests 0/300).
-  Nuevas fixtures DER: hoja CA, must-staple e intermedio clientAuth. Limitaciones
-  (revocación, name constraints, CT) documentadas en
-  `docs/networking/tls-x509.md`.
-
-- **Parser TLS defensivo (#769).** `CertificateVerify` valida longitudes antes
-  de indexar (un cuerpo corto o con `len` excesivo devuelve `Protocol`, no
-  panic). El handshake limita a 64 KiB y 32 mensajes, la cadena a 8
-  certificados y 48 KiB por certificado (el límite se aplica al contar, antes
-  de parsear). RSA acota el módulo a 8192 bits y el exponente a 64 bits (`e >=
-  3`). Tests con `Transport` guionizado: CV truncado/excesivo, certificado de
-  1 MB, 200 `EncryptedExtensions`, y límites del `HandshakeReader`; RSA-16384 y
-  exponente de 65 bits en `libcrypto`.
-
-### Changed
-
-- **`sys_read`/`sys_write` con buffers >4 KiB (#774).** El kernel ya no
-  devuelve `EFAULT` por tamaño: copia hasta 4096 bytes y devuelve una lectura/
-  escritura **parcial**; `libneodos` (`File`, `Stdout`, `Stderr`, `Stdin`) trocea
-  automáticamente. `len == 0` con `ptr == 0` se acepta en ambos sentidos.
-  Documentado en `docs/kernel/syscalls.md`. Test de contrato 0/4096/4097+.
-
-- **Flags NT en los comandos (#859).** `is_help_flag` solo acepta `/?` (ya no
-  `-h`/`--help`) y lo busca por token, así que `DIR /W /?` muestra la ayuda. Se
-  eliminan las variantes `-W/-P/-D/-T/-U/-S/-n/-c/-t/-F/-ALL/-cmd` de
-  `DIR`, `DATE`/`TIME`, `PING`, `IPCONFIG`, `NETCFG` y `FSCK`; `HELP` usa el
-  helper compartido. `neocurl` pasa a `/HEAD`, `/INCLUDE`, `/SILENT`,
-  `/DATA:`, `/OUT:`, `/MAX-TIME:`, `/MAX-BYTES:` y `/CA:`; `ntpd /ONCE`,
-  `nxlocale /LIST|/SET|/REGION`, `nxres /LOCALES`, `nxverify /ALL`,
-  `neokey /LIST`, `uptime /RAW|/VERBOSE`. `certctl`, `neologon` y `httptest`
-  añaden `/?`. Versiones de los `.NXE` afectados incrementadas.
-
-### Changed
-
-- **Drivers de deadlines de red testables (#870).** Nuevo crate
-  `libnet-deadline` con `connect`, `io_ready` y `write_all`, parametrizados por
-  reloj/poll/wait; `libnet` los usa para connect, read y write. Tests host:
-  connect que nunca establece, stream que entrega datos continuamente (corta en
-  el deadline total), idle menor que total, escritura parcial y timeout de
-  escritura.
-
-- **Flags NT compartidas y testeadas (#862).** Nuevo crate `libntargs`
-  (`is_switch`, `is_gnu_flag`, `eq_switch`, `switch_value`, `has_help`) usado
-  por `libneodos` y por neocurl, uptime, ntpd, nxlocale, nxres, nxverify y
-  neokey. Tests host por comando (positivo NT y negativo GNU) ejecutados en CI,
-  sin depender de `userbin` (`test = false`).
-
-### Fixed
-
-- **Moneda sin espacio en locales con símbolo delante (#886).** `en-US`
-  renderiza `$1,234.56` en vez de `$ 1,234.56`; los locales con símbolo
-  detrás (`es-ES`, `ca-ES`) conservan `1.234,56 €`.
-
-- **DACL de `SOFTWARE.hiv` en el primer flush (#786).** Test de kernel que
-  crea la clave de sonda, fuerza el primer flush real a VFS y comprueba sobre
-  el archivo creado: lectura de usuario, escritura denegada al usuario y
-  permitida a admin. Limpia la sonda y deja el hive limpio. Kernel suite
-  **1126**.
-
-- **Estrés SMP de la autorización Cm (#786).** Test que usa `IPI call_function`
-  para ejecutar en todas las CPUs, a la vez, mutaciones permitidas (admin) y
-  denegadas (usuario) bajo `CM_MANAGER`; verifica contadores exactos y que no
-  hay corrupción. Resultados: 1 vCPU 64/64, 2 vCPU 128/128, 4 vCPU 256/256
-  (ok/denied). Kernel suite **1125**.
-
-- **`certctl repair` verificado en huésped (#786).** NeoInit crea una clave de
-  usuario corrupta bajo `Trust\UserCAs`, ejecuta `certctl repair` como SYSTEM y
-  comprueba que desaparece: `claves incompletas eliminadas: 1`,
-  `[TRUSTREPAIR] PASS repair removed the corrupt key`. Versiones: `cmdtest`
-  0.1.11, `neoinit` 0.4.7.
-
-- **Persistencia del trust store verificada entre reinicios (#786).** Nuevo
-  probe SYSTEM `cmdtest TRUSTPERSIST` que avanza una máquina de estados en Cm:
-  importa el CA de prueba, comprueba tras reiniciar, lo elimina y comprueba que
-  no reaparece. Ciclo real sobre el mismo disco:
-  `imported` → `survived reboot` → `removed` → `removed after reboot`.
-  Sin `TESTCA.der` el probe se salta (no afecta a la suite normal).
-  Versiones: `cmdtest` 0.1.10, `neoinit` 0.4.6.
-
-- **certctl lee ficheros por la VFS/NXL, no por ObQueryInfo (#786).**
-  `ReadContent` no es el camino de lectura masiva (`EINVAL`), así que
-  `certctl import <fichero>` fallaba con "no puedo leer". Ahora usa
-  `libneodos::fs::File` (con troceo de 4 KiB) y el import llega a la validación.
-  Verificado en huésped: `certctl import C:\README.TXT` → lee y rechaza por
-  formato. Versión: `certctl` 0.1.4.
-
-- **Trust store: resolución de hives y prueba Ring 3 (#786).** El objeto de
-  montaje de `SOFTWARE` codificaba el índice de hive 0 (SYSTEM), así que
-  `\Registry\Machine\Software\...` resolvía contra el hive equivocado y la
-  DACL del trust store no se aplicaba. Ahora cada montaje codifica su propio
-  índice y la resolución elige el prefijo de montaje **más largo**. Nuevo probe
-  Ring 3 `TRUSTAUTH-USER/ADMIN` en `cmdtest`/NeoInit: lectura pública, EPERM en
-  create/set/delete para no-admin y create/flush/delete para admin/SYSTEM.
-  Tests: `cm_split_mount_path_prefers_the_longest_prefix`,
-  `cm_mount_objects_point_at_their_hive`.
-
-- **Aritmética de deadlines compartida y testeada (#867).** `libhttp` expone
-  `io_deadline`/`remaining_min`, que combinan el timeout de inactividad con el
-  plazo total; `libnet` las usa en cada lectura/escritura. Tests host en
-  `libhttp` para el tope del total y el mínimo de dos deadlines.
-
-- **Reciclaje de stacks de hilos terminados (#765).** `terminate_current`
-  encola el TID en `reap_pending`; el siguiente `schedule()` ejecuta
-  `reap_terminated`, que libera el slot y los 16 KB de stack solo cuando
-  `KPRCB.current_thread` de ninguna CPU apunta todavía al hilo. Antes cada hilo
-  terminado filtraba su slot y stack hasta el fin del proceso. Tests: barrera
-  "aún es current" y 500 hilos crear/terminar con heap y slots de vuelta al
-  nivel inicial; validado a 1, 2 y 4 vCPU.
-
-- **Alertas TLS fatales ya no son EOF (#771).** Solo `close_notify` (nivel 1,
-  descripción 0) termina el stream; cualquier alerta de nivel 2 devuelve
-  `TlsError::Alert`, el cliente responde con `close_notify` y `neocurl -o`
-  borra el fichero parcial. Tests con registros cifrados: alerta fatal,
-  `close_notify` y cuerpo parcial seguido de alerta.
-
-- **Escrituras TLS de más de 16 KiB (#770).** `TlsStream::write_all` fragmenta en
-  registros de como máximo `MAX_PLAINTEXT` (16 KiB) en vez de fallar con
-  `RecordLimit`; un POST/PUT HTTPS de 64 KiB funciona. Test unitario con
-  transporte en memoria (2 registros, contenido íntegro) y E2E contra
-  `openssl s_server`.
-
-- **ENOSPC explícito en NeoFS (#760).** `BTreeIO::write_node` devuelve
-  `Option<u64>`: cuando el volumen se queda sin bloques, `mkdir`/`create`/
-  `remove`/`rename`/`set_security_bytes` propagan `VfsError::NoSpace` en vez de
-  publicar `root_btree_lba = 0` (que dejaba el FS aparentemente vacío). Un
-  directorio con `extent_lba = 0` construye su propio árbol y no se aliasa al
-  padre. Tests: `neofs_v2_empty_dir_root_does_not_alias_parent`,
-  `neofs_v2_full_volume_reports_no_space`.
+- Cuelgue a 1 vCPU y frame obsoleto de syscall bloqueado (#902, #905, #906).
+- Work-stealing sin panic (#907); `ENOSPC` explícito en NeoFS; `certctl`
+  reparando CAs corruptas; `neocurl`/TLS con cuerpos parciales y alertas.
+- CI migrada a acciones Node 24; lockfiles y versiones de userland alineadas.
 
 ## v0.55.1 — 2026-12-03
 
