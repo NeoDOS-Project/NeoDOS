@@ -14,10 +14,10 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "echo";
-const IDS_USAGE: u32 = 1001;
-const IDS_USAGE_LINE2: u32 = 1002;
-const IDS_USAGE_LINE3: u32 = 1003;
-const IDS_USAGE_LINE4: u32 = 1004;
+const IDS_USAGE: u32 = libneodos::i18n::key_id("echo.usage");
+const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("echo.usage.line2");
+const IDS_USAGE_LINE3: u32 = libneodos::i18n::key_id("echo.usage.line3");
+const IDS_USAGE_LINE4: u32 = libneodos::i18n::key_id("echo.usage.line4");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -43,6 +43,7 @@ fn args_to_slice(buf: &[u8; 256]) -> &[u8] {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("echo");
     let _ = i18n::i18n_load(APP_NAME);
     let raw = libneodos::args::read_args();
     if libneodos::args::is_help_flag(&raw) {

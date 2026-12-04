@@ -9,24 +9,24 @@ use libneodos::{i18n, mem, syscall, tr_id};
 const APP_NAME: &str = "nslookup";
 
 // NLT string IDs (must match data/locale/*/nslookup.toml).
-const IDS_USAGE: u32 = 1001;
-const IDS_USAGE_LINE2: u32 = 1002;
-const IDS_SERVER: u32 = 1003;
-const IDS_ADDRESS: u32 = 1004;
-const IDS_NAME: u32 = 1005;
-const IDS_ADDRESSES: u32 = 1006;
-const IDS_LOCAL: u32 = 1007;
-const IDS_ERR_NOCONFIG: u32 = 1010;
-const IDS_ERR_NOSERVER: u32 = 1011;
-const IDS_ERR_INVALID_HOST: u32 = 1012;
-const IDS_ERR_TIMEOUT: u32 = 1013;
-const IDS_ERR_UNREACHABLE: u32 = 1014;
-const IDS_ERR_NXDOMAIN: u32 = 1015;
-const IDS_ERR_MALFORMED: u32 = 1016;
-const IDS_ERR_TRUNCATED: u32 = 1017;
-const IDS_ERR_SERVER_FAILURE: u32 = 1018;
-const IDS_ERR_NO_A: u32 = 1019;
-const IDS_ERR_NETWORK: u32 = 1020;
+const IDS_USAGE: u32 = libneodos::i18n::key_id("nslookup.usage");
+const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("nslookup.usage.line2");
+const IDS_SERVER: u32 = libneodos::i18n::key_id("nslookup.server");
+const IDS_ADDRESS: u32 = libneodos::i18n::key_id("nslookup.address");
+const IDS_NAME: u32 = libneodos::i18n::key_id("nslookup.name");
+const IDS_ADDRESSES: u32 = libneodos::i18n::key_id("nslookup.addresses");
+const IDS_LOCAL: u32 = libneodos::i18n::key_id("nslookup.local");
+const IDS_ERR_NOCONFIG: u32 = libneodos::i18n::key_id("nslookup.err.noconfig");
+const IDS_ERR_NOSERVER: u32 = libneodos::i18n::key_id("nslookup.err.noserver");
+const IDS_ERR_INVALID_HOST: u32 = libneodos::i18n::key_id("nslookup.err.invalid.host");
+const IDS_ERR_TIMEOUT: u32 = libneodos::i18n::key_id("nslookup.err.timeout");
+const IDS_ERR_UNREACHABLE: u32 = libneodos::i18n::key_id("nslookup.err.unreachable");
+const IDS_ERR_NXDOMAIN: u32 = libneodos::i18n::key_id("nslookup.err.nxdomain");
+const IDS_ERR_MALFORMED: u32 = libneodos::i18n::key_id("nslookup.err.malformed");
+const IDS_ERR_TRUNCATED: u32 = libneodos::i18n::key_id("nslookup.err.truncated");
+const IDS_ERR_SERVER_FAILURE: u32 = libneodos::i18n::key_id("nslookup.err.server.failure");
+const IDS_ERR_NO_A: u32 = libneodos::i18n::key_id("nslookup.err.no.a");
+const IDS_ERR_NETWORK: u32 = libneodos::i18n::key_id("nslookup.err.network");
 
 struct SbrkAlloc;
 
@@ -104,6 +104,7 @@ fn print_server(server: [u8; 4]) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("nslookup");
     let _ = i18n::i18n_load(APP_NAME);
     let raw = libneodos::args::read_args();
     if libneodos::args::is_help_flag(&raw) {

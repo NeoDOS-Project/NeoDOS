@@ -3,9 +3,9 @@ app = "corecls"
 language = "ca-ES"
 
 [ids]
-IDS_HELP_USAGE = 1001
-IDS_HELP_DESC = 1002
+"help.usage" = 1001
+"help.desc" = 1002
 
 [strings]
-IDS_HELP_USAGE = "CLS"
-IDS_HELP_DESC = "  Neteja la pantalla."
+"help.usage" = "CLS"
+"help.desc" = "  Neteja la pantalla."

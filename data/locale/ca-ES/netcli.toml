@@ -1,0 +1,39 @@
+[meta]
+app = "netcli"
+language = "ca-ES"
+
+[ids]
+"fail.prefix" = 1001
+"timeout.prefix" = 1002
+"connecting" = 1003
+"selftest" = 1004
+"accept.timeout" = 1005
+"pass" = 1006
+"fail" = 1007
+"step.create" = 1008
+"step.bind" = 1009
+"step.connect" = 1010
+"step.bind.srv" = 1011
+"step.listen.srv" = 1012
+"step.bind.cli" = 1013
+"step.connect.cli" = 1014
+"step.cli" = 1015
+"step.conn" = 1016
+
+[strings]
+"fail.prefix" = "[netcli] FAIL: "
+"timeout.prefix" = "[netcli] timeout: "
+"connecting" = "[netcli] connectant"
+"selftest" = "[netcli] autoprova"
+"accept.timeout" = "[netcli] accept timeout"
+"pass" = "[netcli] PASS"
+"fail" = "[netcli] FAIL"
+"step.create" = "create"
+"step.bind" = "bind"
+"step.connect" = "connect"
+"step.bind.srv" = "bind srv"
+"step.listen.srv" = "listen srv"
+"step.bind.cli" = "bind cli"
+"step.connect.cli" = "connect cli"
+"step.cli" = "cli"
+"step.conn" = "conn"

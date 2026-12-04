@@ -6,6 +6,20 @@
 
 ### Added
 
+- **i18n completa: fases 2b y 6 (#884, #888).** Locale por usuario en
+  `USER.hiv` (`Language`/`Format`, `Locale` legacy), herencia sistema → usuario,
+  precedencia app → usuario → sistema, `set_user_locale_with_format`,
+  `clear_user_locale` y ámbito de usuario en NeoCfg. `nxlocale` completo
+  (`set --system|--user|--app`, `clear`, `validate`, origen). Migración de las
+  58 apps a claves punteadas y `key_id`; 12 apps sin i18n recibieron catálogo;
+  `check-i18n.sh` valida bindings simbólicos y todas las fuentes. Catálogos
+  embebidos en el NXE (`embed_catalogs!`) con el VFS como fallback para packs;
+  la imagen deja de empaquetar los catálogos base
+  (`pack_locale_catalogs = false`). Firmas NLT: catálogos firmados por `nltc`
+  y enforcement opt-in (`i18n-require-signed`, `NLT_PUBLIC_KEY`, #582) hasta
+  que el sistema esté preparado para su coste. Evidencia: host tests
+  `libi18n*`/`libneocfg`/`nltc` y QEMU 1/2/4 (kernel 1131 + command + shell).
+
 - **Pre-framebuffer hardening (#471, #468, #470, #888).** FPU/SSE state per
   thread with FXSAVE/FXRSTOR; `File::seek` + `ObSetInfo(FileSeek)`; 1 MiB NXE
   slot and 256 KiB user stack; locale tags from the Registry are canonicalized

@@ -14,8 +14,8 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "corecls";
-const IDS_HELP_USAGE: u32 = 1001;
-const IDS_HELP_DESC: u32 = 1002;
+const IDS_HELP_USAGE: u32 = libneodos::i18n::key_id("corecls.help.usage");
+const IDS_HELP_DESC: u32 = libneodos::i18n::key_id("corecls.help.desc");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -32,6 +32,7 @@ fn print_help() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("corecls");
     let _ = i18n::i18n_load(APP_NAME);
     if libneodos::args::is_help_flag(&libneodos::args::read_args()) {
         print_help();

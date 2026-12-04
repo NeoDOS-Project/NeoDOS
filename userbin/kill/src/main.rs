@@ -14,14 +14,14 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "kill";
-const IDS_USAGE: u32 = 1001;
-const IDS_USAGE_LINE2: u32 = 1002;
-const IDS_USAGE_LINE3: u32 = 1003;
-const IDS_ERR_INVALID_PID: u32 = 1004;
-const IDS_ERR_CANNOT_KILL_IDLE: u32 = 1005;
-const IDS_ERR_PROCESS_NOT_FOUND: u32 = 1006;
-const IDS_MSG_TERMINATED: u32 = 1007;
-const IDS_ERR_FAILED: u32 = 1008;
+const IDS_USAGE: u32 = libneodos::i18n::key_id("kill.usage");
+const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("kill.usage.line2");
+const IDS_USAGE_LINE3: u32 = libneodos::i18n::key_id("kill.usage.line3");
+const IDS_ERR_INVALID_PID: u32 = libneodos::i18n::key_id("kill.err.invalid.pid");
+const IDS_ERR_CANNOT_KILL_IDLE: u32 = libneodos::i18n::key_id("kill.err.cannot.kill.idle");
+const IDS_ERR_PROCESS_NOT_FOUND: u32 = libneodos::i18n::key_id("kill.err.process.not.found");
+const IDS_MSG_TERMINATED: u32 = libneodos::i18n::key_id("kill.msg.terminated");
+const IDS_ERR_FAILED: u32 = libneodos::i18n::key_id("kill.err.failed");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -90,6 +90,7 @@ fn args_to_slice(buf: &[u8; 256]) -> &[u8] {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("kill");
     let _ = i18n::i18n_load(APP_NAME);
     let raw = libneodos::args::read_args();
     if libneodos::args::is_help_flag(&raw) {

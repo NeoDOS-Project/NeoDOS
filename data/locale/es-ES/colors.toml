@@ -3,13 +3,13 @@ app = "colors"
 language = "es-ES"
 
 [ids]
-IDS_USAGE = 1001
-IDS_USAGE_LINE2 = 1002
-IDS_USAGE_LINE3 = 1003
-IDS_UNKNOWN_OPT = 1004
+"usage" = 1001
+"usage.line2" = 1002
+"usage.line3" = 1003
+"unknown.opt" = 1004
 
 [strings]
-IDS_USAGE = "COLORS"
-IDS_USAGE_LINE2 = "  Muestra la tabla de colores de la terminal."
-IDS_USAGE_LINE3 = "  Muestra los colores disponibles con sus códigos."
-IDS_UNKNOWN_OPT = "Opción desconocida"
+"usage" = "COLORS"
+"usage.line2" = "  Muestra la tabla de colores de la terminal."
+"usage.line3" = "  Muestra los colores disponibles con sus códigos."
+"unknown.opt" = "Opción desconocida"

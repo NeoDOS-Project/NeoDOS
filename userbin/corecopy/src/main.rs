@@ -14,10 +14,10 @@ use libneodos::i18n;
 use libneodos::tr_id;
 
 // ── String IDs (from TOML) ──
-const IDS_MISSING_SRC_DST: u32 = 1001;
-const IDS_READ_FAILED: u32 = 1002;
-const IDS_WRITE_FAILED: u32 = 1003;
-const IDS_OPEN_SRC_FAILED: u32 = 1004;
+const IDS_MISSING_SRC_DST: u32 = libneodos::i18n::key_id("corecopy.missing.src.dst");
+const IDS_READ_FAILED: u32 = libneodos::i18n::key_id("corecopy.read.failed");
+const IDS_WRITE_FAILED: u32 = libneodos::i18n::key_id("corecopy.write.failed");
+const IDS_OPEN_SRC_FAILED: u32 = libneodos::i18n::key_id("corecopy.open.src.failed");
 
 const APP_NAME: &str = "corecopy";
 
@@ -64,6 +64,7 @@ fn print_usage() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("corecopy");
     let _ = i18n::i18n_load(APP_NAME);
 
     let raw_args = libneodos::args::read_args();

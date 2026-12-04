@@ -14,6 +14,7 @@ extern crate alloc;
 
 use core::alloc::{GlobalAlloc, Layout};
 use libneodos::syscall;
+use libneodos::{i18n, tr_id};
 use libneodos::syscall::{
     ob_socket_accept, ob_socket_bind, ob_socket_close, ob_socket_connect, ob_socket_create,
     ob_socket_listen, ob_socket_recv, ob_socket_send, sys_ob_query_info,
@@ -37,6 +38,25 @@ const TCP_ESTABLISHED: u32 = 4;
 const TCP_CLOSED: u32 = 0;
 const TIMEOUT_MS: u64 = 3000;
 
+const APP_NAME: &str = "netsrv";
+
+// NLT string IDs (must match data/locale/*/netsrv.toml).
+const IDS_FAIL_PREFIX: u32 = i18n::key_id("netsrv.fail.prefix");
+const IDS_LISTENING: u32 = i18n::key_id("netsrv.listening");
+const IDS_CONNECTION: u32 = i18n::key_id("netsrv.connection");
+const IDS_ESTABLISHED: u32 = i18n::key_id("netsrv.established");
+const IDS_SELFTEST: u32 = i18n::key_id("netsrv.selftest");
+const IDS_ACCEPT_TIMEOUT: u32 = i18n::key_id("netsrv.accept.timeout");
+const IDS_PASS: u32 = i18n::key_id("netsrv.pass");
+const IDS_FAIL: u32 = i18n::key_id("netsrv.fail");
+const IDS_STEP_CREATE: u32 = i18n::key_id("netsrv.step.create");
+const IDS_STEP_BIND: u32 = i18n::key_id("netsrv.step.bind");
+const IDS_STEP_LISTEN: u32 = i18n::key_id("netsrv.step.listen");
+const IDS_STEP_BIND_SRV: u32 = i18n::key_id("netsrv.step.bind.srv");
+const IDS_STEP_LISTEN_SRV: u32 = i18n::key_id("netsrv.step.listen.srv");
+const IDS_STEP_BIND_CLI: u32 = i18n::key_id("netsrv.step.bind.cli");
+const IDS_STEP_CONNECT_CLI: u32 = i18n::key_id("netsrv.step.connect.cli");
+
 fn write_str(s: &[u8]) { let _ = syscall::sys_write(1, s); }
 fn write_dec(mut v: u32) {
     let mut b = [0u8; 10]; let mut i = b.len();
@@ -44,8 +64,8 @@ fn write_dec(mut v: u32) {
     while v > 0 && i > 0 { i -= 1; b[i] = b'0' + (v % 10) as u8; v /= 10; }
     write_str(&b[i..]);
 }
-fn fail(what: &[u8]) -> ! {
-    write_str(b"[netsrv] FAIL: "); write_str(what); write_str(b"\r\n");
+fn fail(what: &str) -> ! {
+    write_str(tr_id!(IDS_FAIL_PREFIX).as_bytes()); write_str(what.as_bytes()); write_str(b"\r\n");
     syscall::sys_exit(1)
 }
 
@@ -59,7 +79,7 @@ fn create_socket(prefix: &[u8]) -> u8 {
         let path = core::str::from_utf8(&name[..len]).unwrap_or("\\NetSrv-0");
         if let Ok(fd) = ob_socket_create(path, SOCK_TCP, 0) { return fd; }
     }
-    fail(b"create")
+    fail(tr_id!(IDS_STEP_CREATE))
 }
 
 fn tcp_state(fd: u8) -> u32 {
@@ -113,10 +133,10 @@ fn echo_connection(fd: u8) {
 }
 
 fn run_server(port: u16, max_conns: u32) -> bool {
-    write_str(b"[netsrv] listening :"); write_dec(port as u32); write_str(b"\r\n");
+    write_str(tr_id!(IDS_LISTENING).as_bytes()); write_dec(port as u32); write_str(b"\r\n");
     let srv = create_socket(b"\\NetSrv");
-    ob_socket_bind(srv, [0, 0, 0, 0], port).unwrap_or_else(|_| fail(b"bind"));
-    ob_socket_listen(srv).unwrap_or_else(|_| fail(b"listen"));
+    ob_socket_bind(srv, [0, 0, 0, 0], port).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_BIND)));
+    ob_socket_listen(srv).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_LISTEN)));
     let mut served = 0u32;
     loop {
         if max_conns != 0 && served >= max_conns { break; }
@@ -129,7 +149,7 @@ fn run_server(port: u16, max_conns: u32) -> bool {
             match c { Some(fd) => fd, None => break }
         };
         if wait_state(conn, TCP_ESTABLISHED) {
-            write_str(b"[netsrv] connection "); write_dec(served); write_str(b" established\r\n");
+            write_str(tr_id!(IDS_CONNECTION).as_bytes()); write_dec(served); write_str(tr_id!(IDS_ESTABLISHED).as_bytes()); write_str(b"\r\n");
             echo_connection(conn);
         }
         let _ = ob_socket_close(conn);
@@ -141,19 +161,19 @@ fn run_server(port: u16, max_conns: u32) -> bool {
 
 fn run_selftest() -> bool {
     const PORT: u16 = 46102;
-    write_str(b"[netsrv] selftest\r\n");
+    write_str(tr_id!(IDS_SELFTEST).as_bytes()); write_str(b"\r\n");
     let srv = create_socket(b"\\NetSrvSelf");
-    ob_socket_bind(srv, [127, 0, 0, 1], PORT).unwrap_or_else(|_| fail(b"bind srv"));
-    ob_socket_listen(srv).unwrap_or_else(|_| fail(b"listen srv"));
+    ob_socket_bind(srv, [127, 0, 0, 1], PORT).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_BIND_SRV)));
+    ob_socket_listen(srv).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_LISTEN_SRV)));
     let cli = create_socket(b"\\NetSrvCli");
-    ob_socket_bind(cli, [0, 0, 0, 0], 0).unwrap_or_else(|_| fail(b"bind cli"));
-    ob_socket_connect(cli, [127, 0, 0, 1], PORT).unwrap_or_else(|_| fail(b"connect cli"));
+    ob_socket_bind(cli, [0, 0, 0, 0], 0).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_BIND_CLI)));
+    ob_socket_connect(cli, [127, 0, 0, 1], PORT).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_CONNECT_CLI)));
     let mut conn = None;
     for _ in 0..200u32 {
         if let Ok(fd) = ob_socket_accept(srv) { conn = Some(fd); break; }
         let _ = sys_ob_wait_timeout(srv, TIMEOUT_MS);
     }
-    let conn = match conn { Some(c) => c, None => { write_str(b"[netsrv] accept timeout\r\n"); return false; } };
+    let conn = match conn { Some(c) => c, None => { write_str(tr_id!(IDS_ACCEPT_TIMEOUT).as_bytes()); write_str(b"\r\n"); return false; } };
     if !wait_state(conn, TCP_ESTABLISHED) { return false; }
     let ok = if send_all(cli, b"PING!") {
         let mut b = [0u8; 8];
@@ -190,6 +210,9 @@ fn parse_u32(s: &[u8]) -> Option<u32> {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    i18n::i18n_init();
+    libneodos::embed_catalogs!("netsrv");
+    let _ = i18n::i18n_load(APP_NAME);
     let args = libneodos::args::read_args();
     let mut tok: [&[u8]; 4] = [&[]; 4];
     let mut n = 0usize;
@@ -210,6 +233,6 @@ pub extern "C" fn _start() -> ! {
             None => run_selftest(),
         }
     };
-    if ok { write_str(b"[netsrv] PASS\r\n"); syscall::sys_exit(0) }
-    else { write_str(b"[netsrv] FAIL\r\n"); syscall::sys_exit(1) }
+    if ok { write_str(tr_id!(IDS_PASS).as_bytes()); write_str(b"\r\n"); syscall::sys_exit(0) }
+    else { write_str(tr_id!(IDS_FAIL).as_bytes()); write_str(b"\r\n"); syscall::sys_exit(1) }
 }

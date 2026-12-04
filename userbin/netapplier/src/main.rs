@@ -25,8 +25,13 @@
 extern crate alloc;
 
 use core::alloc::{GlobalAlloc, Layout};
-use libneodos::{mem, syscall};
+use libneodos::{i18n, mem, syscall, tr_id};
 use libnet::config;
+
+const APP_NAME: &str = "netapplier";
+const IDS_STARTUP: u32 = i18n::key_id("netapplier.startup");
+const IDS_NOTIFY_ENABLED: u32 = i18n::key_id("netapplier.notify.enabled");
+const IDS_APPLIED: u32 = i18n::key_id("netapplier.applied");
 
 struct SbrkAlloc;
 
@@ -68,12 +73,15 @@ fn write_dec_u32(mut v: u32) {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    write_str(b"\r\n[netapplier] Network Configuration Applier started\r\n");
+    i18n::i18n_init();
+    libneodos::embed_catalogs!("netapplier");
+    let _ = i18n::i18n_load(APP_NAME);
+    write_str(tr_id!(IDS_STARTUP).as_bytes());
 
     // #364: wait for a config-change notification instead of a spin loop.
     let ev_fd = syscall::ob_event_create("\\NetCfgEvent", syscall::EVENT_NET_CONFIG_CHANGED).ok();
     if ev_fd.is_some() {
-        write_str(b"[netapplier] config-change notifications enabled\r\n");
+        write_str(tr_id!(IDS_NOTIFY_ENABLED).as_bytes());
     }
     // Fallback poll interval when notifications are unavailable (degradation).
     const POLL_FALLBACK_MS: u64 = 2000;
@@ -121,7 +129,7 @@ pub extern "C" fn _start() -> ! {
                     last_ip[slot] = ip;
                     last_mask[slot] = mask;
                     last_gw[slot] = gw;
-                    write_str(b"[netapplier] applied Registry config to NIC ");
+                    write_str(tr_id!(IDS_APPLIED).as_bytes());
                     write_dec_u32(i);
                     write_str(b"\r\n");
                 }

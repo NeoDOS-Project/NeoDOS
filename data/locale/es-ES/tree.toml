@@ -3,15 +3,15 @@ app = "tree"
 language = "es-ES"
 
 [ids]
-IDS_USAGE = 1001
-IDS_USAGE_LINE2 = 1002
-IDS_USAGE_LINE3 = 1003
-IDS_USAGE_LINE4 = 1004
-IDS_ERR_ENUM = 1005
+"usage" = 1001
+"usage.line2" = 1002
+"usage.line3" = 1003
+"usage.line4" = 1004
+"err.enum" = 1005
 
 [strings]
-IDS_USAGE = "TREE [unidad:][ruta]"
-IDS_USAGE_LINE2 = "  Muestra el árbol de directorios."
-IDS_USAGE_LINE3 = "  TREE            muestra el árbol del directorio actual"
-IDS_USAGE_LINE4 = "  TREE C:\\        muestra el árbol de C:\\"
-IDS_ERR_ENUM = "error de enumeración"
+"usage" = "TREE [unidad:][ruta]"
+"usage.line2" = "  Muestra el árbol de directorios."
+"usage.line3" = "  TREE            muestra el árbol del directorio actual"
+"usage.line4" = "  TREE C:\\        muestra el árbol de C:\\"
+"err.enum" = "error de enumeración"

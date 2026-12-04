@@ -14,9 +14,9 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "vol";
-const IDS_VOL_IN: u32 = 1004;
-const IDS_IS: u32 = 1005;
-const IDS_HAS_NO_LABEL: u32 = 1006;
+const IDS_VOL_IN: u32 = libneodos::i18n::key_id("vol.vol.in");
+const IDS_IS: u32 = libneodos::i18n::key_id("vol.is");
+const IDS_HAS_NO_LABEL: u32 = libneodos::i18n::key_id("vol.has.no.label");
 
 use libneoutil::to_ob_path;
 
@@ -56,6 +56,7 @@ fn print_help() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("vol");
     let _ = i18n::i18n_load(APP_NAME);
     if libneodos::args::is_help_flag(&libneodos::args::read_args()) {
         print_help();

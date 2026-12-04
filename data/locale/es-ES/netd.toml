@@ -1,0 +1,17 @@
+[meta]
+app = "netd"
+language = "es-ES"
+
+[ids]
+"startup" = 1001
+"ifaces" = 1002
+"nic" = 1003
+"link.up" = 1004
+"link.down" = 1005
+
+[strings]
+"startup" = "\r\n[netd] Servicio de red Ring 3 iniciado\r\n"
+"ifaces" = "[netd] interfaces="
+"nic" = "[netd] nic "
+"link.up" = " link=UP ip="
+"link.down" = " link=DOWN ip="

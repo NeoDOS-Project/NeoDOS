@@ -3,21 +3,21 @@ app = "ps"
 language = "en-US"
 
 [ids]
-IDS_USAGE = 1001
-IDS_USAGE_LINE2 = 1002
-IDS_USAGE_LINE3 = 1003
-IDS_ERR_CANNOT_OPEN = 1004
-IDS_ERR_ENUM_FAILED = 1005
-IDS_ERR_NO_PROCESSES = 1006
-IDS_HEADER = 1007
-IDS_SEPARATOR = 1008
+"usage" = 1001
+"usage.line2" = 1002
+"usage.line3" = 1003
+"err.cannot.open" = 1004
+"err.enum.failed" = 1005
+"err.no.processes" = 1006
+"header" = 1007
+"separator" = 1008
 
 [strings]
-IDS_USAGE = "PS"
-IDS_USAGE_LINE2 = "  Show process list."
-IDS_USAGE_LINE3 = "  Displays PID, parent, priority, thread count, and state."
-IDS_ERR_CANNOT_OPEN = "PS: cannot open process list"
-IDS_ERR_ENUM_FAILED = "PS: enumeration failed"
-IDS_ERR_NO_PROCESSES = "No processes"
-IDS_HEADER = "PID  PPID PRI THR STATE      NAME"
-IDS_SEPARATOR = "---- ---- --- --- ---------- ------------------------"
+"usage" = "PS"
+"usage.line2" = "  Show process list."
+"usage.line3" = "  Displays PID, parent, priority, thread count, and state."
+"err.cannot.open" = "PS: cannot open process list"
+"err.enum.failed" = "PS: enumeration failed"
+"err.no.processes" = "No processes"
+"header" = "PID  PPID PRI THR STATE      NAME"
+"separator" = "---- ---- --- --- ---------- ------------------------"

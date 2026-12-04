@@ -14,7 +14,23 @@
 #![no_main]
 
 use libneodos::args::{self, trim_ascii};
+use libneodos::i18n;
 use libneodos::syscall;
+use libneodos::tr_id;
+
+const APP_NAME: &str = "neologon";
+const IDS_MSG_USAGE: u32 = i18n::key_id("neologon.msg.usage");
+const IDS_MSG_BANNER_RUNAS: u32 = i18n::key_id("neologon.msg.banner.runas");
+const IDS_MSG_BANNER_LOGON: u32 = i18n::key_id("neologon.msg.banner.logon");
+const IDS_ERR_CREATE_SESSION: u32 = i18n::key_id("neologon.err.create.session");
+const IDS_ERR_INVALID_CREDENTIALS: u32 = i18n::key_id("neologon.err.invalid.credentials");
+const IDS_PROMPT_USER: u32 = i18n::key_id("neologon.prompt.user");
+const IDS_PROMPT_PASSWORD: u32 = i18n::key_id("neologon.prompt.password");
+const IDS_ERR_AUTH_FAILED: u32 = i18n::key_id("neologon.err.auth.failed");
+const IDS_ERR_NOT_ADMIN: u32 = i18n::key_id("neologon.err.not.admin");
+const IDS_ERR_COMMAND_NOT_FOUND: u32 = i18n::key_id("neologon.err.command.not.found");
+const IDS_ERR_EXEC_FAILED: u32 = i18n::key_id("neologon.err.exec.failed");
+const IDS_ERR_SHELL_FAILED: u32 = i18n::key_id("neologon.err.shell.failed");
 
 const SHELL_PATH: &[u8] = b"\\Global\\FileSystem\\C:\\NeoDOS\\System\\neoshell.nxe";
 const MAX_ATTEMPTS: u32 = 3;
@@ -167,12 +183,15 @@ fn libneoutil_path<'a>(vfs: &str, buf: &'a mut [u8; 300]) -> &'a str {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    i18n::i18n_init();
+    libneodos::embed_catalogs!("neologon");
+    let _ = i18n::i18n_load(APP_NAME);
     let raw = args::read_args();
     let raw = trim_ascii(&raw);
     let mut toks: [&[u8]; 16] = [b""; 16];
     let ntok = tokenize(raw, &mut toks);
     if ntok > 0 && toks[0].eq_ignore_ascii_case(b"/?") {
-        write_str(b"uso: neologon [runas] [/USER:<cuenta>] [comando [args...]]\r\n");
+        write_str(tr_id!(IDS_MSG_USAGE).as_bytes());
         syscall::sys_exit(0);
     }
     let mut ti = 0;
@@ -195,27 +214,38 @@ pub extern "C" fn _start() -> ! {
     let command = if ti < ntok { Some(toks[ti]) } else { None };
 
     write_str(b"\r\n");
-    write_str(if mode_runas {
-        b"NeoDOS runas - ejecutar como otro usuario\r\n"
+    let banner = if mode_runas {
+        tr_id!(IDS_MSG_BANNER_RUNAS)
     } else {
-        b"NeoDOS Logon\r\n"
-    });
+        tr_id!(IDS_MSG_BANNER_LOGON)
+    };
+    write_str(banner.as_bytes());
     write_str(b"----------------------------------------\r\n");
 
     let session_fd = match syscall::ob_create_session() {
         Ok(fd) => fd,
-        Err(_) => fail(b"neologon: no se pudo crear la sesion\r\n", None),
+        Err(_) => fail(tr_id!(IDS_ERR_CREATE_SESSION).as_bytes(), None),
     };
 
     let mut authenticated = false;
     for attempt in 0..MAX_ATTEMPTS {
         if attempt > 0 {
-            write_str(b"Credenciales invalidas, intentelo de nuevo.\r\n");
+            write_str(tr_id!(IDS_ERR_INVALID_CREDENTIALS).as_bytes());
         }
         let mut user_buf = [0u8; 32];
         let mut pass_buf = [0u8; 64];
-        let user_len = prompt(b"Usuario: ", &mut user_buf, false, target);
-        let pass_len = prompt(b"Password: ", &mut pass_buf, true, "");
+        let user_len = prompt(
+            tr_id!(IDS_PROMPT_USER).as_bytes(),
+            &mut user_buf,
+            false,
+            target,
+        );
+        let pass_len = prompt(
+            tr_id!(IDS_PROMPT_PASSWORD).as_bytes(),
+            &mut pass_buf,
+            true,
+            "",
+        );
         let user = as_str(&user_buf, user_len);
         let pass = as_str(&pass_buf, pass_len);
         if user.is_empty() {
@@ -227,23 +257,23 @@ pub extern "C" fn _start() -> ! {
         }
     }
     if !authenticated {
-        fail(b"neologon: autenticacion fallida\r\n", Some(session_fd));
+        fail(tr_id!(IDS_ERR_AUTH_FAILED).as_bytes(), Some(session_fd));
     }
 
     if mode_runas {
         match syscall::ob_query_session_info(session_fd) {
             Ok(info) if info.is_admin != 0 => {}
-            _ => fail(
-                b"runas: la cuenta no es administrador\r\n",
-                Some(session_fd),
-            ),
+            _ => fail(tr_id!(IDS_ERR_NOT_ADMIN).as_bytes(), Some(session_fd)),
         }
     }
 
     let child = if let Some(cmd) = command {
         let path = match resolve_command(cmd) {
             Some(p) => p,
-            None => fail(b"runas: comando no encontrado\r\n", Some(session_fd)),
+            None => fail(
+                tr_id!(IDS_ERR_COMMAND_NOT_FOUND).as_bytes(),
+                Some(session_fd),
+            ),
         };
         let mut argbuf = [0u8; 256];
         let mut alen = 0usize;
@@ -273,7 +303,7 @@ pub extern "C" fn _start() -> ! {
             | ((session_fd as u64) << 40);
         match syscall::sys_ob_create(ob_path, syscall::ob_type::PROCESS, None, attrs) {
             Ok(fd) => fd,
-            Err(_) => fail(b"runas: no se pudo ejecutar el comando\r\n", Some(session_fd)),
+            Err(_) => fail(tr_id!(IDS_ERR_EXEC_FAILED).as_bytes(), Some(session_fd)),
         }
     } else {
         let shell = SHELL_PATH;
@@ -281,7 +311,7 @@ pub extern "C" fn _start() -> ! {
         match syscall::ob_spawn_in_session(shell, session_fd) {
             Ok(fd) => fd,
             Err(_) => fail(
-                b"neologon: no se pudo iniciar el shell\r\n",
+                tr_id!(IDS_ERR_SHELL_FAILED).as_bytes(),
                 Some(session_fd),
             ),
         }

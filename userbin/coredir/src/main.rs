@@ -15,10 +15,10 @@ use libneodos::i18n;
 use libneodos::tr_id;
 
 // ── String IDs (from TOML) ──
-const IDS_DIR_OF: u32 = 1001;
-const IDS_PROMPT_PAUSE: u32 = 1002;
-const IDS_FILE_COUNT: u32 = 1003;
-const IDS_PATH_NOT_FOUND: u32 = 1004;
+const IDS_DIR_OF: u32 = libneodos::i18n::key_id("coredir.dir.of");
+const IDS_PROMPT_PAUSE: u32 = libneodos::i18n::key_id("coredir.prompt.pause");
+const IDS_FILE_COUNT: u32 = libneodos::i18n::key_id("coredir.file.count");
+const IDS_PATH_NOT_FOUND: u32 = libneodos::i18n::key_id("coredir.path.not.found");
 
 const APP_NAME: &str = "coredir";
 
@@ -446,6 +446,7 @@ fn print_help() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("coredir");
     let _ = i18n::i18n_load(APP_NAME);
 
     if libneodos::args::is_help_flag(&libneodos::args::read_args()) {

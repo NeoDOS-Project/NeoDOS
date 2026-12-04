@@ -15,18 +15,18 @@ use libneodos::i18n;
 use libneodos::tr_id;
 
 // ── String IDs (from TOML) ──
-const IDS_HEADER: u32 = 1001;
-const IDS_COMMANDS_SUFFIX: u32 = 1002;
-const IDS_TYPE_FOR_DETAILS: u32 = 1003;
-const IDS_EXAMPLE: u32 = 1004;
-const IDS_NO_PROGRAMS_DIR: u32 = 1005;
-const IDS_CREATE_PROGRAMS_DIR: u32 = 1006;
-const IDS_ERROR_READING_DIR: u32 = 1007;
-const IDS_CMD_NOT_FOUND: u32 = 1010;
-const IDS_HELP_USAGE: u32 = 1011;
-const IDS_USAGE_DESC1: u32 = 1012;
-const IDS_USAGE_DESC2: u32 = 1013;
-const IDS_USAGE_DESC3: u32 = 1014;
+const IDS_HEADER: u32 = libneodos::i18n::key_id("corehelp.header");
+const IDS_COMMANDS_SUFFIX: u32 = libneodos::i18n::key_id("corehelp.commands.suffix");
+const IDS_TYPE_FOR_DETAILS: u32 = libneodos::i18n::key_id("corehelp.type.for.details");
+const IDS_EXAMPLE: u32 = libneodos::i18n::key_id("corehelp.example");
+const IDS_NO_PROGRAMS_DIR: u32 = libneodos::i18n::key_id("corehelp.no.programs.dir");
+const IDS_CREATE_PROGRAMS_DIR: u32 = libneodos::i18n::key_id("corehelp.create.programs.dir");
+const IDS_ERROR_READING_DIR: u32 = libneodos::i18n::key_id("corehelp.error.reading.dir");
+const IDS_CMD_NOT_FOUND: u32 = libneodos::i18n::key_id("corehelp.cmd.not.found");
+const IDS_HELP_USAGE: u32 = libneodos::i18n::key_id("corehelp.help.usage");
+const IDS_USAGE_DESC1: u32 = libneodos::i18n::key_id("corehelp.usage.desc1");
+const IDS_USAGE_DESC2: u32 = libneodos::i18n::key_id("corehelp.usage.desc2");
+const IDS_USAGE_DESC3: u32 = libneodos::i18n::key_id("corehelp.usage.desc3");
 
 const APP_NAME: &str = "corehelp";
 
@@ -407,6 +407,7 @@ fn print_help() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("corehelp");
     let _ = i18n::i18n_load(APP_NAME);
 
     let raw_args = libneodos::args::read_args();

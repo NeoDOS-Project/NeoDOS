@@ -1,0 +1,85 @@
+[meta]
+app = "ntpd"
+language = "en-US"
+
+[ids]
+"startup" = 1001
+"auth.enabled" = 1002
+"disabled" = 1003
+"network.waiting" = 1004
+"once.network" = 1005
+"resolve.failed" = 1006
+"querying" = 1007
+"cold.start" = 1008
+"synced" = 1009
+"ms.delay" = 1010
+"ms.stratum" = 1011
+"clock.set.failed" = 1012
+"sync.failed" = 1013
+"once.ok" = 1014
+"backoff" = 1015
+"backoff.suffix" = 1016
+"once.failed" = 1017
+"shutdown" = 1018
+"err.timeout" = 1019
+"err.send" = 1020
+"err.auth.missing" = 1021
+"err.auth.key" = 1022
+"err.auth.badmac" = 1023
+"err.invalid" = 1024
+"err.delay" = 1025
+"err.time" = 1026
+"err.range" = 1027
+"err.clock" = 1028
+"err.dns.config" = 1029
+"err.dns.server" = 1030
+"err.dns.hostname" = 1031
+"err.dns.timeout" = 1032
+"err.dns.unreachable" = 1033
+"err.dns.nxdomain" = 1034
+"err.dns.malformed" = 1035
+"err.dns.truncated" = 1036
+"err.dns.failure" = 1037
+"err.dns.noa" = 1038
+"err.dns.network" = 1039
+
+[strings]
+"startup" = "\r\n[ntpd] NeoDOS NTP Service v0.1\r\n"
+"auth.enabled" = "[ntpd] authentication enabled (MD5, key id "
+"disabled" = "[ntpd] NTP disabled by configuration; idling\r\n"
+"network.waiting" = "[ntpd] network not ready; waiting\r\n"
+"once.network" = "[ntpd] one-shot: network not ready\r\n"
+"resolve.failed" = "[ntpd] resolve failed: "
+"querying" = "[ntpd] querying "
+"cold.start" = "[ntpd] cold start: stepped clock to "
+"synced" = "[ntpd] synced: offset="
+"ms.delay" = "ms delay="
+"ms.stratum" = "ms stratum="
+"clock.set.failed" = "[ntpd] clock set failed: "
+"sync.failed" = "[ntpd] sync failed: "
+"once.ok" = "[ntpd] one-shot sync complete\r\n"
+"backoff" = "[ntpd] all servers failed; backoff "
+"backoff.suffix" = "s\r\n"
+"once.failed" = "[ntpd] one-shot sync failed\r\n"
+"shutdown" = "[ntpd] shutdown requested; flushing status and exiting\r\n"
+"err.timeout" = "timeout"
+"err.send" = "send failed"
+"err.auth.missing" = "unauthenticated reply"
+"err.auth.key" = "key id mismatch"
+"err.auth.badmac" = "bad MAC"
+"err.invalid" = "invalid NTP response"
+"err.delay" = "unusable round-trip delay"
+"err.time" = "implausible server time"
+"err.range" = "time out of representable range"
+"err.clock" = "clock set denied"
+"err.dns.config" = "dns: no config"
+"err.dns.server" = "dns: no server"
+"err.dns.hostname" = "dns: invalid hostname"
+"err.dns.timeout" = "dns: timeout"
+"err.dns.unreachable" = "dns: server unreachable"
+"err.dns.nxdomain" = "dns: nxdomain"
+"err.dns.malformed" = "dns: malformed response"
+"err.dns.truncated" = "dns: truncated response"
+"err.dns.failure" = "dns: server failure"
+"err.dns.noa" = "dns: no A record"
+"err.dns.network" = "dns: network unavailable"

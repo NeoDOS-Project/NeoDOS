@@ -34,17 +34,17 @@ use libneodos::syscall::ObInfoClass;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "datetime";
-const IDS_CUR_DATE: u32 = 1006;
-const IDS_CUR_TIME: u32 = 1007;
-const IDS_RTC_UNAVAIL: u32 = 1008;
-const IDS_SET_OK: u32 = 1009;
-const IDS_ERR_INVALID: u32 = 1010;
-const IDS_ERR_PERM: u32 = 1011;
-const IDS_USAGE_LINE6: u32 = 1012;
-const IDS_USAGE_LINE7: u32 = 1013;
-const IDS_ERR_SET_FAIL: u32 = 1014;
-const IDS_USAGE_LINE8: u32 = 1015;
-const IDS_UTC_SUFFIX: u32 = 1016;
+const IDS_CUR_DATE: u32 = libneodos::i18n::key_id("datetime.cur.date");
+const IDS_CUR_TIME: u32 = libneodos::i18n::key_id("datetime.cur.time");
+const IDS_RTC_UNAVAIL: u32 = libneodos::i18n::key_id("datetime.rtc.unavail");
+const IDS_SET_OK: u32 = libneodos::i18n::key_id("datetime.set.ok");
+const IDS_ERR_INVALID: u32 = libneodos::i18n::key_id("datetime.err.invalid");
+const IDS_ERR_PERM: u32 = libneodos::i18n::key_id("datetime.err.perm");
+const IDS_USAGE_LINE6: u32 = libneodos::i18n::key_id("datetime.usage.line6");
+const IDS_USAGE_LINE7: u32 = libneodos::i18n::key_id("datetime.usage.line7");
+const IDS_ERR_SET_FAIL: u32 = libneodos::i18n::key_id("datetime.err.set.fail");
+const IDS_USAGE_LINE8: u32 = libneodos::i18n::key_id("datetime.usage.line8");
+const IDS_UTC_SUFFIX: u32 = libneodos::i18n::key_id("datetime.utc.suffix");
 
 /// `SyscallError::Perm` maps to `-16` at the syscall boundary.
 const EPERM: i64 = -16;
@@ -213,6 +213,7 @@ fn set_datetime(date_tok: &str, time_tok: &str) -> ! {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("datetime");
     let _ = i18n::i18n_load(APP_NAME);
     let raw = libneodos::args::read_args();
     if libneodos::args::is_help_flag(&raw) {

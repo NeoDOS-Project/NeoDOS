@@ -14,7 +14,7 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 // ── String IDs (from TOML) ──
-const IDS_SHELL_SPAWN: u32 = 1001;
+const IDS_SHELL_SPAWN: u32 = libneodos::i18n::key_id("neoinit.shell.spawn");
 
 const APP_NAME: &str = "neoinit";
 const NEOINIT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -104,6 +104,7 @@ fn try_spawn_test_with_args(path: &str, tag: &str, as_user: bool, args: &[u8]) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("neoinit");
     let _ = i18n::i18n_load(APP_NAME);
 
     write_str(b"\r\n");

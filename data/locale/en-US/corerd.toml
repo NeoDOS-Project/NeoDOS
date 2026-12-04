@@ -3,15 +3,15 @@ app = "corerd"
 language = "en-US"
 
 [ids]
-IDS_USAGE = 1001
-IDS_USAGE_LINE2 = 1002
-IDS_USAGE_LINE3 = 1003
-IDS_ERR_CANNOT_REMOVE = 1004
-IDS_ERR_CANNOT_OPEN = 1005
+"usage" = 1001
+"usage.line2" = 1002
+"usage.line3" = 1003
+"err.cannot.remove" = 1004
+"err.cannot.open" = 1005
 
 [strings]
-IDS_USAGE = "Usage: RD [drive:]path"
-IDS_USAGE_LINE2 = "  Remove an empty directory."
-IDS_USAGE_LINE3 = "  RD C:\\EmptyFolder"
-IDS_ERR_CANNOT_REMOVE = "RD: cannot remove directory (destroy failed)"
-IDS_ERR_CANNOT_OPEN = "RD: cannot open directory"
+"usage" = "Usage: RD [drive:]path"
+"usage.line2" = "  Remove an empty directory."
+"usage.line3" = "  RD C:\\EmptyFolder"
+"err.cannot.remove" = "RD: cannot remove directory (destroy failed)"
+"err.cannot.open" = "RD: cannot open directory"

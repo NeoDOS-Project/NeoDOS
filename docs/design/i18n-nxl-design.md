@@ -1617,6 +1617,14 @@ empieza la siguiente sin revisar la anterior.
   pruebas negativas cruzadas.
 - **Rollback:** deshabilitar el ámbito usuario; el sistema sigue funcionando.
 - **Bloqueo:** sin hive/ACL no se implementa; no se simula en userland.
+- **Estado:** implementado (#884). `USER.hiv` montado en `\Registry\User`;
+  `libneodos::i18n::user` lee/escribe `Language`/`Format` con `Locale` legacy,
+  herencia sistema → usuario, `set_user_locale_with_format` y
+  `clear_user_locale`; precedencia app → usuario → sistema (`i18n_load`).
+  `nxlocale set --user|--system|--app`, `clear`, `validate` y origen visible;
+  NeoCfg `LocaleOps` con ámbito System/User y `c` para borrar la preferencia.
+  El catálogo puede ir embebido en el NXE (`embed_catalogs!`) con el VFS como
+  fallback para packs. Evidencia: `USERLOCALE`, `NXLOCALE`, QEMU 1/2/4.
 
 ### Fase 3 — Traducciones, contextos y pluralización
 
@@ -1702,8 +1710,20 @@ empieza la siguiente sin revisar la anterior.
   usan `Catalog::format_*` cuando hay perfil regional. QEMU: apps y shell
   siguen traduciendo (`PRUEBA_CMDTEST_COMPLETADA`), el motor se carga por
   proceso y la sonda comprueba el cambio de app y que un ID ajeno no es
-  visible. Pendiente: migrar `neocfg`/locale por usuario y retirar los
-  formateadores de fallback sin región.
+  visible. Pendiente: retirar los formateadores de fallback sin región (deuda
+  menor).
+
+- **Estado (fase 6, #888): implementada.** 58 apps × 3 locales con claves
+  punteadas y `key_id`; 12 apps que no tenían i18n recibieron catálogo (las
+  herramientas de test conservan sus marcadores en inglés). `nxlocale`
+  completo (`set --system|--user|--app`, `clear`, `validate`, origen) y NeoCfg
+  con ámbito System/User. Catálogos embebidos en el NXE
+  (`embed_catalogs!`) y `pack_locale_catalogs = false` en la imagen; el VFS
+  queda como fallback para packs. `check-i18n.sh` valida cobertura, IDs,
+  bindings simbólicos y keymap. Evidencia: host tests de
+  `libi18n*`/`libneocfg`/`nltc` y QEMU 1/2/4 con kernel 1131 + command +
+  shell. Firmas NLT opt-in (`i18n-require-signed` + `NLT_PUBLIC_KEY`, #582)
+  hasta que el sistema esté preparado para su coste.
 
 ### Dependencias entre fases
 

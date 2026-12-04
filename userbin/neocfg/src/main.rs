@@ -49,6 +49,7 @@ static ALLOC: SbrkAlloc = SbrkAlloc;
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("neocfg");
     // Fall back to the key placeholder if the catalog is missing.
     let _ = i18n::i18n_load(APP_NAME);
 

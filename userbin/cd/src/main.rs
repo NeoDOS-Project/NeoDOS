@@ -14,10 +14,10 @@ use libneodos::syscall;
 use libneodos::tr_id;
 
 const APP_NAME: &str = "cd";
-const IDS_USAGE: u32 = 1001;
-const IDS_USAGE_LINE2: u32 = 1002;
-const IDS_USAGE_LINE3: u32 = 1003;
-const IDS_ERR_NOT_FOUND: u32 = 1004;
+const IDS_USAGE: u32 = libneodos::i18n::key_id("cd.usage");
+const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("cd.usage.line2");
+const IDS_USAGE_LINE3: u32 = libneodos::i18n::key_id("cd.usage.line3");
+const IDS_ERR_NOT_FOUND: u32 = libneodos::i18n::key_id("cd.err.not.found");
 
 /// Shared result buffer read by NeoShell after the process exits.
 const ARGS_ADDR: u64 = 0x41F000;
@@ -77,6 +77,7 @@ fn print_usage() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("cd");
     let _ = i18n::i18n_load(APP_NAME);
     let raw_args = libneodos::args::read_args();
     let args = libneodos::args::trim_ascii(&raw_args);

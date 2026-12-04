@@ -22,28 +22,28 @@ use libneodos::tr_id;
 const APP_NAME: &str = "neotop";
 
 // ── Locale IDs (keep in sync with data/locale/*/neotop.toml) ──
-const IDS_USAGE: u32 = 1001;
-const IDS_USAGE_LINE2: u32 = 1002;
-const IDS_USAGE_LINE3: u32 = 1003;
-const IDS_USAGE_LINE4: u32 = 1004;
-const IDS_TITLE: u32 = 1005;
-const IDS_COL_PID: u32 = 1006;
-const IDS_THREADS: u32 = 1013;
-const IDS_NA: u32 = 1023;
-const IDS_TRUNCATED: u32 = 1024;
-const IDS_ERR_STATS: u32 = 1025;
-const IDS_COL_PROCESS: u32 = 1026;
-const IDS_COL_THREAD: u32 = 1027;
-const IDS_COL_STATE: u32 = 1008;
-const IDS_COL_CPU: u32 = 1014;
-const IDS_COL_CPUPCT: u32 = 1030;
-const IDS_COL_CUR: u32 = 1031;
-const IDS_COL_IDLE: u32 = 1032;
-const IDS_HELP_QUIT: u32 = 1033;
-const IDS_HELP_REFRESH: u32 = 1034;
-const IDS_COL_WSS: u32 = 1035;
-const IDS_COL_COMMIT: u32 = 1036;
-const IDS_STEAL: u32 = 1037;
+const IDS_USAGE: u32 = libneodos::i18n::key_id("neotop.usage");
+const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("neotop.usage.line2");
+const IDS_USAGE_LINE3: u32 = libneodos::i18n::key_id("neotop.usage.line3");
+const IDS_USAGE_LINE4: u32 = libneodos::i18n::key_id("neotop.usage.line4");
+const IDS_TITLE: u32 = libneodos::i18n::key_id("neotop.title");
+const IDS_COL_PID: u32 = libneodos::i18n::key_id("neotop.col.pid");
+const IDS_THREADS: u32 = libneodos::i18n::key_id("neotop.threads");
+const IDS_NA: u32 = libneodos::i18n::key_id("neotop.na");
+const IDS_TRUNCATED: u32 = libneodos::i18n::key_id("neotop.truncated");
+const IDS_ERR_STATS: u32 = libneodos::i18n::key_id("neotop.err.stats");
+const IDS_COL_PROCESS: u32 = libneodos::i18n::key_id("neotop.col.process");
+const IDS_COL_THREAD: u32 = libneodos::i18n::key_id("neotop.col.thread");
+const IDS_COL_STATE: u32 = libneodos::i18n::key_id("neotop.col.state");
+const IDS_COL_CPU: u32 = libneodos::i18n::key_id("neotop.col.cpu");
+const IDS_COL_CPUPCT: u32 = libneodos::i18n::key_id("neotop.col.cpupct");
+const IDS_COL_CUR: u32 = libneodos::i18n::key_id("neotop.col.cur");
+const IDS_COL_IDLE: u32 = libneodos::i18n::key_id("neotop.col.idle");
+const IDS_HELP_QUIT: u32 = libneodos::i18n::key_id("neotop.help.quit");
+const IDS_HELP_REFRESH: u32 = libneodos::i18n::key_id("neotop.help.refresh");
+const IDS_COL_WSS: u32 = libneodos::i18n::key_id("neotop.col.wss");
+const IDS_COL_COMMIT: u32 = libneodos::i18n::key_id("neotop.col.commit");
+const IDS_STEAL: u32 = libneodos::i18n::key_id("neotop.steal");
 
 /// Must be >= the kernel's `MAX_SNAPSHOT_PROCESSES`.
 const PROC_SNAP_MAX: usize = 64;
@@ -497,6 +497,7 @@ fn poll_key() -> Option<u8> {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("neotop");
     let _ = i18n::i18n_load(APP_NAME);
     let raw = libneodos::args::read_args();
     if libneodos::args::is_help_flag(&raw) {

@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "libneodos"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libconsole-abi",
  "libi18n",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "netcfg"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libneodos",
  "libnet",

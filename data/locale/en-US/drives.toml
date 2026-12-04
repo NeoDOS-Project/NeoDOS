@@ -3,17 +3,17 @@ app = "drives"
 language = "en-US"
 
 [ids]
-IDS_USAGE = 1001
-IDS_USAGE_LINE2 = 1002
-IDS_ERR_LISTING = 1003
-IDS_ERR_NONE = 1004
-IDS_HEADER = 1005
-IDS_NO_LABEL = 1006
+"usage" = 1001
+"usage.line2" = 1002
+"err.listing" = 1003
+"err.none" = 1004
+"header" = 1005
+"no.label" = 1006
 
 [strings]
-IDS_USAGE = "DRIVES"
-IDS_USAGE_LINE2 = "  Lists all mounted drives."
-IDS_ERR_LISTING = "Error listing drives"
-IDS_ERR_NONE = "No drives found"
-IDS_HEADER = "Mounted drives:"
-IDS_NO_LABEL = "(no label)"
+"usage" = "DRIVES"
+"usage.line2" = "  Lists all mounted drives."
+"err.listing" = "Error listing drives"
+"err.none" = "No drives found"
+"header" = "Mounted drives:"
+"no.label" = "(no label)"

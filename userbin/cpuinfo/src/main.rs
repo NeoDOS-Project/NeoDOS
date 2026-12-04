@@ -15,19 +15,19 @@ use libneodos::tr_id;
 use core::mem::size_of;
 
 const APP_NAME: &str = "cpuinfo";
-const IDS_CPU_INFO: u32 = 1004;
-const IDS_TOPOLOGY: u32 = 1005;
-const IDS_FEATURES: u32 = 1006;
-const IDS_VENDOR: u32 = 1007;
-const IDS_BRAND: u32 = 1008;
-const IDS_CORES: u32 = 1009;
-const IDS_THREADS: u32 = 1010;
-const IDS_FAMILY: u32 = 1011;
-const IDS_MODEL: u32 = 1012;
-const IDS_STEPPING: u32 = 1013;
-const IDS_YES: u32 = 1014;
-const IDS_NO: u32 = 1015;
-const IDS_UNAVAIL: u32 = 1016;
+const IDS_CPU_INFO: u32 = libneodos::i18n::key_id("cpuinfo.cpu.info");
+const IDS_TOPOLOGY: u32 = libneodos::i18n::key_id("cpuinfo.topology");
+const IDS_FEATURES: u32 = libneodos::i18n::key_id("cpuinfo.features");
+const IDS_VENDOR: u32 = libneodos::i18n::key_id("cpuinfo.vendor");
+const IDS_BRAND: u32 = libneodos::i18n::key_id("cpuinfo.brand");
+const IDS_CORES: u32 = libneodos::i18n::key_id("cpuinfo.cores");
+const IDS_THREADS: u32 = libneodos::i18n::key_id("cpuinfo.threads");
+const IDS_FAMILY: u32 = libneodos::i18n::key_id("cpuinfo.family");
+const IDS_MODEL: u32 = libneodos::i18n::key_id("cpuinfo.model");
+const IDS_STEPPING: u32 = libneodos::i18n::key_id("cpuinfo.stepping");
+const IDS_YES: u32 = libneodos::i18n::key_id("cpuinfo.yes");
+const IDS_NO: u32 = libneodos::i18n::key_id("cpuinfo.no");
+const IDS_UNAVAIL: u32 = libneodos::i18n::key_id("cpuinfo.unavail");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -101,6 +101,7 @@ fn print_help() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("cpuinfo");
     let _ = i18n::i18n_load(APP_NAME);
     if libneodos::args::is_help_flag(&libneodos::args::read_args()) {
         print_help();

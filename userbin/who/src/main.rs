@@ -8,8 +8,23 @@
 #![no_main]
 
 use libneodos::syscall::{self, ObEnumEntry};
+use libneodos::{i18n, tr_id};
 
 const MAX_SESSIONS: usize = 16;
+
+const APP_NAME: &str = "who";
+
+// NLT string IDs (must match data/locale/*/who.toml).
+const IDS_ERR_NO_SESSIONS: u32 = i18n::key_id("who.err.no.sessions");
+const IDS_ERR_ENUM: u32 = i18n::key_id("who.err.enum");
+const IDS_NO_ACTIVE_SESSIONS: u32 = i18n::key_id("who.no.active.sessions");
+const IDS_HEADER: u32 = i18n::key_id("who.header");
+const IDS_STATE_ACTIVE: u32 = i18n::key_id("who.state.active");
+const IDS_STATE_LOCKED: u32 = i18n::key_id("who.state.locked");
+const IDS_STATE_DISCONNECTED: u32 = i18n::key_id("who.state.disconnected");
+const IDS_STATE_LOGGEDOFF: u32 = i18n::key_id("who.state.loggedoff");
+const IDS_ADMIN_YES: u32 = i18n::key_id("who.admin.yes");
+const IDS_ADMIN_NO: u32 = i18n::key_id("who.admin.no");
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -101,21 +116,26 @@ fn format_sid(bytes: &[u8], len: usize, out: &mut [u8; 48]) -> usize {
     p
 }
 
-fn state_name(state: u8) -> &'static [u8] {
+fn state_name(state: u8) -> &'static str {
     match state {
-        0 => b"Active",
-        1 => b"Locked",
-        2 => b"Disconnected",
-        _ => b"LoggedOff",
+        0 => tr_id!(IDS_STATE_ACTIVE),
+        1 => tr_id!(IDS_STATE_LOCKED),
+        2 => tr_id!(IDS_STATE_DISCONNECTED),
+        _ => tr_id!(IDS_STATE_LOGGEDOFF),
     }
 }
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    i18n::i18n_init();
+    libneodos::embed_catalogs!("who");
+    let _ = i18n::i18n_load(APP_NAME);
     let dir = match syscall::sys_ob_open("\\Session", syscall::ob_access::READ) {
         Ok(fd) => fd,
         Err(_) => {
-            write_str(b"\r\nwho: no hay sesiones\r\n");
+            write_str(b"\r\n");
+            write_str(tr_id!(IDS_ERR_NO_SESSIONS).as_bytes());
+            write_str(b"\r\n");
             syscall::sys_exit(1);
         }
     };
@@ -124,18 +144,24 @@ pub extern "C" fn _start() -> ! {
         Ok(n) => n,
         Err(_) => {
             let _ = syscall::sys_close(dir);
-            write_str(b"\r\nwho: no se pudo enumerar \\Session\r\n");
+            write_str(b"\r\n");
+            write_str(tr_id!(IDS_ERR_ENUM).as_bytes());
+            write_str(b"\r\n");
             syscall::sys_exit(1);
         }
     };
     let _ = syscall::sys_close(dir);
 
     if count == 0 {
-        write_str(b"\r\nNo hay sesiones activas\r\n");
+        write_str(b"\r\n");
+        write_str(tr_id!(IDS_NO_ACTIVE_SESSIONS).as_bytes());
+        write_str(b"\r\n");
         syscall::sys_exit(0);
     }
 
-    write_str(b"\r\nID  Usuario          SID                          Estado       VT Proc Admin\r\n");
+    write_str(b"\r\n");
+    write_str(tr_id!(IDS_HEADER).as_bytes());
+    write_str(b"\r\n");
     write_str(b"--------------------------------------------------------------------------------\r\n");
     for entry in entries.iter().take(count) {
         let name = entry.name_str();
@@ -175,7 +201,7 @@ pub extern "C" fn _start() -> ! {
                 pad -= 1;
             }
             let st = state_name(info.state);
-            write_str(st);
+            write_str(st.as_bytes());
             let mut pad = 13usize.saturating_sub(st.len());
             while pad > 0 {
                 write_str(b" ");
@@ -184,7 +210,9 @@ pub extern "C" fn _start() -> ! {
             write_dec(info.vt_num as u64);
             write_str(b"  ");
             write_dec(info.process_count as u64);
-            write_str(if info.is_admin != 0 { b"   si\r\n" } else { b"   no\r\n" });
+            write_str(b"   ");
+            write_str(tr_id!(if info.is_admin != 0 { IDS_ADMIN_YES } else { IDS_ADMIN_NO }).as_bytes());
+            write_str(b"\r\n");
         }
         let _ = syscall::sys_close(fd);
     }

@@ -3,15 +3,15 @@ app = "corerd"
 language = "es-ES"
 
 [ids]
-IDS_USAGE = 1001
-IDS_USAGE_LINE2 = 1002
-IDS_USAGE_LINE3 = 1003
-IDS_ERR_CANNOT_REMOVE = 1004
-IDS_ERR_CANNOT_OPEN = 1005
+"usage" = 1001
+"usage.line2" = 1002
+"usage.line3" = 1003
+"err.cannot.remove" = 1004
+"err.cannot.open" = 1005
 
 [strings]
-IDS_USAGE = "Uso: RD [unidad:]ruta"
-IDS_USAGE_LINE2 = "  Elimina un directorio vacío."
-IDS_USAGE_LINE3 = "  RD C:\\CarpetaVacia"
-IDS_ERR_CANNOT_REMOVE = "RD: no se puede eliminar el directorio (fallo al destruir)"
-IDS_ERR_CANNOT_OPEN = "RD: no se puede abrir el directorio"
+"usage" = "Uso: RD [unidad:]ruta"
+"usage.line2" = "  Elimina un directorio vacío."
+"usage.line3" = "  RD C:\\CarpetaVacia"
+"err.cannot.remove" = "RD: no se puede eliminar el directorio (fallo al destruir)"
+"err.cannot.open" = "RD: no se puede abrir el directorio"

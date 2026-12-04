@@ -3,23 +3,23 @@ app = "hostname"
 language = "es-ES"
 
 [ids]
-IDS_USAGE = 1001
-IDS_ERR_READ = 1002
-IDS_USAGE_LINE2 = 1003
-IDS_USAGE_LINE3 = 1004
-IDS_USAGE_LINE4 = 1005
-IDS_SET_OK = 1006
-IDS_ERR_SET = 1007
-IDS_ERR_INVALID = 1008
-IDS_ERR_PERM = 1009
+"usage" = 1001
+"err.read" = 1002
+"usage.line2" = 1003
+"usage.line3" = 1004
+"usage.line4" = 1005
+"set.ok" = 1006
+"err.set" = 1007
+"err.invalid" = 1008
+"err.perm" = 1009
 
 [strings]
-IDS_USAGE = "HOSTNAME [nombre]"
-IDS_ERR_READ = "hostname: no se pudo leer el nombre del equipo del sistema."
-IDS_USAGE_LINE2 = "  Muestra o establece el nombre del equipo."
-IDS_USAGE_LINE3 = "  HOSTNAME            muestra el nombre actual"
-IDS_USAGE_LINE4 = "  HOSTNAME mi-equipo  establece el nombre a mi-equipo"
-IDS_SET_OK = "Nombre de equipo establecido: "
-IDS_ERR_SET = "hostname: no se pudo establecer el nombre del equipo."
-IDS_ERR_INVALID = "hostname: nombre no válido (letras, dígitos, '.', '-', '_'; máx. 63)."
-IDS_ERR_PERM = "hostname: permiso denegado (se requiere administrador)."
+"usage" = "HOSTNAME [nombre]"
+"err.read" = "hostname: no se pudo leer el nombre del equipo del sistema."
+"usage.line2" = "  Muestra o establece el nombre del equipo."
+"usage.line3" = "  HOSTNAME            muestra el nombre actual"
+"usage.line4" = "  HOSTNAME mi-equipo  establece el nombre a mi-equipo"
+"set.ok" = "Nombre de equipo establecido: "
+"err.set" = "hostname: no se pudo establecer el nombre del equipo."
+"err.invalid" = "hostname: nombre no válido (letras, dígitos, '.', '-', '_'; máx. 63)."
+"err.perm" = "hostname: permiso denegado (se requiere administrador)."

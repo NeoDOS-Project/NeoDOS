@@ -1,0 +1,37 @@
+[meta]
+app = "netsrv"
+language = "en-US"
+
+[ids]
+"fail.prefix" = 1001
+"listening" = 1002
+"connection" = 1003
+"established" = 1004
+"selftest" = 1005
+"accept.timeout" = 1006
+"pass" = 1007
+"fail" = 1008
+"step.create" = 1009
+"step.bind" = 1010
+"step.listen" = 1011
+"step.bind.srv" = 1012
+"step.listen.srv" = 1013
+"step.bind.cli" = 1014
+"step.connect.cli" = 1015
+
+[strings]
+"fail.prefix" = "[netsrv] FAIL: "
+"listening" = "[netsrv] listening :"
+"connection" = "[netsrv] connection "
+"established" = " established"
+"selftest" = "[netsrv] selftest"
+"accept.timeout" = "[netsrv] accept timeout"
+"pass" = "[netsrv] PASS"
+"fail" = "[netsrv] FAIL"
+"step.create" = "create"
+"step.bind" = "bind"
+"step.listen" = "listen"
+"step.bind.srv" = "bind srv"
+"step.listen.srv" = "listen srv"
+"step.bind.cli" = "bind cli"
+"step.connect.cli" = "connect cli"

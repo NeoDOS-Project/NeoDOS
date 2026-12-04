@@ -19,8 +19,15 @@
 extern crate alloc;
 
 use core::alloc::{GlobalAlloc, Layout};
-use libneodos::{mem, syscall};
+use libneodos::{i18n, mem, syscall, tr_id};
 use libnet::{config, NetIfaceInfo};
+
+const APP_NAME: &str = "netd";
+const IDS_STARTUP: u32 = i18n::key_id("netd.startup");
+const IDS_IFACES: u32 = i18n::key_id("netd.ifaces");
+const IDS_NIC: u32 = i18n::key_id("netd.nic");
+const IDS_LINK_UP: u32 = i18n::key_id("netd.link.up");
+const IDS_LINK_DOWN: u32 = i18n::key_id("netd.link.down");
 
 struct SbrkAlloc;
 
@@ -82,8 +89,11 @@ fn read_iface(idx: u32) -> Option<NetIfaceInfo> {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    write_str(b"\r\n[netd] Ring 3 network service started\r\n");
-    write_str(b"[netd] interfaces=");
+    i18n::i18n_init();
+    libneodos::embed_catalogs!("netd");
+    let _ = i18n::i18n_load(APP_NAME);
+    write_str(tr_id!(IDS_STARTUP).as_bytes());
+    write_str(tr_id!(IDS_IFACES).as_bytes());
     write_dec(libnet::iface_count());
     write_str(b"\r\n");
 
@@ -96,12 +106,12 @@ pub extern "C" fn _start() -> ! {
             if let Some(info) = read_iface(i) {
                 let link = info.link_up;
                 if last_link[i as usize] != link {
-                    write_str(b"[netd] nic ");
+                    write_str(tr_id!(IDS_NIC).as_bytes());
                     write_dec(i);
                     if link != 0 {
-                        write_str(b" link=UP ip=");
+                        write_str(tr_id!(IDS_LINK_UP).as_bytes());
                     } else {
-                        write_str(b" link=DOWN ip=");
+                        write_str(tr_id!(IDS_LINK_DOWN).as_bytes());
                     }
                     write_ip(u32::from_be_bytes(info.ip));
                     write_str(b"\r\n");

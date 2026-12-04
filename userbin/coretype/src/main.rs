@@ -14,9 +14,9 @@ use libneodos::i18n;
 use libneodos::tr_id;
 
 // ── String IDs (from TOML) ──
-const IDS_FILE_NOT_FOUND: u32 = 1001;
-const IDS_READ_ERROR: u32 = 1002;
-const IDS_USAGE: u32 = 1003;
+const IDS_FILE_NOT_FOUND: u32 = libneodos::i18n::key_id("coretype.file.not.found");
+const IDS_READ_ERROR: u32 = libneodos::i18n::key_id("coretype.read.error");
+const IDS_USAGE: u32 = libneodos::i18n::key_id("coretype.usage");
 
 const APP_NAME: &str = "coretype";
 
@@ -51,6 +51,7 @@ fn print_usage() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
+    libneodos::embed_catalogs!("coretype");
     let _ = i18n::i18n_load(APP_NAME);
 
     let raw_args = libneodos::args::read_args();

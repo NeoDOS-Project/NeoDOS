@@ -1,0 +1,85 @@
+[meta]
+app = "ntpd"
+language = "es-ES"
+
+[ids]
+"startup" = 1001
+"auth.enabled" = 1002
+"disabled" = 1003
+"network.waiting" = 1004
+"once.network" = 1005
+"resolve.failed" = 1006
+"querying" = 1007
+"cold.start" = 1008
+"synced" = 1009
+"ms.delay" = 1010
+"ms.stratum" = 1011
+"clock.set.failed" = 1012
+"sync.failed" = 1013
+"once.ok" = 1014
+"backoff" = 1015
+"backoff.suffix" = 1016
+"once.failed" = 1017
+"shutdown" = 1018
+"err.timeout" = 1019
+"err.send" = 1020
+"err.auth.missing" = 1021
+"err.auth.key" = 1022
+"err.auth.badmac" = 1023
+"err.invalid" = 1024
+"err.delay" = 1025
+"err.time" = 1026
+"err.range" = 1027
+"err.clock" = 1028
+"err.dns.config" = 1029
+"err.dns.server" = 1030
+"err.dns.hostname" = 1031
+"err.dns.timeout" = 1032
+"err.dns.unreachable" = 1033
+"err.dns.nxdomain" = 1034
+"err.dns.malformed" = 1035
+"err.dns.truncated" = 1036
+"err.dns.failure" = 1037
+"err.dns.noa" = 1038
+"err.dns.network" = 1039
+
+[strings]
+"startup" = "\r\n[ntpd] Servicio NTP de NeoDOS v0.1\r\n"
+"auth.enabled" = "[ntpd] autenticación habilitada (MD5, id de clave "
+"disabled" = "[ntpd] NTP deshabilitado por configuración; en espera\r\n"
+"network.waiting" = "[ntpd] red no disponible; esperando\r\n"
+"once.network" = "[ntpd] única ejecución: red no disponible\r\n"
+"resolve.failed" = "[ntpd] error de resolución: "
+"querying" = "[ntpd] consultando "
+"cold.start" = "[ntpd] arranque en frío: reloj ajustado a "
+"synced" = "[ntpd] sincronizado: offset="
+"ms.delay" = "ms delay="
+"ms.stratum" = "ms stratum="
+"clock.set.failed" = "[ntpd] fallo al ajustar el reloj: "
+"sync.failed" = "[ntpd] fallo de sincronización: "
+"once.ok" = "[ntpd] sincronización única completada\r\n"
+"backoff" = "[ntpd] todos los servidores fallaron; retroceso "
+"backoff.suffix" = "s\r\n"
+"once.failed" = "[ntpd] fallo de sincronización única\r\n"
+"shutdown" = "[ntpd] apagado solicitado; volcando estado y saliendo\r\n"
+"err.timeout" = "tiempo agotado"
+"err.send" = "envío fallido"
+"err.auth.missing" = "respuesta no autenticada"
+"err.auth.key" = "id de clave no coincide"
+"err.auth.badmac" = "MAC incorrecta"
+"err.invalid" = "respuesta NTP no válida"
+"err.delay" = "retardo de ida y vuelta no utilizable"
+"err.time" = "hora del servidor no plausible"
+"err.range" = "hora fuera del rango representable"
+"err.clock" = "ajuste de reloj denegado"
+"err.dns.config" = "dns: sin configuración"
+"err.dns.server" = "dns: sin servidor"
+"err.dns.hostname" = "dns: nombre de host no válido"
+"err.dns.timeout" = "dns: tiempo agotado"
+"err.dns.unreachable" = "dns: servidor inalcanzable"
+"err.dns.nxdomain" = "dns: nxdomain"
+"err.dns.malformed" = "dns: respuesta malformada"
+"err.dns.truncated" = "dns: respuesta truncada"
+"err.dns.failure" = "dns: fallo del servidor"
+"err.dns.noa" = "dns: sin registro A"
+"err.dns.network" = "dns: red no disponible"
