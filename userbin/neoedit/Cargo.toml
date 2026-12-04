@@ -1,0 +1,19 @@
+[package]
+name = "neoedit"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "neoedit"
+path = "src/main.rs"
+
+[dependencies]
+libneodos = { path = "../../libneodos" }
+libntargs = { path = "../../libntargs" }
+libneoutil = { path = "../../libneoutil" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+debug = false

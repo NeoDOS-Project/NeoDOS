@@ -436,6 +436,220 @@ fn check_pack(dir: &Path, info: &PackInfo, key: Option<[u8; 32]>) -> bool {
     true
 }
 
+/// Collect the `.nlt` files for `tag` (and its language directory).
+fn collect_nlt(dir: &Path, tag: &str) -> Option<Vec<(String, Vec<u8>)>> {
+    let language = tag.split('-').next().unwrap_or(tag);
+    let mut names: Vec<(String, String)> = Vec::new();
+    for sub in [tag, language] {
+        let locale_dir = dir.join(sub);
+        if !locale_dir.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&locale_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(".nlt") && !names.iter().any(|(_, n)| n == &name) {
+                    names.push((sub.to_string(), name));
+                }
+            }
+        }
+    }
+    names.sort();
+    let mut owned = Vec::new();
+    for (sub, name) in names {
+        let data = read(&dir.join(&sub).join(&name))?;
+        owned.push((format!("{}/{}", sub, name), data));
+    }
+    Some(owned)
+}
+
+/// `nxp-pack <dir> <tag> <out.nxp> [seed]`: build an NXP1 locale package.
+fn cmd_nxp_pack(dir: &Path, tag: &str, out_path: &Path, seed: Option<[u8; 32]>) -> i32 {
+    let Some(nlts) = collect_nlt(dir, tag) else {
+        eprintln!("ERROR: no .nlt files under '{}'", dir.display());
+        return 1;
+    };
+    if nlts.is_empty() {
+        eprintln!("ERROR: no .nlt files under '{}'", dir.display());
+        return 1;
+    }
+    let refs: Vec<(&str, &[u8])> = nlts.iter().map(|(p, d)| (p.as_str(), d.as_slice())).collect();
+    let mut manifest = vec![0u8; 16 * 1024];
+    let n = match seed {
+        Some(seed) => libi18n_pack::write_manifest_signed(tag, "1.0.0", &refs, &seed, &mut manifest),
+        None => libi18n_pack::write_manifest(tag, "1.0.0", &refs, &mut manifest),
+    };
+    let n = match n {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("ERROR: cannot build manifest: {e:?}");
+            return 1;
+        }
+    };
+    let mut files: Vec<libneopkg::BuildFile> = Vec::with_capacity(nlts.len() + 1);
+    files.push(libneopkg::BuildFile {
+        path: "locale-pack.toml",
+        data: &manifest[..n],
+        flags: 2,
+    });
+    for (path, data) in &nlts {
+        files.push(libneopkg::BuildFile {
+            path,
+            data,
+            flags: 4,
+        });
+    }
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let total = match libneopkg::build_into(
+        &mut buf,
+        &format!("locale.{}", tag),
+        "1.0.0",
+        &format!("Locale pack {}", tag),
+        "x86_64",
+        &files,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("ERROR: cannot build NXP: {e:?}");
+            return 1;
+        }
+    };
+    if let Err(e) = std::fs::write(out_path, &buf[..total]) {
+        eprintln!("ERROR: cannot write '{}': {e}", out_path.display());
+        return 1;
+    }
+    println!(
+        "nxp: {} catalog(s){} -> {} ({} bytes)",
+        nlts.len(),
+        if seed.is_some() { " signed manifest" } else { "" },
+        out_path.display(),
+        total
+    );
+    0
+}
+
+fn nxp_read(path: &Path) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            eprintln!("ERROR: cannot read '{}': {e}", path.display());
+            None
+        }
+    }
+}
+
+fn nxp_find<'a>(nxp: &libneopkg::Nxp<'a>, path: &str) -> Option<&'a [u8]> {
+    nxp.files().find(|f| f.path == path).map(|f| f.data)
+}
+
+/// Verify the locale manifest and every catalog inside an NXP.
+fn nxp_check(nxp: &libneopkg::Nxp<'_>, key: Option<[u8; 32]>) -> bool {
+    if let Err(e) = nxp.verify() {
+        eprintln!("FAIL nxp crc: {e:?}");
+        return false;
+    }
+    let Some(manifest_bytes) = nxp_find(nxp, "locale-pack.toml") else {
+        eprintln!("FAIL locale-pack.toml missing");
+        return false;
+    };
+    let text: &'static [u8] = Box::leak(manifest_bytes.to_vec().into_boxed_slice());
+    let storage: &'static mut [libi18n_pack::FileEntry<'static>] = Box::leak(
+        vec![libi18n_pack::FileEntry { path: "", crc32: 0, size: 0 }; libi18n_pack::MAX_FILES]
+            .into_boxed_slice(),
+    );
+    let manifest = match libi18n_pack::parse(text, storage) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("FAIL manifest: {e:?}");
+            return false;
+        }
+    };
+    if key.is_some() && manifest.signature.is_none() {
+        eprintln!("FAIL manifest is unsigned");
+        return false;
+    }
+    if let Some(key) = key {
+        if libi18n_pack::verify_signature(&manifest, &key).is_err() {
+            eprintln!("FAIL manifest signature");
+            return false;
+        }
+    }
+    for entry in manifest.files {
+        let Some(data) = nxp_find(nxp, entry.path) else {
+            eprintln!("FAIL missing file {}", entry.path);
+            return false;
+        };
+        if let Err(e) = libi18n_pack::verify_file(entry, data) {
+            eprintln!("FAIL {}: {e:?}", entry.path);
+            return false;
+        }
+    }
+    true
+}
+
+fn cmd_nxp_verify(path: &Path, key: Option<[u8; 32]>) -> i32 {
+    let Some(data) = nxp_read(path) else { return 1 };
+    let nxp = match libneopkg::parse(&data) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("FAIL nxp: {e:?}");
+            return 1;
+        }
+    };
+    if nxp_check(&nxp, key) {
+        println!("nxp verified: {} file(s)", nxp.header.entry_count);
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_nxp_install(path: &Path, root: &Path, key: Option<[u8; 32]>) -> i32 {
+    let Some(data) = nxp_read(path) else { return 1 };
+    let nxp = match libneopkg::parse(&data) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("FAIL nxp: {e:?}");
+            return 1;
+        }
+    };
+    if !nxp_check(&nxp, key) {
+        return 1;
+    }
+    let Some(manifest_bytes) = nxp_find(&nxp, "locale-pack.toml") else {
+        return 1;
+    };
+    let text: &'static [u8] = Box::leak(manifest_bytes.to_vec().into_boxed_slice());
+    let storage: &'static mut [libi18n_pack::FileEntry<'static>] = Box::leak(
+        vec![libi18n_pack::FileEntry { path: "", crc32: 0, size: 0 }; libi18n_pack::MAX_FILES]
+            .into_boxed_slice(),
+    );
+    let manifest = match libi18n_pack::parse(text, storage) {
+        Ok(m) => m,
+        Err(_) => return 1,
+    };
+    let base = root.join("NeoDOS/System/Globalization");
+    for entry in manifest.files {
+        let Some(data) = nxp_find(&nxp, entry.path) else {
+            return 1;
+        };
+        let dst = base.join(entry.path);
+        if let Some(parent) = dst.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("ERROR: cannot create '{}': {e}", parent.display());
+                return 1;
+            }
+        }
+        if let Err(e) = std::fs::write(&dst, data) {
+            eprintln!("ERROR: cannot write '{}': {e}", dst.display());
+            return 1;
+        }
+        println!("installed {}", entry.path);
+    }
+    println!("nxp installed: {} file(s) under {}", manifest.files.len(), root.display());
+    0
+}
+
 fn cmd_pack(dir: &Path, tag: &str, seed: Option<[u8; 32]>) -> i32 {
     let language = tag.split('-').next().unwrap_or(tag);
     let mut names: Vec<(String, String)> = Vec::new();
@@ -593,6 +807,27 @@ fn main() {
                 None => return,
             };
             cmd_verify(Path::new(&args[2]), key)
+        }
+        "nxp-pack" if args.len() >= 5 => {
+            let seed = match parse_key(args.get(5), "seed") {
+                Some(seed) => seed,
+                None => return,
+            };
+            cmd_nxp_pack(Path::new(&args[2]), &args[3], Path::new(&args[4]), seed)
+        }
+        "nxp-verify" if args.len() >= 3 => {
+            let key = match parse_key(args.get(3), "public key") {
+                Some(key) => key,
+                None => return,
+            };
+            cmd_nxp_verify(Path::new(&args[2]), key)
+        }
+        "nxp-install" if args.len() >= 4 => {
+            let key = match parse_key(args.get(4), "public key") {
+                Some(key) => key,
+                None => return,
+            };
+            cmd_nxp_install(Path::new(&args[2]), Path::new(&args[3]), key)
         }
         "install" if args.len() >= 4 => {
             let key = match parse_key(args.get(4), "public key") {

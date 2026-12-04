@@ -16,6 +16,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "libneopkg"
+version = "0.1.0"
+dependencies = [
+ "libnlt",
+]
+
+[[package]]
 name = "libnlt"
 version = "0.1.0"
 dependencies = [
@@ -27,5 +34,6 @@ name = "neolocale"
 version = "0.1.0"
 dependencies = [
  "libi18n-pack",
+ "libneopkg",
  "libnlt",
 ]
