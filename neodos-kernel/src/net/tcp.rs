@@ -1170,7 +1170,7 @@ pub fn send_tcp_segment(dst_mac: [u8; 6], src_ip: [u8; 4], dst_ip: [u8; 4],
         Some(id) => id,
         None => return false,
     };
-    let mut registry = crate::net::nic::NIC_REGISTRY.lock();
+    let mut registry = crate::net::nic::nic_registry();
     let nic = match registry.get_mut(nic_id) { Some(n) => n, None => return false };
     let src_mac = nic.mac_address();
     drop(registry);

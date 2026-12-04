@@ -177,7 +177,6 @@ pub fn icmp_ping(dest_ip: crate::net::types::Ipv4Addr, timeout_us: u64) -> Optio
     use crate::net::ethernet::{EthernetHeader, ETH_HDR_LEN, ETH_TYPE_IPV4, ETH_TYPE_ARP};
     use crate::net::ipv4::{build_ipv4_header, IPV4_HDR_MIN_LEN, IPV4_PROTO_ICMP};
     use crate::net::arp::ArpPacket;
-    use crate::net::nic::NIC_REGISTRY;
     use alloc::vec::Vec;
 
     let id = PING_ID.fetch_add(1, Ordering::Relaxed);
@@ -188,7 +187,7 @@ pub fn icmp_ping(dest_ip: crate::net::types::Ipv4Addr, timeout_us: u64) -> Optio
     if src_ip == Ipv4Addr::unspecified() { return None; }
     // Get source MAC
     let src_mac = {
-        let mut registry = NIC_REGISTRY.lock();
+        let mut registry = crate::net::nic::nic_registry();
         registry.get_mut(nic_id)?.mac_address()
     };
 

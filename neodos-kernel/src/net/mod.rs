@@ -14,7 +14,6 @@ mod tests;
 use crate::log::LogSubsys;
 use types::SocketType;
 use socket::SOCKET_MANAGER;
-use nic::NIC_REGISTRY;
 
 static NET_INITIALIZED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static TICK_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -188,7 +187,7 @@ pub fn net_nic_mac(nic_id: u32) -> Option<crate::net::types::MacAddr> {
     if nic_id == loopback::LOOPBACK_NIC_ID {
         return Some(crate::net::types::MacAddr::loopback());
     }
-    let mut reg = NIC_REGISTRY.lock();
+    let mut reg = nic::nic_registry();
     reg.get(nic_id).map(|n| n.mac_address())
 }
 
@@ -445,7 +444,7 @@ pub fn network_poll_all() {
     const RX_BATCH_MAX: usize = 64;
     let mut batch: alloc::vec::Vec<(u32, alloc::vec::Vec<u8>)> = alloc::vec::Vec::new();
     {
-        let mut registry = NIC_REGISTRY.lock();
+        let mut registry = nic::nic_registry();
         registry.for_each(|nic_id, nic| {
             let mut buf = [0u8; 2048];
             while batch.len() < RX_BATCH_MAX {

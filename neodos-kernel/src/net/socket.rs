@@ -4,7 +4,7 @@ use spin::Mutex;
 use lazy_static::lazy_static;
 use crate::net::ethernet::{ETH_TYPE_IPV4, build_ethernet_frame};
 use crate::net::ipv4::{IPV4_HDR_MIN_LEN, IPV4_PROTO_UDP, build_ipv4_header, Ipv4Header};
-use crate::net::nic::{nic_default_id, nic_get_ip, nic_next_hop, nic_send_packet, NIC_REGISTRY};
+use crate::net::nic::{nic_default_id, nic_get_ip, nic_next_hop, nic_send_packet};
 use crate::net::arp::arp_resolve;
 
 /// Per-socket UDP receive cap. TCP uses `TCP_RECV_BUF`; without a cap a
@@ -699,7 +699,7 @@ pub fn socket_get_direction(id: u32) -> Option<SocketDirection> {
 pub fn socket_set_nic(id: u32, nic_id: u32) -> bool {
     // Validate against registered NICs (loopback is not a registry NIC).
     {
-        let mut reg = crate::net::nic::NIC_REGISTRY.lock();
+        let mut reg = crate::net::nic::nic_registry();
         if reg.get(nic_id).is_none() {
             return false;
         }
@@ -760,7 +760,7 @@ pub fn socket_send_udp_raw_on(
     let nic_id = nic.or_else(nic_default_id).ok_or(())?;
 
     let src_mac = {
-        let mut registry = NIC_REGISTRY.lock();
+        let mut registry = crate::net::nic::nic_registry();
         registry.get_mut(nic_id).ok_or(())?.mac_address()
     };
 
