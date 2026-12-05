@@ -152,6 +152,25 @@ pub fn register_net_tests() {
 
 
 
+    // ── #917: network locks must be IRQ-safe ──
+    // A syscall holds these locks with IF=0 (`int 0x80` gate). If a plain
+    // spinlock holder is descheduled, the only vCPU spins forever. Both locks
+    // are `IrqMutex`, so acquiring them raises IRQL to DISPATCH_LEVEL.
+    test_case!("net_locks_raise_irql", {
+        use crate::hal::irql::{current_irql, DISPATCH_LEVEL};
+        let before = current_irql();
+        {
+            let _tcp = super::tcp::TCP.lock();
+            test_true!(current_irql() >= DISPATCH_LEVEL);
+        }
+        test_eq!(current_irql(), before);
+        {
+            let _sockets = SOCKET_MANAGER.lock();
+            test_true!(current_irql() >= DISPATCH_LEVEL);
+        }
+        test_eq!(current_irql(), before);
+    });
+
     net::register();
     socket::register();
     nictcp::register();
