@@ -9,8 +9,8 @@ use core::cell::{Cell, RefCell};
 use crate::i18n::Translator;
 use crate::model::{Intent, View};
 use crate::platform::{
-    AboutInfo, CertEntry, CertImport, CertOps, CfgError, CfgPlatform, CpuInfo, DriveInfo, LocaleOps,
-    LocaleScope, LocaleSource, MemInfo, PowerOps, PowerPlan, ServiceInfo, VersionInfo,
+    AboutInfo, CertEntry, CertImport, CertOps, CfgError, CfgPlatform, CpuInfo, DriveInfo,
+    LocaleOps, LocaleScope, LocaleSource, MemInfo, PowerOps, PowerPlan, ServiceInfo, VersionInfo,
 };
 use crate::ui::CfgUi;
 
@@ -99,6 +99,12 @@ pub struct MockPower {
     plan: Cell<PowerPlanCell>,
     pub shutdown_called: Cell<bool>,
     pub reboot_called: Cell<bool>,
+    /// When set, `active_plan()` returns this error.
+    pub active_error: RefCell<Option<CfgError>>,
+    /// When set, `set_active_plan()` returns this error (and keeps the plan).
+    pub set_error: RefCell<Option<CfgError>>,
+    pub shutdown_error: RefCell<Option<CfgError>>,
+    pub reboot_error: RefCell<Option<CfgError>>,
 }
 
 // `Cell<PowerPlan>` would need `PowerPlan: Copy + Default`; keep a tiny wrapper
@@ -118,26 +124,62 @@ impl MockPower {
             plan: Cell::new(PowerPlanCell(plan.index())),
             shutdown_called: Cell::new(false),
             reboot_called: Cell::new(false),
+            active_error: RefCell::new(None),
+            set_error: RefCell::new(None),
+            shutdown_error: RefCell::new(None),
+            reboot_error: RefCell::new(None),
         }
+    }
+
+    pub fn with_active_error(mut self, err: CfgError) -> Self {
+        self.active_error = RefCell::new(Some(err));
+        self
+    }
+
+    pub fn with_set_error(mut self, err: CfgError) -> Self {
+        self.set_error = RefCell::new(Some(err));
+        self
+    }
+
+    pub fn with_shutdown_error(mut self, err: CfgError) -> Self {
+        self.shutdown_error = RefCell::new(Some(err));
+        self
+    }
+
+    pub fn with_reboot_error(mut self, err: CfgError) -> Self {
+        self.reboot_error = RefCell::new(Some(err));
+        self
     }
 }
 
 impl PowerOps for MockPower {
     fn active_plan(&self) -> Result<PowerPlan, CfgError> {
+        if let Some(err) = self.active_error.borrow().clone() {
+            return Err(err);
+        }
         Ok(PowerPlan::from_index(self.plan.get().0))
     }
 
     fn set_active_plan(&self, plan: PowerPlan) -> Result<(), CfgError> {
+        if let Some(err) = self.set_error.borrow().clone() {
+            return Err(err);
+        }
         self.plan.set(PowerPlanCell(plan.index()));
         Ok(())
     }
 
     fn shutdown(&self) -> Result<(), CfgError> {
+        if let Some(err) = self.shutdown_error.borrow().clone() {
+            return Err(err);
+        }
         self.shutdown_called.set(true);
         Ok(())
     }
 
     fn reboot(&self) -> Result<(), CfgError> {
+        if let Some(err) = self.reboot_error.borrow().clone() {
+            return Err(err);
+        }
         self.reboot_called.set(true);
         Ok(())
     }

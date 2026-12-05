@@ -97,6 +97,10 @@ language = "en-US"
 "power.shutdown" = 1091
 "power.reboot" = 1092
 "power.plan.failed" = 1093
+"power.plan.balanced.active" = 1094
+"power.plan.performance.active" = 1095
+"power.plan.powersaver.active" = 1096
+"power.action.failed" = 1097
 
 [strings]
 "neocfg.title" = "NeoCfg - Control Panel"
@@ -192,3 +196,7 @@ language = "en-US"
 "power.shutdown" = "Shut down"
 "power.reboot" = "Reboot"
 "power.plan.failed" = "The power plan could not be changed."
+"power.plan.balanced.active" = "Balanced (active)"
+"power.plan.performance.active" = "High performance (active)"
+"power.plan.powersaver.active" = "Power saver (active)"
+"power.action.failed" = "The power action could not be completed."

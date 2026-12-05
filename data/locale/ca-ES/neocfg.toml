@@ -97,6 +97,10 @@ language = "ca-ES"
 "power.shutdown" = 1091
 "power.reboot" = 1092
 "power.plan.failed" = 1093
+"power.plan.balanced.active" = 1094
+"power.plan.performance.active" = 1095
+"power.plan.powersaver.active" = 1096
+"power.action.failed" = 1097
 
 [strings]
 "neocfg.title" = "NeoCfg - Panell de Control"
@@ -192,3 +196,7 @@ language = "ca-ES"
 "power.shutdown" = "Apagar"
 "power.reboot" = "Reiniciar"
 "power.plan.failed" = "No s'ha pogut canviar el pla d'energia."
+"power.plan.balanced.active" = "Equilibrat (actiu)"
+"power.plan.performance.active" = "Alt rendiment (actiu)"
+"power.plan.powersaver.active" = "Estalvi d'energia (actiu)"
+"power.action.failed" = "No s'ha pogut completar l'acció d'energia."

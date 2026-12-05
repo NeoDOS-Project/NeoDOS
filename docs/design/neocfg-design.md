@@ -2,7 +2,7 @@
 
 > **Versión:** v0.1
 > **Estado:** Diseño completo
-> **Versión de NeoDOS:** v0.51.3+ (depende de PM-PHASE1+2 para Power, i18n runtime NLTv3 para Locale)
+> **Versión de NeoDOS:** v0.56.2+ (Power usa la API de planes del Power Manager; Locale usa el runtime i18n NLTv3)
 > **Precedencia:** Este documento es la especificación. No se implementa código hasta aprobación.
 
 ---
@@ -18,7 +18,7 @@
 | **Service Manager** | ✅ Completo (ObType::Service=20, RAX 47) | `sys_ob_service` con START/STOP/RESTART/QUERY_STATUS/SET_CONFIG | `docs/kernel/syscalls.md` |
 | **Keyboard layout** | ✅ Completo (ObInfoClass::KeyboardLayout=14, ObSetInfoClass::KeyboardLayout=5) | `ob_query_info(KeyboardLayout)`, `ob_set_info(KeyboardLayout)` | `docs/kernel/objects.md` |
 | **System info** (Version, Memory, CPU, DateTime, Drives) | ✅ Completo via `\Global\Info\*` objects | `ob_open` + `ob_query_info` con clases 7–11 | `docs/kernel/objects.md` |
-| **Power Manager** | ❌ No implementado (diseño en `docs/services/power-manager.md`) | Propuesto: ObType::PowerManager=21, info classes 32–34 y 37–42 | `docs/services/power-manager.md` |
+| **Power Manager** | ✅ Implementado (`\System\PowerManager`, ObType=21) | `ob_power_shutdown/reboot`, `ob_power_plan_info`, `ob_power_set_plan/policy` (info/set classes 54/41/42) | `docs/services/power-manager.md` |
 | **i18n/Locale** | ✅ Implementado (`libneodos/src/i18n.rs`, `libnlt`) | Runtime NLTv2/v3, fallback chain, `nxlocale`, comando `LOCALE` | `docs/userland/nlt.md` |
 | **Users/Groups/Security** | ❌ Parcial (SAM database, Token/ACL, pero sin sesiones ni grupos completos) | USR-P1a+1b+1c+1d en roadmap v0.51 | `docs/security/security.md` |
 | **Storage/NeoFS** | ✅ Parcial (NeoFS v2, FSCK, volume label) | `ob_query_info(VolumeLabel=16)`, `ob_set_info(SetVolumeLabel=9)`, `sys_fsck` | `docs/filesystem/overview.md` |
@@ -46,7 +46,7 @@ Dependen de `libneodos`, target `x86_64-unknown-none`, linker script `user.ld`, 
 | Módulo | APIs existentes | APIs necesarias (no existen) |
 | --- | --- | --- |
 | System | `ob_query_info(Version=8)`, `ob_query_info(Memory=10)`, `ob_query_info(CpuInfo=7)`, `ob_query_info(DateTime=9)`, `ob_open(\Global\Info\Drives)` + `ob_query_info(Drives=11)`, `ob_enum(\Ob\Process)` | Ninguna |
-| Power | — | Power Manager: `ob_set_info(PowerShutdown=37)`, `ob_set_info(PowerReboot=38)`, `ob_set_info(PowerSetPlan=41)`, `ob_query_info(PowerPlanInfo=32)`, `ob_query_info(PowerStatus=33)` |
+| Power | `ob_power_plan_info()`, `ob_power_set_plan()`, `ob_power_set_policy()`, `ob_power_shutdown()`, `ob_power_reboot()` (libneodos 0.7.0) | Ninguna |
 | Locale | — | i18n runtime: `i18n_init()`, `i18n_load()`, `i18n_get()`, `i18n_available_locales()` |
 | Keyboard | `ob_set_info(fd, KeyboardLayout=5, &[layout])`, `ob_query_info(fd, KeyboardLayout=14, &mut buf)` | Ninguna |
 | Certificates | `libtrust::store::{system_entries, user_entries, import_all, remove}` (almacén de usuario en `\Registry\Machine\Software\NeoDOS\Trust`), `ob_query_info(ReadContent=15)` para leer el fichero a importar | Ninguna |
@@ -214,43 +214,35 @@ tr!("system.services"):       4  (2 running)
 
 ### 3.7 Módulo Power
 
-Dependencia: **Power Manager implementado** (PM-PHASE1+2 de `docs/services/power-manager.md`).
+Dependencia: **Power Manager implementado** (planes persistidos en
+`SYSTEM\Power`; ver `docs/services/power-manager.md`).
 
 ```text
-===== tr!("module.power.title") =====
+===== tr!("module.power.name") =====
 
-tr!("power.active_plan"):     tr!("power.plan.balanced")
-tr!("power.state"):           tr!("power.state.active")
-
-tr!("power.actions"):
-  1. tr!("power.set_plan")
-  2. tr!("power.restore_defaults")
-  3. tr!("power.shutdown")
-  4. tr!("power.reboot")
-
-[Esc] tr!("neocfg.back")
-> 1
-
-===== tr!("power.select_plan") =====
-1. tr!("power.plan.balanced")       [*]
-2. tr!("power.plan.performance")
-3. tr!("power.plan.powersaver")
+  1. tr!("power.plan.balanced")            [*]
+  2. tr!("power.plan.performance")
+  3. tr!("power.plan.powersaver")
+  4. tr!("power.shutdown")
+  5. tr!("power.reboot")
 ```
 
-**Implementación** (vía Power Manager API, una vez implementado):
+El plan activo se marca en el menú (`power.plan.*.active`) y queda
+preseleccionado; su índice es la posición 1–3.
 
-- `ob_open("\System\PowerManager")` → cache fd en static
-- Query: `ob_query_info(fd, PowerPlanInfo=32)` → `PowerPlanInfo`
-- Set plan: `ob_set_info(fd, PowerSetPlan=41, &plan_index)`
-- Shutdown: `ob_set_info(fd, PowerShutdown=37, &[])` (no retorna)
-- Reboot: `ob_set_info(fd, PowerReboot=38, &[])` (no retorna)
-- Defaults: `ob_set_info(fd, PowerSetPlan=41, &0u32)` (Balanced)
+**Implementación** (vía `PowerOps` en `libneocfg`, implementado por
+`userbin/neocfg/src/neodos_platform.rs` sobre libneodos):
 
-**Hasta que Power Manager exista**, este módulo muestra un mensaje informativo:
-
-```text
-tr!("power.not_available")
-```
+- `ob_power_plan_info()` → `active_index` (además de `plan_count` y `name`); el
+  menú usa el índice para marcar el plan activo y los nombres traducidos.
+- `ob_power_set_plan(index)` → cambia el plan activo (0=Balanced,
+  1=Performance, 2=PowerSaver) y lo persiste en el Registry.
+- `ob_set_info(PowerShutdown=37)` / `ob_set_info(PowerReboot=38)` para apagar y
+  reiniciar.
+- Si `\System\PowerManager` no existe (`ENOENT`) el módulo muestra
+  `power.not.available`. Un fallo al aplicar un plan o una acción muestra
+  `power.plan.failed` / `power.action.failed` sin abandonar NeoCfg ni hacer
+  panic.
 
 ### 3.8 Módulo Locale
 
@@ -398,13 +390,17 @@ pub mod i18n_keys {
     pub const SYS_SERVICES: &str = "system.services";
 
     // Power
-    pub const PWR_ACTIVE_PLAN: &str = "power.active_plan";
-    pub const PWR_STATE: &str = "power.state";
-    pub const PWR_SET_PLAN: &str = "power.set_plan";
-    pub const PWR_RESTORE: &str = "power.restore_defaults";
+    pub const PWR_NOT_AVAILABLE: &str = "power.not_available";
+    pub const PWR_PLAN_BALANCED: &str = "power.plan.balanced";
+    pub const PWR_PLAN_BALANCED_ACTIVE: &str = "power.plan.balanced.active";
+    pub const PWR_PLAN_PERFORMANCE: &str = "power.plan.performance";
+    pub const PWR_PLAN_PERFORMANCE_ACTIVE: &str = "power.plan.performance.active";
+    pub const PWR_PLAN_POWERSAVER: &str = "power.plan.powersaver";
+    pub const PWR_PLAN_POWERSAVER_ACTIVE: &str = "power.plan.powersaver.active";
+    pub const PWR_PLAN_FAILED: &str = "power.plan.failed";
+    pub const PWR_ACTION_FAILED: &str = "power.action.failed";
     pub const PWR_SHUTDOWN: &str = "power.shutdown";
     pub const PWR_REBOOT: &str = "power.reboot";
-    pub const PWR_NOT_AVAILABLE: &str = "power.not_available";
 
     // Locale
     pub const LOC_CURRENT: &str = "locale.current";
@@ -436,10 +432,10 @@ pub mod i18n_keys {
 | System | Ninguna | ✅ Listo | Implementar completo |
 | Keyboard | Ninguna | ✅ Listo | Implementar completo |
 | About | Ninguna | ✅ Listo | Implementar completo |
-| Power | Power Manager (ObType=21, info classes 32–34, 37–42) | PM-PHASE1: **HIGH**, PM-PHASE2: MEDIUM (v0.51) | Mostrar `power.not_available` + stub |
+| Power | Power Manager (ObType=21, info/set classes 54/41/42, 37/38) | ✅ Implementado (#62) | Implementar completo |
 | Locale | i18n runtime (libneodos/src/i18n.rs, NLT format) | NLTv3 implementado (`docs/userland/nlt.md`) | Mostrar `locale.not_available` + stub |
 
-Los stubs no son simples placeholders: contienen la lógica de navegación, el menú, y el texto informativo. Cuando los subsistemas se implementen, solo se reemplaza el cuerpo de la función `run()`.
+Los módulos mantienen la lógica de navegación y el menú, y muestran un texto informativo cuando falta su subsistema.
 
 ### 3.13 No se requieren nuevos ObType, syscalls ni info classes
 
@@ -456,11 +452,11 @@ NeoCfg no extiende el kernel. Es una aplicación Ring 3 que **consume** APIs exi
 | Enumerar servicios | `ob_enum(\Service)` + `ob_query_info(ServiceStatus=31)` | RAX 44, clase 31 |
 | Cambiar teclado | `ob_set_info(KeyboardLayout=5)` | Clase 5 |
 | Leer teclado | `ob_query_info(KeyboardLayout=14)` | Clase 14 |
-| Abrir Power Manager (futuro) | `ob_open(\System\PowerManager)` | RAX 40 |
-| Consultar plan (futuro) | `ob_query_info(PowerPlanInfo=32)` | Clase 32 |
-| Cambiar plan (futuro) | `ob_set_info(PowerSetPlan=41)` | Clase 41 |
-| Apagar (futuro) | `ob_set_info(PowerShutdown=37)` | Clase 37 |
-| Reiniciar (futuro) | `ob_set_info(PowerReboot=38)` | Clase 38 |
+| Abrir Power Manager | `ob_open(\System\PowerManager)` | RAX 40 |
+| Consultar plan | `ob_query_info(PowerPlanInfo=54)` | Clase 54 |
+| Cambiar plan | `ob_set_info(PowerSetPlan=41)` | Clase 41 |
+| Apagar | `ob_set_info(PowerShutdown=37)` | Clase 37 |
+| Reiniciar | `ob_set_info(PowerReboot=38)` | Clase 38 |
 | Leer Registry para locale (futuro) | `cm_open_key` + `cm_query_value` | RAX 50, 52 |
 | Escribir Registry para locale (futuro) | `cm_set_value` | RAX 53 |
 
@@ -475,7 +471,7 @@ NeoCfg no extiende el kernel. Es una aplicación Ring 3 que **consume** APIs exi
 | `userbin/neocfg/src/ui/dialog.rs` | Diálogos: input, confirmación, mensaje informativo | 100 |
 | `userbin/neocfg/src/modules/mod.rs` | Registry de módulos (`static MODULES`) | 30 |
 | `userbin/neocfg/src/modules/system.rs` | Módulo System (información del sistema) | 100 |
-| `userbin/neocfg/src/modules/power.rs` | Módulo Power (planes de energía, stub + ready) | 80 |
+| `libneocfg/src/modules/power.rs` | Módulo Power (planes, apagado, reinicio) | 80 |
 | `userbin/neocfg/src/modules/locale.rs` | Módulo Locale (idioma, stub) | 60 |
 | `userbin/neocfg/src/modules/keyboard.rs` | Módulo Keyboard (distribución de teclado) | 80 |
 | `userbin/neocfg/src/modules/about.rs` | Módulo About (versiones) | 60 |
@@ -549,7 +545,7 @@ NeoCfg no extiende el kernel. Es una aplicación Ring 3 que **consume** APIs exi
 | **Kernel** | Ninguno | NeoCfg no extiende el kernel. No requiere cambios. |
 | **Object Manager** | Ninguno | NeoCfg usa Ob API via libneodos. Sin nuevos ObTypes. |
 | **Registry (Cm)** | Ninguno | NeoCfg no accede al Registry directamente. Los módulos que lo necesiten (Locale) usarán `cm_set_value` vía libneodos. |
-| **Power Manager** | **Dependencia futura** | El módulo Power requiere Power Manager implementado (PM-PHASE1+2). Hasta entonces, stub. |
+| **Power Manager** | **Implementado** | El módulo Power consume la API de planes (`ob_power_plan_info`/`ob_power_set_plan`) y apagado/reinicio. |
 | **i18n runtime** | **Dependencia futura** | El módulo Locale requiere i18n runtime. Hasta entonces, stub. |
 | **Keyboard subsystem** | Ninguno | Ya implementado. NeoCfg lo consume. |
 | **NeoShell** | Ninguno | NeoCfg es un .NXE independiente, invocable como `NEOCFG` desde NeoShell. Coexiste. |
@@ -602,31 +598,30 @@ fn show_keyboard_menu(ui: &mut MenuContext) -> CfgResult;
 // === Módulo About ===
 fn show_about(ui: &mut MenuContext) -> CfgResult;
 
-// === Módulo Power (stub + ready) ===
+// === Módulo Power (implementado) ===
 fn show_power_menu(ui: &mut MenuContext) -> CfgResult;
 
 // === Módulo Locale (stub) ===
 fn show_locale_menu(ui: &mut MenuContext) -> CfgResult;
 ```
 
-### 6.3 Wrappers de Power Manager (futuro, en libneodos)
+### 6.3 Wrappers de Power Manager (implementados en libneodos 0.7.0)
 
 ```rust
-/// Abre el Power Manager y cachea el fd.
-/// Llamada una vez al entrar al módulo Power.
-pub fn power_open() -> Result<u8, i64>;
-
-/// Obtiene el plan activo.
-pub fn power_get_active_plan(fd: u8) -> Result<PowerPlanInfo, i64>;
+/// Snapshot del plan activo: índice, número de planes, políticas y nombre.
+pub fn ob_power_plan_info() -> Result<PowerPlanInfo, i64>;
 
 /// Cambia el plan activo (0=Balanced, 1=Performance, 2=PowerSaver).
-pub fn power_set_active_plan(fd: u8, plan: u32) -> Result<(), i64>;
+pub fn ob_power_set_plan(index: u32) -> Result<(), i64>;
 
-/// Apagado coordinado del sistema. No retorna.
-pub fn power_shutdown(fd: u8) -> !;
+/// Cambia una política del plan activo (`POWER_POLICY_*`).
+pub fn ob_power_set_policy(policy_id: u32, value: u32) -> Result<(), i64>;
 
-/// Reinicio coordinado del sistema. No retorna.
-pub fn power_reboot(fd: u8) -> !;
+/// Apagado coordinado del sistema. No retorna en caso de éxito.
+pub fn ob_power_shutdown() -> !;
+
+/// Reinicio coordinado del sistema. No retorna en caso de éxito.
+pub fn ob_power_reboot() -> !;
 ```
 
 ### 6.4 Wrappers de i18n (futuro, en libneodos)
@@ -680,7 +675,7 @@ pub fn i18n_reload_all();
 | 13 | About muestra arquitectura "x86_64" | Campo arch == "x86_64" |
 | 14 | About muestra versión de NeoFS "NE2 v2" | Campo neofs contiene "NE2" |
 
-### 7.5 Tests de módulos stub (invariante: los stubs muestran mensaje y no crashean)
+### 7.5 Tests de degradación (invariante: sin subsistema se muestra un mensaje y no se crashea)
 
 | # | Test | Expected |
 | --- | --- | --- |
@@ -766,7 +761,7 @@ userbin/neocfg/
 
 1. Definir `pub const MODULES: &[&dyn CfgModule] = &[...]` con los 5 módulos
 2. Cada módulo es un `struct` vacío que implementa `CfgModule`
-3. Los stubs (Power, Locale) implementan `run()` mostrando mensaje informativo
+3. Los módulos muestran un mensaje informativo cuando falta su subsistema (Power sin gestor, Locale sin runtime)
 
 ### Step 4: Module About (0.25 day)
 
@@ -798,14 +793,15 @@ userbin/neocfg/
 3. `ob_set_info(KeyboardLayout, &[layout])` si el usuario selecciona cambio
 4. Esperar tecla, retornar
 
-### Step 7: Module Power stub (0.25 day)
+### Step 7: Module Power (implementado)
 
-**Archivos:** `src/modules/power.rs`
+**Archivos:** `libneocfg/src/modules/power.rs`, `userbin/neocfg/src/neodos_platform.rs`
 
-1. Intentar `ob_open("\System\PowerManager")`
-2. Si falla (Not Found) → mostrar `tr!("power.not_available")`, retornar
-3. Si existe (futuro) → implementar menú completo con planes, shutdown, reboot
-4. Esperar tecla, retornar
+1. `ob_power_plan_info()` → plan activo, nombre e índice (1–3).
+2. Si `\System\PowerManager` no existe (`ENOENT`) → `power.not.available`.
+3. Menú de planes con el activo marcado, más apagado y reinicio.
+4. `ob_power_set_plan(index)` al seleccionar un plan; errores → aviso sin salir.
+5. `PowerShutdown`/`PowerReboot` para las acciones de apagado y reinicio.
 
 ### Step 8: Module Locale stub (0.25 day)
 
@@ -853,12 +849,14 @@ userbin/neocfg/
 
 ## Implementation status (v1)
 
-- **System**, **Keyboard**, **Locale**, **Certificates** and **About** are
-  implemented. **Power** is prepared: the full ready path (plan menu plus
-  shutdown/reboot) is implemented and tested in `libneocfg` behind `PowerOps`;
-  the target seam returns `None` until the kernel exposes plan read/set
-  classes, so the module shows the `power.not.available` message.
-- `libneocfg` is UI-agnostic and host-tested (27 module/navigation tests); the
+- **System**, **Keyboard**, **Locale**, **Certificates**, **About** and **Power**
+  are implemented. Power uses the Ob power-plan API
+  (`ob_power_plan_info`/`ob_power_set_plan`) through `PowerOps`: the active
+  plan is marked and preselected (one of the three built-in plans), selecting a
+  plan applies and persists it, and shutdown/reboot are available. A missing
+  Power Manager degrades to `power.not.available`; failed operations show a
+  notice instead of exiting or panicking.
+- `libneocfg` is UI-agnostic and host-tested (33 module/navigation tests); the
   NeoDOS target supplies data through `CfgPlatform`.
 - QEMU walkthrough: kernel 0.56.0, System detail (CPU/memory/drives/processes/
   services) and Keyboard `es-ES` selection.
@@ -902,18 +900,17 @@ system.processes        = "Processes"
 system.services         = "Services"
 
 # Power module
-power.title             = "===== Power Management ====="
-power.active_plan       = "Active plan"
-power.state             = "System state"
-power.plan.balanced     = "Balanced"
-power.plan.performance  = "High Performance"
-power.plan.powersaver   = "Power Saver"
-power.state.active      = "Active"
-power.set_plan          = "Change power plan"
-power.restore_defaults  = "Restore defaults"
-power.shutdown          = "Shut down"
-power.reboot            = "Reboot"
-power.not_available     = "Power Manager is not available on this system"
+power.not_available          = "Power Manager is not available on this system"
+power.plan.balanced          = "Balanced"
+power.plan.balanced.active   = "Balanced (active)"
+power.plan.performance       = "High performance"
+power.plan.performance.active = "High performance (active)"
+power.plan.powersaver        = "Power saver"
+power.plan.powersaver.active = "Power saver (active)"
+power.plan.failed            = "The power plan could not be changed"
+power.action.failed          = "The power action could not be completed"
+power.shutdown               = "Shut down"
+power.reboot                 = "Reboot"
 
 # Locale module
 locale.title            = "===== System Language ====="
@@ -1166,7 +1163,8 @@ Tanto `userbin/neocfg` (TUI) como `userbin/neocfggui` (futuro) se reducen a:
 los tests corren en host con `MockPlatform` + `MockTranslator` + `MockUi`
 (que devuelve una secuencia de `Intent` y captura las `View`). Con eso se
 verifican sin kernel: navegación, read-only de System, cambio de layout de
-Keyboard, stubs de Power/Locale y todos los textos vía claves.
+Keyboard, planes de Power y fallback de Locale cuando falta su subsistema, y
+todos los textos vía claves.
 
 ### A.9 Wiring
 

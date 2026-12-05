@@ -44,8 +44,9 @@
 
 #### libneodos
 
-- `sys_poweroff()` (RAX=42): wrapper no-return.
-- No hay `sys_reboot()`, `sys_suspend()`, wrappers de plan de energía.
+- `ob_power_shutdown()` / `ob_power_reboot()`: wrappers no-return sobre `\System\PowerManager`.
+- `ob_power_plan_info()`, `ob_power_set_plan()` y `ob_power_set_policy()`:
+  consulta y configuración del plan activo (libneodos 0.7.0, #62).
 
 #### Shell
 
@@ -79,7 +80,7 @@
 
 1. ~~**`sys_poweroff` es una syscall directa (RAX=42)**, no integrada en el Object Manager.~~ ✅ **CORREGIDO**: Power management via `ob_open(\\System\\PowerManager)` + `ob_set_info(PowerShutdown/Reboot)` (RAX=43). Syscall 42 eliminada.
 
-2. **API incompleta.** Shutdown y reboot implementados. Falta `suspend()`, `hibernate()`, consulta de estado.
+2. **API incompleta.** Shutdown, reboot, consulta de plan y cambio de plan/política implementados. Falta `suspend()`/`hibernate()` y una consulta general de estado del sistema.
 
 3. ~~**Sin reinicio.** `sys_poweroff` solo apaga.~~ ✅ **CORREGIDO**: `reboot()` en HAL + `power_reboot()` en PowerManager. Watchdog usa correctamente reboot.
 
@@ -90,11 +91,11 @@
    FADT, `0xCF9=0x06` y el reset del controlador PS/2. QEMU (q35) y VirtualBox
    están verificados; falta probarlo en hardware real sin QEMU.
 
-5. **Sin planes de energía.** No hay perfiles (Balanced, Performance, Power Saver). El sistema siempre opera al mismo nivel.
+5. ~~**Sin planes de energía.** No hay perfiles (Balanced, Performance, Power Saver). El sistema siempre opera al mismo nivel.~~ ✅ **CORREGIDO**: tres planes persistidos en `SYSTEM\Power`, con consulta y cambio vía `ob_power_plan_info`/`ob_power_set_plan` (#62).
 
 6. **Sin eventos de power.** No se detecta botón de encendido, cierre de tapa, batería baja. `EVENT_SHUTDOWN` existe pero solo se dispara desde `handler_poweroff`.
 
-7. **Sin API para aplicaciones.** Neoshell, NeoCfg, y futura GUI no tienen forma de consultar estado de energía ni cambiarlo más allá del apagado total.
+7. ~~**Sin API para aplicaciones.** Neoshell, NeoCfg, y futura GUI no tienen forma de consultar estado de energía ni cambiarlo más allá del apagado total.~~ ✅ **CORREGIDO**: libneodos expone los wrappers de apagado/reinicio y de planes; `powercfg` y el módulo Power de NeoCfg ya los consumen. La suspensión/hibernación y los eventos de tapa/botón siguen pendientes.
 
 ### Why existing abstractions can't solve it
 
@@ -455,7 +456,7 @@ pub struct PowerSystemStatus {
 | **Boot sequence** | Low | Add PHASE 3.883 in `main.rs` |
 | **libneodos** | Medium | Add power wrappers and data types |
 | **Neoshell** | Low | Add `REBOOT` built-in, update `POWEROFF` path |
-| **NeoCfg** | Low | Future: power plan management UI |
+| **NeoCfg** | Low | Módulo Power implementado: plan activo (uno de 3), cambio de plan, apagado y reinicio sobre `ob_power_*` |
 | **Watchdog** | Low | Update `watchdog_reset_system()` to use `PowerManager::reboot()` |
 | **Crash dump** | Low | Ensure crash dump path still works before `poweroff()` |
 | **Documentation** | Medium | Update `docs/kernel/syscalls.md`, `docs/kernel/objects.md`, create `docs/services/power-manager.md` |

@@ -32,6 +32,17 @@
   `ob_power_set_plan` and `ob_power_set_policy`; `powercfg.nxe` 0.1.0 provides
   `/QUERY`, `/SET:<n>` and `/POLICY:<id>:<value>` in the three shipped locales.
 
+### Userland
+
+- **NeoCfg Power module (#98, #62)**: the Power module consumes the Ob
+  power-plan API through `PowerOps`. It reports the active plan (marked and
+  preselected among the three built-in plans), applies and persists a selected
+  plan, and keeps shutdown/reboot. A missing `\System\PowerManager` degrades to
+  the existing not-available message; failed plan changes or power actions show
+  a notice instead of exiting the panel or panicking. `libneocfg` and
+  `neocfg` are now 0.4.0, with host tests for index mapping, active marking,
+  selection and error paths.
+
 ## v0.56.2 — 2026-12-04
 
 2 commits desde v0.56.1. Endurecimiento de kernel y cierre del almacén de
