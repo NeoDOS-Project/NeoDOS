@@ -6,6 +6,16 @@
 
 ### Kernel
 
+- **Network locks are IRQ-safe (#917)**: `TCP`, the socket table and the TCP
+  transmit lock are now `IrqMutex` instead of `spin::Mutex`. Syscalls run with
+  IF=0 (`int 0x80` gate), so a plain spinlock held by a kernel thread that the
+  timer descheduled made `socket_bind`/`tcp_get_state` spin forever on the only
+  vCPU with the timer interrupt pending (`IRR=32`). Acquiring these locks raises
+  IRQL to `DISPATCH_LEVEL`, preventing that preemption. The locks are also
+  initialized as plain `static`s, removing the runtime `lazy_static` `Once`
+  state from the hot path. Verified with 10 consecutive 1-vCPU QEMU runs
+  without retries plus 2/4-vCPU runs.
+
 - **Timer preemption without HPET**: the BSP local APIC is enabled
   unconditionally and the APIC timer is initialised on every machine. Without
   an ACPI HPET table it is measured directly against PIT channel 2 through the
