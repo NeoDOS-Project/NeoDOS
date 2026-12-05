@@ -230,9 +230,16 @@ unsafe fn calibrate_apic_bus() -> u64 {
     // Check if HPET is available for calibration
     let hpet_base = crate::timers::hpet::hpet_mmio_base();
     if hpet_base == 0 {
-        // No ACPI HPET table (e.g. VirtualBox): calibrate against the TSC,
-        // which boot_benchmark::init() already measured with PIT channel 2.
-        kwarn!(LogSubsys::Apic, "No HPET available for calibration, using TSC");
+        // No ACPI HPET table (e.g. VirtualBox): measure the APIC counter
+        // directly against PIT channel 2 through the HAL reference clock. This
+        // avoids depending on the TSC calibration (and on the assumption that
+        // the TSC is stable), and works the same with HPET on or off.
+        kwarn!(LogSubsys::Apic, "No HPET available for calibration, using PIT channel 2");
+        let khz = calibrate_apic_bus_pit();
+        if khz != 0 {
+            return khz;
+        }
+        kwarn!(LogSubsys::Apic, "PIT calibration failed, using TSC");
         return calibrate_apic_bus_tsc();
     }
 
@@ -282,22 +289,70 @@ unsafe fn calibrate_apic_bus() -> u64 {
         return 0;
     }
 
-    // Counter ran at bus_khz / 16 KHz
-    // elapsed / bus_khz * 16 ticks in CALIBRATION_US / 1000 ms
-    // bus_khz = elapsed * 16 * 1000 / CALIBRATION_US / 1000
-    //         = elapsed * 16 / CALIBRATION_US
-    // Wait, let me re-derive:
-    //   elapsed_ticks = (bus_freq_hz / 16) * (CALIBRATION_US / 1_000_000)
-    //   bus_freq_hz = elapsed_ticks * 16 * 1_000_000 / CALIBRATION_US
-    //   bus_freq_khz = bus_freq_hz / 1000 = elapsed_ticks * 16_000 / CALIBRATION_US
-    let bus_khz = (elapsed as u64) * 16_000 / (CALIBRATION_US as u64);
+    let bus_khz = bus_khz_from_elapsed(elapsed as u64, CALIBRATION_US);
 
-    if bus_khz > 10_000_000 {
+    if bus_khz > MAX_PLAUSIBLE_BUS_KHZ {
         // Sanity check: bus frequency shouldn't exceed 10 GHz
         // This likely means the calibration loop didn't work correctly
         return 2_000_000; // default fallback: 2 GHz
     }
 
+    bus_khz
+}
+
+/// Upper bound used to reject a calibration sample: no x86 APIC bus runs above
+/// 10 GHz, so a larger value means the measurement loop failed.
+const MAX_PLAUSIBLE_BUS_KHZ: u64 = 10_000_000;
+
+/// Convert the number of APIC timer ticks observed in `calibration_us`
+/// microseconds into the bus frequency in kHz.
+///
+/// The counter runs at `bus / 16` (divider 16), so
+/// `bus_khz = elapsed * 16 * 1000 / calibration_us`.
+#[inline]
+fn bus_khz_from_elapsed(elapsed: u64, calibration_us: u32) -> u64 {
+    if calibration_us == 0 || elapsed == 0 {
+        return 0;
+    }
+    elapsed.saturating_mul(16_000) / calibration_us as u64
+}
+
+/// Calibrate the APIC bus frequency directly against PIT channel 2.
+///
+/// Takes three 10 ms samples and keeps the median to reject a sample disturbed
+/// by an SMI or emulator jitter. Uses only the HAL reference clock and the
+/// APIC counter, so it does not depend on HPET or the TSC.
+unsafe fn calibrate_apic_bus_pit() -> u64 {
+    const CALIBRATION_US: u32 = 10_000;
+    const INITIAL_COUNT: u32 = 0xFFFF_FFFF;
+
+    apic_write(APIC_LVT_TIMER, 32 | APIC_LVT_TIMER_ONE_SHOT);
+    apic_write(APIC_TIMER_DIVIDER, APIC_DIVIDE_16);
+
+    let mut samples = [0u64; 3];
+    for sample in samples.iter_mut() {
+        apic_write(APIC_TIMER_INIT_COUNT, INITIAL_COUNT);
+        let (start, end) = crate::hal::timebase_measure_us(CALIBRATION_US, || {
+            apic_read(APIC_TIMER_CUR_COUNT) as u64
+        });
+        let elapsed = start.wrapping_sub(end);
+        if elapsed == 0 {
+            return 0;
+        }
+        *sample = elapsed;
+    }
+
+    // Median of three without sorting (no allocation in early boot).
+    let a = samples[0];
+    let b = samples[1];
+    let c = samples[2];
+    let elapsed = a + b + c
+        - a.min(b).min(c)
+        - a.max(b).max(c);
+    let bus_khz = bus_khz_from_elapsed(elapsed, CALIBRATION_US);
+    if bus_khz < 1_000 || bus_khz > MAX_PLAUSIBLE_BUS_KHZ {
+        return 0;
+    }
     bus_khz
 }
 
@@ -314,13 +369,13 @@ unsafe fn calibrate_apic_bus_tsc() -> u64 {
     }
 
     apic_write(APIC_LVT_TIMER, 32 | APIC_LVT_TIMER_ONE_SHOT);
-    const CALIBRATION_US: u64 = 1000;
+    const CALIBRATION_US: u32 = 1000;
     let initial_count: u32 = 0xFFFF_FFFF;
     apic_write(APIC_TIMER_DIVIDER, APIC_DIVIDE_16);
     apic_write(APIC_TIMER_INIT_COUNT, initial_count);
 
     // One millisecond in TSC ticks (tsc_khz is ticks/ms).
-    let wait_ticks = tsc_khz * CALIBRATION_US / 1000;
+    let wait_ticks = tsc_khz * CALIBRATION_US as u64 / 1000;
     let start = crate::hal::rdtsc();
     while crate::hal::rdtsc().wrapping_sub(start) < wait_ticks {
         crate::hal::raw::raw_pause();
@@ -332,10 +387,8 @@ unsafe fn calibrate_apic_bus_tsc() -> u64 {
         return 0;
     }
 
-    // elapsed = (bus / 16) * (1000 us / 1e6 s) = bus * 16 / 1_000_000
-    // bus_hz = elapsed * 16 * 1_000 / CALIBRATION_US  → kHz
-    let bus_khz = (elapsed as u64) * 16_000 / CALIBRATION_US;
-    if bus_khz == 0 || bus_khz > 10_000_000 {
+    let bus_khz = bus_khz_from_elapsed(elapsed as u64, CALIBRATION_US);
+    if bus_khz == 0 || bus_khz > MAX_PLAUSIBLE_BUS_KHZ {
         return 2_000_000;
     }
     bus_khz
@@ -356,3 +409,23 @@ fn divider_value(div_reg: u32) -> u64 {
 }
 
 
+/// Register APIC timer calibration regression tests.
+pub fn register_tests() {
+    use crate::test_case;
+    use crate::test_eq;
+
+    // 1 GHz bus with divider 16: 625_000 counter ticks per 10 ms.
+    test_case!("apic_bus_khz_from_elapsed", {
+        test_eq!(bus_khz_from_elapsed(625_000, 10_000), 1_000_000);
+        test_eq!(bus_khz_from_elapsed(62_500, 1_000), 1_000_000);
+        test_eq!(bus_khz_from_elapsed(0, 10_000), 0);
+        test_eq!(bus_khz_from_elapsed(625_000, 0), 0);
+    });
+
+    // The PIT divisor for the 10 ms reference window must stay 11932.
+    test_case!("hal_pit_divisor_10ms", {
+        test_eq!(crate::hal::pit_divisor_for_us(10_000), 11_932);
+        test_eq!(crate::hal::pit_divisor_for_us(1_000), 1_193);
+        test_eq!(crate::hal::pit_divisor_for_us(0), 1);
+    });
+}

@@ -75,9 +75,10 @@ running PIT:
 
 - **APIC timer (preferred)**: the local APIC LVT timer runs in periodic mode at
   1 kHz on vector 32. It is calibrated against the HPET when an ACPI HPET table
-  exists, and against the TSC otherwise (the TSC itself is calibrated at boot
-  against PIT channel 2). The BSP enables its local APIC before interrupts are
-  unmasked; every AP does it in its own bring-up.
+  exists; otherwise it is measured directly against PIT channel 2 through the
+  HAL reference clock (`hal::timebase_measure_us`). The TSC is the last-resort
+  fallback. The BSP enables its local APIC before interrupts are unmasked;
+  every AP does it in its own bring-up.
 - **PIT fallback**: only when the APIC timer cannot be initialised, channel 0 of
   the 8254 is programmed in mode 2 at the legacy 18.2 Hz rate and delivered
   through I/O APIC pin 2 / vector 32.

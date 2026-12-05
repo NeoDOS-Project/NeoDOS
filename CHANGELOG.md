@@ -7,13 +7,14 @@
 ### Kernel
 
 - **Timer preemption without HPET**: the BSP local APIC is enabled
-  unconditionally and the APIC timer is initialised on every machine,
-  calibrated against the TSC when no ACPI HPET table exists. PIT channel 0 is
-  programmed only as a real fallback. This restores timer ticks and keyboard
-  IRQs on VirtualBox, so a 1-vCPU shell wakes from `READB` and children are
-  dispatched on 2 vCPUs again. The Service Manager keeps preemption disabled
-  while spawning a service, and `[SYSCALL_CORRUPT]` now only compares frames
-  from the same TID (#902, #917).
+  unconditionally and the APIC timer is initialised on every machine. Without
+  an ACPI HPET table it is measured directly against PIT channel 2 through the
+  HAL reference clock (`hal::timebase_measure_us`), with the TSC as a last
+  resort. PIT channel 0 is programmed only as a real fallback. This restores
+  timer ticks and keyboard IRQs on VirtualBox, so a 1-vCPU shell wakes from
+  `READB` and children are dispatched on 2 vCPUs again. The Service Manager
+  keeps preemption disabled while spawning a service, and `[SYSCALL_CORRUPT]`
+  now only compares frames from the same TID (#902, #917).
 
 ## v0.56.2 — 2026-12-04
 

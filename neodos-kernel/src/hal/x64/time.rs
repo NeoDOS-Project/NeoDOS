@@ -119,23 +119,74 @@ pub fn rdtsc() -> u64 {
     unsafe { raw::raw_read_tsc() }
 }
 
-/// Calibrate the TSC against PIT channel 2 (~10 ms). Returns ticks/ms.
-fn calibrate_tsc_khz() -> u64 {
-    const DELAY_TICKS: u16 = 11932; // ~10 ms at 1.193182 MHz
+/// PIT input clock: 1.193182 MHz.
+const PIT_HZ: u32 = 1_193_182;
 
+/// Divisor for a PIT channel-2 one-shot of `us` microseconds.
+///
+/// Rounded to the nearest count and clamped to the 16-bit divisor range. This
+/// is the x86 implementation of the HAL reference clock; an aarch64 HAL must
+/// expose the same `timebase_*` names backed by the generic timer.
+#[inline]
+pub fn pit_divisor_for_us(us: u32) -> u16 {
+    let ticks = (PIT_HZ as u64).saturating_mul(us as u64);
+    let divisor = (ticks + 500_000) / 1_000_000;
+    divisor.clamp(1, u16::MAX as u64) as u16
+}
+
+/// Arm PIT channel 2 as a one-shot (mode 0) delay of `us` microseconds.
+fn pit_arm_us(us: u32) {
+    let divisor = pit_divisor_for_us(us);
     let gate = crate::hal::inb(0x61);
+    // Gate 2 on, speaker off.
     crate::hal::outb(0x61, (gate & 0xFD) | 0x01);
+    // Channel 2, lobyte/hibyte, mode 0 (interrupt on terminal count), binary.
     crate::hal::outb(0x43, 0xB0);
-    crate::hal::outb(0x42, (DELAY_TICKS & 0xFF) as u8);
-    crate::hal::outb(0x42, (DELAY_TICKS >> 8) as u8);
+    crate::hal::outb(0x42, (divisor & 0xFF) as u8);
+    crate::hal::outb(0x42, (divisor >> 8) as u8);
+    // Restart the count with a gate 2 low->high transition.
     let gate2 = crate::hal::inb(0x61);
     crate::hal::outb(0x61, gate2 & 0xFE);
     crate::hal::outb(0x61, gate2 | 0x01);
+}
 
-    let start = rdtsc();
-    while (crate::hal::inb(0x61) & 0x20) == 0 {}
-    let end = rdtsc();
-    let khz = end.saturating_sub(start) / 10;
+/// Wait until the armed PIT channel-2 one-shot expires (OUT goes high).
+fn pit_wait_out() {
+    while (crate::hal::inb(0x61) & 0x20) == 0 {
+        core::hint::spin_loop();
+    }
+}
+
+/// Busy-wait `us` microseconds on the HAL reference clock, independent of the
+/// active timer source (HPET/PIT/APIC).
+///
+/// x86 uses PIT channel 2, which is not the interrupt source and therefore
+/// remains valid while the timer subsystem is being calibrated. An aarch64 HAL
+/// should provide the same function over the generic timer.
+pub fn timebase_wait_us(us: u32) {
+    pit_arm_us(us);
+    pit_wait_out();
+}
+
+/// Sample a counter before and after a `us` reference-clock delay and return
+/// the two raw samples.
+///
+/// The counter may be monotonic or decrementing (the LAPIC timer counts down),
+/// so callers subtract the samples with the appropriate direction. Sampling
+/// around the delay avoids charging the arming/write time to the measurement.
+pub fn timebase_measure_us<F: Fn() -> u64>(us: u32, read: F) -> (u64, u64) {
+    pit_arm_us(us);
+    let start = read();
+    pit_wait_out();
+    let end = read();
+    (start, end)
+}
+
+/// Calibrate the TSC against PIT channel 2 (~10 ms). Returns ticks/ms.
+fn calibrate_tsc_khz() -> u64 {
+    const CALIBRATION_US: u32 = 10_000;
+    let (start, end) = timebase_measure_us(CALIBRATION_US, rdtsc);
+    let khz = end.saturating_sub(start) / (CALIBRATION_US as u64 / 1000);
     if khz == 0 { 1000 } else { khz }
 }
 
