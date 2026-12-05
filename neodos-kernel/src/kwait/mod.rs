@@ -115,9 +115,24 @@ impl WaitReason {
 /// The thread will be in Blocked state until `kwait_wake` is called with
 /// a matching magic value.
 pub fn kwait_block(reason: WaitReason) {
+    kwait_block_with_deadline(reason, 0);
+}
+
+/// Block the current thread and arm a finite deadline atomically with respect
+/// to the deadline tick.
+///
+/// The deadline must be registered *inside* the scheduler critical section
+/// that publishes the thread `Blocked`. Registering it before taking the lock
+/// left a window on SMP: `deadline_tick` on another CPU could expire and
+/// remove the deadline before this thread was blocked, so the wake found no
+/// waiter and the thread slept forever (2-vCPU netcli stall, #920).
+pub fn kwait_block_with_deadline(reason: WaitReason, deadline_tsc: u64) {
     let magic = reason.encode_magic();
     let old_irql = unsafe { irql::raise_irql(DISPATCH_LEVEL) };
     let mut lock = scheduler::current_scheduler().lock();
+    if deadline_tsc != 0 {
+        register_deadline(magic, deadline_tsc);
+    }
     if let Some(k) = lock.current_kthread_mut() {
         let before = k.state.to_u8();
         scheduler::Scheduler::remove_from_run_queue(k);
@@ -157,8 +172,8 @@ pub fn kwait_wake(reason: &WaitReason) {
 /// scheduler behaviour. The wake is a normal `kwait_wake`; the caller
 /// re-checks readiness afterwards (the timeout does not carry a distinct
 /// return code — see `docs/networking/stack.md`).
-static WAIT_DEADLINES: spin::Mutex<alloc::vec::Vec<(u64, u64)>> =
-    spin::Mutex::new(alloc::vec::Vec::new());
+static WAIT_DEADLINES: crate::scheduler::PreemptMutex<alloc::vec::Vec<(u64, u64)>> =
+    crate::scheduler::PreemptMutex::new(alloc::vec::Vec::new());
 
 /// Register a finite deadline for a wait magic. `deadline_tsc` is an absolute
 /// TSC value (0 = never). Idempotent per magic: a re-registered wait replaces

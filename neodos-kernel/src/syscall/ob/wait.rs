@@ -139,13 +139,15 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
     // Arm a finite timeout for ANY object wait (socket, event, pipe, ...), not
     // just sockets: an event wait without a deadline blocks forever, which
     // stalled the network applier's notification fallback (#364).
-    if timeout_ms > 0 {
-        crate::kwait::register_deadline(
-            reason.encode_magic(),
-            crate::net::tcp::tcp_deadline_from_ms(timeout_ms),
-        );
-    }
-    crate::kwait::kwait_block(reason);
+    // Arm the deadline inside `kwait_block_with_deadline`: registering it
+    // before the block left an SMP window where deadline_tick could consume it
+    // with no waiter (#920).
+    let deadline = if timeout_ms > 0 {
+        crate::net::tcp::tcp_deadline_from_ms(timeout_ms)
+    } else {
+        0
+    };
+    crate::kwait::kwait_block_with_deadline(reason, deadline);
     0
 }
 
