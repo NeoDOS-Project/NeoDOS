@@ -165,7 +165,8 @@ pub(super) fn handler_read(regs: super::Registers) -> u64 {
 
     if entry.is_stdin() {
         let vt = crate::scheduler::current_vt_num();
-        crate::serial_println!("[READB] enter pid={} tid={} vt={} buf=0x{:x} count={}",
+        kdebug!(LogSubsys::Syscall,
+            "[READB] enter pid={} tid={} vt={} buf=0x{:x} count={}",
             crate::scheduler::current_pid(), crate::scheduler::current_tid(),
             vt, regs.rcx, count);
         // Accumulate into a kernel buffer; the user write happens once, atomically,
@@ -216,13 +217,15 @@ pub(super) fn handler_read(regs: super::Registers) -> u64 {
                     break;
                 }
                 None => {
-                    crate::serial_println!("[READB] blocking pid={} tid={} vt={} (Blocked state set)",
+                    kdebug!(LogSubsys::Syscall,
+                        "[READB] blocking pid={} tid={} vt={} (Blocked state set)",
                         crate::scheduler::current_pid(), crate::scheduler::current_tid(), vt);
                     return err_to_u64(SyscallError::Again);
                 }
             }
         }
-        crate::serial_println!("[READB] exit pid={} tid={} bytes_read={}",
+        kdebug!(LogSubsys::Syscall,
+            "[READB] exit pid={} tid={} bytes_read={}",
             crate::scheduler::current_pid(), crate::scheduler::current_tid(), bytes_read);
         match copy_to_user(buf_ptr, &kbuf[..bytes_read]) {
             Ok(()) => bytes_read as u64,
