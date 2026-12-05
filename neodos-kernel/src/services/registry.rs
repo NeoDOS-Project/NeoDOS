@@ -114,17 +114,32 @@ pub fn sm_start_auto_services() {
             };
             if should_start {
                 crate::serial_println!("[SM] start service idx={}", idx);
-                let mut sm = SERVICE_MANAGER.lock();
-                match sm.start_service(idx) {
-                    Ok(()) => {
-                        crate::serial_println!("[SM] started: {}", sm.services[idx].name);
-                        kinfo!(LogSubsys::Services, "Started: {}", sm.services[idx].name);
+                // SERVICE_MANAGER is a non-IRQ-safe spin lock and `start_service`
+                // holds it across process creation (ELF load, VFS, scheduler).
+                // If the timer deschedules this thread here, the boot thread can
+                // be left Ready while holding the lock and the next timer
+                // selection (which prefers Ring-3 work) may never resume it.
+                // Keep the CPU running this critical section (INV-3 / Rule 14).
+                crate::scheduler::preempt_disable();
+                let result = {
+                    let mut sm = SERVICE_MANAGER.lock();
+                    let r = sm.start_service(idx);
+                    let name = sm.services[idx].name.clone();
+                    if r.is_err() {
+                        sm.services[idx].state = ServiceState::Failed;
+                    }
+                    (r, name)
+                };
+                crate::scheduler::preempt_enable();
+                match result {
+                    (Ok(()), name) => {
+                        crate::serial_println!("[SM] started: {}", name);
+                        kinfo!(LogSubsys::Services, "Started: {}", name);
                         started += 1;
                     }
-                    Err(e) => {
-                        sm.services[idx].state = ServiceState::Failed;
-                        crate::serial_println!("[SM] FAILED to start {}: {:?}", sm.services[idx].name, e);
-                        kerror!(LogSubsys::Services, "Failed to start {}: {:?}", sm.services[idx].name, e);
+                    (Err(e), name) => {
+                        crate::serial_println!("[SM] FAILED to start {}: {:?}", name, e);
+                        kerror!(LogSubsys::Services, "Failed to start {}: {:?}", name, e);
                         failed += 1;
                     }
                 }

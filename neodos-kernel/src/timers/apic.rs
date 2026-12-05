@@ -164,10 +164,23 @@ pub fn init_apic_timer() -> bool {
 /// calibrated bus frequency, the legacy PIC or HPET. Used by APs after the BSP
 /// has already run `init_apic_timer`.
 pub fn init_apic_enable() -> bool {
-    if !is_apic_present() {
+    // CPUID.01H:EDX[9] — local APIC present on this package.
+    if unsafe { core::arch::x86_64::__cpuid(1) }.edx & (1 << 9) == 0 {
         return false;
     }
     unsafe {
+        // Software may enable the local APIC through IA32_APIC_BASE bit 11
+        // even when firmware left it disabled. Without it the I/O APIC has no
+        // delivery target and every IOAPIC interrupt (keyboard, timer) is
+        // dropped. This is the single-CPU BSP path: APs call this from their
+        // own bring-up, but a 1-vCPU machine has no AP to run it.
+        let base_msr = rdmsr(IA32_APIC_BASE);
+        if base_msr & IA32_APIC_BASE_ENABLE == 0 {
+            crate::hal::raw::raw_write_msr(
+                IA32_APIC_BASE,
+                base_msr | IA32_APIC_BASE_ENABLE,
+            );
+        }
         if APIC_BASE == 0 {
             set_apic_base(rdmsr(IA32_APIC_BASE) & IA32_APIC_BASE_ADDR_MASK);
         }
@@ -217,8 +230,10 @@ unsafe fn calibrate_apic_bus() -> u64 {
     // Check if HPET is available for calibration
     let hpet_base = crate::timers::hpet::hpet_mmio_base();
     if hpet_base == 0 {
-        kwarn!(LogSubsys::Apic, "No HPET available for calibration");
-        return 0;
+        // No ACPI HPET table (e.g. VirtualBox): calibrate against the TSC,
+        // which boot_benchmark::init() already measured with PIT channel 2.
+        kwarn!(LogSubsys::Apic, "No HPET available for calibration, using TSC");
+        return calibrate_apic_bus_tsc();
     }
 
     // HPET counter frequency in Hz
@@ -283,6 +298,46 @@ unsafe fn calibrate_apic_bus() -> u64 {
         return 2_000_000; // default fallback: 2 GHz
     }
 
+    bus_khz
+}
+
+/// Calibrate the APIC bus frequency against the calibrated TSC.
+///
+/// Used when the HPET is absent. `tsc_khz()` is in TSC ticks per millisecond,
+/// and the APIC counter runs at `bus / 16`, so a 1 ms window yields
+/// `bus_khz = elapsed * 16`.
+unsafe fn calibrate_apic_bus_tsc() -> u64 {
+    let tsc_khz = crate::hal::tsc_khz();
+    if tsc_khz == 0 {
+        kerror!(LogSubsys::Apic, "TSC not calibrated; cannot measure APIC bus");
+        return 0;
+    }
+
+    apic_write(APIC_LVT_TIMER, 32 | APIC_LVT_TIMER_ONE_SHOT);
+    const CALIBRATION_US: u64 = 1000;
+    let initial_count: u32 = 0xFFFF_FFFF;
+    apic_write(APIC_TIMER_DIVIDER, APIC_DIVIDE_16);
+    apic_write(APIC_TIMER_INIT_COUNT, initial_count);
+
+    // One millisecond in TSC ticks (tsc_khz is ticks/ms).
+    let wait_ticks = tsc_khz * CALIBRATION_US / 1000;
+    let start = crate::hal::rdtsc();
+    while crate::hal::rdtsc().wrapping_sub(start) < wait_ticks {
+        crate::hal::raw::raw_pause();
+    }
+
+    let remaining = apic_read(APIC_TIMER_CUR_COUNT);
+    let elapsed = initial_count.wrapping_sub(remaining);
+    if elapsed == 0 {
+        return 0;
+    }
+
+    // elapsed = (bus / 16) * (1000 us / 1e6 s) = bus * 16 / 1_000_000
+    // bus_hz = elapsed * 16 * 1_000 / CALIBRATION_US  → kHz
+    let bus_khz = (elapsed as u64) * 16_000 / CALIBRATION_US;
+    if bus_khz == 0 || bus_khz > 10_000_000 {
+        return 2_000_000;
+    }
     bus_khz
 }
 
