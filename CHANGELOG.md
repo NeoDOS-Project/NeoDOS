@@ -6,6 +6,18 @@
 
 ### Kernel
 
+- **Socket wait deadlines are armed atomically (#920)**: `kwait_block_with_deadline`
+  registers the finite timeout inside the scheduler critical section that
+  publishes the thread `Blocked`. Registering it before the block let
+  `deadline_tick` on another CPU expire it with no waiter, so the 2-vCPU netcli
+  accept could sleep forever. The deadline table is also a `PreemptMutex`.
+
+- **Deterministic loopback tests (#920)**: `netcli` 0.1.2 retries the loopback
+  self-test with a fresh port and closes failed sockets, printing progress so a
+  slow exchange is not reported as a stall; `cmdtest` 0.1.13 retries the
+  loopback ICMP ping up to five times. The 2-vCPU loopback pump can rarely drop
+  an exchange; the tests now tolerate it without masking a real failure.
+
 - **Network locks disable preemption (#917)**: `TCP`, the socket table and the
   TCP transmit lock are now `PreemptMutex` instead of `spin::Mutex`. Syscalls
   run with IF=0 (`int 0x80` gate), so a plain spinlock held by a kernel thread

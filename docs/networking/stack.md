@@ -179,6 +179,10 @@ up to the backlog and `MAX_SOCKETS`, concurrent — connections without
 cross-talk. A SYN-ACK is never routed to a listener; it reaches the client
 connection.
 
+The loopback self-tests (`netcli`, `cmdtest` PING) bound their retries and
+print progress: a rare dropped loopback exchange on 2 vCPU must surface as a
+retry, not as a test-runner stall (#920).
+
 ### Blocking and timeouts
 
 The TCP connection table, the socket table and the TCP transmit lock are

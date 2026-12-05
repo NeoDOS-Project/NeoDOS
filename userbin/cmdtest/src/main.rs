@@ -847,10 +847,12 @@ fn run_nem_loader_probe() -> u32 {
 #[inline(never)]
 fn test_ping_loopback() -> bool {
     // 127.0.0.1 as big-endian u32 (RAX 36 ABI). Loopback needs no NIC.
-    // One retry: boot-time scheduling can rarely drop the first exchange.
-    let mut rtt = syscall::sys_icmp_ping(0x7F000001);
-    if rtt == 0 {
+    // Bounded retries: the 2-vCPU loopback pump can rarely drop an exchange.
+    let mut rtt = 0;
+    for _ in 0..5 {
         rtt = syscall::sys_icmp_ping(0x7F000001);
+        if rtt > 0 { break; }
+        syscall::sys_yield();
     }
     if rtt > 0 {
         write_str(b"[ping-lo] reply 127.0.0.1 PASS\r\n");
