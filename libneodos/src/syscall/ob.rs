@@ -784,27 +784,27 @@ pub fn sys_ob_destroy(fd: u8) -> Result<(), i64> {
 }
 
 /// Open the PowerManager object and perform a shutdown.
+///
+/// The kernel shutdown path never returns. If the open/set fails, exit with an
+/// error instead of spinning: a persistent loop would leave the shell blocked
+/// waiting on this child forever.
 pub fn ob_power_shutdown() -> ! {
-    match sys_ob_open("\\System\\PowerManager", ob_access::WRITE) {
-        Ok(fd) => {
-            let _ = sys_ob_set_info(fd, ObSetInfoClass::PowerShutdown, &[]);
-            let _ = sys_close(fd);
-        }
-        Err(_) => {}
+    if let Ok(fd) = sys_ob_open("\\System\\PowerManager", ob_access::WRITE) {
+        let _ = sys_ob_set_info(fd, ObSetInfoClass::PowerShutdown, &[]);
+        let _ = sys_close(fd);
     }
-    loop {}
+    crate::syscall::sys_exit(1)
 }
 
 /// Open the PowerManager object and perform a reboot.
+///
+/// See [`ob_power_shutdown`] for the error path.
 pub fn ob_power_reboot() -> ! {
-    match sys_ob_open("\\System\\PowerManager", ob_access::WRITE) {
-        Ok(fd) => {
-            let _ = sys_ob_set_info(fd, ObSetInfoClass::PowerReboot, &[]);
-            let _ = sys_close(fd);
-        }
-        Err(_) => {}
+    if let Ok(fd) = sys_ob_open("\\System\\PowerManager", ob_access::WRITE) {
+        let _ = sys_ob_set_info(fd, ObSetInfoClass::PowerReboot, &[]);
+        let _ = sys_close(fd);
     }
-    loop {}
+    crate::syscall::sys_exit(1)
 }
 
 // Service Manager syscall (RAX=77)

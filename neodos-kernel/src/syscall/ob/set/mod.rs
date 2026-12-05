@@ -61,6 +61,8 @@ pub fn set_info_allows_empty_payload(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::SocketClose as u32
         || info_class == ObSetInfoClass::SessionLock as u32
         || info_class == ObSetInfoClass::SessionLogoff as u32
+        || info_class == ObSetInfoClass::PowerShutdown as u32
+        || info_class == ObSetInfoClass::PowerReboot as u32
         || info_class == ObSetInfoClass::FlushFile as u32
         // RegistryDeleteKey with an empty payload deletes the key itself.
         || info_class == ObSetInfoClass::RegistryDeleteKey as u32
@@ -180,6 +182,10 @@ pub fn register_ob_set_tests() {
         test_true!(set_info_allows_empty_payload(C::SocketClose as u32));
         test_true!(set_info_allows_empty_payload(C::FileDelete as u32));
         test_true!(set_info_allows_empty_payload(C::SetForegroundProcess as u32));
+        // Power shutdown/reboot carry no payload; the userland wrappers pass an
+        // empty slice (#510).
+        test_true!(set_info_allows_empty_payload(C::PowerShutdown as u32));
+        test_true!(set_info_allows_empty_payload(C::PowerReboot as u32));
         // Payload-carrying classes still require a non-empty, valid buffer.
         test_true!(!set_info_allows_empty_payload(C::SocketSend as u32));
         test_true!(!set_info_allows_empty_payload(C::SocketConnect as u32));

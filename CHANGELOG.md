@@ -15,6 +15,14 @@
   `READB` and children are dispatched on 2 vCPUs again. The Service Manager
   keeps preemption disabled while spawning a service, and `[SYSCALL_CORRUPT]`
   now only compares frames from the same TID (#902, #917).
+- **Power off/reboot fixed**: `PowerShutdown`/`PowerReboot` carry no payload, so
+  `ObSetInfo` now accepts an empty buffer for them instead of returning
+  `EINVAL`. The `poweroff`/`reboot` NXEs exit with an error on failure instead
+  of spinning and leaving the shell blocked, and the bootstrap thread is no
+  longer published `Ready` by a timeslice expiry without being enqueued (it
+  stranded the boot sequence at 1 vCPU once timer preemption worked). Verified
+  in QEMU (q35) and VirtualBox; the ACPI S5/reset paths are documented in
+  `docs/services/power-manager.md` (#510).
 
 ## v0.56.2 — 2026-12-04
 

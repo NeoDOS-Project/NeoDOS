@@ -849,4 +849,21 @@ pub fn register() {
         let result = sched.validate_runqueue_invariants();
         test_true!(result.is_err());
     });
+    test_case!("boot_tid_not_descheduled_by_timeslice", {
+        // The bootstrap thread is not enqueued on a run queue, so publishing
+        // it Ready on timeslice expiry stranded the boot sequence once the
+        // timer started firing on a 1-vCPU machine.
+        let mut sched = Scheduler::new();
+        sched.current_tid = BOOT_TID;
+        {
+            let k = sched.find_kthread_mut(BOOT_TID).unwrap();
+            k.state = ThreadState::Running;
+            k.time_slice_remaining = 1;
+            k.priority = PRIORITY_NORMAL;
+        }
+        sched.on_timer_tick(0x700000, 0x08); // bootstrap thread runs Ring 0
+        let k = sched.find_kthread(BOOT_TID).unwrap();
+        test_eq!(k.state, ThreadState::Running);
+        test_true!(k.time_slice_remaining > 1);
+    });
 }

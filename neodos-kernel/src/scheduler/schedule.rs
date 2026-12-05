@@ -996,12 +996,19 @@ impl Scheduler {
                     // starved (it always interrupts in Ring 0).
                     let expose_to_ring3 =
                         (interrupted_cs & 3) == 3 || current_is_kernel_thread;
-                    if crate::scheduler::preempt_disabled() {
+                    if crate::scheduler::preempt_disabled() || k.tid == BOOT_TID {
                         // #376: the current thread is inside a kernel spinlock
                         // critical section. Do not deschedule it — a held lock
                         // whose owner becomes an undispatchable Ready Ring-0
                         // frame deadlocks every waiter. Grant a fresh slice and
                         // continue; the switch happens once the lock is dropped.
+                        //
+                        // The bootstrap thread is not enqueued on a run queue
+                        // (`state = Ready` below skips it), so publishing it
+                        // Ready would strand it: the timer handler would switch
+                        // away and no selection could ever resume the boot
+                        // sequence. Keep it Running until it blocks in
+                        // `wait_for_process`.
                         let idx = (k.priority as usize).min(PRIORITY_COUNT as usize - 1);
                         k.time_slice_remaining = crate::scheduler::TIME_SLICES[idx];
                     } else if expose_to_ring3 {

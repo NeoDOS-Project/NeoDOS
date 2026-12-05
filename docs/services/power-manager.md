@@ -83,7 +83,12 @@
 
 3. ~~**Sin reinicio.** `sys_poweroff` solo apaga.~~ ✅ **CORREGIDO**: `reboot()` en HAL + `power_reboot()` en PowerManager. Watchdog usa correctamente reboot.
 
-4. **Sin ACPI real.** La `poweroff()` actual usa puertos QEMU específicos. En hardware real sin QEMU, solo funciona el PS/2 reset (`outb(0x64, 0xFE)`) que no apaga limpiamente. El ACPI PM1a register para S5 no se usa.
+4. **ACPI S5 implementado, hardware real sin validar.** `poweroff()` escribe el
+   `PM1a_CNT_BLK` (y `PM1b` si existe) con `SLP_TYPa | SLP_EN` tras parsear
+   `_S5_` del DSDT; después prueba los puertos de apagado de QEMU/VirtualBox y
+   termina en `halt()` si ninguno responde. `reboot()` usa el reset register del
+   FADT, `0xCF9=0x06` y el reset del controlador PS/2. QEMU (q35) y VirtualBox
+   están verificados; falta probarlo en hardware real sin QEMU.
 
 5. **Sin planes de energía.** No hay perfiles (Balanced, Performance, Power Saver). El sistema siempre opera al mismo nivel.
 
