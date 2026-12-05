@@ -243,6 +243,27 @@ la suite se queda colgada antes de los command tests
 (`Command tests FAILED or not run`, STALL a los 120 s). El parche no solo
 desbloquea la suite, también añade un test de regresión.
 
+### 6.4 Matriz 1/2/4 vCPU
+
+`kernel.elf` reconstruido antes de la matriz (el runner de tests refresca la
+imagen desde los artefactos, no recompila el kernel; usar un ELF obsoleto da
+resultados inválidos).
+
+| Ejecución | Resultado |
+| --- | --- |
+| VirtualBox 1 vCPU (varias) | PASS: prompt, teclado, `uptime`, 0 `SYSCALL_CORRUPT` |
+| QEMU 1 vCPU Skylake, ×3 | 2 PASS; 1 STALL en la fase de shell (TCPTEST) |
+| QEMU 1 vCPU `qemu64` | PASS (1143 kernel + command + shell) |
+| QEMU 2 vCPU Skylake | PASS (1143 kernel + command + shell) |
+| QEMU 4 vCPU Skylake | ejecución 1 STALL en TCPTEST; ejecución 2 PASS |
+
+El stall de QEMU/TCG en TCPTEST es el problema preexistente de #917 (modelo de
+CPU y red en bucle local), no la ruta de timers: `qemu64`, 2 vCPU y el segundo
+intento de 4 vCPU pasan, y VirtualBox es determinista. #917 queda abierta por
+ese motivo; la parte de portabilidad timer/APIC de este informe está resuelta.
+
+`neodev check-deps`: 0 violaciones.
+
 ## 7. Riesgos y notas
 
 - **Calibración por TSC**: en hardware sin HPET se asume que el TSC está
