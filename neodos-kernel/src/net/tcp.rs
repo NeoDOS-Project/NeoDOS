@@ -1,7 +1,7 @@
 use super::types::{Ipv4Addr, SocketAddrV4, TcpState};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use crate::hal::irql::IrqMutex;
+use crate::scheduler::PreemptMutex;
 use crate::net::ipv4::{Ipv4Header, IPV4_HDR_MIN_LEN, IPV4_PROTO_TCP};
 
 pub const TCP_HDR_MIN_LEN: usize = 20;
@@ -270,15 +270,13 @@ impl TcpControlBlock {
     }
 }
 
-/// TCP connection table. IRQ-safe: a plain spinlock here could be held by a
-/// kernel thread that the timer then descheduled, while a syscall (IF=0) spins
-/// on it waiting for the initializer/holder to resume (#917).
-pub static TCP: IrqMutex<TcpControlBlock> = IrqMutex::new(TcpControlBlock::new());
+/// TCP connection table. `PreemptMutex` for the same reason as the socket
+/// table: a syscall (IF=0) must not spin forever on a descheduled holder.
+pub static TCP: PreemptMutex<TcpControlBlock> = PreemptMutex::new(TcpControlBlock::new());
 
 /// Serialize transmitters: snapshot/send/commit must not interleave across
 /// CPUs. Leaf-first lock (never held while taking others in reverse order).
-/// Serializes TCP transmitters; IRQ-safe for the same reason as [`TCP`].
-static FLUSH_LOCK: IrqMutex<()> = IrqMutex::new(());
+static FLUSH_LOCK: PreemptMutex<()> = PreemptMutex::new(());
 
 fn tsc_per_us() -> u64 {
     (crate::hal::tsc_khz() / 1000).max(1)

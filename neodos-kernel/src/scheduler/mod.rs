@@ -172,6 +172,68 @@ pub fn preempt_disabled() -> bool {
     cpu < PREEMPT_COUNT.len() && PREEMPT_COUNT[cpu].load(Ordering::Acquire) > 0
 }
 
+/// Spinlock that disables scheduler preemption while held.
+///
+/// Use it for locks reachable from a syscall that runs with IF=0 (`int 0x80`):
+/// a plain `spin::Mutex` holder can be descheduled by the timer, leaving the
+/// syscall spinning forever on the only vCPU (#917). Unlike [`IrqMutex`] this
+/// keeps interrupts enabled, so another CPU can still take IPIs/timers and a
+/// cross-CPU holder always makes progress.
+///
+/// [`IrqMutex`]: crate::hal::irql::IrqMutex
+pub struct PreemptMutex<T> {
+    inner: spin::Mutex<T>,
+}
+
+impl<T> PreemptMutex<T> {
+    pub const fn new(val: T) -> Self {
+        PreemptMutex { inner: spin::Mutex::new(val) }
+    }
+
+    #[inline]
+    pub fn lock(&self) -> PreemptMutexGuard<'_, T> {
+        preempt_disable();
+        let lock = self.inner.lock();
+        PreemptMutexGuard { lock }
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<PreemptMutexGuard<'_, T>> {
+        preempt_disable();
+        match self.inner.try_lock() {
+            Some(lock) => Some(PreemptMutexGuard { lock }),
+            None => {
+                preempt_enable();
+                None
+            }
+        }
+    }
+}
+
+/// Guard returned by [`PreemptMutex::lock`]; re-enables preemption on drop.
+pub struct PreemptMutexGuard<'a, T: 'a + ?Sized> {
+    lock: spin::MutexGuard<'a, T, spin::relax::Spin>,
+}
+
+impl<'a, T: ?Sized> core::ops::Deref for PreemptMutexGuard<'a, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.lock
+    }
+}
+
+impl<'a, T: ?Sized> core::ops::DerefMut for PreemptMutexGuard<'a, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.lock
+    }
+}
+
+impl<'a, T: ?Sized> Drop for PreemptMutexGuard<'a, T> {
+    fn drop(&mut self) {
+        preempt_enable();
+    }
+}
+
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;

@@ -1,6 +1,6 @@
 use super::types::{Ipv4Addr, MacAddr, SocketAddrV4, SocketType, SocketDirection, MAX_SOCKETS};
 use alloc::vec::Vec;
-use crate::hal::irql::IrqMutex;
+use crate::scheduler::PreemptMutex;
 use crate::net::ethernet::{ETH_TYPE_IPV4, build_ethernet_frame};
 use crate::net::ipv4::{IPV4_HDR_MIN_LEN, IPV4_PROTO_UDP, build_ipv4_header, Ipv4Header};
 use crate::net::nic::{nic_default_id, nic_get_ip, nic_next_hop, nic_send_packet};
@@ -174,9 +174,10 @@ impl SocketManager {
     }
 }
 
-/// Socket object table. IRQ-safe: syscalls hold it with IF=0 (int 0x80 gate),
-/// so a descheduled kernel-thread holder would deadlock the only vCPU (#917).
-pub static SOCKET_MANAGER: IrqMutex<SocketManager> = IrqMutex::new(SocketManager::new());
+/// Socket object table. `PreemptMutex`: syscalls hold it with IF=0 (int 0x80
+/// gate), so a plain spinlock holder descheduled by the timer would deadlock
+/// the only vCPU. Preemption is disabled while held; interrupts stay enabled.
+pub static SOCKET_MANAGER: PreemptMutex<SocketManager> = PreemptMutex::new(SocketManager::new());
 
 pub fn socket_alloc(socket_type: SocketType) -> Option<u32> {
     SOCKET_MANAGER.lock().alloc_socket(socket_type)

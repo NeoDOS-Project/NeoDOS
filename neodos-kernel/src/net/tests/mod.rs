@@ -152,23 +152,24 @@ pub fn register_net_tests() {
 
 
 
-    // ── #917: network locks must be IRQ-safe ──
+    // ── #917: network locks must disable preemption ──
     // A syscall holds these locks with IF=0 (`int 0x80` gate). If a plain
     // spinlock holder is descheduled, the only vCPU spins forever. Both locks
-    // are `IrqMutex`, so acquiring them raises IRQL to DISPATCH_LEVEL.
-    test_case!("net_locks_raise_irql", {
-        use crate::hal::irql::{current_irql, DISPATCH_LEVEL};
-        let before = current_irql();
+    // are `PreemptMutex`, so the timer cannot switch the holder away while
+    // interrupts stay enabled (2-vCPU progress).
+    test_case!("net_locks_disable_preemption", {
+        use crate::scheduler::preempt_disabled;
+        test_true!(!preempt_disabled());
         {
             let _tcp = super::tcp::TCP.lock();
-            test_true!(current_irql() >= DISPATCH_LEVEL);
+            test_true!(preempt_disabled());
         }
-        test_eq!(current_irql(), before);
+        test_true!(!preempt_disabled());
         {
             let _sockets = SOCKET_MANAGER.lock();
-            test_true!(current_irql() >= DISPATCH_LEVEL);
+            test_true!(preempt_disabled());
         }
-        test_eq!(current_irql(), before);
+        test_true!(!preempt_disabled());
     });
 
     net::register();
