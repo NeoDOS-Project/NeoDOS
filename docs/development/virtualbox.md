@@ -5,6 +5,14 @@
 NeoDev supports multiple hypervisor backends through a common abstraction layer.
 VirtualBox is a fully supported backend alongside QEMU.
 
+## Timer and APIC notes
+
+VirtualBox does not expose an ACPI HPET table. NeoDOS therefore calibrates the
+local APIC timer against the TSC and enables the BSP local APIC explicitly; the
+PIT is only a fallback. Without this the guest receives no timer tick, and on a
+1-vCPU VM no keyboard IRQ either, so the shell stays blocked in `READB`. See
+`docs/kernel/interrupts.md` for the timer-source details.
+
 ## Prerequisites
 
 - [VirtualBox](https://www.virtualbox.org/) installed

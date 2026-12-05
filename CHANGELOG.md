@@ -2,6 +2,19 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## Unreleased
+
+### Kernel
+
+- **Timer preemption without HPET**: the BSP local APIC is enabled
+  unconditionally and the APIC timer is initialised on every machine,
+  calibrated against the TSC when no ACPI HPET table exists. PIT channel 0 is
+  programmed only as a real fallback. This restores timer ticks and keyboard
+  IRQs on VirtualBox, so a 1-vCPU shell wakes from `READB` and children are
+  dispatched on 2 vCPUs again. The Service Manager keeps preemption disabled
+  while spawning a service, and `[SYSCALL_CORRUPT]` now only compares frames
+  from the same TID (#902, #917).
+
 ## v0.56.2 — 2026-12-04
 
 2 commits desde v0.56.1. Endurecimiento de kernel y cierre del almacén de
