@@ -472,17 +472,22 @@ Power management is handled entirely via the Object Manager — no dedicated sys
 | Path | Operation | Class |
 | ------ | ----------- | ------- |
 | `\System\PowerManager` | Query power system state | `ObInfoClass::PowerState = 32` (returns `PowerSystemState` as a LE `u32`) |
-| `\System\PowerManager` | Shutdown (power off) | `ObSetInfoClass::PowerShutdown = 37` |
-| `\System\PowerManager` | Reboot | `ObSetInfoClass::PowerReboot = 38` |
+| `\System\PowerManager` | Query active power plan | `ObInfoClass::PowerPlanInfo = 54` (returns `ObPowerPlanInfo`, 64 bytes) |
+| `\System\PowerManager` | Shutdown (power off) | `ObSetInfoClass::PowerShutdown = 37` (empty payload) |
+| `\System\PowerManager` | Reboot | `ObSetInfoClass::PowerReboot = 38` (empty payload) |
+| `\System\PowerManager` | Switch power plan | `ObSetInfoClass::PowerSetPlan = 41` (`u32` LE index) |
+| `\System\PowerManager` | Set plan policy | `ObSetInfoClass::PowerSetPolicy = 42` (`ObPowerPolicyUpdate`: `policy_id` + `value`, 8 bytes) |
 
-> Plan/suspend/hibernate classes (`PowerPlanInfo`, `PowerStatus`, `PowerSuspend`,
-> `PowerHibernate`, `PowerSetPlan`, `PowerSetPolicy`) are **not** present in the
-> current ABI. Query classes live in `ObInfoClass` (the `ObSetInfoClass` enum has
-> no `PowerState` variant).
+> Suspend/hibernate (`PowerSuspend`, `PowerHibernate`) remain future classes.
+> The plan classes are live and persisted under `SYSTEM\Power` in the Registry.
 
 **Usage:**
 
 ```c
 fd = sys_ob_open("\\System\\PowerManager", WRITE);
 sys_ob_set_info(fd, PowerShutdown, NULL, 0);  // or PowerReboot
+u32 plan = 1;                                  // Performance
+sys_ob_set_info(fd, PowerSetPlan, &plan, 4);
+struct { u32 policy_id, value; } p = { 0, 15 }; // display timeout
+sys_ob_set_info(fd, PowerSetPolicy, &p, 8);
 ```

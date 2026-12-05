@@ -59,6 +59,9 @@ Legacy wrappers `getpid`, `pipe`, `spawn`, `readdir`, `waitpid`, `open`, `chdir`
 | ------ | ----------- | ------------- |
 | `ob_power_shutdown` | Ob API | Open `\System\PowerManager` + `ob_set_info(PowerShutdown=37)` |
 | `ob_power_reboot` | Ob API | Open `\System\PowerManager` + `ob_set_info(PowerReboot=38)` |
+| `ob_power_plan_info` | Ob API | Open `\System\PowerManager` + `ob_query_info(PowerPlanInfo=54)` → `PowerPlanInfo` |
+| `ob_power_set_plan` | Ob API | `ob_set_info(PowerSetPlan=41)` with a `u32` LE index; persisted in the Registry |
+| `ob_power_set_policy` | Ob API | `ob_set_info(PowerSetPolicy=42)` with `PowerPolicyUpdate { policy_id, value }`; persisted |
 
 **Object Manager syscalls** (RAX 40-48, the Ob API):
 

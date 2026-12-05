@@ -54,6 +54,17 @@ pub struct PowerManager {
     plans: Vec<PowerPlan>,
 }
 
+/// Open a Registry subkey, creating it when it does not exist yet.
+///
+/// `cm_create_key` fails when the key is already present, so load/save paths
+/// must try open first: the shipped SYSTEM hive already contains
+/// `SYSTEM\Power` and its plan tree.
+fn open_or_create_key(parent: u64, name: &str) -> Result<u64, ()> {
+    crate::cm::cm_open_key(parent, name).or_else(|_| {
+        crate::cm::cm_create_key(parent, name).map_err(|_| ())
+    })
+}
+
 impl PowerManager {
     pub fn new() -> Self {
         let mut plans = Vec::with_capacity(MAX_PLANS);
@@ -125,9 +136,9 @@ impl PowerManager {
             let p = self.plans.get(index).ok_or(())?;
             p.name.clone()
         };
-        let power_key = crate::cm::cm_open_key(0, REG_POWER_PATH).map_err(|_| ())?;
-        let plans_key = crate::cm::cm_create_key(power_key, "Plans").map_err(|_| ())?;
-        let plan_key = crate::cm::cm_create_key(plans_key, &plan_name).map_err(|_| ())?;
+        let power_key = open_or_create_key(0, REG_POWER_PATH)?;
+        let plans_key = open_or_create_key(power_key, "Plans")?;
+        let plan_key = open_or_create_key(plans_key, &plan_name)?;
         let mut policies = PowerPolicies::default_policies();
         if let Ok(v) = crate::cm::cm_query_value(plan_key, "DisplayTimeout") {
             policies.display_timeout_minutes = v.as_dword().unwrap_or(policies.display_timeout_minutes);
@@ -161,9 +172,9 @@ impl PowerManager {
 
     pub fn save_plan_to_registry(&self, index: usize) -> Result<(), ()> {
         let plan = self.plans.get(index).ok_or(())?;
-        let power_key = crate::cm::cm_open_key(0, REG_POWER_PATH).map_err(|_| ())?;
-        let plans_key = crate::cm::cm_create_key(power_key, "Plans").map_err(|_| ())?;
-        let plan_key = crate::cm::cm_create_key(plans_key, &plan.name).map_err(|_| ())?;
+        let power_key = open_or_create_key(0, REG_POWER_PATH)?;
+        let plans_key = open_or_create_key(power_key, "Plans")?;
+        let plan_key = open_or_create_key(plans_key, &plan.name)?;
         let p = &plan.policies;
         crate::cm::cm_set_value(plan_key, "DisplayTimeout", crate::cm::hive::REG_DWORD, &p.display_timeout_minutes.to_le_bytes()).map_err(|_| ())?;
         crate::cm::cm_set_value(plan_key, "SleepTimeout", crate::cm::hive::REG_DWORD, &p.sleep_timeout_minutes.to_le_bytes()).map_err(|_| ())?;
@@ -175,7 +186,7 @@ impl PowerManager {
     }
 
     pub fn load_active_plan_from_registry(&mut self) -> Result<(), ()> {
-        let power_key = crate::cm::cm_open_key(0, REG_POWER_PATH).map_err(|_| ())?;
+        let power_key = open_or_create_key(0, REG_POWER_PATH)?;
         if let Ok(v) = crate::cm::cm_query_value(power_key, "ActivePlan") {
             let idx = v.as_dword().unwrap_or(0) as usize;
             if idx < self.plans.len() {
@@ -186,7 +197,7 @@ impl PowerManager {
     }
 
     pub fn save_active_plan_to_registry(&self) -> Result<(), ()> {
-        let power_key = crate::cm::cm_open_key(0, REG_POWER_PATH).map_err(|_| ())?;
+        let power_key = open_or_create_key(0, REG_POWER_PATH)?;
         crate::cm::cm_set_value(power_key, "ActivePlan", crate::cm::hive::REG_DWORD, &(self.active_plan as u32).to_le_bytes()).map_err(|_| ())
     }
 }
@@ -244,6 +255,18 @@ fn register_pm_tests() {
         let mut pm = PowerManager::new();
         let result = pm.set_active_plan(99);
         test_true!(result.is_err());
+    });
+
+    test_case!("pm_load_plan_from_shipped_hive", {
+        // The generated SYSTEM hive ships Balanced with display=10,
+        // sleep=30, hibernate=1. Loading must open the existing keys instead
+        // of failing on `cm_create_key` "already exists".
+        let mut pm = PowerManager::new();
+        test_true!(pm.load_plan_from_registry(PLAN_BALANCED).is_ok());
+        let plan = pm.get_plan(PLAN_BALANCED).unwrap();
+        test_eq!(plan.policies.display_timeout_minutes, 10);
+        test_eq!(plan.policies.sleep_timeout_minutes, 30);
+        test_eq!(plan.policies.hibernate_enabled, true);
     });
 
     test_case!("pm_plan_persists_to_registry", {

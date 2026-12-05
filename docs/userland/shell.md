@@ -134,6 +134,7 @@ RAM-only, así que los cambios desaparecen al reiniciar.
 | PRI `<pid> <level>` | `ob_set_info(Process, ProcessPriority, &level)` |
 | POWEROFF | `ob_open(\\System\\PowerManager)` + `ob_set_info(PowerShutdown)` — via Object Manager |
 | REBOOT | `ob_open(\\System\\PowerManager)` + `ob_set_info(PowerReboot)` — via Object Manager |
+| POWERCFG | `ob_query_info(PowerPlanInfo=54)` / `ob_set_info(PowerSetPlan=41, PowerSetPolicy=42)` — plans persisted under `SYSTEM\\Power` |
 | VER | `ob_open(\Global\Info\Version)` → `ob_query_info` → print version string |
 | VOL `<drive>` | `ob_query_info(VolumeLabel)` on volume object |
 | DATE | `ob_query_info(LocalDateTime)` → formatted local print; `/U` uses `DateTime` (UTC). `datetime /S <date> <time>` (or `date`/`time /S`) sets the authoritative UTC clock via `ob_set_info(DateTime)`; admin-only, formats `DD/MM/YY HH:MM[:SS]`. Local timezone/DST is configured in `Control\TimeZoneInformation` (see registry doc) |

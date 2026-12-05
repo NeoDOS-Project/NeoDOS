@@ -1,0 +1,22 @@
+[package]
+name = "powercfg"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "powercfg"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+libntargs = { path = "../../libntargs" }
+libneodos = { path = "../../libneodos" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+debug = false
+
+[profile.dev]
+panic = "abort"

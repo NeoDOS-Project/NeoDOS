@@ -23,6 +23,14 @@
   stranded the boot sequence at 1 vCPU once timer preemption worked). Verified
   in QEMU (q35) and VirtualBox; the ACPI S5/reset paths are documented in
   `docs/services/power-manager.md` (#510).
+- **Power plans via Ob (#62)**: `ObInfoClass::PowerPlanInfo=54` returns an
+  `ObPowerPlanInfo` snapshot (index, count, policies, name);
+  `ObSetInfoClass::PowerSetPlan=41` switches the active plan and
+  `PowerSetPolicy=42` updates one policy. Both load/save under `SYSTEM\Power`
+  and load/exist-on-create instead of failing when the shipped keys are already
+  present. libneodos 0.7.0 exposes `ob_power_plan_info`,
+  `ob_power_set_plan` and `ob_power_set_policy`; `powercfg.nxe` 0.1.0 provides
+  `/QUERY`, `/SET:<n>` and `/POLICY:<id>:<value>` in the three shipped locales.
 
 ## v0.56.2 — 2026-12-04
 

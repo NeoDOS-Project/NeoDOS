@@ -90,6 +90,7 @@ mod tests {
             ("nxres", &["/LOCALES"]),
             ("nxverify", &["/ALL"]),
             ("neokey", &["/LIST"]),
+            ("powercfg", &["/QUERY", "/SET", "/POLICY"]),
         ];
         for (command, flags) in commands {
             for flag in *flags {
