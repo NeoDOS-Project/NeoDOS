@@ -8,7 +8,7 @@ use crate::vfs::io::IoStack;
 use crate::fs::vfs::{FileSystem, VfsNode, DirEntry, VfsError, MODE_DIR, MODE_FILE};
 use crate::fs::btree::{BTree, BTreeNode, BTreeIO, NodeType, NODE_SIZE};
 use crate::fs::freelist::{FreeList, FreeRegion};
-use crate::fs::neodos_dir::{DirEntryV2, dir_lookup, dir_readdir, dir_count, DIRENTRY_SIZE, PERM_R, PERM_W, PERM_X, PERM_D};
+use crate::fs::neodos_dir::{DirEntryV2, dir_lookup, dir_readdir, dir_count, DIRENTRY_SIZE, NAME_MAX, PERM_R, PERM_W, PERM_X, PERM_D};
 use crate::fs::neodos_io::{file_read, file_write, crc32};
 use crate::fs::snapshot::{SnapshotTable, SnapshotEntryRaw};
 
@@ -134,7 +134,7 @@ impl BTreeIO for NeoDosFsV2 {
             crate::globals::with_block_devices(|bdevs| {
                 let dev = match bdevs.get(dev_id) { Some(d) => d, None => return false };
                 let mut buf = [0u8; NODE_SIZE];
-                node.serialize(&mut buf);
+                if node.serialize(&mut buf).is_err() { return false; }
                 for i in 0..8usize {
                     let mut sec = [0u8; 512];
                     sec.copy_from_slice(&buf[i * 512..(i + 1) * 512]);
@@ -226,7 +226,7 @@ impl NeoDosFsV2 {
         let mut live = dir_lookup(self, current_dir_root, name_str).unwrap_or(entry);
         live.security_id = id;
         let mut tmp = [0u8; DIRENTRY_SIZE];
-        live.serialize(&mut tmp);
+        live.serialize(&mut tmp).map_err(|_| VfsError::IOError)?;
         let mut dir_garbage = Vec::new();
         let new_dir_root = BTree::insert_tracked(
             self,
@@ -758,7 +758,7 @@ impl NeoDosFsV2 {
             None => return false,
         };
         let mut tmp = [0u8; DIRENTRY_SIZE];
-        entry.serialize(&mut tmp);
+        if entry.serialize(&mut tmp).is_err() { return false; }
         let new_parent_root = match BTree::insert_tracked(self, parent_root, &name, &tmp.to_vec(), garbage) {
             Some(r) => r,
             None => return false,
@@ -958,7 +958,9 @@ impl FileSystem for NeoDosFsV2 {
         // el fichero sigue apuntando a ellos).
         let mut garbage = Vec::new();
         let new_root = BTree::insert_tracked(self, insert_root, &new_entry.name, &{
-            let mut tmp = [0u8; DIRENTRY_SIZE]; new_entry.serialize(&mut tmp); tmp.to_vec()
+            let mut tmp = [0u8; DIRENTRY_SIZE];
+            new_entry.serialize(&mut tmp).map_err(|_| VfsError::IOError)?;
+            tmp.to_vec()
         }, &mut garbage).ok_or_else(|| self.cow_error())?;
 
         if let Some(p) = parent {
@@ -1026,7 +1028,15 @@ impl FileSystem for NeoDosFsV2 {
     }
 
     fn mkdir(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {
+        if name.len() > NAME_MAX {
+            return Err(VfsError::NameTooLong);
+        }
         let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
+        // An existing name is an error: replacing it would leak the previous
+        // entry's directory tree (and, if it was a file, its extents).
+        if dir_lookup(self, btree_root, name).is_some() {
+            return Err(VfsError::AlreadyExists);
+        }
         let empty = BTreeNode::new(NodeType::Leaf);
         let subdir_root = self.write_node(&empty).ok_or(VfsError::NoSpace)?;
 
@@ -1036,7 +1046,9 @@ impl FileSystem for NeoDosFsV2 {
 
         let mut garbage = Vec::new();
         let new_root = BTree::insert_tracked(self, btree_root, name.as_bytes(), &{
-            let mut tmp = [0u8; DIRENTRY_SIZE]; entry.serialize(&mut tmp); tmp.to_vec()
+            let mut tmp = [0u8; DIRENTRY_SIZE];
+            entry.serialize(&mut tmp).map_err(|_| VfsError::NameTooLong)?;
+            tmp.to_vec()
         }, &mut garbage).ok_or_else(|| self.cow_error())?;
         if !self.propagate_dir_root(dir_inode, new_root) {
             return Err(VfsError::IOError);
@@ -1049,15 +1061,36 @@ impl FileSystem for NeoDosFsV2 {
     }
 
     fn create(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {
+        if name.len() > NAME_MAX {
+            return Err(VfsError::NameTooLong);
+        }
         let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
-        let entry = DirEntryV2::new_file(name);
+        // Recreating an existing file truncates it (`create`/`>` semantics in
+        // userland). Its old extents are queued after the new entry is
+        // published, never leaked (#759). Recreating a directory is an error.
+        let existing = dir_lookup(self, btree_root, name);
+        if existing.as_ref().map(|e| e.is_dir()).unwrap_or(false) {
+            return Err(VfsError::AlreadyExists);
+        }
+        let old_extent = existing
+            .as_ref()
+            .filter(|e| e.extent_lba != 0 && e.extent_count > 0)
+            .map(|e| (e.extent_lba, e.extent_count));
+        let old_security_id = existing.as_ref().map(|e| e.security_id).unwrap_or(0);
+
+        let mut entry = DirEntryV2::new_file(name);
+        // Keep the DACL attached to this name; the caller may still replace it.
+        entry.security_id = old_security_id;
         let mut garbage = Vec::new();
         let new_root = BTree::insert_tracked(self, btree_root, name.as_bytes(), &{
-            let mut tmp = [0u8; DIRENTRY_SIZE]; entry.serialize(&mut tmp); tmp.to_vec()
+            let mut tmp = [0u8; DIRENTRY_SIZE];
+            entry.serialize(&mut tmp).map_err(|_| VfsError::NameTooLong)?;
+            tmp.to_vec()
         }, &mut garbage).ok_or_else(|| self.cow_error())?;
         if !self.propagate_dir_root(dir_inode, new_root) {
             return Err(VfsError::IOError);
         }
+        if let Some(extent) = old_extent { self.cow_garbage.push(extent); }
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
         self.save_sb().map_err(|_| VfsError::IOError)?;
         let inum = self.cache(dir_inode, entry, new_root);
@@ -1131,6 +1164,9 @@ impl FileSystem for NeoDosFsV2 {
     /// Publish the root returned by a delete: `None` means the directory became
     /// empty. See `NeoDosFsV2::publish_dir_root`.
     fn rename(&mut self, dir_inode: u32, old: &str, new: &str) -> Result<(), VfsError> {
+        if new.len() > NAME_MAX {
+            return Err(VfsError::NameTooLong);
+        }
         let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         let entry = dir_lookup(self, btree_root, old).ok_or(VfsError::NotFound)?;
         let entry_clone = entry.clone();
@@ -1140,7 +1176,9 @@ impl FileSystem for NeoDosFsV2 {
         let ad = ad.unwrap_or(0);
         let mut renamed = entry_clone; renamed.name = new.as_bytes().to_vec();
         let nr = BTree::insert_tracked(self, ad, new.as_bytes(), &{
-            let mut tmp = [0u8; DIRENTRY_SIZE]; renamed.serialize(&mut tmp); tmp.to_vec()
+            let mut tmp = [0u8; DIRENTRY_SIZE];
+            renamed.serialize(&mut tmp).map_err(|_| VfsError::NameTooLong)?;
+            tmp.to_vec()
         }, &mut garbage).ok_or_else(|| self.cow_error())?;
         if !self.propagate_dir_root(dir_inode, nr) {
             return Err(VfsError::IOError);
@@ -1266,7 +1304,7 @@ pub fn mkfs_ne2(io_stack: &IoStack, num_blocks: u64, label: &str) -> Result<(), 
     // 1. Raíz B-tree vacía (block_lba = 1 → sector 8)
     let root_node = BTreeNode::new(NodeType::Leaf);
     let mut buf = [0u8; NODE_SIZE];
-    root_node.serialize(&mut buf);
+    root_node.serialize(&mut buf)?;
 
     // 2. Nodo de free list inicial (block_lba = 2 → sector 16)
     let freelist = FreeList::with_range(3, num_blocks - 3);
@@ -2418,6 +2456,144 @@ pub fn register_neodos_v2_tests() {
         // The next insert must allocate a fresh leaf, not reuse a freed root.
         fs.create(d, "AGAIN.TXT").unwrap();
         crate::test_true!(fs.lookup(d, "AGAIN.TXT").is_ok());
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_rejects_names_longer_than_48_bytes", {
+        // #759: `DirEntryV2` stores at most NAME_MAX (48) name bytes, while
+        // the B-tree key was the full name. Creating/mkdir/renaming with a
+        // 60-byte name must return ENAMETOOLONG, never truncate.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+
+        let long = "L".repeat(60);
+        crate::test_eq!(fs.create(0, &long).unwrap_err(), VfsError::NameTooLong);
+        crate::test_eq!(fs.mkdir(0, &long).unwrap_err(), VfsError::NameTooLong);
+
+        fs.create(0, "SHORT.TXT").unwrap();
+        crate::test_eq!(
+            fs.rename(0, "SHORT.TXT", &long).unwrap_err(),
+            VfsError::NameTooLong
+        );
+        // The rejected rename left the original entry intact.
+        crate::test_true!(fs.lookup(0, "SHORT.TXT").is_ok());
+
+        // 49 bytes is already too long; exactly 48 is accepted and stored
+        // byte-for-byte, so `readdir` returns the same name as the key.
+        let over = "N".repeat(49);
+        crate::test_eq!(fs.create(0, &over).unwrap_err(), VfsError::NameTooLong);
+        let max = "M".repeat(48);
+        fs.create(0, &max).unwrap();
+        let entry = dir_lookup(&fs, fs.sb.root_btree_lba, &max).unwrap();
+        crate::test_eq!(entry.name.as_slice(), max.as_bytes());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_read_empty_file_returns_eof", {
+        // An empty file (no inline data, no extents, size 0) must read as EOF;
+        // the extent validation must not turn it into an I/O error.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+
+        fs.create(0, "EMPTY.TXT").unwrap();
+        let ino = fs.lookup(0, "EMPTY.TXT").unwrap().inode;
+        let mut buf = [0u8; 64];
+        crate::test_eq!(fs.read(ino, 0, &mut buf), Ok(0));
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_read_rejects_size_beyond_extents", {
+        // #759: a DirEntry whose `size` is larger than its extents must fail
+        // with an I/O error instead of reading blocks owned by another file.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+
+        fs.create(0, "BIG.BIN").unwrap();
+        let ino = fs.lookup(0, "BIG.BIN").unwrap().inode;
+        let payload = [0x5Au8; 8192];
+        crate::test_eq!(fs.write(ino, 0, &payload).unwrap(), payload.len());
+
+        let entry = dir_lookup(&fs, fs.sb.root_btree_lba, "BIG.BIN").unwrap();
+        crate::test_true!(entry.extent_count >= 2);
+        let mut inflated = entry.clone();
+        inflated.size = entry.extent_count as u64 * 4096 + 512;
+        let mut buf = [0u8; 64];
+        crate::test_eq!(
+            fs.read_entry_bytes(&inflated, 0, &mut buf).unwrap_err(),
+            VfsError::IOError
+        );
+
+        // The real entry still reads.
+        crate::test_eq!(fs.read_entry_bytes(&entry, 0, &mut buf).unwrap(), 64);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_checksum_updated_for_large_file", {
+        // #759: the CRC was only refreshed for files <= 64 KiB. A larger file
+        // must publish the checksum of its whole current content.
+        let sectors = alloc::vec![[0u8; 512]; 4096];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 512, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+
+        fs.create(0, "LARGE.BIN").unwrap();
+        let ino = fs.lookup(0, "LARGE.BIN").unwrap().inode;
+        let payload = alloc::vec![0x5Au8; 70 * 1024 + 123];
+        crate::test_eq!(fs.write(ino, 0, &payload).unwrap(), payload.len());
+
+        let entry = dir_lookup(&fs, fs.sb.root_btree_lba, "LARGE.BIN").unwrap();
+        let mut back = alloc::vec![0u8; payload.len()];
+        let n = fs.read(ino, 0, &mut back).unwrap();
+        crate::test_eq!(n, payload.len());
+        crate::test_true!(back == payload);
+        crate::test_eq!(entry.checksum, crc32(&payload));
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_recreate_releases_extents", {
+        // #759: recreating an existing file used to insert a zero-size entry
+        // and leak the old extents. Truncate semantics must return them and the
+        // free count must stay stable across 100 recreations.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+
+        fs.create(0, "R.BIN").unwrap();
+        let ino = fs.lookup(0, "R.BIN").unwrap().inode;
+        let payload = [0xC3u8; 8192];
+        crate::test_eq!(fs.write(ino, 0, &payload).unwrap(), payload.len());
+        let free_with_data = fs.freelist.total_free();
+
+        fs.create(0, "R.BIN").unwrap();
+        let after_first = fs.freelist.total_free();
+        crate::test_true!(after_first > free_with_data);
+        crate::test_eq!(fs.lookup(0, "R.BIN").unwrap().size, 0);
+        let entry = dir_lookup(&fs, fs.sb.root_btree_lba, "R.BIN").unwrap();
+        crate::test_eq!(entry.extent_count, 0);
+        crate::test_eq!(entry.inline_len, 0);
+
+        for _ in 0..100 {
+            fs.create(0, "R.BIN").unwrap();
+        }
+        crate::test_eq!(fs.freelist.total_free(), after_first);
+        crate::test_true!(fs.lookup(0, "R.BIN").is_ok());
+
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 }

@@ -32,7 +32,24 @@ impl BTreeNode {
 
     pub fn max_entries(&self) -> usize { MAX_ENTRIES }
 
-    pub fn serialize(&self, buf: &mut [u8; NODE_SIZE]) {
+    /// Serialize the node into `buf`.
+    ///
+    /// Fails (and leaves `buf` untouched) when the entries do not fit: writing
+    /// `count` before knowing that every entry fits produced a node that
+    /// deserialized as truncated metadata (#759).
+    pub fn serialize(&self, buf: &mut [u8; NODE_SIZE]) -> Result<(), ()> {
+        if self.entries.len() > u16::MAX as usize {
+            return Err(());
+        }
+        let total: usize = HEADER_SIZE
+            + self
+                .entries
+                .iter()
+                .map(|e| 4 + e.key.len() + e.value.len())
+                .sum::<usize>();
+        if total > NODE_SIZE {
+            return Err(());
+        }
         buf.fill(0);
         buf[0..2].copy_from_slice(&(self.node_type as u16).to_le_bytes());
         buf[2..4].copy_from_slice(&(self.entries.len() as u16).to_le_bytes());
@@ -40,7 +57,6 @@ impl BTreeNode {
         for entry in &self.entries {
             let kl = entry.key.len();
             let vl = entry.value.len();
-            if offset + 4 + kl + vl > NODE_SIZE { break; }
             buf[offset..offset + 2].copy_from_slice(&(kl as u16).to_le_bytes());
             buf[offset + 2..offset + 2 + kl].copy_from_slice(&entry.key);
             buf[offset + 2 + kl..offset + 4 + kl].copy_from_slice(&(vl as u16).to_le_bytes());
@@ -49,6 +65,7 @@ impl BTreeNode {
         }
         let cksum = crc32(&buf[8..]);
         buf[4..8].copy_from_slice(&cksum.to_le_bytes());
+        Ok(())
     }
 
     pub fn deserialize(buf: &[u8; NODE_SIZE]) -> Option<Self> {

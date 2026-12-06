@@ -16,6 +16,17 @@
   new appended magic tag (per-TID id), and the timeout status is delivered in
   the saved Ring 3 `RAX` slot on the return path.
 
+- **NE2 entry validation (#759)**: `create`, `mkdir` and `rename` reject names
+  longer than `NAME_MAX` (48 bytes) with `NameTooLong` (18) instead of storing a
+  B-tree key that the fixed 128-byte `DirEntryV2` truncates. `file_read` caps
+  reads to `extent_count * 4096` and returns `IOError` when `size` exceeds the
+  extents, the file CRC32 is recomputed for every size (not only <= 64 KiB),
+  recreating an existing file truncates it and returns its extents to the
+  freelist, and `BTreeNode::serialize` fails before publishing `num_entries`
+  when the entries do not fit. VFS errors now map to their syscall status
+  (`AlreadyExists` -> `Exist`, `NotFound` -> `NoEnt`, `NoSpace` -> `NoMem`)
+  instead of every failure becoming `EIO`.
+
 - **Quiet production logs**: per-keystroke `[READB]` traces and the periodic
   `[NET] netpump` snapshot are now `kdebug!` (suppressed at the default WARN
   level) instead of unconditional serial output. Boot milestones and warnings

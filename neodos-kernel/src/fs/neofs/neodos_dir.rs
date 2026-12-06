@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 use crate::fs::btree::{BTreeEntry, BTree, BTreeIO};
 
 pub const DIRENTRY_SIZE: usize = 128;
-pub const NAME_MAX: usize = 48;
+/// Byte limit of `DirEntryV2.name` (single VFS path component).
+pub use crate::fs::vfs::NAME_MAX;
 pub const INLINE_MAX: usize = 16;
 
 /// Entrada de directorio (128 bytes, almacenada en B-tree leaf).
@@ -68,9 +69,15 @@ impl DirEntryV2 {
     pub fn is_dir(&self) -> bool { self.mode & MODE_DIR != 0 }
     pub fn is_file(&self) -> bool { self.mode & MODE_FILE != 0 }
 
-    pub fn serialize(&self, buf: &mut [u8; DIRENTRY_SIZE]) {
+    /// Serialize the entry. Fails without touching `buf` when the name does
+    /// not fit: the B-tree key is the full name, so truncating the stored
+    /// name would make `readdir` return a name that `lookup` cannot find.
+    pub fn serialize(&self, buf: &mut [u8; DIRENTRY_SIZE]) -> Result<(), ()> {
+        if self.name.len() > NAME_MAX {
+            return Err(());
+        }
         buf.fill(0);
-        let nl = self.name.len().min(NAME_MAX);
+        let nl = self.name.len();
         buf[0] = nl as u8;
         buf[1..1 + nl].copy_from_slice(&self.name[..nl]);
         // name[1..1+NAME_MAX] = 49 bytes total for name section
@@ -90,6 +97,7 @@ impl DirEntryV2 {
         // security_id lives in the previously unused padding.
         buf[112..116].copy_from_slice(&self.security_id.to_le_bytes());
         // padding to 128
+        Ok(())
     }
 
     pub fn deserialize(buf: &[u8; DIRENTRY_SIZE]) -> Self {
@@ -127,13 +135,14 @@ impl DirEntryV2 {
     }
 
     /// Serializar a entrada de B-tree (key=name, value=128 bytes).
-    pub fn to_btree_entry(&self) -> BTreeEntry {
+    /// `None` if the name does not fit in the entry.
+    pub fn to_btree_entry(&self) -> Option<BTreeEntry> {
         let mut val = [0u8; DIRENTRY_SIZE];
-        self.serialize(&mut val);
-        BTreeEntry {
+        self.serialize(&mut val).ok()?;
+        Some(BTreeEntry {
             key: self.name.clone(),
             value: val.to_vec(),
-        }
+        })
     }
 
     pub fn from_btree_entry(e: &BTreeEntry) -> Self {
@@ -180,7 +189,7 @@ pub fn register_dir_tests() {
     crate::test_case!("neodos_dir_serialize_roundtrip", {
         let d = DirEntryV2::new_file("test.txt");
         let mut buf = [0u8; DIRENTRY_SIZE];
-        d.serialize(&mut buf);
+        d.serialize(&mut buf).unwrap();
         let loaded = DirEntryV2::deserialize(&buf);
         crate::test_eq!(core::str::from_utf8(&loaded.name).unwrap(), "test.txt");
         crate::test_true!(loaded.is_file());
@@ -191,7 +200,7 @@ pub fn register_dir_tests() {
         let mut d = DirEntryV2::new_file("secure.txt");
         d.security_id = 0x1234_5678;
         let mut buf = [0u8; DIRENTRY_SIZE];
-        d.serialize(&mut buf);
+        d.serialize(&mut buf).unwrap();
         let loaded = DirEntryV2::deserialize(&buf);
         crate::test_eq!(loaded.security_id, 0x1234_5678);
     });
@@ -203,5 +212,28 @@ pub fn register_dir_tests() {
         let d = DirEntryV2::new_dir("b");
         crate::test_true!(d.is_dir());
         crate::test_true!(!d.is_file());
+    });
+
+    crate::test_case!("neodos_dir_name_max_roundtrip", {
+        // Exactly NAME_MAX bytes must round-trip unchanged.
+        let name = "n".repeat(NAME_MAX);
+        crate::test_eq!(name.len(), 48);
+        let d = DirEntryV2::new_file(&name);
+        let mut buf = [0u8; DIRENTRY_SIZE];
+        d.serialize(&mut buf).unwrap();
+        let loaded = DirEntryV2::deserialize(&buf);
+        crate::test_eq!(loaded.name, name.as_bytes());
+    });
+
+    crate::test_case!("neodos_dir_serialize_rejects_long_name", {
+        // A 60-byte name must fail instead of being truncated to 48 bytes:
+        // the key would no longer match the stored name (#759).
+        let name = "L".repeat(60);
+        let d = DirEntryV2::new_file(&name);
+        let mut buf = [0xAAu8; DIRENTRY_SIZE];
+        crate::test_true!(d.serialize(&mut buf).is_err());
+        // Buffer is left untouched on failure.
+        crate::test_true!(buf.iter().all(|b| *b == 0xAA));
+        crate::test_true!(d.to_btree_entry().is_none());
     });
 }

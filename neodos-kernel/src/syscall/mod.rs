@@ -171,10 +171,34 @@ pub enum SyscallError {
     Busy = 15,
     Perm = 16,
     Timeout = 17,
+    NameTooLong = 18,
 }
 
 pub fn err_to_u64(e: SyscallError) -> u64 {
     (-(e as i64)) as u64
+}
+
+/// Map a VFS error to the syscall error surface. Only errors with a dedicated
+/// status code are distinguished; the rest keep the historical `Io` result so
+/// existing callers do not see a behaviour change.
+pub fn vfs_err_to_syscall(e: crate::fs::vfs::VfsError) -> SyscallError {
+    use crate::fs::vfs::VfsError;
+    match e {
+        VfsError::NotFound => SyscallError::NoEnt,
+        VfsError::NotADirectory => SyscallError::NotDir,
+        VfsError::AlreadyExists => SyscallError::Exist,
+        VfsError::NoSpace => SyscallError::NoMem,
+        VfsError::PermissionDenied => SyscallError::Acces,
+        VfsError::DirectoryNotEmpty => SyscallError::Busy,
+        VfsError::NameTooLong => SyscallError::NameTooLong,
+        VfsError::IOError
+        | VfsError::NotAFile
+        | VfsError::InvalidPath
+        | VfsError::NotImplemented
+        | VfsError::MountTableFull
+        | VfsError::AlreadyMounted
+        | VfsError::NotMounted => SyscallError::Io,
+    }
 }
 
 /// Convert an ObError to a SyscallError for the syscall return boundary.

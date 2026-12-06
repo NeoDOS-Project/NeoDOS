@@ -1,7 +1,7 @@
 //! Ob set — VFS rename/write/cwd/volume-label, file create/delete, FSCK.
 
 use crate::object::types::ObSetInfoClass;
-use crate::syscall::{err_to_u64, SyscallError, copy_from_user, copy_to_user};
+use crate::syscall::{err_to_u64, vfs_err_to_syscall, SyscallError, copy_from_user, copy_to_user};
 use crate::scheduler;
 use crate::syscall::resolve_chdir_target;
 use crate::syscall::util::copy_user_string;
@@ -129,7 +129,7 @@ pub(super) fn dispatch(
                     let _ = crate::object::namespace::ob_insert_object(&new_ob_name, entry.object_id);
                     0
                 }
-                Err(_) => err_to_u64(SyscallError::Io),
+                Err(e) => err_to_u64(vfs_err_to_syscall(e)),
             }
         }
         _ if info_class == ObSetInfoClass::WriteContent as u32 => {
@@ -344,7 +344,7 @@ pub(super) fn dispatch(
             };
             let node = match crate::globals::with_vfs(|vfs| vfs.create(&path_str)) {
                 Ok(n) => n,
-                Err(_) => return err_to_u64(SyscallError::Io),
+                Err(e) => return err_to_u64(vfs_err_to_syscall(e)),
             };
             let drive_idx = {
                 let drive_letter = path_str.as_bytes()[0].to_ascii_uppercase();

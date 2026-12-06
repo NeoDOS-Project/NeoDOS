@@ -1,6 +1,6 @@
 //! Ob create — namespace directory objects.
 
-use crate::syscall::{err_to_u64, SyscallError};
+use crate::syscall::{err_to_u64, vfs_err_to_syscall, SyscallError};
 use crate::scheduler;
 
 pub(super) fn handles(obj_type: crate::object::ObType) -> bool {
@@ -46,7 +46,7 @@ pub(super) fn dispatch(
                     };
                     let node = match crate::globals::with_vfs(|vfs| vfs.mkdir(vfs_path)) {
                         Ok(n) => n,
-                        Err(_) => return err_to_u64(SyscallError::Io),
+                        Err(e) => return err_to_u64(vfs_err_to_syscall(e)),
                     };
                     let drive_idx = {
                         let b = vfs_path.as_bytes().first().copied().unwrap_or(b'C');

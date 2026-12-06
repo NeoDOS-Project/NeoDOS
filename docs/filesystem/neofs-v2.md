@@ -67,48 +67,56 @@ checksum puesto a cero (así protege también `freelist_lba`).
 
 ```text
 Offset  Size  Campo            Descripción
-0       2     node_type        0=internal, 1=directory, 2=extent_list, 3=freelist, 4=snapshot_table
+0       2     node_type        0=internal, 1=leaf (2.. reservados)
 2       2     num_entries      Entradas válidas en este nodo
 4       4     checksum         CRC32 del payload (offset 8..4096)
-8       4088  payload          Según node_type
+8       4088  payload          Pares (key_len, key, value_len, value)
 ```
+
+`serialize` valida que todas las entradas caben **antes** de escribir
+`num_entries`; si no caben devuelve error y el bloque no se publica (#759).
 
 ### 2.4 Node Type 1 — Directory Node (hoja de directorio)
 
-Cada entrada = 128 bytes:
+Cada entrada (`DirEntryV2`) = 128 bytes:
 
 ```text
 Offset  Size  Campo            Descripción
-0       8     inode_num        Número de inodo
-8       8     data_lba         LBA del bloque de datos (0 = inline data)
-16      4     size             Tamaño en bytes
-20      8     created          Unix timestamp
-28      8     modified         Unix timestamp
-36      2     mode             bits 0-4 permisos (R,W,X,S,D), bit 6=directory, bit 7=file
-38      2     link_count       Enlaces duros (futuro)
-40      4     checksum         CRC32 del contenido del archivo
-44      4     inline_len       0 = no inline. Si > 0, son los primeros N bytes del archivo aquí
-48      208   inline_data      208 bytes de datos inline (si inline_len > 0) O nombre (si no)
-                           El nombre empieza en byte 48 con un byte de longitud, luego hasta 207 bytes UTF-8
+0       1     name_len         Longitud del nombre en bytes (<= 48)
+1       48    name             Nombre UTF-8; NAME_MAX = 48 bytes
+49      16    inline_data      Primeros bytes del fichero (inline_len > 0)
+65      2     mode             bits 0-4 permisos (R,W,X,S,D), bit 6=directory, bit 7=file
+67      8     size             Tamaño en bytes
+75      8     created          Unix timestamp
+83      8     modified         Unix timestamp
+91      4     checksum         CRC32 del contenido completo del fichero
+95      4     inline_len       0 = no inline; > 0 = bytes válidos en inline_data
+99      8     extent_lba       Primer bloque del extent (en bloques de 4096 B)
+107     4     extent_count     Número de bloques del extent
+111     1     padding
+112     4     security_id      Id en la tabla de SecurityDescriptor (0 = default)
+116     12    padding
 ```
 
-→ 32 entradas por nodo. Un directorio con 32000 archivos → altura 3-4.
+`name_len > NAME_MAX` no se serializa: crear, `mkdir` o renombrar con un
+nombre de más de 48 bytes devuelve `-NameTooLong` (18) y **nunca** trunca la
+clave del B-tree, de modo que `readdir` devuelve exactamente el nombre que
+`lookup`/`remove` pueden resolver (#759).
 
-**Inline data:** Si `size <= 208`, los datos están aquí mismo. Cero lecturas de disco para leer el archivo. El nombre y los datos comparten el mismo campo de 208 bytes (nunco hay ambos).
+**Inline data:** Si el fichero cabe en 16 bytes (`inline_len > 0`), los datos
+están en la entrada y no hay extents. Ficheros mayores usan `extent_lba` +
+`extent_count`.
 
-**Archivos grandes:** El `data_lba` apunta a un bloque de datos (extent único). Para archivos >4KB, se usa `data_lba` como puntero a un **nodo type 2 (extent_list)**.
+**Archivos grandes:** el kernel usa un único extent contiguo por fichero:
+`extent_lba` (bloque de 4096 B) y `extent_count` bloques. La lectura se acota a
+`extent_count * 4096`; una entrada con `size` mayor devuelve `IOError` en vez de
+leer bloques de otro fichero (#759).
 
-### 2.5 Node Type 2 — Extent List (overflow para archivos grandes)
+### 2.5 Node Type 2 — reservado
 
-Cada entrada = 12 bytes:
-
-```text
-Offset  Size  Campo            Descripción
-0       8     start_lba        LBA de inicio
-8       4     length           Número de bloques contiguos
-```
-
-Caben ~340 entradas por nodo. Con altura 2 del B-tree, un archivo puede tener ~340 extents. Cada extent de 4KB → ~1.3GB. Si se necesita más, el último extent puede apuntar a otro nodo type 2.
+La implementación actual no emite nodos de tipo 2: cada fichero tiene un único
+extent contiguo descrito por `DirEntryV2.extent_lba` / `extent_count`. El tipo
+2 queda reservado por si en el futuro hace falta una lista de extents múltiple.
 
 ### 2.6 Node Type 3 — Free List
 
@@ -172,8 +180,9 @@ path = "C:\DOCS\INFORME.TXT"
 3. Leer DirEntry de INFORME.TXT
 4. Calcular CRC32 de los datos
 5. Si checksum no coincide → devolver error específico (con LBA)
-6. Si inline_len > 0 → devolver inline_data[0..size]
-7. Si data_lba → leer extent(s) y devolver datos
+6. Si inline_len > 0 → devolver inline_data[0..inline_len]
+7. Si extent_lba != 0 → leer `extent_count` bloques; si `size` excede
+   `extent_count * 4096`, devolver IOError (#759)
 ```
 
 ### 3.2 Escribir archivo (COW)
@@ -183,7 +192,7 @@ path = "C:\DOCS\INFORME.TXT"
 2. Alocar nuevos bloques de datos (de la freelist)
 3. Escribir datos en los nuevos bloques y **volcarlos al dispositivo**
    (`PageCache::flush_range` sobre el extent) antes de tocar metadatos
-4. Calcular CRC32 de los datos
+4. Calcular CRC32 de los datos (de cualquier tamaño, leyendo por bloques)
 5. Crear nuevo DirEntry con nuevos extents (o inline)
 6. Insertar nuevo DirEntry en el B-tree (COW: nuevos nodos hasta la raíz)
 7. Nuevo root_btree_lba → escribir en superblock
@@ -228,6 +237,15 @@ bloque antiguo corrompería el FS.
 4. root_version++
 ```
 
+El nombre se valida antes de tocar el árbol: más de `NAME_MAX` (48) bytes
+devuelve `NameTooLong` (nunca se trunca la clave).
+
+Si el nombre ya existe como fichero, `create` lo **trunca**: publica una
+entrada nueva (size 0, sin extents) conservando su `security_id` y encola los
+extents antiguos en `cow_garbage` *después* de publicar la raíz, de modo que
+`save_sb` los devuelve a la free list (#759). Si el nombre existe como
+directorio, devuelve `AlreadyExists`.
+
 ### 3.4 Borrar archivo
 
 ```text
@@ -268,10 +286,11 @@ RD /F PROYECTO  (force: borra aunque tenga contenido)
 ### 3.6 Renombrar
 
 ```text
-1. Lookup del DirEntry en el directorio padre
-2. Modificar el nombre en el DirEntry
-3. Actualizar el B-tree (COW)
-4. root_version++
+1. Validar el nombre nuevo: > NAME_MAX (48) bytes → NameTooLong
+2. Lookup del DirEntry en el directorio padre
+3. Modificar el nombre en el DirEntry
+4. Actualizar el B-tree (COW)
+5. root_version++
 ```
 
 ### 3.7 Snapshot
@@ -459,6 +478,10 @@ neodos-kernel/src/
 | `neofs_v2_checksum_verify` | Escribir datos, modificar byte en disco → read detecta CRC mismatch |
 | `neofs_v2_inline_small_file` | Archivo <208 bytes → sin bloques de datos |
 | `neofs_v2_large_file_extents` | Archivo >4KB → múltiples extents, lectura correcta |
+| `neofs_v2_checksum_updated_for_large_file` | CRC32 recalculado también >64 KiB |
+| `neofs_v2_read_rejects_size_beyond_extents` | `size > extent_count*4096` → IOError |
+| `neofs_v2_rejects_names_longer_than_48_bytes` | >48 B → NameTooLong, sin truncar |
+| `neofs_v2_recreate_releases_extents` | Recrear trunca y libera extents (100 veces) |
 | `neofs_v2_snapshot_create_list` | Crear snapshots → listar → IDs correctos |
 | `neofs_v2_snapshot_restore` | Modificar, snapshot, modificar más, restaurar → datos del snapshot |
 | `neofs_v2_freelist_alloc_free` | Alocar bloque → usado. Liberar → libre |
@@ -488,6 +511,19 @@ Estas pruebas existen en `neodos_v2.rs` y cubren los fallos originales:
   los vecinos no se alteran.
 - `neofs_v2_no_shared_blocks_between_files` — ningún rango de extents se
   solapa y la free list no marca bloques vivos como libres.
+
+### Validación de entradas (#759)
+
+- `neodos_dir_serialize_rejects_long_name` / `neodos_dir_name_max_roundtrip` —
+  60 B falla y 48 B hace round-trip exacto; el buffer no se toca al fallar.
+- `neofs_v2_rejects_names_longer_than_48_bytes` — `create`, `mkdir` y `rename`
+  devuelven `NameTooLong`; el renombrado rechazado no altera la entrada.
+- `neofs_v2_read_rejects_size_beyond_extents` — `size` inflado → `IOError`.
+- `neofs_v2_checksum_updated_for_large_file` — CRC correcto en 70 KiB.
+- `neofs_v2_recreate_releases_extents` — 100 recreaciones con
+  `freelist.total_free()` estable.
+- `btree_serialize_rejects_overflow` — un nodo que no cabe falla sin publicar
+  `num_entries`.
 
 Limitación: el "reinicio" se simula cerrando y remontando el volumen; no hay una
 prueba de corte real a mitad de una transacción.

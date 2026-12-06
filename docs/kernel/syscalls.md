@@ -84,6 +84,7 @@ pub enum SyscallError {
     Busy  = 15,   // Resource busy
     Perm  = 16,   // Operation not permitted (admin required)
     Timeout = 17, // A bounded wait expired before the object became ready
+    NameTooLong = 18, // Name exceeds the filesystem's NAME_MAX
 }
 ```
 

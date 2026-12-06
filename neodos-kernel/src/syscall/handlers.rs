@@ -849,4 +849,15 @@ pub fn register_mmap_tests() {
             test_eq!(handler_poll(regs), err_to_u64(SyscallError::Inval));
         }
     });
+
+    test_case!("vfs_errors_map_to_syscall_status", {
+        use crate::fs::vfs::VfsError;
+        use crate::syscall::{vfs_err_to_syscall, SyscallError};
+        test_eq!(vfs_err_to_syscall(VfsError::AlreadyExists), SyscallError::Exist);
+        test_eq!(vfs_err_to_syscall(VfsError::NotFound), SyscallError::NoEnt);
+        test_eq!(vfs_err_to_syscall(VfsError::NoSpace), SyscallError::NoMem);
+        test_eq!(vfs_err_to_syscall(VfsError::PermissionDenied), SyscallError::Acces);
+        test_eq!(vfs_err_to_syscall(VfsError::NameTooLong), SyscallError::NameTooLong);
+        test_eq!(vfs_err_to_syscall(VfsError::IOError), SyscallError::Io);
+    });
 }
