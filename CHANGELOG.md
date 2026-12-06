@@ -2,7 +2,12 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
-## Unreleased
+## v0.56.4 — 2026-12-06
+
+Cierre del milestone v0.56 (NXE/NXP Ecosystem) y del trabajo de entrada/FS:
+metadata NXE automática, validación de cabeceras, firmas Ed25519, namespace
+`\Resource\`, Unicode completo en teclado, fsck NE2 con snapshots y eviction
+de page-cache sin pérdida de datos. ABI de syscalls sin cambios (v8).
 
 ### Kernel
 
