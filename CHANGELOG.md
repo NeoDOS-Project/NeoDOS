@@ -11,7 +11,6 @@
   level) instead of unconditional serial output. Boot milestones and warnings
   remain.
 
-
 - **Socket wait deadlines are armed atomically (#920)**: `kwait_block_with_deadline`
   registers the finite timeout inside the scheduler critical section that
   publishes the thread `Blocked`. Registering it before the block let
