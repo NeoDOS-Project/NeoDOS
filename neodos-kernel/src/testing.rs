@@ -237,6 +237,7 @@ pub fn register_tests() {
     crate::nem::register_nem_tests();
     crate::elf::register_elf_tests();
     crate::nxe::register_nxe_tests();
+    crate::nxe_sign::register_nxe_sign_tests();
     crate::nxl::register_nxl_tests();
     crate::eventbus::register_tests();
     crate::drivers::caps::register_cap_tests();

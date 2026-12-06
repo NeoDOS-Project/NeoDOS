@@ -431,6 +431,7 @@ impl ServiceManager {
         .map_err(|e| match e {
             crate::usermode::CreateProcessError::NotFound => SmError::NotFound,
             crate::usermode::CreateProcessError::InvalidElf => SmError::InvalidTransition,
+            crate::usermode::CreateProcessError::SignatureRejected => SmError::InvalidTransition,
             crate::usermode::CreateProcessError::NoMemory => SmError::OutOfMemory,
         })?;
 

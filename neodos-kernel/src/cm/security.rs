@@ -15,7 +15,7 @@ use lazy_static::lazy_static;
 
 use crate::security::access::se_access_check;
 use crate::security::acl::{
-    Acl, Ace, SecurityDescriptor, ACCESS_ALL, ACCESS_DELETE, ACCESS_READ, ACCESS_WRITE,
+    Acl, Ace, SecurityDescriptor, ACCESS_ALL, ACCESS_DELETE, ACCESS_READ,
 };
 use crate::security::sid::{sid_builtin_administrators, sid_builtin_system, sid_world};
 use crate::security::token::Token;
@@ -24,6 +24,9 @@ use super::hive::Hive;
 
 /// Registry subtree that owns the system trust store.
 pub const TRUST_STORE_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS\\Trust";
+
+/// Registry subtree that owns the NXE signing policy and public keys (#89).
+pub const NXE_SIGNING_KEY: &str = "\\Registry\\Machine\\Software\\NeoDOS\\Security";
 
 /// Per-user preferences root (#92).
 pub const USER_ROOT: &str = "\\Registry\\User";
@@ -48,6 +51,17 @@ lazy_static! {
     /// DACL of [`LOCALE_KEY`]: everyone reads the current locale; only
     /// administrators/SYSTEM may change it.
     static ref LOCALE_SD: SecurityDescriptor = {
+        let mut dacl = Acl::new();
+        dacl.insert_ace_canonical(Ace::allow(sid_world(), ACCESS_READ));
+        dacl.insert_ace_canonical(Ace::allow(sid_builtin_system(), ACCESS_ALL));
+        dacl.insert_ace_canonical(Ace::allow(sid_builtin_administrators(), ACCESS_ALL));
+        SecurityDescriptor::new().with_dacl(dacl)
+    };
+
+    /// DACL of [`NXE_SIGNING_KEY`]: the policy and the trusted public keys are
+    /// public to read (the loader reads them) but only administrators/SYSTEM
+    /// may change them. A writable key store would let any user sign malware.
+    static ref NXE_SIGNING_SD: SecurityDescriptor = {
         let mut dacl = Acl::new();
         dacl.insert_ace_canonical(Ace::allow(sid_world(), ACCESS_READ));
         dacl.insert_ace_canonical(Ace::allow(sid_builtin_system(), ACCESS_ALL));
@@ -82,6 +96,29 @@ pub fn path_contains_trust(path: &str) -> bool {
             && (bytes.len() == trust.len() || trust[bytes.len()] == b'\\');
     }
     path_is_protected(path)
+}
+
+/// True when `path` is the NXE signing key store or a descendant of it.
+pub fn path_is_nxe_signing(path: &str) -> bool {
+    let prefix = NXE_SIGNING_KEY.as_bytes();
+    let bytes = path.as_bytes();
+    if bytes.len() < prefix.len() || !bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return false;
+    }
+    bytes.len() == prefix.len() || bytes[prefix.len()] == b'\\'
+}
+
+/// True when `path` is the NXE signing subtree, one of its ancestors, or a
+/// descendant. Deleting `Software\NeoDOS` would delete the key store, so the
+/// ancestor check matters as much as for the TLS trust store.
+pub fn path_contains_nxe_signing(path: &str) -> bool {
+    let root = NXE_SIGNING_KEY.as_bytes();
+    let bytes = path.as_bytes();
+    if bytes.len() <= root.len() {
+        return bytes.eq_ignore_ascii_case(&root[..bytes.len()])
+            && (bytes.len() == root.len() || root[bytes.len()] == b'\\');
+    }
+    path_is_nxe_signing(path)
 }
 
 /// True when `path` is the locale key or a descendant of it.
@@ -155,6 +192,9 @@ pub fn authorize_token(token: &Token, path: &str, access: u32) -> bool {
     if path_is_protected(path) {
         return se_access_check(token, Some(&TRUST_SD), access);
     }
+    if path_is_nxe_signing(path) {
+        return se_access_check(token, Some(&NXE_SIGNING_SD), access);
+    }
     if path_is_locale(path) {
         return se_access_check(token, Some(&LOCALE_SD), access);
     }
@@ -180,6 +220,9 @@ pub fn authorize_delete_token(token: &Token, path: &str) -> bool {
     }
     if path_contains_trust(path) {
         return se_access_check(token, Some(&TRUST_SD), ACCESS_DELETE);
+    }
+    if path_contains_nxe_signing(path) {
+        return se_access_check(token, Some(&NXE_SIGNING_SD), ACCESS_DELETE);
     }
     if path_contains_locale(path) {
         return se_access_check(token, Some(&LOCALE_SD), ACCESS_DELETE);

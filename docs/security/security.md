@@ -273,6 +273,9 @@ authorization point is `cm/security.rs`:
 
 - `\Registry\Machine\Software\NeoDOS\Trust` has a DACL: `Everyone` reads,
   Administrators/SYSTEM write.
+- `\Registry\Machine\Software\NeoDOS\Security` (NXE signature policy and key
+  store) has the same DACL: the loader reads it, only Administrators/SYSTEM
+  write. A user-writable anchor store would let any user sign malware (#89).
 - `cm_create_key`, `cm_set_value`, `cm_delete_value` and `cm_delete_key` resolve
   the full key path (`Hive::key_path`), call `se_access_check` and mutate the
   same cell **while `CM_MANAGER` is held**.
@@ -316,6 +319,21 @@ auditing is enabled (`set_auditing(true)` / `auditing_enabled()`) and a
 `SYSTEM_AUDIT` ACE matches the trustee and requested access. Auditing is a
 logging hook only — it never changes the access decision, and an absent SACL is a
 no-op.
+
+## NXE binary signatures
+
+NXE images can carry an Ed25519 signature in `.note.neodos`
+(`NEM_SIGNATURE` = `0x0011`). The kernel verifies it in
+`create_process_from_ob_path` **before** allocating a user slot or calling
+`load_elf`; a rejected image never runs. The signed range is the whole file
+minus the 64 signature bytes, prefixed with a domain separator. The policy is
+`\Registry\Machine\Software\NeoDOS\Security\NxeSignaturePolicy`
+(`off` default, `warn`, `enforce`); trusted keys are the build-time embedded
+key plus `...\Security\NxeKeys` values. Malformed tags are rejected under every
+policy. Host tooling: `tools/nxesig`.
+
+Full format, provisioning, rotation, tests and limitations:
+[`nxe-signatures.md`](nxe-signatures.md).
 
 ## Token Lifecycle
 
