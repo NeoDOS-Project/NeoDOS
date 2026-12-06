@@ -226,6 +226,7 @@ Supports the following info classes:
 | 30 | ServiceConfig | Service configuration (start type, restart policy, max failures) |
 | 31 | ServiceStatus | Comprehensive status (state+pid+exit count+exit code+failures+uptime) |
 | 33 | FsckStatus | FsckStatsRaw — filesystem integrity check results (read-only) |
+| 55 | FsckStatusDeep | FsckStatsRaw — like `FsckStatus`, but also reads file content and verifies its CRC32 (`fsck --deep`) (#758) |
 | 34 | ProcessId | u32 LE — current process PID |
 | 35 | KeyboardInfo | KbdState (modifiers, leds, active_layout_index) — `\Device\Keyboard` |
 | 36 | KeyboardCaps | KbdCaps (max_layouts, capabilities, num_layouts) — `\Device\Keyboard` |
@@ -466,7 +467,7 @@ Supports 45 set classes:
 | 36 | ServiceSetConfig | Modify service configuration (start type, restart policy, max failures) |
 | 37 | PowerShutdown | Initiate coordinated system shutdown |
 | 38 | PowerReboot | Initiate coordinated system reboot |
-| 39 | FsckRepair | Run fsck with repair flag (buf[0] != 0 = repair) |
+| 39 | FsckRepair | Run fsck: payload bit0 = repair, bit1 = deep (verify file content CRCs). Empty payload / `[0]` = check-only (#758) |
 | 41 | PowerSetPlan | Switch the active power plan (u32 LE index; Balanced=0, Performance=1, PowerSaver=2); persisted in the Registry (#62) |
 | 42 | PowerSetPolicy | Set one policy of the active plan (`ObPowerPolicyUpdate`: `policy_id` + `value`, 8 bytes); persisted in the Registry (#62) |
 | 43 | KeyboardSetLayout | Set layout by name (string) — `\Device\Keyboard` |

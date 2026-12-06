@@ -38,9 +38,7 @@ pub struct FsckStats {
     pub repaired: u32,
 }
 
-/// ob_fsck_status: run read-only fsck check via ob_query_info(FsckStatus).
-/// `drive_fd` = fd from ob_open on a file in the target filesystem.
-pub fn ob_fsck_status(drive_fd: u8) -> Result<FsckStats, i64> {
+fn ob_fsck_status_class(drive_fd: u8, class: ObInfoClass) -> Result<FsckStats, i64> {
     let mut stats = FsckStats {
         total_blocks: 0, used_blocks: 0, free_blocks: 0,
         total_nodes: 0, total_dirs: 0, total_files: 0,
@@ -52,14 +50,32 @@ pub fn ob_fsck_status(drive_fd: u8) -> Result<FsckStats, i64> {
             core::mem::size_of::<FsckStats>(),
         )
     };
-    sys_ob_query_info(drive_fd, ObInfoClass::FsckStatus, buf).map(|_| stats)
+    sys_ob_query_info(drive_fd, class, buf).map(|_| stats)
+}
+
+/// ob_fsck_status: run read-only fsck check via ob_query_info(FsckStatus).
+/// `drive_fd` = fd from ob_open on a file in the target filesystem.
+pub fn ob_fsck_status(drive_fd: u8) -> Result<FsckStats, i64> {
+    ob_fsck_status_class(drive_fd, ObInfoClass::FsckStatus)
+}
+
+/// ob_fsck_status_deep: read-only fsck that also verifies file content CRCs
+/// (`fsck --deep`).
+pub fn ob_fsck_status_deep(drive_fd: u8) -> Result<FsckStats, i64> {
+    ob_fsck_status_class(drive_fd, ObInfoClass::FsckStatusDeep)
+}
+
+/// ob_fsck_repair_ex: run fsck via ob_set_info(FsckRepair).
+/// Payload bit0 = repair, bit1 = deep (verify file content CRCs).
+pub fn ob_fsck_repair_ex(drive_fd: u8, repair: bool, deep: bool) -> Result<(), i64> {
+    let flags = (repair as u8) | ((deep as u8) << 1);
+    sys_ob_set_info(drive_fd, ObSetInfoClass::FsckRepair, &[flags])
 }
 
 /// ob_fsck_repair: run fsck with repair via ob_set_info(FsckRepair).
 /// `drive_fd` = fd from ob_open on a file in the target filesystem.
 /// `repair` = true to attempt fixes, false for read-only check.
 pub fn ob_fsck_repair(drive_fd: u8, repair: bool) -> Result<(), i64> {
-    let flag = [if repair { 1u8 } else { 0u8 }];
-    sys_ob_set_info(drive_fd, ObSetInfoClass::FsckRepair, &flag)
+    ob_fsck_repair_ex(drive_fd, repair, false)
 }
 

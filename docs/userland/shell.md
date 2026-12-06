@@ -127,7 +127,7 @@ RAM-only, así que los cambios desaparecen al reiniciar.
 
 | Command | Implementation |
 | --------- | --------------- |
-| FSCK `<drive>` | `ob_query_info(FsckStatus=33)` / `ob_set_info(FsckRepair=39)` on the Filesystem handle |
+| FSCK `<drive>` `/F` `/DEEP` | `ob_query_info(FsckStatus=33 / FsckStatusDeep=55)` / `ob_set_info(FsckRepair=39, bit0=repair bit1=deep)` on the Filesystem handle |
 | LOADLIB `<nxl>` | `sys_loadlib` (RAX 25) — loads NXL into slot region |
 | PS | `ob_enum(\Ob\Process)` then `ob_query_info` per process for name/pid/state |
 | KILL `<pid>` | `ob_set_info(Process, ProcessTerminate)` on target process object |
@@ -142,7 +142,7 @@ RAM-only, así que los cambios desaparecen al reiniciar.
 | NEOMEM | `ob_open(\Global\Info\Memory)` → `ob_query_info` → print memory stats |
 | DRIVES | `ob_open(\Global\Info\Drives)` → `ob_query_info` → list mounted drives |
 | LABEL `<drive> <label>` | `ob_query_info(VolumeLabel)` to read, `ob_set_info(VolumeLabel)` to write |
-| FSCHECK | `fsck.nxe` — user-mode wrapper invoking the Ob FsckStatus/FsckRepair classes |
+| FSCHECK | `fsck.nxe` — user-mode wrapper invoking the Ob FsckStatus/FsckStatusDeep/FsckRepair classes (`/F`, `/DEEP`) |
 
 ## userbin/.NXE Binaries
 

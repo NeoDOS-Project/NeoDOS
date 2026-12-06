@@ -95,6 +95,8 @@ pub enum ObInfoClass {
     SamUsers = 53,
     /// Active power plan snapshot (#62).
     PowerPlanInfo = 54,
+    /// FSCK report with file-content CRC verification (`fsck --deep`) (#758).
+    FsckStatusDeep = 55,
 }
 
 pub mod ob_type {

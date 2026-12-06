@@ -451,13 +451,19 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Inval);
             }
             let drive_char = (b'A' + drive_byte) as char;
-            let repair = if buf_size >= 1 {
+            // Payload bitfield: bit0 = repair, bit1 = deep (verify file
+            // content CRCs). An empty payload keeps the legacy check-only
+            // behaviour, and `[1]` keeps working for existing callers.
+            let mut flags = 0u8;
+            if buf_size >= 1 {
                 let mut b = [0u8; 1];
                 if copy_from_user(&mut b, buf_ptr).is_err() {
                     return err_to_u64(SyscallError::Fault);
                 }
-                b[0] != 0
-            } else { false };
+                flags = b[0];
+            }
+            let repair = flags & 0x01 != 0;
+            let deep = flags & 0x02 != 0;
             crate::globals::with_vfs(|vfs| {
                 let mut result = crate::fs::fsck::FsckStatsRaw {
                     total_blocks: 0, used_blocks: 0, free_blocks: 0,
@@ -469,7 +475,7 @@ pub(super) fn dispatch(
                     None => return,
                 };
                 if let Some(fs) = vfs.drives[drive_idx].as_mut() {
-                    let _ = fs.fsck(repair, false, &mut result);
+                    let _ = fs.fsck(repair, deep, &mut result);
                 }
             });
             0

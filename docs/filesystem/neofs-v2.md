@@ -326,23 +326,40 @@ escribiendo en el nuevo root_btree_lba. Los snapshots viejos siguen
 accesibles. Solo PURGE libera espacio definitivamente.
 ```
 
-### 3.8 FSCK (rápido)
+### 3.8 FSCK
 
 ```text
-1. Verificar checksum del superblock
-2. root_version coincide con el esperado?
-3. Verificar checksums de todos los nodos B-tree reachables
-4. Verificar que freelist + used_blocks = total_blocks
-5. NO verificar checksums de datos (opcional con flag --deep)
+1. Verificar magic y checksum del superblock
+2. Recorrer el árbol actual y TODOS los árboles de la tabla de snapshots
+   (y la tabla de seguridad) desde sus raíces
+3. Verificar el CRC32 de cada nodo B-tree alcanzable
+4. Validar cada DirEntry:
+   - nombre <= NAME_MAX, name == clave del B-tree
+   - claves estrictamente crecientes (sin duplicados/desorden)
+   - inline_len <= 16 y size == inline_len para datos inline
+   - size <= extent_count * 4096 para ficheros con extents
+   - extents dentro del volumen
+5. Detectar extents solapados y bloques reclamados dos veces dentro del
+   mismo dominio (volumen actual, o cada snapshot por separado). Compartir
+   COW entre un snapshot y el volumen actual es legítimo y no se reporta.
+6. Reconstruir la free list como complemento de los bloques alcanzables.
+7. Con --deep: leer el contenido de cada fichero y comparar su CRC32.
 ```
+
+Repair conserva `snapshot_table_lba`, la raíz de la tabla de seguridad y el
+resto de campos reservados del superblock; reconstruye contadores y free list
+pero **no borra entradas**. Si la tabla de snapshots o un árbol de snapshot no
+se puede enumerar por completo, el repair **aborta sin escribir** para no
+entregar a la free list bloques que solo referencia un snapshot.
 
 La comprobación es agnóstica al conjunto de archivos mediante el trait
 `FsckTrait` (`check()` / `repair()`) definido en `src/fs/fsck/`. NeoFS v2
-implementa el walker genérico de B-tree (`FsckIntegrity`) en `fsck/ne2.rs`;
-FAT32 implementa su propio analizador de cadenas FAT en `fsck/fat32.rs`.
-El VFS enruta `FileSystem::fsck()` hacia la implementación del volumen y el
-Object Manager lo expone a Ring 3 vía `ObInfoClass::FsckStatus` /
-`ObSetInfoClass::FsckRepair` (binario `fsck.nxe`).
+implementa su walker en `fsck/ne2.rs`; FAT32 implementa su propio analizador
+de cadenas FAT en `fsck/fat32.rs`. El VFS enruta `FileSystem::fsck()` hacia la
+implementación del volumen y el Object Manager lo expone a Ring 3 vía
+`ObInfoClass::FsckStatus` (rápido), `ObInfoClass::FsckStatusDeep` (`--deep`) y
+`ObSetInfoClass::FsckRepair` (payload bitfield `repair | deep << 1`), usado
+por `fsck.nxe` (`/F`, `/DEEP`).
 
 ---
 
@@ -491,6 +508,13 @@ neodos-kernel/src/
 | `neofs_v2_freelist_multi_node_chain` | >340 regiones → cadena de varios nodos tipo 3 |
 | `neofs_v2_fsck_clean` | FS sin errores → fsck no reporta nada |
 | `neofs_v2_fsck_corrupt_btree` | Nodo B-tree corrupto → fsck lo detecta |
+| `neofs_v2_fsck_detects_shared_extent` | Dos entradas comparten extent → error; repair no borra ninguna |
+| `neofs_v2_fsck_rejects_size_beyond_extents` | `size > extent_count*4096` → error |
+| `neofs_v2_fsck_rejects_oversized_inline` | `inline_len > 16` → error |
+| `neofs_v2_fsck_detects_bad_key_order` | Claves duplicadas/desordenadas → error |
+| `neofs_v2_fsck_deep_detects_bad_file_crc` | `/DEEP` lee el contenido y detecta CRC inválido |
+| `neofs_v2_fsck_repair_preserves_snapshot` | snapshot + write + repair + remount → snapshot accesible |
+| `neofs_v2_fsck_repair_aborts_on_corrupt_snapshot_table` | Tabla de snapshots corrupta → repair no escribe |
 | `neofs_v2_dir_10k_entries` | 10000 archivos en un directorio → DIR funciona |
 | `neofs_v2_rename_file` | REN → nombre viejo falla, nombre nuevo existe |
 | `neofs_v2_mkdir_lookup` | MD → DIR muestra el directorio, CD entra |

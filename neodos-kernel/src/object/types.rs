@@ -205,6 +205,10 @@ pub enum ObInfoClass {
     SamUsers = 53,
     /// Active power plan: index, count, policies and name (#62).
     PowerPlanInfo = 54,
+    /// FSCK report with data verification (`fsck --deep`): same
+    /// `FsckStatsRaw` payload as `FsckStatus`, but reads file content and
+    /// compares the stored CRC32 (#758).
+    FsckStatusDeep = 55,
 }
 
 /// Info classes for sys_ob_set_info (RAX=43).
