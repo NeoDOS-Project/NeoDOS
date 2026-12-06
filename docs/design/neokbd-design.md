@@ -213,37 +213,62 @@ KeyboardDevice = 22,
 ### 3.6 Formato de layout `.kbd`
 
 Archivo binario para carga dinámica desde `C:\System\Keyboard\*.kbd` (no compilado en el driver).
+La versión actual es **v2**, que almacena codepoints Unicode de 32 bits y permite
+caracteres fuera del BMP (UTF-8 de 4 bytes al entregar al user space). El kernel
+sigue leyendo archivos **v1** (u16) de forma transparente; la versión se
+autodetecta por el campo `Version` de la cabecera.
+
+#### Cabecera común (v1 y v2)
 
 ```text
 ┌──────────────────────────────────────────────┐
 │ Magic: "KBD\0" (4 bytes)                     │
-│ Version: u32 LE = 1                          │
+│ Version: u32 LE (1 = legacy, 2 = actual)      │
 │ Name: [32] UTF-8 null-terminated             │
-│   ej. "US", "Spanish", "French"              │
+│   ej. "en-US", "es-ES", "fr-FR"              │
 │ LangTag: [16] UTF-8 null-terminated          │
 │   ej. "en-US", "es-ES", "fr-FR"             │
 │ ScancodeCount: u32 LE (max 256)              │
-│ ┌─── KeyTable[ScancodeCount] ────────────┐  │
-│ │  KeyEntry:                               │  │
-│ │    normal: u16 (codepoint o 0xFFFF si no)│  │
-│ │    shift: u16                            │  │
-│ │    altgr: u16                            │  │
-│ │    ctrl: u16                             │  │
-│ │    flags: u8  (bit 0=dead_normal         │  │
-│ │                 bit 1=dead_shift         │  │
-│ │                 bit 2=dead_altgr         │  │
-│ │                 bit 3=virt_key)          │  │
-│ │    _pad: [7]                             │  │  (aligned to 16 bytes)
-│ └─────────────────────────────────────────┘  │
-│ ComposeCount: u32 LE                         │
-│ ┌─── ComposeTable[ComposeCount] ─────────┐   │
-│ │  ComposeEntry: { dead: u16, base: u16,  │   │
-│ │                  result: u16 }           │   │
-│ └─────────────────────────────────────────┘   │
 └──────────────────────────────────────────────┘
 ```
 
-Tamaño por layout (~256 scancodes): `16 + 32 + 16 + 4 + (256×16) + 4 + (N×6)` ≈ 4.2 KB + compose tables.
+#### v2 (actual)
+
+```text
+KeyTable[ScancodeCount] — KeyEntryV2, 20 bytes, sin padding implícito:
+  normal: u32 LE     codepoint Unicode o 0xFFFFFFFF = sin mapping
+  shift:  u32 LE
+  altgr:  u32 LE
+  ctrl:   u32 LE
+  flags:  u8         bit 0=dead_normal, bit 1=dead_shift,
+                     bit 2=dead_altgr, bit 3=virt_key
+  _pad:   [3] u8
+
+ComposeCount: u32 LE
+ComposeTable[ComposeCount] — ComposeEntryV2, 12 bytes:
+  dead:   u32 LE
+  base:   u32 LE
+  result: u32 LE     puede ser > U+FFFF
+```
+
+#### v1 (legacy, solo lectura)
+
+```text
+KeyTable[ScancodeCount] — 16 bytes:
+  normal/shift/altgr/ctrl: u16 LE (0xFFFF = sin mapping)
+  flags: u8, _pad: [7] u8
+
+ComposeCount: u32 LE
+ComposeTable[ComposeCount] — 6 bytes:
+  dead/base/result: u16 LE
+```
+
+Al parsear v1, el kernel convierte `0xFFFF` al sentinel interno
+`u32::MAX`. Una versión desconocida se rechaza (`-Inval`, el layout no se carga)
+sin afectar al resto del sistema.
+
+Tamaño v2 con 256 scancodes y N entradas de compose:
+`60 + 256×20 + 4 + N×12` ≈ 5.2 KB + compose.
 
 ### 3.7 Registry structure
 
@@ -269,7 +294,7 @@ pub struct NeoKbd {
     active_layout: KbdLayoutRef,
     layouts: Vec<KbdLayoutRef>,     // layouts cargados desde disco
     modifiers: ModifierState,
-    dead_key: Option<u16>,
+    dead_key: Option<u32>,          // codepoint Unicode completo
     repeat: RepeatState,
     hotkeys: HotkeyRegistry,
 }
@@ -302,12 +327,12 @@ pub struct KbdLayoutInfo {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct KeyEntry {
-    pub normal: u16,        // codepoint or 0xFFFF = none
-    pub shift: u16,
-    pub altgr: u16,
-    pub ctrl: u16,
+    pub normal: u32,        // codepoint Unicode o u32::MAX = none
+    pub shift: u32,
+    pub altgr: u32,
+    pub ctrl: u32,
     pub flags: u8,          // bit 0 = dead_normal, bit 1 = dead_shift, etc.
-    _pad: [u8; 7],
+    _pad: [u8; 3],
 }
 
 pub struct ModifierState {
@@ -761,7 +786,7 @@ pub struct KbdCaps {
 2. Crear `src/input/kbd/layout.rs`:
    - `KbdLayout` struct con nombre, lang_tag, `[KeyEntry; 256]`, `Vec<ComposeEntry>`
    - `load_kbd(path: &str) -> Result<KbdLayout, ()>`: parsea archivo `.kbd` binario
-   - `lookup(scancode, mods) -> Option<u16>`: retorna codepoint para scancode + modifiers
+   - `lookup(scancode, mods) -> Option<u32>`: retorna codepoint para scancode + modifiers
 3. Añadir `pub mod kbd;` a `src/lib.rs`
 4. Añadir PHASE 3.875 en `main.rs` (después de `input::init()`, antes de driver loader):
 
@@ -910,7 +935,10 @@ object::namespace::ob_insert_object("\\Device\\Keyboard", kbd_id);
 ## Appendix A: Archivos .kbd soportados inicialmente
 
 Los layouts se generan con `tools/xkbcompile` desde los XKB del sistema
-(`/usr/share/X11/xkb/symbols/*`), sin ficheros `.klc` intermedios:
+(`/usr/share/X11/xkb/symbols/*`), sin ficheros `.klc` intermedios, y se emiten
+en formato `.kbd` v2 (codepoints u32). `tools/kbdcompile` (KLC) también emite
+v2. Para regenerar un layout legacy basta volver a compilarlo: el kernel lee
+ambas versiones, por lo que la migración de los datos no es obligatoria.
 
 | Archivo | Layout XKB | Nombre | LangTag | Teclas | Compose |
 | --- | --- | --- | --- | --- | --- |

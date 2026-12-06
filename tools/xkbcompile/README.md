@@ -5,6 +5,11 @@ the NeoDOS `.kbd` keyboard format. Complements `kbdcompile` (which reads the
 Microsoft `.klc` format); XKB is offline and openly licensed, so it is the
 preferred source for shipping many languages.
 
+Output is `.kbd` **version 2**: every key column is a 32-bit Unicode codepoint
+(`u32::MAX` = no mapping), so characters outside the BMP (e.g. U+1F600) can be
+represented and the kernel emits 4-byte UTF-8. The kernel still reads version 1
+files (u16 codepoints, `0xFFFF` sentinel) transparently.
+
 ```bash
 cargo build
 ./target/debug/xkbcompile <layout> [variant] \

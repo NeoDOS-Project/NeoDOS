@@ -2,11 +2,15 @@
 //!
 //! Usage: `kbdcompile <input.klc> <output.kbd> [name] [langtag]`
 //!
+//! Output is `.kbd` **version 2**: 32-bit Unicode codepoints (u32::MAX means
+//! "no mapping") and 4-byte UTF-8 support in the kernel. The kernel still reads
+//! version 1 files (u16 codepoints, 0xFFFF sentinel) transparently.
+//!
 //! KLC sections handled:
 //! - `SHIFTSTATE`: ordered list of shift states (e.g. `0 1 2 6 3`).
 //! - `LAYOUT`: `SC VK Cap <state0> <state1> ...` rows. Values are either a
-//!   single literal character (`q`, `1`) or a 4-hex-digit Unicode codepoint
-//!   (`00f1`); `-1` means "no mapping"; a trailing `@` marks a dead key.
+//!   single literal character (`q`, `1`) or a 4-6 hex-digit Unicode codepoint
+//!   (`00f1`, `1f600`); `-1` means "no mapping"; a trailing `@` marks a dead key.
 //! - `DEADKEY <hex>`: `base hex -> composed hex` rows.
 //! - `COMPOSE`: `dead base result` hex rows.
 //!
@@ -20,28 +24,32 @@ const KBD_MAGIC: &[u8; 4] = b"KBD\0";
 
 #[repr(C)]
 struct KeyEntry {
-    normal: u16,
-    shift: u16,
-    altgr: u16,
-    ctrl: u16,
+    normal: u32,
+    shift: u32,
+    altgr: u32,
+    ctrl: u32,
     flags: u8,
-    _pad: [u8; 7],
+    _pad: [u8; 3],
 }
 
 impl KeyEntry {
     fn empty() -> Self {
-        KeyEntry { normal: 0xFFFF, shift: 0xFFFF, altgr: 0xFFFF, ctrl: 0xFFFF, flags: 0, _pad: [0u8; 7] }
+        KeyEntry { normal: NONE, shift: NONE, altgr: NONE, ctrl: NONE, flags: 0, _pad: [0u8; 3] }
     }
 }
 
 struct ComposeEntry {
-    dead: u16,
-    base: u16,
-    result: u16,
+    dead: u32,
+    base: u32,
+    result: u32,
 }
 
+/// "No mapping" sentinel in `.kbd` v2 (the format stores u32 codepoints).
+const NONE: u32 = u32::MAX;
+const KBD_VERSION: u32 = 2;
+
 /// Parse a KLC layout cell. Returns `(codepoint, is_dead)` or `None` for `-1`.
-fn parse_value(tok: &str) -> Option<(u16, bool)> {
+fn parse_value(tok: &str) -> Option<(u32, bool)> {
     let mut s = tok.trim();
     let mut dead = false;
     if let Some(stripped) = s.strip_suffix('@') {
@@ -54,18 +62,18 @@ fn parse_value(tok: &str) -> Option<(u16, bool)> {
     // Single literal character (`q`, `Q`, `1`, `%`).
     if s.chars().count() == 1 {
         let c = s.chars().next().unwrap();
-        return Some((c as u16, dead));
+        return Some((c as u32, dead));
     }
-    // 4-hex-digit Unicode codepoint.
-    if let Ok(v) = u16::from_str_radix(s, 16) {
+    // 4-6 hex-digit Unicode codepoint (u32: outside the BMP is allowed).
+    if let Ok(v) = u32::from_str_radix(s, 16) {
         return Some((v, dead));
     }
     // Fallback: first ASCII character.
-    s.chars().next().filter(char::is_ascii).map(|c| (c as u16, dead))
+    s.chars().next().filter(char::is_ascii).map(|c| (c as u32, dead))
 }
 
-fn hex_u16(tok: &str) -> Option<u16> {
-    u16::from_str_radix(tok.trim().trim_start_matches("0x"), 16).ok()
+fn hex_u32(tok: &str) -> Option<u32> {
+    u32::from_str_radix(tok.trim().trim_start_matches("0x"), 16).ok()
 }
 
 fn main() {
@@ -89,7 +97,7 @@ fn main() {
 
     // Ordered shift states from the SHIFTSTATE block (0 1 2 6 3 ...).
     let mut shift_states: Vec<u8> = Vec::new();
-    let mut current_dead: Option<u16> = None;
+    let mut current_dead: Option<u32> = None;
 
     #[derive(PartialEq)]
     enum Mode { Scan, ShiftState, Layout, DeadKey, Compose, Skip }
@@ -114,7 +122,7 @@ fn main() {
             "SHIFTSTATE" => { mode = Mode::ShiftState; continue; }
             "LAYOUT" => { mode = Mode::Layout; continue; }
             "DEADKEY" => {
-                let dead = trimmed.split_whitespace().nth(1).and_then(hex_u16);
+                let dead = trimmed.split_whitespace().nth(1).and_then(hex_u32);
                 current_dead = dead;
                 mode = if dead.is_some() { Mode::DeadKey } else { Mode::Skip };
                 continue;
@@ -160,7 +168,7 @@ fn main() {
                 if let Some(dead) = current_dead {
                     let cols: Vec<&str> = trimmed.split_whitespace().collect();
                     if cols.len() >= 2 {
-                        if let (Some(base), Some(result)) = (hex_u16(cols[0]), hex_u16(cols[1])) {
+                        if let (Some(base), Some(result)) = (hex_u32(cols[0]), hex_u32(cols[1])) {
                             compose.push(ComposeEntry { dead, base, result });
                         }
                     }
@@ -170,7 +178,7 @@ fn main() {
                 let cols: Vec<&str> = trimmed.split_whitespace().collect();
                 if cols.len() >= 3 {
                     if let (Some(dead), Some(base), Some(result)) =
-                        (hex_u16(cols[0]), hex_u16(cols[1]), hex_u16(cols[2]))
+                        (hex_u32(cols[0]), hex_u32(cols[1]), hex_u32(cols[2]))
                     {
                         compose.push(ComposeEntry { dead, base, result });
                     }
@@ -181,9 +189,9 @@ fn main() {
     }
 
     // Write output.
-    let mut out = Vec::with_capacity(60 + 256 * 16 + 4 + compose.len() * 6);
+    let mut out = Vec::with_capacity(60 + 256 * 20 + 4 + compose.len() * 12);
     out.extend_from_slice(KBD_MAGIC);
-    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&KBD_VERSION.to_le_bytes());
 
     let mut name_bytes = [0u8; 32];
     let nlen = name.len().min(31);
@@ -214,7 +222,7 @@ fn main() {
     }
 
     fs::write(output_path, &out).expect("Failed to write output file");
-    let mapped = entries.iter().filter(|e| e.normal != 0xFFFF).count();
+    let mapped = entries.iter().filter(|e| e.normal != NONE).count();
     eprintln!(
         "Wrote {} bytes to {} ({} scancodes, {} compose entries)",
         out.len(), output_path, mapped, compose.len()

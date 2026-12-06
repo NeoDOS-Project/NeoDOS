@@ -32,6 +32,17 @@ ABI de syscalls sin cambios (v8).
 
 ### Kernel
 
+- **Keyboard Unicode beyond the BMP (#392)**: the keyboard pipeline is now u32
+  end to end — `KeyEntry`, `ComposeEntry`, pending dead keys and
+  `unicode_to_utf8` — and the `.kbd` format is version 2: each key column is a
+  32-bit codepoint (`u32::MAX` = no mapping) and compose results may be outside
+  the BMP, emitted as 4-byte UTF-8. Version 1 files are detected by the header
+  version and still parsed (16-bit codepoints, `0xFFFF` sentinel), so existing
+  layouts keep working; unknown versions are rejected without loading the
+  layout. `xkbcompile` and `kbdcompile` 0.2.0 emit v2 (the bundled
+  `data/keyboard/*.kbd` are regenerated), and the encoder maps invalid scalar
+  values to U+FFFD instead of writing malformed UTF-8.
+
 - **KWait finite timeouts (#283)**: `sys_ob_wait`'s `R8` timeout now reports a
   distinct `-ETIMEDOUT` (`SyscallError::Timeout = 17`) instead of a spurious
   success; `sys_poll` honours its `RDX` timeout by blocking with a finite
