@@ -217,41 +217,68 @@ Resources are files within an installed package, served through the Object Manag
 ### 4.2 libneodos Resource API (`libneodos/src/res.rs`)
 
 ```rust
+/// Open a resource for a specific application (#87 spelling).
+/// Path is relative to the app's resource root.
+pub fn open(app: &str, resource: &str) -> Result<u8, i64>;
+
 /// Open a resource file for the current application.
-/// Path is relative to the package resource root.
 pub fn res_open(path: &str) -> Result<u8, i64>;
 
 /// Open a resource for a specific application.
 pub fn res_open_app(app: &str, path: &str) -> Result<u8, i64>;
 
 /// Open a localized resource (auto-resolve language).
-/// Falls back: {lang} → {lang-only} → en-US → first available.
+/// Falls back: {lang} → {lang-only} → en-US → unlocalized.
 pub fn res_open_locale(app: &str, path: &str) -> Result<u8, i64>;
 
-/// Read resource content into buffer.
+/// Read resource content into buffer (current handle offset).
+pub fn read(fd: u8, buf: &mut [u8]) -> Result<usize, i64>;
 pub fn res_read(fd: u8, buf: &mut [u8]) -> Result<usize, i64>;
 
-/// Get resource metadata.
+/// Get resource size (ObQueryInfo File).
 pub fn res_size(fd: u8) -> Result<u64, i64>;
 
-/// List resources in a package directory.
-pub fn res_enum(app: &str, dir: &str) -> Result<Vec<String>, i64>;
+/// Read the whole resource into a caller buffer.
+pub fn res_read_all(fd: u8, buf: &mut [u8]) -> Result<usize, i64>;
+
+/// Close a resource handle.
+pub fn close(fd: u8) -> Result<(), i64>;
 ```
+
+`res_enum`/directory enumeration of the virtual namespace is not implemented
+yet: only `\Resource` itself is a namespace directory object, application
+subdirectories are resolved on open and are not enumerable.
 
 ### 4.3 Resource resolution
 
-1. `res_open_app("neoshell", "locale/en-US/strings.nlt")`
-2. Constructs path: `\Global\FileSystem\C:\Programs\neoshell\resources\locale\en-US\strings.nlt`
-3. Calls `ob_open(path, READ)`
-4. Returns fd
+1. `res::open("neoshell", "locale/en-US/strings.nlt")`
+2. Constructs the Ob path `\Resource\neoshell\locale/en-US/strings.nlt`
+3. Calls `ob_open(path, READ)`; the kernel validates the path (rejects `.`,
+   `..`, drive letters and empty components), denies `WRITE`/`DELETE` and then
+   resolves the backing file under `C:\Programs\neoshell\` (VFS canonical
+   spelling first, then literal):
+   1. `resources\<path>` — default `NEM_RES_DIR`
+   2. `res\<path>` — short `NEM_RES_DIR` value
+   3. `<path>` — package root; covers package-level `config/`, `icons/` and any
+      custom `NEM_RES_DIR` directory installed at the app root
+4. The file's DACL is checked for `ACCESS_READ` and a `Filesystem` Ob object is
+   returned; `ObQueryInfo(File)` and `ObQueryInfo(ReadContent)` work as on any
+   VFS file.
+
+Read-only enforcement is explicit: `ACCESS_WRITE`/`ACCESS_DELETE` are rejected
+with `EACCES` (even for administrators), and `ObSetInfo(WriteContent)` refuses
+`\Resource\...` object names as a second line of defence. Missing app, missing
+file or a directory target return `ENOENT`; invalid/traversal paths return
+`EINVAL`.
 
 ### 4.4 Locale-aware resource resolution
 
-`res_open_locale` implements the fallback chain:
+`res_open_locale` implements the fallback chain (paths are relative to the
+app resource root, so the kernel adds `resources`/`res`/package root):
 
-1. `\{lang}\{path}` (e.g. `es-ES\strings.nlt`)
-2. `\{lang-only}\{path}` (e.g. `es\strings.nlt`)
-3. `\en-US\{path}`
+1. `locale\{lang}\{path}` (e.g. `locale\es-ES\strings.nlt`)
+2. `locale\{lang-only}\{path}` (e.g. `locale\es\strings.nlt`)
+3. `locale\en-US\{path}`
 4. `\{path}` (unlocalized fallback)
 
 ---
@@ -489,12 +516,14 @@ C:\Programs\<name>\          ← Application root
 
 | Module | Function | Description |
 |--------|----------|-------------|
+| `res` | `open(app, path)` | Open resource for any app (#87) |
 | `res` | `res_open(path)` | Open resource for current app |
 | `res` | `res_open_app(app, path)` | Open resource for any app |
 | `res` | `res_open_locale(app, path)` | Open localized resource |
-| `res` | `res_read(fd, buf)` | Read resource content |
+| `res` | `read(fd, buf)` / `res_read(fd, buf)` | Read resource content |
 | `res` | `res_size(fd)` | Get resource size |
-| `res` | `res_enum(app, dir)` | List resources |
+| `res` | `res_read_all(fd, buf)` | Read the whole resource |
+| `res` | `close(fd)` | Close a resource handle |
 | `i18n` | `i18n_load_from_package()` | Load NLT from own package |
 | `i18n` | `i18n_available_locales()` | List available locales |
 | `i18n` | `i18n_format(template, args)` | Format with `{0}` placeholders |

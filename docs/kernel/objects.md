@@ -149,12 +149,52 @@ ID; pipes keep their per-entry refcount/KOBJ lifecycle inside the slot table.
 ├── \System\                       — system objects
 │   └── PowerManager               — power management (ObType::PowerManager, selo shutdown/reboot via ob_set_info)
 ├── \Registry\                     — registry keys (Cm)
+├── \Resource\                     — read-only virtual view of installed packages (#87)
+│   └── <app>\<path>               — resolves to C:\Programs\<app>\{resources,res} or the app root
 ├── \Service\                      — registered service objects (ObType::Service)
 ├── \Security\                     — security objects
 │   └── Sam                        — Security Accounts Manager (ObType::Sam; `NET USER`)
 ├── \Ob\Process\                   — PID-indexed process objects
 └── \DosDevices\                   — drive letter symlinks (C:, A:)
 ```
+
+## Resource Namespace (`\Resource\`, #87)
+
+`\Resource\<app>\<path>` is a read-only virtual namespace over an installed
+application package. It exists so userland opens resources through the normal
+Object Manager path (`ObOpen`, `ObQueryInfo(File|ReadContent)`) instead of
+duplicating the package layout:
+
+```text
+\Resource\neoshell\locale\en-US\strings.nlt
+    → C:\Programs\neoshell\resources\locale\en-US\strings.nlt
+    → C:\Programs\neoshell\res\locale\en-US\strings.nlt
+    → C:\Programs\neoshell\locale\en-US\strings.nlt
+```
+
+Resolution rules (`object/resource.rs`):
+
+1. Parse `\Resource\<app>\<relative>` case-insensitively; both `\` and `/`
+   separate components.
+2. Reject any empty component, `.`, `..`, `:`, NUL or component longer than
+   `NAME_MAX` (48) with `EINVAL`. The app name is the first component and at
+   least one resource component must follow (`ENOENT` otherwise).
+3. Try, in order, the two documented `NEM_RES_DIR` values (`resources`, `res`)
+   and finally the package root. The kernel does not parse NXE metadata, so the
+   package root candidate is what lets a custom `NEM_RES_DIR` directory (and the
+   standard `config/`, `icons/` payload) resolve.
+4. Only regular files are opened; an app directory, a missing app or a missing
+   file return `ENOENT`.
+5. The read is checked against the backing file's DACL (`ACCESS_READ`). The
+   namespace is read-only: `ACCESS_WRITE` and `ACCESS_DELETE` are rejected with
+   `EACCES` even for administrators, and `ObSetInfo(WriteContent)` rejects
+   `\Resource\...` object names as a second line of defence.
+
+The resulting handle is a normal ephemeral `ObType::Filesystem` object whose
+`flags` is the drive index and whose `native_id` is the inode; no namespace
+entry is created. `\Resource` itself is a protected root directory object, so
+user-mode code cannot insert or rename entries under it. Only open works;
+enumerating `\Resource\<app>` is not implemented.
 
 ## Syscall Details
 
