@@ -794,6 +794,10 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
                     );
                     if size < 4 { return; }
                     let data = &bin_buf[..size];
+                    // #88: validate the NXE header/metadata before the ELF load.
+                    if crate::nxe::validate_nxe_and_report(data, path).is_err() {
+                        return;
+                    }
                     crate::serial_println!("[BOOT_PROGRESS] NEOINIT_ELF_OK");
                     crate::serial_println!("[INIT_DEBUG] before ELF parse");
                     if let Ok(r) = elf::load_elf(

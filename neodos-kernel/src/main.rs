@@ -72,7 +72,7 @@ mod id_index; // NEODOS-05 (#635): O(1) id index (Obj table + scheduler)
 // Cross-cutting infrastructure now lives under `infra/`.
 mod infra;
 pub use infra::{
-    boot_benchmark, cpu, elf, globals, handle, invariants, lock_order,
+    boot_benchmark, cpu, elf, globals, handle, invariants, lock_order, nxe,
     trace, work_queue,
 };
 pub use boot::abi_freeze;

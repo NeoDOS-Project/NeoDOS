@@ -9,7 +9,7 @@
 ## 1. Design Principles
 
 1. **NXE stays ELF64.** The kernel ELF loader is unchanged. Zero format breakage.
-2. **Metadata via ELF note.** A `.note.neodos` section carries product info, version, deps, resources — ignored by the kernel, readable by tools.
+2. **Metadata via ELF note.** A `.note.neodos` section carries product info, version, deps, resources — validated by the kernel before execution (#88) and readable by tools.
 3. **Resources are files.** Every app gets a standard resource directory inside its package. No new kernel syscalls for resources.
 4. **NXP = container.** Packages bundle NXE(s) + NXL(s) + resources + manifest into a single `.nxp` file.
 5. **Ob namespace for resources.** Installed resources live at `\Resource\<app>\<path>` — accessible via standard `ob_open`/`ob_query_info(ReadContent)`.
@@ -21,14 +21,14 @@
 
 ### 2.1 Backwards compatibility
 
-NXE = ELF64 `ET_DYN` (PIE). The kernel loader in `elf.rs` only reads `PT_LOAD` segments. All extensions live in a **`.note.neodos`** ELF note section (type `SHT_NOTE`) that the kernel ignores.
+NXE = ELF64 `ET_DYN` (PIE). The kernel loader in `elf.rs` maps `PT_LOAD` segments (see `nxe.rs` for the header/metadata validation added in #88). All extensions live in a **`.note.neodos`** ELF note section (type `SHT_NOTE`) that the kernel validates when present and tools inspect.
 
 ### 2.2 NXE Metadata Note
 
 ```text
 Offset  Size  Field
 ──────  ────  ──────────────────────
-0       4     namesz: u32 = 7       ("NeoDOS\0")
+0       4     namesz: u32 = 7       ("NeoDOS\0", padded to 8)
 4       4     descsz: u32 = N       (metadata block size)
 8       4     type:  u32 = 1        (NT_NEODOS_META)
 12      7     name:  "NeoDOS\0"
@@ -46,7 +46,10 @@ length: u16 LE
 value: [u8; length]
 ```
 
-Repeated until the descriptor is consumed. All tags are **optional**. Unknown tags are silently skipped.
+Repeated until the descriptor is consumed. All tags are **optional**, except
+`NEM_PRODUCT_NAME` and `NEM_PRODUCT_VER` when a metadata note is present.
+Unknown tags are silently skipped. The kernel validates the note and TLV bounds
+before execution (see `docs/userland/nxe-format.md` §2.1).
 
 ### 2.4 Metadata Tags
 

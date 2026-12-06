@@ -11,5 +11,6 @@ pub mod globals;
 pub mod handle;
 pub mod invariants;
 pub mod lock_order;
+pub mod nxe;
 pub mod trace;
 pub mod work_queue;
