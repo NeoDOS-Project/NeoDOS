@@ -596,7 +596,8 @@ pub fn register_nxe_sign_tests() {
         out[note_off..note_off + 4].copy_from_slice(&8u32.to_le_bytes());
         out[note_off + 4..note_off + 8].copy_from_slice(&(desc.len() as u32).to_le_bytes());
         out[note_off + 8..note_off + 12].copy_from_slice(&NOTE_TYPE_META.to_le_bytes());
-        out[note_off + 12..note_off + 20].copy_from_slice(&NOTE_NAME);
+        out[note_off + 12..note_off + 18].copy_from_slice(NOTE_NAME);
+        out[note_off + 18..note_off + 20].fill(0); // NUL + pad (namesz = 8)
         out[note_off + 20..note_off + note_len].copy_from_slice(desc);
         out[shstr_off..shstr_off + shstrtab.len()].copy_from_slice(shstrtab);
 
