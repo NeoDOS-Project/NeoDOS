@@ -1977,16 +1977,25 @@ pub fn register_neodos_v2_tests() {
         // cache miss must evict a foreign page, and the extracted bytes must
         // still come from this device.
         let filler_id = crate::fs::fsck::register_test_device(alloc::vec![[0u8; 512]; 2048]);
-        crate::globals::with_page_cache(|pc| {
+        let filled = crate::globals::with_page_cache(|pc| {
             crate::globals::with_block_devices(|bdevs| {
-                if let Some(dev) = bdevs.get(filler_id) {
-                    for i in 0..pc.capacity() as u64 {
-                        let _ = pc.read_page(0, 0, 0, i * 8, filler_id as u64, dev);
+                let Some(dev) = bdevs.get(filler_id) else { return 0usize };
+                let mut ok = 0usize;
+                for i in 0..pc.capacity() as u64 {
+                    if pc.read_page(0, 0, 0, i * 8, filler_id as u64, dev).is_ok() {
+                        ok += 1;
                     }
                 }
-            });
+                ok
+            })
         });
-        crate::test_true!(crate::globals::with_page_cache(|pc| pc.entry_count()) > 0);
+        let entries = crate::globals::with_page_cache(|pc| pc.entry_count());
+        crate::raw_serial_println!(
+            "[709TEST] filler={} filled={} entries={}",
+            filler_id, filled, entries
+        );
+        crate::test_true!(filled > 0);
+        crate::test_true!(entries > 0);
 
         let sectors = alloc::vec![[0u8; 512]; 8192];
         let dev_id = crate::fs::fsck::register_test_device(sectors);
