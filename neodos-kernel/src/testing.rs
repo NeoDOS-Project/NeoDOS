@@ -236,11 +236,8 @@ pub fn register_tests() {
     crate::syscall::register_mmap_tests();
     crate::nem::register_nem_tests();
     crate::elf::register_elf_tests();
-<<<<<<< HEAD
     crate::nxe::register_nxe_tests();
-=======
     crate::nxe_sign::register_nxe_sign_tests();
->>>>>>> 3da8cab (feat(nxe): verify Ed25519 signatures before load (#89))
     crate::nxl::register_nxl_tests();
     crate::eventbus::register_tests();
     crate::drivers::caps::register_cap_tests();

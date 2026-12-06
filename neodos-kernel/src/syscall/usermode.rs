@@ -187,6 +187,7 @@ pub fn create_process_from_ob_path(
     // `.note.neodos` keep loading.
     if crate::nxe::validate_nxe_and_report(&bin_data, vfs_path).is_err() {
         return Err(CreateProcessError::InvalidElf);
+    }
 
     // #89: verify the NXE signature before allocating or mapping anything.
     // `enforce` rejects here; `off`/`warn` never block a load.

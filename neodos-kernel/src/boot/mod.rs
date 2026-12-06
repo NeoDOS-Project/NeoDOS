@@ -791,31 +791,7 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
                         LogSubsys::Init, "resolved '{}': inode={} size={} mode=0x{:04x} read={} bytes",
                         path, node.inode, node.size, node.mode, size
                     );
-                    if size < 4 { return; }
-                    let data = &bin_buf[..size];
-                    // #88: validate the NXE header/metadata before the ELF load.
-                    if crate::nxe::validate_nxe_and_report(data, path).is_err() {
-                        return;
-                    }
-                    if let Err(reason) = crate::nxe_sign::check_image(data, path) {
-                        kerror!(LogSubsys::Security,
-                            "boot NXE '{}' rejected: {}", path, reason.as_str());
-                        return;
-                    }
-                    crate::serial_println!("[BOOT_PROGRESS] NEOINIT_ELF_OK");
-                    crate::serial_println!("[INIT_DEBUG] before ELF parse");
-                    if let Ok(r) = elf::load_elf(
-                        data,
-                        elf::LoadRegion::new(slot.code_base, arch::x64::paging::MAX_BIN_SIZE),
-                        Some(addr),
-                        slot.code_base,
-                    ) {
-                        crate::serial_println!("[INIT_DEBUG] after ELF parse: entry=0x{:x}", r.entry);
-                        kinfo!(LogSubsys::Init, "ELF load OK: entry=0x{:x}", r.entry);
-                        result = Some(r.entry);
-                    } else {
-                        crate::serial_println!("[INIT_DEBUG] ELF parse failed");
-                    }
+                    size
                 } else {
                     crate::serial_println!("[INIT_DEBUG] path not found: {}", path);
                     kinfo!(LogSubsys::Init, "path not found: {}", path);
@@ -824,6 +800,11 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
             });
             if size < 4 { return None; }
             let data = &bin_buf[..size];
+
+            // #88: validate the NXE header/metadata before the ELF load.
+            if crate::nxe::validate_nxe_and_report(data, path).is_err() {
+                return None;
+            }
 
             // #89: the boot init image is an NXE too; verify it before mapping.
             // Under `enforce` an unsigned NeoInit halts the boot on purpose.
