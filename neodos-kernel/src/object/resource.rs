@@ -99,7 +99,12 @@ fn strip_root(path: &str) -> Option<&str> {
     if bytes.len() <= root.len() {
         return None;
     }
-    if !bytes[..root.len()].eq_ignore_ascii_case(root) {
+    // Accept both NT (`\\Resource\\`) and slash (`/Resource/`) roots, and any
+    // case for the namespace name.
+    if bytes[0] != b'\\' && bytes[0] != b'/' {
+        return None;
+    }
+    if !bytes[1..root.len()].eq_ignore_ascii_case(&root[1..]) {
         return None;
     }
     let separator = bytes[root.len()];
