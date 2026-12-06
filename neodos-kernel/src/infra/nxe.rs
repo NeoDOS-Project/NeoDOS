@@ -525,7 +525,10 @@ fn metadata_note(desc: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(desc.len() as u32).to_le_bytes());
     out.extend_from_slice(&NT_NEODOS_META.to_le_bytes());
     out.extend_from_slice(NEODOS_NOTE_NAME);
-    out.push(0); // NUL terminator + one pad byte to the 4-byte name boundary
+    // namesz=7 covers "NeoDOS\0"; one extra zero pads the name to 8 bytes
+    // (align4(7)), which is where the descriptor starts.
+    out.push(0);
+    out.push(0);
     out.extend_from_slice(desc);
     out
 }
