@@ -23,7 +23,9 @@
   extents, the file CRC32 is recomputed for every size (not only <= 64 KiB),
   recreating an existing file truncates it and returns its extents to the
   freelist, and `BTreeNode::serialize` fails before publishing `num_entries`
-  when the entries do not fit.
+  when the entries do not fit. VFS errors now map to their syscall status
+  (`AlreadyExists` -> `Exist`, `NotFound` -> `NoEnt`, `NoSpace` -> `NoMem`)
+  instead of every failure becoming `EIO`.
 
 - **Quiet production logs**: per-keystroke `[READB]` traces and the periodic
   `[NET] netpump` snapshot are now `kdebug!` (suppressed at the default WARN
