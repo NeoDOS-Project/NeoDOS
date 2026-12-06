@@ -2493,6 +2493,23 @@ pub fn register_neodos_v2_tests() {
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 
+    crate::test_case!("neofs_v2_read_empty_file_returns_eof", {
+        // An empty file (no inline data, no extents, size 0) must read as EOF;
+        // the extent validation must not turn it into an I/O error.
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+
+        fs.create(0, "EMPTY.TXT").unwrap();
+        let ino = fs.lookup(0, "EMPTY.TXT").unwrap().inode;
+        let mut buf = [0u8; 64];
+        crate::test_eq!(fs.read(ino, 0, &mut buf), Ok(0));
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
     crate::test_case!("neofs_v2_read_rejects_size_beyond_extents", {
         // #759: a DirEntry whose `size` is larger than its extents must fail
         // with an I/O error instead of reading blocks owned by another file.

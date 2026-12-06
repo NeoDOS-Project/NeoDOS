@@ -36,6 +36,12 @@ pub fn file_read(
         return Ok(0); // archivo vacío
     }
 
+    // An empty file has no inline data and no extents: reading it is EOF, not
+    // a corrupt-entry error.
+    if entry.size == 0 {
+        return Ok(0);
+    }
+
     // Extent-based read: el primer extent está en entry.extent_lba
     // (formato: [start_lba: u64, length: u32] repetido)
     // Por simplicidad: un solo extent directo
