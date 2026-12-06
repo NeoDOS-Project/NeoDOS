@@ -21,8 +21,9 @@ pub fn file_read(
     dev: &mut dyn BlockDevice,
 ) -> Result<usize, ()> {
     if entry.inline_len > 0 {
-        // Inline data
-        let data = &entry.inline_data[..entry.inline_len as usize];
+        // Inline data. Clamp the length read from disk: a corrupt entry must
+        // not slice past the fixed buffer.
+        let data = &entry.inline_data[..(entry.inline_len as usize).min(INLINE_MAX)];
         if offset as usize >= data.len() {
             return Ok(0);
         }
@@ -38,6 +39,16 @@ pub fn file_read(
     // Extent-based read: el primer extent está en entry.extent_lba
     // (formato: [start_lba: u64, length: u32] repetido)
     // Por simplicidad: un solo extent directo
+    //
+    // A `size` larger than the extent would make the loop read blocks that
+    // belong to another file. Reject the entry instead of leaking them (#759).
+    if entry.extent_count == 0 {
+        return Err(());
+    }
+    let extent_bytes = entry.extent_count as u64 * BLOCK_SIZE as u64;
+    if entry.size > extent_bytes {
+        return Err(());
+    }
     let start_lba = entry.extent_lba;
     let total_blocks = ((entry.size + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64) as u32;
 
@@ -196,15 +207,25 @@ pub fn file_write(
     new_entry.size = new_size as u64;
     new_entry.modified = crate::hal::get_ticks();
 
-    // Checksum del contenido completo
-    if new_size <= 65536 {
-        let mut full = alloc::vec![0u8; new_size];
-        let mut ck_entry = new_entry.clone();
-        ck_entry.extent_lba = start_sector;
-        let _ = file_read(&ck_entry, 0, &mut full, cache, dev_tag, dev);
-        new_entry.checksum = crc32(&full);
-        ck_entry.extent_lba = start_block;
+    // Checksum del contenido completo. Se calcula para cualquier tamaño
+    // leyendo el fichero recién escrito por bloques (sin asignar un buffer
+    // del tamaño del fichero): antes solo se actualizaba hasta 64 KiB y los
+    // ficheros grandes conservaban el CRC anterior (#759).
+    let mut crc = 0u32;
+    let mut ck_entry = new_entry.clone();
+    ck_entry.extent_lba = start_sector;
+    let mut chunk = alloc::vec![0u8; BLOCK_SIZE];
+    let mut done = 0usize;
+    while done < new_size {
+        let want = core::cmp::min(BLOCK_SIZE, new_size - done);
+        let n = file_read(&ck_entry, done as u64, &mut chunk[..want], cache, dev_tag, dev)?;
+        if n == 0 {
+            return Err(());
+        }
+        crc = crc32_update(crc, &chunk[..n]);
+        done += n;
     }
+    new_entry.checksum = crc;
 
     Ok(new_entry)
 }
@@ -216,7 +237,7 @@ pub fn file_free_extents(entry: &DirEntryV2, freelist: &mut FreeList) {
     }
 }
 
-pub use crate::fs::crc32::crc32;
+pub use crate::fs::crc32::{crc32, crc32_update};
 
 pub fn register_io_tests() {
     // NeoFS v2 I/O tests

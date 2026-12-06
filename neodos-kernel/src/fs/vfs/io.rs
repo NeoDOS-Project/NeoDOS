@@ -2,6 +2,7 @@ use crate::vfs::partition::PartitionInfo;
 use crate::drivers::block::BlockDevice;
 use crate::test_case;
 use crate::test_eq;
+use crate::test_ne;
 use crate::test_true;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -256,5 +257,24 @@ pub fn register_tests() {
         test_true!(vfs.write(999, 0, 0, &[0u8; 1]).is_err());
         test_true!(vfs.stat(26, 0).is_err());
         test_true!(vfs.readdir(26, 0, 0).is_err());
+    });
+    test_case!("vfs_rejects_names_longer_than_name_max", {
+        // Name validation happens before drive/parent resolution, so it works
+        // even with no filesystem mounted (#759).
+        use crate::fs::vfs::{NAME_MAX, VfsError};
+        let mut vfs = crate::fs::vfs::Vfs::new();
+        let long = "L".repeat(NAME_MAX + 12);
+        let path = alloc::format!("C:\\{}", long);
+        test_eq!(vfs.create(&path).unwrap_err(), VfsError::NameTooLong);
+        test_eq!(vfs.mkdir(&path).unwrap_err(), VfsError::NameTooLong);
+        test_eq!(
+            vfs.rename("C:\\A.TXT", &path).unwrap_err(),
+            VfsError::NameTooLong
+        );
+        // A name of exactly NAME_MAX bytes gets past validation (then fails
+        // because the drive is not mounted, which is a different error).
+        let max = "M".repeat(NAME_MAX);
+        let ok_path = alloc::format!("C:\\{}", max);
+        test_ne!(vfs.create(&ok_path).unwrap_err(), VfsError::NameTooLong);
     });
 }

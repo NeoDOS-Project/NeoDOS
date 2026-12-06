@@ -171,10 +171,21 @@ pub enum SyscallError {
     Busy = 15,
     Perm = 16,
     Timeout = 17,
+    NameTooLong = 18,
 }
 
 pub fn err_to_u64(e: SyscallError) -> u64 {
     (-(e as i64)) as u64
+}
+
+/// Map a VFS error to the syscall error surface. Only errors with a dedicated
+/// status code are distinguished; the rest keep the historical `Io` result so
+/// existing callers do not see a behaviour change.
+pub fn vfs_err_to_syscall(e: crate::fs::vfs::VfsError) -> SyscallError {
+    match e {
+        crate::fs::vfs::VfsError::NameTooLong => SyscallError::NameTooLong,
+        _ => SyscallError::Io,
+    }
 }
 
 /// Convert an ObError to a SyscallError for the syscall return boundary.
