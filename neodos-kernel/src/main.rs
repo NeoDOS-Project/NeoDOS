@@ -73,7 +73,7 @@ mod id_index; // NEODOS-05 (#635): O(1) id index (Obj table + scheduler)
 mod infra;
 pub use infra::{
     boot_benchmark, cpu, elf, globals, handle, invariants, lock_order, nxe,
-    trace, work_queue,
+    nxe_sign, trace, work_queue,
 };
 pub use boot::abi_freeze;
 pub use syscall::{nxl, usermode};

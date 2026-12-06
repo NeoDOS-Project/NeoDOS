@@ -387,13 +387,28 @@ fn build_default_system_hive(enable_tests: bool, enable_network_test: bool) -> H
     }
 }
 
-/// Minimal SOFTWARE hive: the app configuration root and the public CA store.
+/// Minimal SOFTWARE hive: the app configuration root, the public CA store and
+/// the NXE signature policy/key store (#89).
 fn build_default_software_hive() -> HiveResult {
     let mut b = HiveBuilder::new();
     const ROOT: u32 = 0;
     const NEO: u32 = 1;
     const TRUST: u32 = 2;
-    b.add_key(TRUST, "Trust", NEO, NULL_CELL, NULL_CELL, NULL_CELL, NULL_CELL, 0);
+    const SECURITY: u32 = 3;
+    const V_NXE_POLICY: u32 = 4;
+    // Explicit default: unsigned images keep loading, so the shipped image
+    // boots before any binary is signed. Flip to `warn`/`enforce` once the
+    // image carries signatures.
+    b.add_value(
+        V_NXE_POLICY,
+        "NxeSignaturePolicy",
+        REG_SZ,
+        b"off\0",
+        NULL_CELL,
+        SECURITY,
+    );
+    b.add_key(SECURITY, "Security", NEO, NULL_CELL, NULL_CELL, V_NXE_POLICY, NULL_CELL, 0);
+    b.add_key(TRUST, "Trust", NEO, NULL_CELL, SECURITY, NULL_CELL, NULL_CELL, 0);
     b.add_key(NEO, "NeoDOS", ROOT, TRUST, NULL_CELL, NULL_CELL, NULL_CELL, 0);
     b.add_key(ROOT, "SOFTWARE", NULL_CELL, NEO, NULL_CELL, NULL_CELL, NULL_CELL, 0);
     let cell_count = b.cells.len();

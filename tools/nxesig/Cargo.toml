@@ -1,0 +1,18 @@
+[package]
+name = "nxesig"
+version = "0.1.0"
+edition = "2021"
+description = "Ed25519 signing and verification for NeoDOS NXE binaries (#89)"
+
+[[bin]]
+name = "nxesig"
+path = "src/main.rs"
+
+[dependencies]
+libcrypto = { path = "../../libcrypto", features = ["ed25519"] }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+debug = false

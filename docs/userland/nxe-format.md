@@ -115,6 +115,7 @@ suppressed errors, so a spawn loop cannot flood the serial log.
 | `NEM_ORIGINAL_FILENAME` | 0x000E | String | Original .NXE filename |
 | `NEM_BUILD_TIMESTAMP` | 0x000F | u64 LE | Unix build timestamp |
 | `NEM_GIT_HASH` | 0x0010 | String | Git commit hash |
+| `NEM_SIGNATURE` | 0x0011 | blob (64) | Ed25519 signature over the canonical range (§5) |
 
 `NEM_PRODUCT_NAME` and `NEM_PRODUCT_VER` are required when the note is
 present; every other tag is optional. Images without the note remain valid.
@@ -249,3 +250,51 @@ neodev nxe-meta userbin/nxverify --inject nxverify.nxe
 
 `neodev build` performs the injection automatically for every user binary; the
 command exists for inspection, tests and tooling that post-processes NXEs.
+
+The signature is the one tag that is normally added **after** the build. The
+official tool is `tools/nxesig`; it appends (or rewrites) `.note.neodos` and
+signs the file. It requires the section-header table, so images built with
+`strip --strip-section-headers` cannot be signed.
+
+---
+
+## 5. Digital signatures
+
+`NEM_SIGNATURE` (`0x0011`) carries an Ed25519 signature (RFC 8032) over a
+canonical byte range defined as:
+
+```text
+message = "NeoDOS-NXE-Signature-v1\0"        (24-byte domain separator)
+        || file[0 .. signature_offset]
+        || file[signature_offset + 64 .. file.len()]
+```
+
+That is, the whole file with the 64 signature bytes removed, prefixed with the
+domain separator. Every ELF header, program header, `PT_LOAD` byte, note field,
+section header and string table byte is covered. The signature value itself is
+the only excluded range; its location is derived from the signed section
+table.
+
+| Field | Value |
+|-------|-------|
+| Tag | `0x0011` |
+| Length | exactly 64 |
+| Algorithm | Ed25519 |
+| Public key | 32 bytes (embedded at build time or in the Registry key store) |
+| Secret input | 32-byte seed, never stored in the image |
+| Verification | kernel, before `load_elf` (`infra/nxe_sign.rs`) |
+
+Verification is policy-controlled by
+`\Registry\Machine\Software\NeoDOS\Security\NxeSignaturePolicy` (`off` default,
+`warn`, `enforce`). Unsigned images keep loading under `off`/`warn`; under
+`enforce` they are rejected with `EPERM`. Malformed tags (wrong length,
+duplicates, broken note) are rejected under every policy.
+
+```bash
+tools/nxesig sign   app.nxe --key <64-hex-seed>
+tools/nxesig verify app.nxe --key <64-hex-public-key>
+tools/nxesig info   app.nxe
+```
+
+Full design, key provisioning, policy behaviour, tests and limitations:
+[`docs/security/nxe-signatures.md`](../security/nxe-signatures.md).

@@ -71,7 +71,7 @@ before execution (see `docs/userland/nxe-format.md` §2.1).
 | `NEM_ORIGINAL_FILENAME` | 0x000E | UTF-8 string | Original NXE filename |
 | `NEM_BUILD_TIMESTAMP` | 0x000F | u64 LE | Unix timestamp of build |
 | `NEM_GIT_HASH` | 0x0010 | UTF-8 string | Git commit hash |
-| `NEM_RESERVED_SIGNATURE` | 0x0011 | blob | Reserved for digital signature |
+| `NEM_SIGNATURE` | 0x0011 | 64-byte blob | Ed25519 signature (see [security/nxe-signatures.md](../security/nxe-signatures.md)) |
 
 ### 2.5 Subsystem enum
 
@@ -392,6 +392,21 @@ Commands:
 ```
 
 **Location:** `userbin/nxverify/` — Ring 3 .NXE binary.
+
+### 6.7 nxesig — Ed25519 signing (host tool)
+
+```text
+nxesig sign   <file.nxe> [--output <file>] [--key <hex-seed> | --key-file <path>]
+nxesig verify <file.nxe> [--key <hex-pubkey>]...
+nxesig info   <file.nxe>
+nxesig keygen [--seed <hex-seed>]
+```
+
+Appends or rewrites the `NEM_SIGNATURE` TLV in `.note.neodos` and signs the
+file; the kernel verifies it before execution under the Registry policy.
+See [`docs/security/nxe-signatures.md`](../security/nxe-signatures.md).
+
+**Location:** `tools/nxesig/` — host tool.
 
 ---
 

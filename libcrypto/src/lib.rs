@@ -7,6 +7,7 @@
 //! * SHA-256, HMAC-SHA256 and HKDF (RFC 5869),
 //! * ChaCha20-Poly1305 AEAD (RFC 8439),
 //! * X25519 key agreement (RFC 7748),
+//! * Ed25519 signatures (RFC 8032), optional behind the `ed25519` feature,
 //! * RSA PKCS#1 v1.5 / PSS verification (RFC 8017) and ECDSA P-256
 //!   verification (FIPS 186-4).
 //!
@@ -19,6 +20,8 @@ extern crate alloc;
 
 pub mod aead;
 pub mod ecdsa;
+#[cfg(feature = "ed25519")]
+pub mod ed25519;
 pub mod hmac;
 pub mod rsa;
 pub mod sha256;

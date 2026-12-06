@@ -122,6 +122,9 @@ pub enum CreateProcessError {
     NoMemory,
     /// The image could not be loaded as an ELF.
     InvalidElf,
+    /// The image failed NXE signature verification under the `enforce`
+    /// Registry policy (#89).
+    SignatureRejected,
 }
 
 /// Shared kernel process-creation path, used by both `ObCreate(Process)` and
@@ -184,6 +187,17 @@ pub fn create_process_from_ob_path(
     // `.note.neodos` keep loading.
     if crate::nxe::validate_nxe_and_report(&bin_data, vfs_path).is_err() {
         return Err(CreateProcessError::InvalidElf);
+
+    // #89: verify the NXE signature before allocating or mapping anything.
+    // `enforce` rejects here; `off`/`warn` never block a load.
+    if let Err(reason) = crate::nxe_sign::check_image(&bin_data, vfs_path) {
+        kerror!(
+            LogSubsys::Security,
+            "NXE '{}' rejected: {}",
+            vfs_path,
+            reason.as_str()
+        );
+        return Err(CreateProcessError::SignatureRejected);
     }
 
     let slot = match crate::arch::x64::paging::alloc_user_slot() {

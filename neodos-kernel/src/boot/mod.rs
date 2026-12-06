@@ -777,14 +777,13 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         let try_load = |path: &str, addr: &mut memory::address_space::AddressSpace| -> Option<u64> {
             crate::serial_println!("[INIT_DEBUG] before resolve path: {}", path);
             let mut bin_buf = alloc::vec![0u8; 65536];
-            let mut result = None;
-            crate::globals::with_vfs(|vfs| {
+            let size = crate::globals::with_vfs(|vfs| {
                 crate::serial_println!("[INIT_DEBUG] before inode lookup for path: {}", path);
                 let resolve_res = vfs.resolve_path(path);
                 crate::serial_println!("[INIT_DEBUG] after inode lookup result: is_ok={}", resolve_res.is_ok());
                 if let Ok((drive_idx, node)) = resolve_res {
                     crate::serial_println!("[INIT_DEBUG] after resolve path: drive={}, inode={}, mode=0x{:04x}, size={}", drive_idx, node.inode, node.mode, node.size);
-                    if (node.mode & fs::vfs::MODE_FILE) == 0 { return; }
+                    if (node.mode & fs::vfs::MODE_FILE) == 0 { return 0; }
                     crate::serial_println!("[INIT_DEBUG] before file read");
                     let size = vfs.read(drive_idx, node.inode, 0, &mut bin_buf).unwrap_or_default();
                     crate::serial_println!("[INIT_DEBUG] after file read: read_bytes={}", size);
@@ -796,6 +795,11 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
                     let data = &bin_buf[..size];
                     // #88: validate the NXE header/metadata before the ELF load.
                     if crate::nxe::validate_nxe_and_report(data, path).is_err() {
+                        return;
+                    }
+                    if let Err(reason) = crate::nxe_sign::check_image(data, path) {
+                        kerror!(LogSubsys::Security,
+                            "boot NXE '{}' rejected: {}", path, reason.as_str());
                         return;
                     }
                     crate::serial_println!("[BOOT_PROGRESS] NEOINIT_ELF_OK");
@@ -815,9 +819,34 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
                 } else {
                     crate::serial_println!("[INIT_DEBUG] path not found: {}", path);
                     kinfo!(LogSubsys::Init, "path not found: {}", path);
+                    0
                 }
             });
-            result
+            if size < 4 { return None; }
+            let data = &bin_buf[..size];
+
+            // #89: the boot init image is an NXE too; verify it before mapping.
+            // Under `enforce` an unsigned NeoInit halts the boot on purpose.
+            if let Err(reason) = crate::nxe_sign::check_image(data, path) {
+                kerror!(LogSubsys::Security, "boot NXE '{}' rejected: {}", path, reason.as_str());
+                return None;
+            }
+
+            crate::serial_println!("[BOOT_PROGRESS] NEOINIT_ELF_OK");
+            crate::serial_println!("[INIT_DEBUG] before ELF parse");
+            if let Ok(r) = elf::load_elf(
+                data,
+                elf::LoadRegion::new(slot.code_base, arch::x64::paging::MAX_BIN_SIZE),
+                Some(addr),
+                slot.code_base,
+            ) {
+                crate::serial_println!("[INIT_DEBUG] after ELF parse: entry=0x{:x}", r.entry);
+                kinfo!(LogSubsys::Init, "ELF load OK: entry=0x{:x}", r.entry);
+                Some(r.entry)
+            } else {
+                crate::serial_println!("[INIT_DEBUG] ELF parse failed");
+                None
+            }
         };
 
         // Primary: NeoInit.nxe. Fallback: try Neoshell.nxe directly.

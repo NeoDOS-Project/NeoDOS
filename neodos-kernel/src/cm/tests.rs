@@ -783,6 +783,45 @@ pub fn register_cm_tests() {
         test_true!(sid_world() != crate::security::sid::sid_builtin_user());
     });
 
+    test_case!("cm_nxe_signing_acl", {
+        use crate::cm::security::{
+            authorize_delete_token, authorize_token, path_contains_nxe_signing,
+            path_is_nxe_signing, NXE_SIGNING_KEY,
+        };
+        use crate::security::acl::{ACCESS_READ, ACCESS_WRITE};
+        use crate::security::token::Token;
+
+        let store = alloc::format!("{}\\NxeKeys", NXE_SIGNING_KEY);
+        let policy = alloc::format!("{}\\NxeSignaturePolicy", NXE_SIGNING_KEY);
+
+        test_true!(path_is_nxe_signing(NXE_SIGNING_KEY));
+        test_true!(path_is_nxe_signing(&store));
+        test_true!(!path_is_nxe_signing(
+            "\\Registry\\Machine\\Software\\NeoDOS\\SecurityEvil"
+        ));
+        test_true!(path_contains_nxe_signing(
+            "\\Registry\\Machine\\Software\\NeoDOS"
+        ));
+        test_true!(!path_contains_nxe_signing(
+            "\\Registry\\Machine\\Software\\NeoDOS\\Trust"
+        ));
+
+        let admin = Token::new_admin();
+        let user = Token::new_user();
+
+        // The loader reads the policy and the keys as its own (SYSTEM) token;
+        // ordinary users can read but must never write the anchors.
+        test_true!(authorize_token(&user, &policy, ACCESS_READ));
+        test_true!(authorize_token(&user, &store, ACCESS_READ));
+        test_true!(!authorize_token(&user, &policy, ACCESS_WRITE));
+        test_true!(!authorize_token(&user, &store, ACCESS_WRITE));
+        test_true!(authorize_token(&admin, &policy, ACCESS_WRITE));
+        test_true!(authorize_token(&admin, &store, ACCESS_WRITE));
+
+        test_true!(!authorize_delete_token(&user, NXE_SIGNING_KEY));
+        test_true!(authorize_delete_token(&admin, NXE_SIGNING_KEY));
+    });
+
     test_case!("cm_locale_path_matching_and_acl", {
         use crate::cm::security::{
             authorize_delete_token, authorize_token, path_contains_locale, path_is_locale,
