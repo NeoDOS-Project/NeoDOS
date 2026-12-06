@@ -545,4 +545,61 @@ pub fn register_tests() {
         kbd.process_scancode(0x2A, false);
         test_eq!(kbd.state.modifiers & KBD_SHIFT, 0);
     });
+
+    // Make/break decoding: each modifier sets on make and clears on break,
+    // for both sides of the keyboard (left/right Shift).
+    test_case!("kbd_make_break_modifiers", {
+        let mut kbd = NeoKbd::new();
+        for (code, bit) in [
+            (0x2A, KBD_SHIFT),
+            (0x36, KBD_SHIFT),
+            (0x1D, KBD_CTRL),
+            (0x38, KBD_ALT),
+        ] {
+            kbd.process_scancode(code, true);
+            test_true!(kbd.state.modifiers & bit != 0);
+            // Break carries the 0x80 bit; the decoder must pass is_make=false.
+            kbd.process_scancode(code | 0x80, false);
+            test_eq!(kbd.state.modifiers & bit, 0);
+        }
+        test_eq!(kbd.state.modifiers, 0);
+    });
+
+    // Lock keys toggle on make only: the break must not undo the toggle.
+    test_case!("kbd_lock_toggles_on_make_only", {
+        let mut kbd = NeoKbd::new();
+        kbd.process_scancode(0x3A, true);
+        test_true!(kbd.state.modifiers & KBD_CAPS != 0);
+        kbd.process_scancode(0xBA, false);
+        test_true!(kbd.state.modifiers & KBD_CAPS != 0);
+        kbd.process_scancode(0x3A, true);
+        test_eq!(kbd.state.modifiers & KBD_CAPS, 0);
+
+        kbd.process_scancode(0x45, true);
+        test_true!(kbd.state.modifiers & KBD_NUMLOCK != 0);
+        kbd.process_scancode(0xC5, false);
+        test_true!(kbd.state.modifiers & KBD_NUMLOCK != 0);
+
+        kbd.process_scancode(0x46, true);
+        test_true!(kbd.state.modifiers & KBD_SCROLLLOCK != 0);
+        kbd.process_scancode(0xC6, false);
+        test_true!(kbd.state.modifiers & KBD_SCROLLLOCK != 0);
+    });
+
+    // E0 prefix is a one-byte lookahead: it must be consumed by the next key
+    // and must not leak into the modifiers or the following scancode.
+    test_case!("kbd_e0_extended_prefix", {
+        let mut kbd = NeoKbd::new();
+        kbd.process_scancode(0xE0, false);
+        test_true!(kbd.e0_pending);
+        // Extended Up arrow: no modifier change, prefix consumed.
+        kbd.process_scancode(0x48, true);
+        test_eq!(kbd.e0_pending, false);
+        test_eq!(kbd.state.modifiers, 0);
+        // Extended break also consumes the prefix.
+        kbd.process_scancode(0xE0, false);
+        kbd.process_scancode(0xC8, false);
+        test_eq!(kbd.e0_pending, false);
+        test_eq!(kbd.state.modifiers, 0);
+    });
 }

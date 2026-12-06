@@ -32,6 +32,15 @@ ABI de syscalls sin cambios (v8).
 
 ### Kernel
 
+- **PS/2 keyboard driver aligned with NeoKBD (#393)**: the orphan `ps2kbd.nem`
+  NEM driver was removed. It tracked private `MODS`/`EXTENDED` state without
+  receiving `EVENT_KEYBOARD_INPUT`, while IRQ1 decoded directly in `NeoKBD` —
+  two input models with one dead decoder. IRQ1 is now the single PS/2 producer
+  and NeoKBD (`kbd_event_handler_direct` → `NeoKbd::process_scancode`) the
+  single decoder; the PS2KBD manifest descriptor, driver binding and image
+  packaging are gone. Kernel tests cover make/break modifiers, lock-key toggles
+  and the E0 extended prefix.
+
 - **KWait finite timeouts (#283)**: `sys_ob_wait`'s `R8` timeout now reports a
   distinct `-ETIMEDOUT` (`SyscallError::Timeout = 17`) instead of a spurious
   success; `sys_poll` honours its `RDX` timeout by blocking with a finite

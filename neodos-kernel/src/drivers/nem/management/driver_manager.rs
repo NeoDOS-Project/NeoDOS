@@ -7,7 +7,7 @@ use crate::drivers::manifest::{self, DriverDescriptor};
 use crate::nem::{self, NEM_API_VERSION};
 use crate::drivers::nem::v3loader;
 use crate::drivers::driver_runtime::{self, DriverState};
-use crate::eventbus::{EVENT_KEYBOARD_INPUT, EVENT_KEYB_LAYOUT, EVENT_MOUSE_INPUT};
+use crate::eventbus::EVENT_MOUSE_INPUT;
 use crate::eventbus::{EVENT_SERIAL_DATA, EVENT_RTC_READ, EVENT_RTC_WRITE, EVENT_SHUTDOWN};
 use crate::log::LogSubsys;
 
@@ -254,15 +254,6 @@ impl DriverManager {
                             .try_transition(id, DriverState::Registered);
 
                         let bind_ok = match rt_name.as_str() {
-                            "PS2KBD" => {
-                                let a = v3loader::register_v3_event_bus_handler(
-                                    load_result.entry_event, EVENT_KEYBOARD_INPUT, id
-                                ).is_ok();
-                                let b = v3loader::register_v3_event_bus_handler(
-                                    load_result.entry_event, EVENT_KEYB_LAYOUT, id
-                                ).is_ok();
-                                a && b
-                            }
                             "PS2MOUSE" => {
                                 v3loader::register_v3_event_bus_handler(
                                     load_result.entry_event, EVENT_MOUSE_INPUT, id

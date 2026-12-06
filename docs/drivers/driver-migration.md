@@ -1,7 +1,12 @@
 # Driver Migration Reference — NeoDOS v0.42
 
 > **Nota:** snapshot v0.42. En esa fecha había 7 drivers `.nem`; el árbol actual
-> (`drivers/*/`) tiene **10**. La tabla de abajo es un snapshot v0.42.
+> (`drivers/*/`) tiene **9**. La tabla de abajo es un snapshot v0.42.
+>
+> **Actualización (#393):** `ps2kbd.nem` fue eliminado. El teclado PS/2 es
+> kernel-owned: IRQ1 decodifica directamente en NeoKBD (`src/input/kbd/`) y el
+> hardware se inicializa en el stub `ps2.rs`. Las filas que lo mencionan se
+> conservan como histórico del snapshot.
 
 Documento de referencia sobre el estado actual de los drivers del kernel y su
 relación con los drivers .nem.
@@ -12,7 +17,7 @@ relación con los drivers .nem.
 ┌─────────────────────────────────────────────────────────┐
 │  Drivers .nem (10)    │  Kernel stubs (5)               │
 │                       │                                  │
-│  ps2kbd.nem  BOOT     │  ps2.rs        ← init HW        │
+│  (ps2kbd eliminado)   │  ps2.rs        ← init HW + IRQ  │
 │  serial.nem  BOOT     │  ata.rs        ← fallback PIO   │
 │  rtc.nem     BOOT     │  boot_ahci.rs  ← boot DMA       │
 │  acpi.nem    SYSTEM   │  pci.rs        ← ECAM + acceso  │
@@ -35,7 +40,7 @@ relación con los drivers .nem.
 
 | # | Driver | Cat | Líneas | Hardware | Kernel stub | Entry points |
 | --- | -------- | ----- | -------- | ---------- | ------------- | ------------- |
-| 1 | `ps2kbd.nem` | BOOT | 268 | PS/2 keyboard: scan code → keycode, modifiers, dead keys, 2 layouts (US/SP) | `ps2.rs` (76L) | init, activate, on_event |
+| 1 | `ps2kbd.nem` (eliminado #393) | BOOT | 268 | PS/2 keyboard: scan code → keycode, modifiers, dead keys, 2 layouts (US/SP). **Retirado**: NeoKBD decodifica en kernel | `ps2.rs` (76L) | init, activate, on_event |
 | 2 | `serial.nem` | BOOT | 103 | COM1 serial: 115200 8N1, FIFO, IRQ4, push bytes a input buffer | — | init, activate, on_event |
 | 3 | `rtc.nem` | BOOT | 142 | CMOS RTC: BCD→bin, EVENT_RTC_READ → EVENT_RTC_DATA | `rtc_bridge.rs` (59L) | init, activate, on_event |
 | 4 | `acpi.nem` | SYSTEM | 186 | ACPI power: PIIX3/4 PM1a_CNT, SLP_TYP5 shutdown, PS/2 reset | — | init, activate, on_event |
@@ -54,7 +59,7 @@ temprano y una versión completa en .nem:
 | ------------- | -------- | ------ | -------- | ---------- |
 | `ata.rs` | 133 | `ata.nem` | 616 | Stub PIO solo canal primario. .nem añade DMA + secundario |
 | `boot_ahci.rs` | 532 | `ahci.nem` | 794 | Stub single-port DMA polling. .nem multi-port + ATAPI |
-| `ps2.rs` | 76 | `ps2kbd.nem` | 268 | Stub = init HW (controlador). .nem = traducción scan codes |
+| `ps2.rs` | 76 | `ps2kbd.nem` (eliminado #393) | — | `ps2.rs` inicializa HW y NeoKBD traduce scan codes |
 | `rtc_bridge.rs` | 59 | `rtc.nem` | 142 | Stub = consumer del event bus. .nem = lector CMOS |
 | `pci.rs` | 219 | `pci.nem` | 407 | Stub = ECAM + acceso config. .nem = enumeración de buses |
 
