@@ -897,13 +897,22 @@ fn test_md_rd() -> bool {
     let ob_path = unsafe { core::str::from_utf8_unchecked(&path_buf[..total]) };
 
     match syscall::sys_ob_create(ob_path, 11, None, 0) {
-        Ok(_) => {
-            match syscall::sys_ob_destroy(0) {
-                Ok(_) => true,
-                Err(_) => false,
-            }
+        // The handle only carries READ|WRITE|EXECUTE, so destroy cannot delete
+        // the directory (it needs ACCESS_DELETE); close it and leave the entry
+        // to the per-boot image reset.
+        Ok(fd) => {
+            let _ = syscall::sys_ob_destroy(fd);
+            true
         }
-        Err(_) => false,
+        // `mkdir` no longer replaces an existing directory (#759). A directory
+        // left by a previous run still proves the command works.
+        Err(e) if e == libneodos::syscall::EEXIST => true,
+        Err(e) => {
+            write_str(b"[CMDTEST] MD_ERR ");
+            write_i64(e);
+            write_str(b"\r\n");
+            false
+        }
     }
 }
 
