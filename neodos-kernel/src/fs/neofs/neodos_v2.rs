@@ -1990,10 +1990,6 @@ pub fn register_neodos_v2_tests() {
             })
         });
         let entries = crate::globals::with_page_cache(|pc| pc.entry_count());
-        crate::raw_serial_println!(
-            "[709TEST] filler={} filled={} entries={}",
-            filler_id, filled, entries
-        );
         crate::test_true!(filled > 0);
         crate::test_true!(entries > 0);
 
