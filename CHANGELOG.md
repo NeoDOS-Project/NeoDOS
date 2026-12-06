@@ -33,8 +33,6 @@
   `FsckStatusDeep`, `/F /DEEP` repairs with deep verification, and `/F` keeps
   the legacy repair path.
 
-### Userland
-
 - **Automatic NXE metadata (#86)**: every `.nxe` now carries a
   `.note.neodos` note generated from its `Cargo.toml` by `neodev build`
   (product name, version, description, authors, license, architecture,
