@@ -61,7 +61,15 @@ const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const SHT_NOTE: u32 = 7;
 const NOTE_TYPE_META: u32 = 1;
-const NOTE_NAME: [u8; 8] = *b"NeoDOS\0\0";
+const NOTE_NAME: &[u8] = b"NeoDOS";
+
+/// ELF `namesz` includes the NUL terminator: `"NeoDOS\0"` is 7 bytes and is
+/// padded to 8; older images wrote 8. Accept both with trailing NUL padding.
+fn is_note_name(name: &[u8]) -> bool {
+    (name.len() == 7 || name.len() == 8)
+        && name.starts_with(NOTE_NAME)
+        && name[NOTE_NAME.len()..].iter().all(|&b| b == 0)
+}
 const NOTE_SECTION_NAME: &[u8] = b".note.neodos";
 
 const ELF_SHDR_SIZE: usize = 64;
@@ -312,19 +320,20 @@ fn parse_signature(note_offset: usize, note: &[u8]) -> Result<Option<SignatureRe
     let namesz = u32_at(note, 0).ok_or(NxeSigError::MalformedMetadata)? as usize;
     let descsz = u32_at(note, 4).ok_or(NxeSigError::MalformedMetadata)? as usize;
     let note_type = u32_at(note, 8).ok_or(NxeSigError::MalformedMetadata)?;
-    if note_type != NOTE_TYPE_META || namesz != NOTE_NAME.len() {
+    if note_type != NOTE_TYPE_META || !(namesz == 7 || namesz == 8) {
         return Err(NxeSigError::MalformedMetadata);
     }
     let name_start = 12;
     let name_end = name_start + namesz;
-    let desc_start = name_end;
+    // The descriptor starts at the next 4-byte boundary after the name.
+    let desc_start = name_start + ((namesz + 3) & !3);
     let desc_end = desc_start
         .checked_add(descsz)
         .ok_or(NxeSigError::MalformedMetadata)?;
     let name = note
         .get(name_start..name_end)
         .ok_or(NxeSigError::MalformedMetadata)?;
-    if name != NOTE_NAME {
+    if !is_note_name(name) {
         return Err(NxeSigError::MalformedMetadata);
     }
     let desc = note
