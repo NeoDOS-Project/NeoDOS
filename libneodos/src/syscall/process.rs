@@ -120,10 +120,11 @@ pub fn sys_cursor_blink(enabled: bool) -> Result<(), i64> {
     if r < 0 { Err(r) } else { Ok(()) }
 }
 
-/// sys_poll: poll file descriptors for readiness (RAX=59).
+/// sys_poll: poll file descriptors for readiness (RAX=24).
 /// `fds` — array of PollFd entries.
-/// `timeout_ms` — 0 = non-blocking, u64::MAX = infinite.
-/// Returns number of ready fds.
+/// `timeout_ms` — 0 = non-blocking, >0 = block up to that many ms. Negative
+/// values are reserved and treated as non-blocking (poll convention: 0 = no fd
+/// ready after the timeout). Returns number of ready fds.
 #[repr(C)]
 pub struct PollFd {
     pub fd: i32,
@@ -143,9 +144,21 @@ pub fn sys_poll(fds: &mut [PollFd], timeout_ms: u64) -> Result<usize, i64> {
     if r < 0 { Err(r) } else { Ok(r as usize) }
 }
 
-/// sys_sleep_ex: yield alertable — cede CPU, chequea APCs pendientes (RAX=41).
+/// sys_sleep_ex: alertable yield (RAX=3, no duration).
+/// Cedes the CPU and checks pending APCs. Kept for existing callers; use
+/// [`sys_sleep_ms`] to block for a bounded time.
 pub fn sys_sleep_ex() -> Result<(), i64> {
     let r = unsafe { ob_syscall_2!(3, 0u64, 0u64) };
+    if r < 0 { Err(r) } else { Ok(()) }
+}
+
+/// sys_sleep_ex with a duration in milliseconds (RAX=3, `RBX`=ms).
+///
+/// The thread blocks until the timer deadline expires (no busy-wait) and then
+/// returns `Ok(())`; expiry is not an error. `ms = 0` is the legacy cooperative
+/// yield.
+pub fn sys_sleep_ms(ms: u64) -> Result<(), i64> {
+    let r = unsafe { ob_syscall_2!(3, ms, 0u64) };
     if r < 0 { Err(r) } else { Ok(()) }
 }
 

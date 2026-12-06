@@ -19,7 +19,7 @@ pub mod snapshot;
 pub mod accounting;
 pub mod diag;
 
-pub use types::{Kthread, Eprocess, ThreadState, MmapRegion, KernelName, NAME_MAX, KERNEL_STACK_SIZE, IDLE_STACK_SIZE, IDLE_TIME_SLICE, PRIORITY_HIGH, PRIORITY_ABOVE_NORMAL, PRIORITY_NORMAL, PRIORITY_IDLE, PRIORITY_COUNT, TIME_SLICES, BOOT_TID, IDLE_TID, AGING_INTERVAL_TICKS, MAX_STARVATION_TICKS, TEB_SIZE, STACK_CANARY};
+pub use types::{Kthread, Eprocess, ThreadState, MmapRegion, KernelName, NAME_MAX, KERNEL_STACK_SIZE, IDLE_STACK_SIZE, IDLE_TIME_SLICE, PRIORITY_HIGH, PRIORITY_ABOVE_NORMAL, PRIORITY_NORMAL, PRIORITY_IDLE, PRIORITY_COUNT, TIME_SLICES, BOOT_TID, IDLE_TID, AGING_INTERVAL_TICKS, MAX_STARVATION_TICKS, TEB_SIZE, STACK_CANARY, WAIT_RESULT_NONE};
 pub use stack::{AlignedKStack, check_kernel_stack_canary, check_kernel_stack_canary_sized, kernel_stack_canary_addr, spawn_net_kthread, init_ring3_frame};
 pub use schedule::{sched_forensic_enable, sched_forensic_verbose_enable, sched_forensic_verbose};
 pub use snapshot::{
@@ -504,6 +504,8 @@ impl Scheduler {
             is_idle: false,
             is_kernel: true,
             yield_requested: false,
+            timed_out: core::sync::atomic::AtomicBool::new(false),
+            wait_timeout_result: core::sync::atomic::AtomicU64::new(WAIT_RESULT_NONE),
             name: KernelName::from_str("boot"),
         };
         eprocesses.push(Some(boot_eproc));
@@ -946,6 +948,8 @@ pub fn wake_thread_joiner(tid: u32) {
 }
 
 
+
+pub mod wait_result;
 
 pub mod tests;
 pub use tests::register_tests;

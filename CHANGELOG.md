@@ -6,6 +6,16 @@
 
 ### Kernel
 
+- **KWait finite timeouts (#283)**: `sys_ob_wait`'s `R8` timeout now reports a
+  distinct `-ETIMEDOUT` (`SyscallError::Timeout = 17`) instead of a spurious
+  success; `sys_poll` honours its `RDX` timeout by blocking with a finite
+  deadline, and `sys_sleep_ex` accepts a duration in `RBX` ms (`sys_sleep_ms`
+  in libneodos) with the legacy no-arg yield preserved. Deadlines are swept
+  from the timer tick through an IRQ-safe `try_lock` variant, so timed waits
+  wake without a NIC and without busy-waiting. `WaitReason::Sleep { id }` is a
+  new appended magic tag (per-TID id), and the timeout status is delivered in
+  the saved Ring 3 `RAX` slot on the return path.
+
 - **Quiet production logs**: per-keystroke `[READB]` traces and the periodic
   `[NET] netpump` snapshot are now `kdebug!` (suppressed at the default WARN
   level) instead of unconditional serial output. Boot milestones and warnings

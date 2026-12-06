@@ -506,28 +506,44 @@ pub(super) fn handler_wait_alertable(_regs: super::Registers) -> u64 {
     0
 }
 
-pub(super) fn handler_sleep_ex(_regs: super::Registers) -> u64 {
+/// RAX 3: sleep/yield. `RBX` = duration in milliseconds (0 = cooperative
+/// alertable yield, the legacy behaviour).
+///
+/// A non-zero duration blocks on `WaitReason::Sleep` with a finite deadline; the
+/// timer tick (`kwait::deadline_tick_try`) is the only waker, so there is no
+/// busy-wait. On expiry the call returns 0 (poll-style timeout, not an error).
+pub(super) fn handler_sleep_ex(regs: super::Registers) -> u64 {
     if crate::apc::has_pending_user_apcs() {
         crate::apc::dispatch_one_user_apc();
         return crate::apc::APC_ALERTED;
     }
-    crate::hal::without_interrupts(|| {
-        let s = crate::scheduler::current_scheduler();
-        let mut lock = s.lock();
-        let tid = lock.current_tid_for_this_cpu();
-        if tid > 0 {
-            if let Some(k) = lock.current_kthread_mut() {
-                // Phase 13-A: record yield intent; `syscall_try_resched`
-                // saves `rsp` and publishes the thread.
-                k.yield_requested = true;
+    let ms = regs.rbx;
+    if ms == 0 {
+        crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            let tid = lock.current_tid_for_this_cpu();
+            if tid > 0 {
+                if let Some(k) = lock.current_kthread_mut() {
+                    // Phase 13-A: record yield intent; `syscall_try_resched`
+                    // saves `rsp` and publishes the thread.
+                    k.yield_requested = true;
+                }
             }
+        });
+        set_need_resched();
+        if crate::apc::has_pending_user_apcs() {
+            crate::apc::dispatch_one_user_apc();
+            return crate::apc::APC_ALERTED;
         }
-    });
-    set_need_resched();
-    if crate::apc::has_pending_user_apcs() {
-        crate::apc::dispatch_one_user_apc();
-        return crate::apc::APC_ALERTED;
+        return 0;
     }
+
+    let deadline = crate::net::tcp::tcp_deadline_from_ms(ms);
+    let reason = crate::kwait::WaitReason::Sleep {
+        id: crate::scheduler::current_tid(),
+    };
+    let _armed = crate::kwait::kwait_block_with_deadline(reason, deadline);
     0
 }
 
@@ -592,10 +608,44 @@ pub(super) fn handler_driver_unload(regs: super::Registers) -> u64 {
 // Poll handler
 // ═══════════════════════════════════════════════════════════════════════
 
+/// Pick the KWait reason that will wake a blocking single-fd poll early.
+/// Returns `None` for objects without a dedicated readiness wait; the caller
+/// then falls back to `WaitReason::Sleep`.
+fn poll_wait_reason(
+    fd_entry: crate::handle::HandleEntry,
+    events: i16,
+) -> Option<crate::kwait::WaitReason> {
+    use crate::kwait::WaitReason;
+    if fd_entry.is_stdin() {
+        return Some(WaitReason::Keyboard {
+            vt: crate::scheduler::current_vt_num() as u32,
+        });
+    }
+    if fd_entry.is_pipe_read() {
+        return Some(WaitReason::PipeRead {
+            pipe_id: fd_entry.native_id().unwrap_or(0) as u16,
+        });
+    }
+    if fd_entry.obj_type() == Some(crate::object::ObType::Socket) {
+        let obj = crate::object::ob_lookup(fd_entry.object_id)?;
+        let sid = obj.native_id as u32;
+        // Write intent only when the caller asked for writability and not for
+        // readability; otherwise wait for the read/connect/accept side.
+        let want_write = events & POLLOUT != 0 && events & POLLIN == 0;
+        let reason = if want_write {
+            crate::net::socket::socket_write_wait_reason(sid)
+        } else {
+            crate::net::socket::socket_wait_reason(sid)
+        };
+        return reason.ok().flatten();
+    }
+    None
+}
+
 pub(super) fn handler_poll(regs: super::Registers) -> u64 {
     let fds_ptr = regs.rbx;
     let nfds = regs.rcx as usize;
-    let _timeout = regs.rdx as i64;
+    let timeout = regs.rdx as i64;
 
     if fds_ptr == 0 || nfds == 0 || nfds > 256 {
         return err_to_u64(SyscallError::Inval);
@@ -696,6 +746,32 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
         return err_to_u64(SyscallError::Fault);
     }
 
+    // Nothing ready: honour the timeout instead of returning immediately.
+    // A blocked poll ends with 0 (poll convention: no fd ready after the
+    // timeout), not an error. Single-fd polls also block on the object's own
+    // wait reason so readiness wakes them early; multi-fd polls can only use
+    // the timer (the caller re-evaluates readiness when it resumes).
+    if ready_count == 0 && timeout > 0 {
+        let reason = if nfds == 1 {
+            let fd_entry = fds[0];
+            if fd_entry.fd >= 0 {
+                let entry = current_handle_entry(fd_entry.fd as u8);
+                poll_wait_reason(entry, fd_entry.events)
+            } else {
+                None
+            }
+            .unwrap_or(crate::kwait::WaitReason::Sleep {
+                id: crate::scheduler::current_tid(),
+            })
+        } else {
+            crate::kwait::WaitReason::Sleep {
+                id: crate::scheduler::current_tid(),
+            }
+        };
+        let deadline = crate::net::tcp::tcp_deadline_from_ms(timeout as u64);
+        let _armed = crate::kwait::kwait_block_with_deadline(reason, deadline);
+    }
+
     ready_count
 }
 
@@ -759,5 +835,18 @@ pub fn register_mmap_tests() {
             handler_munmap(Registers::new(0, 0x2000_1000, 0x1000, 0, 0, 0)),
             err_to_u64(SyscallError::Inval)
         );
+    });
+
+    test_case!("sys_poll_rejects_invalid_args_before_blocking", {
+        // RBX=pfds_ptr, RCX=nfds, RDX=timeout_ms. Everything here must fail
+        // before the handler can arm a sleep deadline.
+        let invalid = [
+            Registers::new(0, 0, 1, 0, 0, 0),        // null buffer
+            Registers::new(0, 1, 0, 1, 0, 0),        // nfds == 0
+            Registers::new(0, 1, 257, 1, 0, 0),      // nfds > 256
+        ];
+        for regs in invalid {
+            test_eq!(handler_poll(regs), err_to_u64(SyscallError::Inval));
+        }
     });
 }

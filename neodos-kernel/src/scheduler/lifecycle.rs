@@ -786,6 +786,8 @@ impl Scheduler {
             is_idle: false,
             is_kernel: true,
             yield_requested: false,
+            timed_out: core::sync::atomic::AtomicBool::new(false),
+            wait_timeout_result: core::sync::atomic::AtomicU64::new(crate::scheduler::types::WAIT_RESULT_NONE),
             name: crate::scheduler::types::KernelName::from_path(name),
         };
 
