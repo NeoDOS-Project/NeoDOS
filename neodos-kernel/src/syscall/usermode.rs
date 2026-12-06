@@ -179,6 +179,13 @@ pub fn create_process_from_ob_path(
         buf
     };
 
+    // #88: reject malformed NXE headers before allocating a slot or mapping
+    // anything. Metadata is optional, so existing binaries without
+    // `.note.neodos` keep loading.
+    if crate::nxe::validate_nxe_and_report(&bin_data, vfs_path).is_err() {
+        return Err(CreateProcessError::InvalidElf);
+    }
+
     let slot = match crate::arch::x64::paging::alloc_user_slot() {
         Some(s) => s,
         None => return Err(CreateProcessError::NoMemory),

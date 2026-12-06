@@ -32,7 +32,7 @@ NXE binaries are standard ELF64 `ET_DYN` (Position-Independent Executable) for x
 
 ## 2. NeoDOS Metadata Note
 
-The `.note.neodos` ELF note section (type `PT_NOTE` / `SHT_NOTE`) carries metadata about the NXE binary. The kernel ELF loader ignores it. Tools read it for display and validation.
+The `.note.neodos` ELF note section (type `PT_NOTE` / `SHT_NOTE`) carries metadata about the NXE binary. Since #88 the kernel validates it before execution (see §2.1); tools read it for display and validation.
 
 ### Note header (ELF note format)
 
@@ -57,6 +57,44 @@ generator never duplicates it.
 | 2 | 2 | `length` (u16 LE) |
 | 4 | L | `value` |
 
+Entries are packed back-to-back until the descriptor is consumed; the
+descriptor itself is not padded. Unknown tags are skipped, so new tags remain
+forward-compatible.
+
+### Kernel validation (#88)
+
+`neodos-kernel/src/infra/nxe.rs` validates every NXE before it is mapped, in
+two layers:
+
+#### ELF layer (always required)
+
+| Check | Rejection reason |
+|-------|------------------|
+| `\x7fELF`, `ELFCLASS64`, `ELFDATA2LSB` | not an ELF64 little-endian image |
+| `e_version == 1` (`EV_CURRENT`) | unsupported ELF version |
+| `e_machine == 62`, `e_type ∈ {ET_EXEC, ET_DYN}` | wrong machine/type |
+| `e_ehsize == 64`, `e_phentsize == 56` | unexpected header layout |
+| Program-header table inside the file | truncated image |
+| At least one `PT_LOAD`, `p_filesz ≤ p_memsz`, data inside the file | missing/truncated loadable sections |
+| `e_entry` inside a `PT_LOAD` (a link-time entry of 0 is valid: the loader adds the slot base) | missing/invalid entry point |
+
+#### Metadata layer (only when a `NeoDOS` note is present)
+
+| Check | Rejection reason |
+|-------|------------------|
+| Note header (`namesz`/`descsz`/`type`) and padded name fit the segment | truncated note |
+| `namesz == 8`, name `"NeoDOS\0\0"`, `type == 1` (`NT_NEODOS_META`) | malformed or wrong note type |
+| Each TLV header fits the descriptor | truncated TLV |
+| Each `length` stays inside the descriptor | TLV length overflow |
+| `NEM_SUBSYSTEM` / `NEM_MANIFEST_FLAGS` = 4 bytes, `NEM_BUILD_TIMESTAMP` = 8 bytes | invalid tag length |
+| `NEM_PRODUCT_NAME` and `NEM_PRODUCT_VER` present and non-empty | missing required tag |
+
+Notes without a `NeoDOS` name (for example GNU build-id) are skipped. An image
+with **no** metadata note is still valid: metadata is optional, so previously
+built `.nxe` binaries keep loading unchanged. Rejections are reported through
+`kwarn!(LogSubsys::Elf, ...)` at most once every 5 seconds, with the number of
+suppressed errors, so a spawn loop cannot flood the serial log.
+
 ### Defined tags
 
 | Tag | ID | Type | Description |
@@ -77,6 +115,9 @@ generator never duplicates it.
 | `NEM_ORIGINAL_FILENAME` | 0x000E | String | Original .NXE filename |
 | `NEM_BUILD_TIMESTAMP` | 0x000F | u64 LE | Unix build timestamp |
 | `NEM_GIT_HASH` | 0x0010 | String | Git commit hash |
+
+`NEM_PRODUCT_NAME` and `NEM_PRODUCT_VER` are required when the note is
+present; every other tag is optional. Images without the note remain valid.
 
 ### Manifest flags
 
