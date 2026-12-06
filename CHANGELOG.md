@@ -6,6 +6,17 @@
 
 ### Kernel
 
+- **NXE Ed25519 signatures (#89)**: `.note.neodos` gains a real
+  `NEM_SIGNATURE` (`0x0011`, 64 bytes) verified by the kernel before
+  `load_elf`, over the whole file minus the signature bytes with a domain
+  separator. Policy
+  `\Registry\Machine\Software\NeoDOS\Security\NxeSignaturePolicy` is `off`
+  (default, warn-only), `warn` (one log per image) or `enforce` (reject with
+  `EPERM`); unsigned binaries keep loading under the default, while malformed
+  tags, duplicates and a missing trusted key are handled explicitly.
+  `libcrypto` 0.2.0 adds the `ed25519` feature (RFC 8032) and the new
+  `\...\NeoDOS\Security` key store is protected by the same DACL as `Trust`.
+
 - **PS/2 keyboard driver aligned with NeoKBD (#393)**: the orphan `ps2kbd.nem`
   NEM driver was removed. It tracked private `MODS`/`EXTENDED` state without
   receiving `EVENT_KEYBOARD_INPUT`, while IRQ1 decoded directly in `NeoKBD` —
@@ -28,6 +39,11 @@
   mode to Ring 3.
 
 ### Userland
+
+- **`nxesig` (#89)**: new host tool (`tools/nxesig`) that appends or rewrites
+  the `.note.neodos` signature TLV and signs deterministically, with `sign`,
+  `verify`, `info` and `keygen` commands. The development seed is documented
+  and must not be used for production; release images set `NXE_PUBLIC_KEY`.
 
 - **fsck.nxe 0.1.4 (#758)**: `/DEEP` verifies file content CRCs through
   `FsckStatusDeep`, `/F /DEEP` repairs with deep verification, and `/F` keeps
@@ -113,23 +129,7 @@ ABI de syscalls sin cambios (v8).
   present. libneodos 0.7.0 exposes `ob_power_plan_info`,
   `ob_power_set_plan` and `ob_power_set_policy`; `powercfg.nxe` 0.1.0 provides
   `/QUERY`, `/SET:<n>` and `/POLICY:<id>:<value>` in the three shipped locales.
-- **NXE Ed25519 signatures (#89)**: `.note.neodos` gains a real
-  `NEM_SIGNATURE` (`0x0011`, 64 bytes) verified by the kernel before
-  `load_elf`, over the whole file minus the signature bytes with a domain
-  separator. Policy
-  `\Registry\Machine\Software\NeoDOS\Security\NxeSignaturePolicy` is `off`
-  (default, warn-only), `warn` (one log per image) or `enforce` (reject with
-  `EPERM`); unsigned binaries keep loading under the default, while malformed
-  tags, duplicates and a missing trusted key are handled explicitly.
-  `libcrypto` 0.2.0 adds the `ed25519` feature (RFC 8032) and the new
-  `\...\NeoDOS\Security` key store is protected by the same DACL as `Trust`.
-
 ### Userland
-
-- **`nxesig` (#89)**: new host tool (`tools/nxesig`) that appends or rewrites
-  the `.note.neodos` signature TLV and signs deterministically, with `sign`,
-  `verify`, `info` and `keygen` commands. The development seed is documented
-  and must not be used for production; release images set `NXE_PUBLIC_KEY`.
 
 - **NeoCfg Power module (#98, #62)**: the Power module consumes the Ob
   power-plan API through `PowerOps`. It reports the active plan (marked and
