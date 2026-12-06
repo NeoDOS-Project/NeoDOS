@@ -28,10 +28,11 @@ NXE = ELF64 `ET_DYN` (PIE). The kernel loader in `elf.rs` only reads `PT_LOAD` s
 ```text
 Offset  Size  Field
 ──────  ────  ──────────────────────
-0       4     namesz: u32 = 8       ("NeoDOS\0\0")
+0       4     namesz: u32 = 7       ("NeoDOS\0")
 4       4     descsz: u32 = N       (metadata block size)
 8       4     type:  u32 = 1        (NT_NEODOS_META)
-12      8     name:  "NeoDOS\0\0"
+12      7     name:  "NeoDOS\0"
+19      1     pad:   0 (name area padded to 8)
 20      N     metadata block (TLV)
 ```
 
@@ -86,17 +87,18 @@ Repeated until the descriptor is consumed. All tags are **optional**. Unknown ta
 | 2 | `NOASLR` | Disable ASLR for this binary |
 | 3 | `SINGLETON` | Only one instance allowed |
 
-### 2.7 Linker script update
+### 2.7 Linker script and generation
 
-The `libneodos/user.ld` linker script is extended to include the `.note.neodos` section:
+The `libneodos/user.ld` linker script already maps `.note*` input sections into
+an output `.note` section, so a `#[link_section = ".note.neodos"]` static is
+placed by the linker if a crate chooses to emit one itself.
 
-```ld
-.note : {
-    *(.note*)
-}
-```
-
-The metadata is emitted from Rust code using `#[link_section = ".note.neodos"]` on a static byte array. A build helper macro (`nxe_metadata!`) generates the binary TLV blob automatically.
+The supported path is automatic generation, though: `neodev build` reads each
+crate's `Cargo.toml` (`[package]` plus `[package.metadata.nxe]`) after linking
+and injects the note into the resulting `.nxe`. Generation is deterministic,
+idempotent and fails the build with a clear error when required fields are
+missing. See `docs/userland/nxe-format.md` §4 for the field mapping and the
+`neodev nxe-meta` command.
 
 ---
 

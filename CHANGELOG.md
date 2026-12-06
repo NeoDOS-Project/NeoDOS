@@ -116,6 +116,19 @@ ABI de syscalls sin cambios (v8).
 
 ### Userland
 
+- **Automatic NXE metadata (#86)**: every `.nxe` now carries a
+  `.note.neodos` note generated from its `Cargo.toml` by `neodev build`
+  (product name, version, description, authors, license, architecture,
+  dependencies and `[package.metadata.nxe]` overrides such as subsystem,
+  language, minimum kernel and manifest flags). The note is emitted in
+  ascending tag order with no timestamp, so identical inputs give identical
+  bytes; a missing `package.name`/`package.version` or an unknown
+  `[package.metadata.nxe]` key fails the build with a path-qualified error.
+  Injection appends a `PT_NOTE` segment and a non-allocated `SHT_NOTE` section
+  without touching any `PT_LOAD`, so the kernel loader and image layout are
+  unchanged, and re-running it is a no-op. `neodev nxe-meta` exposes the same
+  generator for inspection (`--blob`) and manual injection (`--inject`).
+
 - **NeoCfg Power module (#98, #62)**: the Power module consumes the Ob
   power-plan API through `PowerOps`. It reports the active plan (marked and
   preselected among the three built-in plans), applies and persists a selected
