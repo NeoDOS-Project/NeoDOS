@@ -6,21 +6,6 @@
 
 ### Kernel
 
-- **`\Resource\` virtual Ob namespace (#87)**: `\Resource\<app>\<path>` is a
-  read-only view over an installed package, resolved by the kernel at
-  `ObOpen` time to `C:\Programs\<app>\resources\<path>`, then `res\`, then the
-  package root (the two documented `NEM_RES_DIR` values plus package-level
-  `config/`, `icons/` and custom `NEM_RES_DIR` directories). Path parsing
-  rejects `.`, `..`, drive letters, empty components and names over 48 bytes
-  with `EINVAL`; missing apps/files and directory targets return `ENOENT`;
-  `ACCESS_WRITE`/`ACCESS_DELETE` are denied with `EACCES` for every token and
-  `ObSetInfo(WriteContent)` refuses `\Resource\...` names. Handles are ordinary
-  `ObType::Filesystem` objects, so `ObQueryInfo(File)` and
-  `ObQueryInfo(ReadContent)` work unchanged; `\Resource` is a protected root
-  directory. Kernel tests cover parsing, traversal/absolute rejection,
-  `resources`/`res`/package-root resolution, read-only enforcement and missing
-  app/resource.
-
 - **PS/2 keyboard driver aligned with NeoKBD (#393)**: the orphan `ps2kbd.nem`
   NEM driver was removed. It tracked private `MODS`/`EXTENDED` state without
   receiving `EVENT_KEYBOARD_INPUT`, while IRQ1 decoded directly in `NeoKBD` —
@@ -43,13 +28,6 @@
   mode to Ring 3.
 
 ### Userland
-
-- **libneodos 0.8.0 — resource API (#87)**: `res::open(app, resource)`,
-  `res::read(fd, buf)` and `res::close(fd)` are the public spelling for
-  installed resources; `res_open_app` now builds `\Resource\<app>\<path>`
-  instead of a hardcoded VFS path and rejects traversal with `-EINVAL`.
-  `res_size` reads the `u64` size at offset 0 of `ObFileInfo`, so
-  `res_read_all` no longer reads the caller's whole scratch buffer.
 
 - **fsck.nxe 0.1.4 (#758)**: `/DEEP` verifies file content CRCs through
   `FsckStatusDeep`, `/F /DEEP` repairs with deep verification, and `/F` keeps
