@@ -3,26 +3,31 @@ use alloc::vec::Vec;
 const MODE_FILE: u16 = 0x80;
 use crate::kbd::{KbdLayoutInfo, KBD_SHIFT, KBD_CTRL, KBD_ALTGR};
 
+/// Sentinel for "no mapping" in the in-memory tables and in `.kbd` v2.
+pub const NONE: u32 = u32::MAX;
+/// Sentinel used by `.kbd` v1 files (the old 16-bit format).
+const NONE_V1: u16 = 0xFFFF;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct KeyEntry {
-    pub normal: u16,
-    pub shift: u16,
-    pub altgr: u16,
-    pub ctrl: u16,
+    pub normal: u32,
+    pub shift: u32,
+    pub altgr: u32,
+    pub ctrl: u32,
     pub flags: u8,
-    _pad: [u8; 7],
+    _pad: [u8; 3],
 }
 
 impl KeyEntry {
     pub const fn empty() -> Self {
         KeyEntry {
-            normal: 0xFFFF,
-            shift: 0xFFFF,
-            altgr: 0xFFFF,
-            ctrl: 0xFFFF,
+            normal: NONE,
+            shift: NONE,
+            altgr: NONE,
+            ctrl: NONE,
             flags: 0,
-            _pad: [0u8; 7],
+            _pad: [0u8; 3],
         }
     }
 }
@@ -30,9 +35,9 @@ impl KeyEntry {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ComposeEntry {
-    pub dead: u16,
-    pub base: u16,
-    pub result: u16,
+    pub dead: u32,
+    pub base: u32,
+    pub result: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -73,25 +78,27 @@ impl KbdLayout {
 }
 
 const KBD_MAGIC: [u8; 4] = [b'K', b'B', b'D', 0];
+const KBD_VERSION_V1: u32 = 1;
+const KBD_VERSION_V2: u32 = 2;
+const KBD_HEADER_LEN: usize = 60;
+const V1_KEY_ENTRY_LEN: usize = 16;
+const V2_KEY_ENTRY_LEN: usize = 20;
+const V1_COMPOSE_ENTRY_LEN: usize = 6;
+const V2_COMPOSE_ENTRY_LEN: usize = 12;
 
-pub fn load_kbd(path: &str) -> Result<KbdLayout, ()> {
-    let data: Vec<u8> = crate::globals::with_vfs(|vfs| -> Result<Vec<u8>, ()> {
-        let (drive_idx, node) = vfs.resolve_path(path).map_err(|_| ())?;
-        if node.mode & MODE_FILE == 0 {
-            return Err(());
-        }
-        // Size the buffer from the inode: layout files grow with their compose
-        // table, so a fixed cap would silently truncate them.
-        let mut buf = Vec::new();
-        buf.resize((node.size as usize).max(4096), 0u8);
-        let n = vfs.read(drive_idx, node.inode, 0, &mut buf).map_err(|_| ())?;
-        buf.truncate(n);
-        Ok(buf)
-    }).map_err(|_| ())?;
-    let buf: &[u8] = &data;
-    let size = data.len();
+fn v1_codepoint(value: u16) -> u32 {
+    if value == NONE_V1 {
+        NONE
+    } else {
+        value as u32
+    }
+}
 
-    if size < 16 {
+/// Parse a `.kbd` image. Version 1 stores 16-bit codepoints (`0xFFFF` = none);
+/// version 2 stores 32-bit codepoints (`u32::MAX` = none) and is required for
+/// characters outside the BMP.
+pub fn parse_kbd(buf: &[u8]) -> Result<KbdLayout, ()> {
+    if buf.len() < KBD_HEADER_LEN {
         return Err(());
     }
     if buf[..4] != KBD_MAGIC {
@@ -99,7 +106,7 @@ pub fn load_kbd(path: &str) -> Result<KbdLayout, ()> {
     }
 
     let version = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-    if version != 1 {
+    if version != KBD_VERSION_V1 && version != KBD_VERSION_V2 {
         return Err(());
     }
 
@@ -122,38 +129,80 @@ pub fn load_kbd(path: &str) -> Result<KbdLayout, ()> {
     let sc_count = u32::from_le_bytes(buf[56..60].try_into().unwrap()) as usize;
     let sc_count = sc_count.min(256);
 
-    // Key table starts at byte 60
-    let mut offset = 60usize;
+    // Key table starts at byte 60; the entry width depends on the version.
+    let mut offset = KBD_HEADER_LEN;
     for i in 0..sc_count {
-        if offset + 16 > size { break; }
-        let normal = u16::from_le_bytes(buf[offset..offset+2].try_into().unwrap());
-        let shift = u16::from_le_bytes(buf[offset+2..offset+4].try_into().unwrap());
-        let altgr = u16::from_le_bytes(buf[offset+4..offset+6].try_into().unwrap());
-        let ctrl = u16::from_le_bytes(buf[offset+6..offset+8].try_into().unwrap());
-        let flags = buf[offset+8];
-        layout.entries[i] = KeyEntry {
-            normal, shift, altgr, ctrl,
-            flags,
-            _pad: [0u8; 7],
-        };
-        offset += 16;
+        if version == KBD_VERSION_V1 {
+            if offset + V1_KEY_ENTRY_LEN > buf.len() { break; }
+            let normal = v1_codepoint(u16::from_le_bytes(buf[offset..offset+2].try_into().unwrap()));
+            let shift = v1_codepoint(u16::from_le_bytes(buf[offset+2..offset+4].try_into().unwrap()));
+            let altgr = v1_codepoint(u16::from_le_bytes(buf[offset+4..offset+6].try_into().unwrap()));
+            let ctrl = v1_codepoint(u16::from_le_bytes(buf[offset+6..offset+8].try_into().unwrap()));
+            let flags = buf[offset+8];
+            layout.entries[i] = KeyEntry {
+                normal, shift, altgr, ctrl,
+                flags,
+                _pad: [0u8; 3],
+            };
+            offset += V1_KEY_ENTRY_LEN;
+        } else {
+            if offset + V2_KEY_ENTRY_LEN > buf.len() { break; }
+            let normal = u32::from_le_bytes(buf[offset..offset+4].try_into().unwrap());
+            let shift = u32::from_le_bytes(buf[offset+4..offset+8].try_into().unwrap());
+            let altgr = u32::from_le_bytes(buf[offset+8..offset+12].try_into().unwrap());
+            let ctrl = u32::from_le_bytes(buf[offset+12..offset+16].try_into().unwrap());
+            let flags = buf[offset+16];
+            layout.entries[i] = KeyEntry {
+                normal, shift, altgr, ctrl,
+                flags,
+                _pad: [0u8; 3],
+            };
+            offset += V2_KEY_ENTRY_LEN;
+        }
     }
 
     // Compose count
-    if offset + 4 > size { return Ok(layout); }
+    if offset + 4 > buf.len() { return Ok(layout); }
     let compose_count = u32::from_le_bytes(buf[offset..offset+4].try_into().unwrap()) as usize;
     offset += 4;
 
     for _ in 0..compose_count {
-        if offset + 6 > size { break; }
-        let dead = u16::from_le_bytes(buf[offset..offset+2].try_into().unwrap());
-        let base = u16::from_le_bytes(buf[offset+2..offset+4].try_into().unwrap());
-        let result = u16::from_le_bytes(buf[offset+4..offset+6].try_into().unwrap());
-        layout.compose.push(ComposeEntry { dead, base, result });
-        offset += 6;
+        if version == KBD_VERSION_V1 {
+            if offset + V1_COMPOSE_ENTRY_LEN > buf.len() { break; }
+            let dead = v1_codepoint(u16::from_le_bytes(buf[offset..offset+2].try_into().unwrap()));
+            let base = v1_codepoint(u16::from_le_bytes(buf[offset+2..offset+4].try_into().unwrap()));
+            let result = v1_codepoint(u16::from_le_bytes(buf[offset+4..offset+6].try_into().unwrap()));
+            layout.compose.push(ComposeEntry { dead, base, result });
+            offset += V1_COMPOSE_ENTRY_LEN;
+        } else {
+            if offset + V2_COMPOSE_ENTRY_LEN > buf.len() { break; }
+            let dead = u32::from_le_bytes(buf[offset..offset+4].try_into().unwrap());
+            let base = u32::from_le_bytes(buf[offset+4..offset+8].try_into().unwrap());
+            let result = u32::from_le_bytes(buf[offset+8..offset+12].try_into().unwrap());
+            layout.compose.push(ComposeEntry { dead, base, result });
+            offset += V2_COMPOSE_ENTRY_LEN;
+        }
     }
 
     Ok(layout)
+}
+
+pub fn load_kbd(path: &str) -> Result<KbdLayout, ()> {
+    let data: Vec<u8> = crate::globals::with_vfs(|vfs| -> Result<Vec<u8>, ()> {
+        let (drive_idx, node) = vfs.resolve_path(path).map_err(|_| ())?;
+        if node.mode & MODE_FILE == 0 {
+            return Err(());
+        }
+        // Size the buffer from the inode: layout files grow with their compose
+        // table, so a fixed cap would silently truncate them.
+        let mut buf = Vec::new();
+        buf.resize((node.size as usize).max(4096), 0u8);
+        let n = vfs.read(drive_idx, node.inode, 0, &mut buf).map_err(|_| ())?;
+        buf.truncate(n);
+        Ok(buf)
+    }).map_err(|_| ())?;
+
+    parse_kbd(&data)
 }
 
 pub fn load_layouts() -> usize {
@@ -211,17 +260,17 @@ pub fn load_layouts() -> usize {
 /// layout usable for line input without dropping any locale-specific key.
 pub(crate) fn merge_missing_entries(layout: &mut KbdLayout, builtin: &[KeyEntry; 256]) {
     for (entry, fallback) in layout.entries.iter_mut().zip(builtin.iter()) {
-        if entry.normal == 0xFFFF
-            && entry.shift == 0xFFFF
-            && entry.altgr == 0xFFFF
-            && entry.ctrl == 0xFFFF
+        if entry.normal == NONE
+            && entry.shift == NONE
+            && entry.altgr == NONE
+            && entry.ctrl == NONE
         {
             *entry = *fallback;
         }
     }
 }
 
-pub fn lookup_codepoint(layout: &KbdLayout, scancode: u8, modifiers: u8) -> Option<u16> {
+pub fn lookup_codepoint(layout: &KbdLayout, scancode: u8, modifiers: u8) -> Option<u32> {
     let idx = scancode as usize;
     if idx >= 256 { return None; }
     let entry = &layout.entries[idx];
@@ -229,13 +278,13 @@ pub fn lookup_codepoint(layout: &KbdLayout, scancode: u8, modifiers: u8) -> Opti
     let use_shift = (modifiers & KBD_SHIFT) != 0;
     let use_ctrl = (modifiers & KBD_CTRL) != 0;
 
-    let cp = if use_ctrl && entry.ctrl != 0xFFFF {
+    let cp = if use_ctrl && entry.ctrl != NONE {
         entry.ctrl
-    } else if use_altgr && entry.altgr != 0xFFFF {
+    } else if use_altgr && entry.altgr != NONE {
         entry.altgr
-    } else if use_shift && entry.shift != 0xFFFF {
+    } else if use_shift && entry.shift != NONE {
         entry.shift
-    } else if entry.normal != 0xFFFF {
+    } else if entry.normal != NONE {
         entry.normal
     } else {
         return None;
@@ -243,9 +292,9 @@ pub fn lookup_codepoint(layout: &KbdLayout, scancode: u8, modifiers: u8) -> Opti
 
     // Apply CapsLock for letters
     let cp = if (modifiers & crate::kbd::KBD_CAPS) != 0 {
-        if cp >= b'a' as u16 && cp <= b'z' as u16 {
+        if cp >= b'a' as u32 && cp <= b'z' as u32 {
             cp - 32
-        } else if cp >= b'A' as u16 && cp <= b'Z' as u16 {
+        } else if cp >= b'A' as u32 && cp <= b'Z' as u32 {
             cp + 32
         } else {
             cp
@@ -271,94 +320,94 @@ pub fn is_dead_key(layout: &KbdLayout, scancode: u8, modifiers: u8) -> bool {
 }
 
 /// Compose `base` with a pending `dead` key using `layout`'s compose table.
-pub fn compose_in(layout: &KbdLayout, dead: u16, base: u16) -> u16 {
+pub fn compose_in(layout: &KbdLayout, dead: u32, base: u32) -> u32 {
     for entry in &layout.compose {
         if entry.dead == dead && entry.base == base {
             return entry.result;
         }
     }
     // No compose match found; return the base character (or itself).
-    if dead == base { dead } else { b'?' as u16 }
+    if dead == base { dead } else { b'?' as u32 }
 }
 
-pub fn compose(dead: u16, base: u16) -> u16 {
+pub fn compose(dead: u32, base: u32) -> u32 {
     let kbd = crate::kbd::KBD.lock();
     match kbd.active_layout() {
         Some(layout) => compose_in(layout, dead, base),
-        None => if dead == base { dead } else { b'?' as u16 },
+        None => if dead == base { dead } else { b'?' as u32 },
     }
 }
 
 fn builtin_us_layout() -> [KeyEntry; 256] {
     let mut entries = [KeyEntry::empty(); 256];
     // Basic US keyboard layout (scancode set 1)
-    let us_map: [(u8, u16, u16); 66] = [
+    let us_map: [(u8, u32, u32); 66] = [
         (0x01, 0x1B, 0x1B), // Escape
-        (0x02, b'1' as u16, b'!' as u16),
-        (0x03, b'2' as u16, b'@' as u16),
-        (0x04, b'3' as u16, b'#' as u16),
-        (0x05, b'4' as u16, b'$' as u16),
-        (0x06, b'5' as u16, b'%' as u16),
-        (0x07, b'6' as u16, b'^' as u16),
-        (0x08, b'7' as u16, b'&' as u16),
-        (0x09, b'8' as u16, b'*' as u16),
-        (0x0A, b'9' as u16, b'(' as u16),
-        (0x0B, b'0' as u16, b')' as u16),
-        (0x0C, b'-' as u16, b'_' as u16),
-        (0x0D, b'=' as u16, b'+' as u16),
+        (0x02, b'1' as u32, b'!' as u32),
+        (0x03, b'2' as u32, b'@' as u32),
+        (0x04, b'3' as u32, b'#' as u32),
+        (0x05, b'4' as u32, b'$' as u32),
+        (0x06, b'5' as u32, b'%' as u32),
+        (0x07, b'6' as u32, b'^' as u32),
+        (0x08, b'7' as u32, b'&' as u32),
+        (0x09, b'8' as u32, b'*' as u32),
+        (0x0A, b'9' as u32, b'(' as u32),
+        (0x0B, b'0' as u32, b')' as u32),
+        (0x0C, b'-' as u32, b'_' as u32),
+        (0x0D, b'=' as u32, b'+' as u32),
         (0x0E, 0x08, 0x08), // Backspace
-        (0x0F, b'\t' as u16, b'\t' as u16), // Tab
-        (0x10, b'q' as u16, b'Q' as u16),
-        (0x11, b'w' as u16, b'W' as u16),
-        (0x12, b'e' as u16, b'E' as u16),
-        (0x13, b'r' as u16, b'R' as u16),
-        (0x14, b't' as u16, b'T' as u16),
-        (0x15, b'y' as u16, b'Y' as u16),
-        (0x16, b'u' as u16, b'U' as u16),
-        (0x17, b'i' as u16, b'I' as u16),
-        (0x18, b'o' as u16, b'O' as u16),
-        (0x19, b'p' as u16, b'P' as u16),
-        (0x1A, b'[' as u16, b'{' as u16),
-        (0x1B, b']' as u16, b'}' as u16),
-        (0x1C, b'\n' as u16, b'\n' as u16), // Enter
-        (0x1E, b'a' as u16, b'A' as u16),
-        (0x1F, b's' as u16, b'S' as u16),
-        (0x20, b'd' as u16, b'D' as u16),
-        (0x21, b'f' as u16, b'F' as u16),
-        (0x22, b'g' as u16, b'G' as u16),
-        (0x23, b'h' as u16, b'H' as u16),
-        (0x24, b'j' as u16, b'J' as u16),
-        (0x25, b'k' as u16, b'K' as u16),
-        (0x26, b'l' as u16, b'L' as u16),
-        (0x27, b';' as u16, b':' as u16),
-        (0x28, b'\'' as u16, b'"' as u16),
-        (0x29, b'`' as u16, b'~' as u16),
-        (0x2B, b'\\' as u16, b'|' as u16),
-        (0x2C, b'z' as u16, b'Z' as u16),
-        (0x2D, b'x' as u16, b'X' as u16),
-        (0x2E, b'c' as u16, b'C' as u16),
-        (0x2F, b'v' as u16, b'V' as u16),
-        (0x30, b'b' as u16, b'B' as u16),
-        (0x31, b'n' as u16, b'N' as u16),
-        (0x32, b'm' as u16, b'M' as u16),
-        (0x33, b',' as u16, b'<' as u16),
-        (0x34, b'.' as u16, b'>' as u16),
-        (0x35, b'/' as u16, b'?' as u16),
-        (0x39, b' ' as u16, b' ' as u16), // Space
-        (0x37, b'*' as u16, b'*' as u16), // Numpad *
-        (0x4A, b'-' as u16, b'-' as u16), // Numpad -
-        (0x4E, b'+' as u16, b'+' as u16), // Numpad +
-        (0x47, b'7' as u16, b'7' as u16), // Numpad 7
-        (0x48, b'8' as u16, b'8' as u16),
-        (0x49, b'9' as u16, b'9' as u16),
-        (0x4B, b'4' as u16, b'4' as u16),
-        (0x4C, b'5' as u16, b'5' as u16),
-        (0x4D, b'6' as u16, b'6' as u16),
-        (0x4F, b'1' as u16, b'1' as u16),
-        (0x50, b'2' as u16, b'2' as u16),
-        (0x51, b'3' as u16, b'3' as u16),
-        (0x52, b'0' as u16, b'0' as u16),
-        (0x53, b'.' as u16, b'.' as u16), // Numpad .
+        (0x0F, b'\t' as u32, b'\t' as u32), // Tab
+        (0x10, b'q' as u32, b'Q' as u32),
+        (0x11, b'w' as u32, b'W' as u32),
+        (0x12, b'e' as u32, b'E' as u32),
+        (0x13, b'r' as u32, b'R' as u32),
+        (0x14, b't' as u32, b'T' as u32),
+        (0x15, b'y' as u32, b'Y' as u32),
+        (0x16, b'u' as u32, b'U' as u32),
+        (0x17, b'i' as u32, b'I' as u32),
+        (0x18, b'o' as u32, b'O' as u32),
+        (0x19, b'p' as u32, b'P' as u32),
+        (0x1A, b'[' as u32, b'{' as u32),
+        (0x1B, b']' as u32, b'}' as u32),
+        (0x1C, b'\n' as u32, b'\n' as u32), // Enter
+        (0x1E, b'a' as u32, b'A' as u32),
+        (0x1F, b's' as u32, b'S' as u32),
+        (0x20, b'd' as u32, b'D' as u32),
+        (0x21, b'f' as u32, b'F' as u32),
+        (0x22, b'g' as u32, b'G' as u32),
+        (0x23, b'h' as u32, b'H' as u32),
+        (0x24, b'j' as u32, b'J' as u32),
+        (0x25, b'k' as u32, b'K' as u32),
+        (0x26, b'l' as u32, b'L' as u32),
+        (0x27, b';' as u32, b':' as u32),
+        (0x28, b'\'' as u32, b'"' as u32),
+        (0x29, b'`' as u32, b'~' as u32),
+        (0x2B, b'\\' as u32, b'|' as u32),
+        (0x2C, b'z' as u32, b'Z' as u32),
+        (0x2D, b'x' as u32, b'X' as u32),
+        (0x2E, b'c' as u32, b'C' as u32),
+        (0x2F, b'v' as u32, b'V' as u32),
+        (0x30, b'b' as u32, b'B' as u32),
+        (0x31, b'n' as u32, b'N' as u32),
+        (0x32, b'm' as u32, b'M' as u32),
+        (0x33, b',' as u32, b'<' as u32),
+        (0x34, b'.' as u32, b'>' as u32),
+        (0x35, b'/' as u32, b'?' as u32),
+        (0x39, b' ' as u32, b' ' as u32), // Space
+        (0x37, b'*' as u32, b'*' as u32), // Numpad *
+        (0x4A, b'-' as u32, b'-' as u32), // Numpad -
+        (0x4E, b'+' as u32, b'+' as u32), // Numpad +
+        (0x47, b'7' as u32, b'7' as u32), // Numpad 7
+        (0x48, b'8' as u32, b'8' as u32),
+        (0x49, b'9' as u32, b'9' as u32),
+        (0x4B, b'4' as u32, b'4' as u32),
+        (0x4C, b'5' as u32, b'5' as u32),
+        (0x4D, b'6' as u32, b'6' as u32),
+        (0x4F, b'1' as u32, b'1' as u32),
+        (0x50, b'2' as u32, b'2' as u32),
+        (0x51, b'3' as u32, b'3' as u32),
+        (0x52, b'0' as u32, b'0' as u32),
+        (0x53, b'.' as u32, b'.' as u32), // Numpad .
     ];
     for (sc, normal, shift) in &us_map {
         let idx = *sc as usize;
