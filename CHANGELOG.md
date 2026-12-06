@@ -83,7 +83,23 @@ ABI de syscalls sin cambios (v8).
   `ob_power_set_plan` and `ob_power_set_policy`; `powercfg.nxe` 0.1.0 provides
   `/QUERY`, `/SET:<n>` and `/POLICY:<id>:<value>` in the three shipped locales.
 
+- **NE2 FSCK detects corruption and preserves snapshots (#758)**: `fsck` now
+  walks every snapshot root and the security table, tracks per-domain block
+  ownership to report overlapping extents and doubly-referenced blocks, and
+  validates directory entries (`size <= extent_count*4096`, `inline_len <= 16`,
+  names matching B-tree keys, strictly increasing keys). `--deep` reads file
+  content and compares its CRC32 instead of being ignored. Repair keeps
+  `snapshot_table_lba`, the security tree and the rest of the reserved
+  superblock fields, and aborts without writing when a snapshot tree cannot be
+  fully enumerated; it still never deletes directory entries. New
+  `ObInfoClass::FsckStatusDeep` (55) and `FsckRepair` payload bit1 expose deep
+  mode to Ring 3.
+
 ### Userland
+
+- **fsck.nxe 0.1.4 (#758)**: `/DEEP` verifies file content CRCs through
+  `FsckStatusDeep`, `/F /DEEP` repairs with deep verification, and `/F` keeps
+  the legacy repair path.
 
 - **NeoCfg Power module (#98, #62)**: the Power module consumes the Ob
   power-plan API through `PowerOps`. It reports the active plan (marked and

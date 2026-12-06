@@ -183,12 +183,14 @@ pub trait FsckTrait {
 
 | Module | Filesystem | Checks |
 | -------- | ----------- | -------- |
-| `fsck/ne2.rs` | NeoFS v2 (NE2) | superblock magic + checksum, B-tree node CRC32, freelist coherency; repair rebuilds the superblock counters/freelist |
+| `fsck/ne2.rs` | NeoFS v2 (NE2) | superblock magic + checksum, B-tree node CRC32, every snapshot/security tree, DirEntry bounds, duplicate/out-of-order keys, overlapping extents, freelist coherency; `--deep` verifies file content CRCs. Repair rebuilds the superblock counters/freelist while preserving snapshot/security roots, and aborts if a snapshot tree cannot be enumerated |
 | `fsck/fat32.rs` | FAT32 | BPB geometry, FAT chain validity, cross-linked clusters, orphaned clusters; repair frees orphans |
 
 Each filesystem hooks into the VFS `FileSystem::fsck()` method, which the
 Object Manager exposes through `ObInfoClass::FsckStatus` (read-only check) and
-`ObSetInfoClass::FsckRepair` (repair). The Ring 3 `fsck.nxe` binary drives both.
+`ObSetInfoClass::FsckRepair` (repair) and `ObInfoClass::FsckStatusDeep`
+(content CRC verification). The Ring 3 `fsck.nxe` binary drives them
+(`/F`, `/DEEP`).
 `FsckStats` reports total/used/free blocks, node/dir/file counts, errors,
 warnings and the number of repaired issues.
 
