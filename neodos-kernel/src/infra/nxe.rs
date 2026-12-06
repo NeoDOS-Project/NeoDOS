@@ -46,8 +46,16 @@ const PT_NOTE: u32 = 4;
 /// `NT_NEODOS_META` — type of the NeoDOS metadata note.
 pub const NT_NEODOS_META: u32 = 1;
 
-/// Note name, including the two NUL bytes implied by `namesz = 8`.
-const NEODOS_NOTE_NAME: [u8; 8] = *b"NeoDOS\0\0";
+/// Note owner name. ELF stores `namesz` including the terminating NUL, so
+/// spec-correct producers emit 7 (`"NeoDOS\0"`) and pad to 8; older images
+/// emitted 8. Both are accepted, with any bytes after the name NUL.
+const NEODOS_NOTE_NAME: &[u8] = b"NeoDOS";
+
+fn is_neodos_note_name(name: &[u8]) -> bool {
+    (name.len() == 7 || name.len() == 8)
+        && name.starts_with(NEODOS_NOTE_NAME)
+        && name[NEODOS_NOTE_NAME.len()..].iter().all(|&b| b == 0)
+}
 
 // ── Metadata tags (see docs/userland/nxe-format.md) ──
 
@@ -350,11 +358,10 @@ fn scan_neodos_note(segment: &[u8]) -> Result<Option<&[u8]>, NxeValidationError>
             return Err(NxeValidationError::NoteTruncated);
         }
 
-        let is_neodos = namesz == NEODOS_NOTE_NAME.len()
-            && segment
-                .get(name_start..name_start + namesz)
-                .map(|name| name == NEODOS_NOTE_NAME)
-                .unwrap_or(false);
+        let is_neodos = segment
+            .get(name_start..name_start + namesz)
+            .map(is_neodos_note_name)
+            .unwrap_or(false);
 
         if is_neodos {
             if ntype != NT_NEODOS_META {
@@ -513,10 +520,12 @@ fn tlv(tag: u16, value: &[u8]) -> Vec<u8> {
 
 fn metadata_note(desc: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&(NEODOS_NOTE_NAME.len() as u32).to_le_bytes());
+    // namesz includes the NUL terminator: `"NeoDOS\0"` is 7 bytes.
+    out.extend_from_slice(&7u32.to_le_bytes());
     out.extend_from_slice(&(desc.len() as u32).to_le_bytes());
     out.extend_from_slice(&NT_NEODOS_META.to_le_bytes());
-    out.extend_from_slice(&NEODOS_NOTE_NAME);
+    out.extend_from_slice(NEODOS_NOTE_NAME);
+    out.push(0); // NUL terminator + one pad byte to the 4-byte name boundary
     out.extend_from_slice(desc);
     out
 }
@@ -615,6 +624,16 @@ pub fn register_nxe_tests() {
         let info = validate_nxe(&raw);
         test_true!(info.is_ok());
         test_true!(info.unwrap().note_present);
+    });
+
+    test_case!("nxe_accept_legacy_eight_byte_note_name", {
+        // Older producers wrote namesz=8 ("NeoDOS\0\0"). The bytes after the
+        // name NUL are padding, so both 7 and 8 must be accepted.
+        let desc = valid_desc();
+        let mut note = metadata_note(&desc);
+        note[0..4].copy_from_slice(&8u32.to_le_bytes());
+        let raw = build_nxe(0x1000, Some(&note));
+        test_true!(validate_nxe(&raw).unwrap().note_present);
     });
 
     test_case!("nxe_reject_bad_magic", {

@@ -28,7 +28,7 @@ NXE = ELF64 `ET_DYN` (PIE). The kernel loader in `elf.rs` maps `PT_LOAD` segment
 ```text
 Offset  Size  Field
 ──────  ────  ──────────────────────
-0       4     namesz: u32 = 7       ("NeoDOS\0")
+0       4     namesz: u32 = 7       ("NeoDOS\0", padded to 8)
 4       4     descsz: u32 = N       (metadata block size)
 8       4     type:  u32 = 1        (NT_NEODOS_META)
 12      7     name:  "NeoDOS\0"

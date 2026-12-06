@@ -38,7 +38,7 @@ The `.note.neodos` ELF note section (type `PT_NOTE` / `SHT_NOTE`) carries metada
 
 | Offset | Size | Field | Value |
 |--------|------|-------|-------|
-| 0 | 4 | `namesz` | 7 (`"NeoDOS\0"`) |
+| 0 | 4 | `namesz` | 7 (`"NeoDOS\0"`), padded to 8 (legacy `8` accepted) |
 | 4 | 4 | `descsz` | N (metadata block size) |
 | 8 | 4 | `type` | 1 (`NT_NEODOS_META`) |
 | 12 | 7 | `name` | `"NeoDOS\0"` |
@@ -83,7 +83,7 @@ two layers:
 | Check | Rejection reason |
 |-------|------------------|
 | Note header (`namesz`/`descsz`/`type`) and padded name fit the segment | truncated note |
-| `namesz == 8`, name `"NeoDOS\0\0"`, `type == 1` (`NT_NEODOS_META`) | malformed or wrong note type |
+| `namesz` 7 or legacy 8, name `"NeoDOS\0"`, `type == 1` (`NT_NEODOS_META`) | malformed or wrong note type |
 | Each TLV header fits the descriptor | truncated TLV |
 | Each `length` stays inside the descriptor | TLV length overflow |
 | `NEM_SUBSYSTEM` / `NEM_MANIFEST_FLAGS` = 4 bytes, `NEM_BUILD_TIMESTAMP` = 8 bytes | invalid tag length |
