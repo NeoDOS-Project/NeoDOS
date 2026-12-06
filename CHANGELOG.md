@@ -2,7 +2,11 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
-## Unreleased
+## v0.56.3 — 2026-12-06
+
+17 commits desde v0.56.2. Estabilidad (timer/APIC sin HPET, poweroff/reboot,
+locks de red, timeouts de KWait), validación NE2 y planes de energía por Ob.
+ABI de syscalls sin cambios (v8).
 
 ### Kernel
 

@@ -22,7 +22,7 @@ pub struct FramebufferInfo {
 }
 
 const BOOTINFO_MAGIC: u32 = 0x4E444F53; // "NDOS" in ASCII
-const BOOT_VERSION: u32 = (56) << 8 | 2; // must match KERNEL_VERSION_CODE (v0.56.2)
+const BOOT_VERSION: u32 = (56) << 8 | 3; // must match KERNEL_VERSION_CODE (v0.56.3)
 
 #[repr(C)]
 pub struct BootInfo {

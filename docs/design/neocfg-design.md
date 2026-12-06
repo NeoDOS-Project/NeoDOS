@@ -2,7 +2,7 @@
 
 > **Versión:** v0.1
 > **Estado:** Diseño completo
-> **Versión de NeoDOS:** v0.56.2+ (Power usa la API de planes del Power Manager; Locale usa el runtime i18n NLTv3)
+> **Versión de NeoDOS:** v0.56.3+ (Power usa la API de planes del Power Manager; Locale usa el runtime i18n NLTv3)
 > **Precedencia:** Este documento es la especificación. No se implementa código hasta aprobación.
 
 ---
