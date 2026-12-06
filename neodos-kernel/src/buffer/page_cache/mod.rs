@@ -35,6 +35,10 @@ pub struct CacheStats {
     pub pending_writes: usize,
     pub hash_table_len: usize,
     pub hash_table_capacity: usize,
+    /// Dirty pages discarded by an explicit invalidation (the device write
+    /// that triggered it is authoritative). Eviction never discards: it either
+    /// writes the page back or fails.
+    pub dirty_discards: u64,
 }
 
 
@@ -54,6 +58,7 @@ pub struct PageCache {
     dirty_flushes: u64,
     readahead_hits: u64,
     dirty_count: u16,
+    dirty_discards: u64,
 }
 
 impl PageCache {
@@ -72,6 +77,7 @@ impl PageCache {
             dirty_flushes: 0,
             readahead_hits: 0,
             dirty_count: 0,
+            dirty_discards: 0,
         }
     }
 
@@ -137,7 +143,7 @@ impl PageCache {
                 id
             } else {
                 self.misses += 1;
-                self.evict_slot(id, dev_tag, dev);
+                self.evict_slot(id, dev_tag, dev)?;
                 let id = self.evict_lru(dev_tag, dev)?;
                 self.populate_slot(id, data_lba, dev_tag, make_inode_key(drive_id, inode, block_num), dev)?;
                 id
@@ -170,7 +176,7 @@ impl PageCache {
                 id
             } else {
                 self.misses += 1;
-                self.evict_slot(id, dev_tag, dev);
+                self.evict_slot(id, dev_tag, dev)?;
                 let id = self.evict_lru(dev_tag, dev)?;
                 self.populate_slot(id, data_lba, dev_tag, make_inode_key(drive_id, inode, block_num), dev)?;
                 id
@@ -333,42 +339,47 @@ impl PageCache {
 
     // ── Invalidation ───────────────────────────────────────────────
 
-    pub fn invalidate_inode(&mut self, drive_id: u8, inode: u32) {
-        for i in 0..CACHE_SIZE {
-            if self.slots[i].valid {
-                let k = self.slots[i].inode_key;
-                if k == 0 { continue; }
-                let slot_drive = (k >> 56) as u8;
-                let slot_inode = ((k >> 32) as u32) & 0x00FF_FFFF;
-                if slot_drive == drive_id && slot_inode == inode {
-                    if self.slots[i].dirty {
-                        self.dirty_count = self.dirty_count.saturating_sub(1);
-                    }
-                    let (lba, owner) = (self.slots[i].lba, self.slots[i].dev_tag);
-                    self.unlink_lru(i as u16);
-                    self.hash.remove(page_key(owner, lba));
-                    self.slots[i] = EMPTY_SLOT;
+    pub fn invalidate_inode(&mut self, dev_tag: u64, drive_id: u8, inode: u32) {
+        let mut i = 0usize;
+        while i < CACHE_SIZE {
+            let matches = {
+                let s = &self.slots[i];
+                if !s.valid || s.dev_tag != dev_tag {
+                    false
+                } else {
+                    let k = s.inode_key;
+                    k != 0
+                        && (k >> 56) as u8 == drive_id
+                        && ((k >> 32) as u32) & 0x00FF_FFFF == inode
                 }
+            };
+            if matches {
+                self.discard_slot(i);
+            } else {
+                i += 1;
             }
         }
     }
 
-    /// Invalidate cached pages that overlap with [start_lba, end_lba).
-    /// Direct writes (B-tree nodes) go through raw device; we must evict
-    /// stale page cache entries so future reads get the fresh data.
-    pub fn invalidate_range(&mut self, start_lba: u64, end_lba: u64) {
+    /// Invalidate cached pages of `dev_tag` that overlap with
+    /// `[start_lba, end_lba)`. Direct writes (B-tree nodes) go through the raw
+    /// device; we must evict stale page cache entries so future reads get the
+    /// fresh data.
+    ///
+    /// Scoped by device on purpose: the raw write happened on `dev_tag`, so
+    /// another device's page at the same LBA is unrelated and must not be
+    /// dropped (it could hold unflushed writes, #709).
+    pub fn invalidate_range(&mut self, dev_tag: u64, start_lba: u64, end_lba: u64) {
         let page_start = start_lba & !7;
         let page_end = end_lba.saturating_sub(1) & !7;
         let mut i = 0usize;
         while i < CACHE_SIZE {
-            if self.slots[i].valid && self.slots[i].lba >= page_start && self.slots[i].lba <= page_end {
-                if self.slots[i].dirty {
-                    self.dirty_count = self.dirty_count.saturating_sub(1);
-                }
-                let (lba, owner) = (self.slots[i].lba, self.slots[i].dev_tag);
-                self.unlink_lru(i as u16);
-                self.hash.remove(page_key(owner, lba));
-                self.slots[i] = EMPTY_SLOT;
+            let in_range = self.slots[i].valid
+                && self.slots[i].dev_tag == dev_tag
+                && self.slots[i].lba >= page_start
+                && self.slots[i].lba <= page_end;
+            if in_range {
+                self.discard_slot(i);
             } else {
                 i += 1;
             }
@@ -382,17 +393,22 @@ impl PageCache {
         let mut i = 0usize;
         while i < CACHE_SIZE {
             if self.slots[i].valid && self.slots[i].dev_tag == dev_tag {
-                if self.slots[i].dirty {
-                    self.dirty_count = self.dirty_count.saturating_sub(1);
-                }
-                let (lba, owner) = (self.slots[i].lba, self.slots[i].dev_tag);
-                self.unlink_lru(i as u16);
-                self.hash.remove(page_key(owner, lba));
-                self.slots[i] = EMPTY_SLOT;
+                self.discard_slot(i);
             } else {
                 i += 1;
             }
         }
+    }
+
+    /// Drop one slot whose content is superseded by a raw device write. Any
+    /// dirty state is discarded by design (the device already holds the new
+    /// bytes); `dirty_discards` keeps that observable instead of silent.
+    fn discard_slot(&mut self, i: usize) {
+        if self.slots[i].dirty {
+            self.dirty_count = self.dirty_count.saturating_sub(1);
+            self.dirty_discards = self.dirty_discards.wrapping_add(1);
+        }
+        self.remove_slot(i);
     }
 
     // ── Stats ──────────────────────────────────────────────────────
@@ -431,6 +447,7 @@ impl PageCache {
             pending_writes: pending,
             hash_table_len: self.hash.len,
             hash_table_capacity: CACHE_SIZE,
+            dirty_discards: self.dirty_discards,
         }
     }
 
@@ -474,27 +491,8 @@ impl PageCache {
             if self.slots[i].valid && self.slots[i].dirty && !self.slots[i].write_pending
                 && self.slots[i].dev_tag == dev_tag
             {
-                let lba = self.slots[i].lba;
-                let dirty = self.slots[i].dirty_sectors;
-                let data = self.slots[i].data;
-                let mut ok = true;
-                for s in 0..8u8 {
-                    if (dirty >> s) & 1 != 0 {
-                        let offset = (s as usize) * 512;
-                        let mut sector = [0u8; 512];
-                        sector.copy_from_slice(&data[offset..offset + 512]);
-                        if dev.write_sector((lba + s as u64) as u64, &sector).is_err() {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    self.slots[i].dirty = false;
-                    self.slots[i].dirty_sectors = 0;
+                if self.write_slot_to(i, dev).is_ok() {
                     self.slots[i].write_pending = false;
-                    self.dirty_count = self.dirty_count.saturating_sub(1);
-                    self.dirty_flushes += 1;
                     flushed += 1;
                 }
             }
@@ -528,7 +526,7 @@ impl PageCache {
                 self.move_to_head(slot_id);
                 return Ok(&self.slots[slot_id as usize].data);
             }
-            self.evict_slot(slot_id, dev_tag, dev);
+            self.evict_slot(slot_id, dev_tag, dev)?;
         }
         self.misses += 1;
         let slot_id = self.evict_lru(dev_tag, dev)?;
@@ -544,7 +542,7 @@ impl PageCache {
                 self.move_to_head(slot_id);
                 return Ok(slot_id);
             }
-            self.evict_slot(slot_id, dev_tag, dev);
+            self.evict_slot(slot_id, dev_tag, dev)?;
         }
         self.misses += 1;
         let slot_id = self.evict_lru(dev_tag, dev)?;
@@ -554,29 +552,25 @@ impl PageCache {
 
     /// Evict a specific slot (flushing it first if dirty). Used when the cached
     /// page belongs to a different device than the one being accessed.
-    fn evict_slot(&mut self, slot_id: u16, dev_tag: u64, dev: &mut dyn BlockDevice) {
+    ///
+    /// A dirty page of another device is never written to `dev` (that would
+    /// corrupt it) and is never dropped either: the call fails so the caller
+    /// surfaces the I/O error instead of losing acknowledged data (#709).
+    fn evict_slot(&mut self, slot_id: u16, dev_tag: u64, dev: &mut dyn BlockDevice) -> Result<(), ()> {
         let i = slot_id as usize;
-        if !self.slots[i].valid { return; }
-        let (lba, dirty, tmp, owner) = {
-            let s = &self.slots[i];
-            (s.lba, s.dirty_sectors, s.data, s.dev_tag)
-        };
-        // Never write another device's dirty page to `dev`: that would corrupt
-        // it. Such a page is dropped (multi-device L2 write-back is unsupported).
-        if self.slots[i].dirty && !self.slots[i].write_pending && owner == dev_tag {
-            for s in 0..8u8 {
-                if (dirty >> s) & 1 != 0 {
-                    let offset = (s as usize) * 512;
-                    let mut sector = [0u8; 512];
-                    sector.copy_from_slice(&tmp[offset..offset + 512]);
-                    let _ = dev.write_sector(lba + s as u64, &sector);
-                }
+        if !self.slots[i].valid { return Ok(()); }
+        if self.slots[i].dirty && !self.slots[i].write_pending {
+            if self.slots[i].dev_tag != dev_tag {
+                return Err(());
             }
-            self.dirty_count = self.dirty_count.saturating_sub(1);
+            self.write_slot_to(i, dev)?;
+        } else if self.slots[i].dirty {
+            // A pending write means the page is being written by the owner;
+            // clearing it here would drop data that will never be flushed.
+            return Err(());
         }
-        self.unlink_lru(slot_id);
-        self.hash.remove(page_key(owner, lba));
-        self.slots[i] = EMPTY_SLOT;
+        self.remove_slot(i);
+        Ok(())
     }
 
     fn evict_lru(&mut self, dev_tag: u64, dev: &mut dyn BlockDevice) -> Result<u16, ()> {
@@ -585,42 +579,72 @@ impl PageCache {
                 return Ok(i as u16);
             }
         }
-        // Cache full: prefer a clean victim so a dirty page (of any device) is
-        // never dropped silently. Only fall back to the LRU tail when every
-        // slot is dirty.
-        let mut victim: Option<u16> = None;
+        // Cache full. Victim policy (#709):
+        //   1. a clean page (either its data is already on its device, or it
+        //      was only read), of any device;
+        //   2. a dirty page that belongs to the device being accessed, which
+        //      can be written back to `dev`;
+        //   3. otherwise fail: every slot holds acknowledged-but-unflushed
+        //      data of *another* device, and neither writing it to `dev` nor
+        //      dropping it is correct.
         let mut cur = self.lru_tail;
         while let Some(id) = cur {
-            if !self.slots[id as usize].dirty {
-                victim = Some(id);
-                break;
+            let (clean, prev) = {
+                let s = &self.slots[id as usize];
+                (!s.dirty && !s.write_pending, s.lru_prev)
+            };
+            if clean {
+                self.evictions += 1;
+                self.remove_slot(id as usize);
+                return Ok(id);
             }
-            cur = self.slots[id as usize].lru_prev;
+            cur = prev;
         }
-        let id = victim.or(self.lru_tail).unwrap_or(0);
-        let (owner, lba, dirty, write_pending) = {
-            let s = &self.slots[id as usize];
-            (s.dev_tag, s.lba, s.dirty_sectors, s.write_pending)
-        };
-        if self.slots[id as usize].dirty && !write_pending && owner == dev_tag {
-            let tmp = self.slots[id as usize].data;
-            for s in 0..8u8 {
-                if (dirty >> s) & 1 != 0 {
-                    let offset = (s as usize) * 512;
-                    let mut sector = [0u8; 512];
-                    sector.copy_from_slice(&tmp[offset..offset + 512]);
-                    let _ = dev.write_sector((lba + s as u64) as u64, &sector);
-                }
+        let mut cur = self.lru_tail;
+        while let Some(id) = cur {
+            let (owner, pending, prev) = {
+                let s = &self.slots[id as usize];
+                (s.dev_tag, s.write_pending, s.lru_prev)
+            };
+            if owner == dev_tag && !pending {
+                self.write_slot_to(id as usize, dev)?;
+                self.evictions += 1;
+                self.remove_slot(id as usize);
+                return Ok(id);
+            }
+            cur = prev;
+        }
+        Err(())
+    }
+
+    /// Write the dirty sectors of `slot` to `dev` (the slot's own device) and
+    /// mark it clean. Uses a single 512-byte scratch sector so eviction does
+    /// not copy the whole page onto the (16 KiB) kernel stack.
+    fn write_slot_to(&mut self, i: usize, dev: &mut dyn BlockDevice) -> Result<(), ()> {
+        let lba = self.slots[i].lba;
+        let dirty = self.slots[i].dirty_sectors;
+        let mut sector = [0u8; 512];
+        for s in 0..8u8 {
+            if (dirty >> s) & 1 != 0 {
+                let offset = (s as usize) * 512;
+                sector.copy_from_slice(&self.slots[i].data[offset..offset + 512]);
+                dev.write_sector(lba + s as u64, &sector)?;
             }
         }
-        if self.slots[id as usize].dirty {
-            self.dirty_count = self.dirty_count.saturating_sub(1);
-        }
-        self.evictions += 1;
-        self.unlink_lru(id);
+        self.slots[i].dirty = false;
+        self.slots[i].dirty_sectors = 0;
+        self.dirty_count = self.dirty_count.saturating_sub(1);
+        self.dirty_flushes += 1;
+        Ok(())
+    }
+
+    /// Drop a slot from the LRU list and the hash table. The caller must have
+    /// flushed it (or decided to discard it) beforehand.
+    fn remove_slot(&mut self, i: usize) {
+        let (lba, owner) = (self.slots[i].lba, self.slots[i].dev_tag);
+        self.unlink_lru(i as u16);
         self.hash.remove(page_key(owner, lba));
-        self.slots[id as usize] = EMPTY_SLOT;
-        Ok(id)
+        self.slots[i] = EMPTY_SLOT;
     }
 
     fn populate_slot(
