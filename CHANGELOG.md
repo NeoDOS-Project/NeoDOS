@@ -6,19 +6,6 @@
 
 ### Kernel
 
-- **NXE header validation (#88)**: the process-creation path (`NEOSHELL`,
-  `sys_spawn`, Service Manager) and the boot `NeoInit` loader now run
-  `nxe::validate_nxe` before mapping an `.nxe`. The ELF layer rejects a bad
-  magic/class/endianness/version/machine/type, a truncated program-header
-  table, missing `PT_LOAD` segments, segments outside the file or with
-  `p_filesz > p_memsz`, and an entry point not contained in any segment
-  (a link-time `e_entry` of 0 is valid and maps to the slot code base).
-  When a `.note.neodos` note is present its header, name, type and every TLV
-  entry are bounds-checked (fixed-width tags must have their declared length,
-  `NEM_PRODUCT_NAME`/`NEM_PRODUCT_VER` are required). Metadata stays optional,
-  so existing binaries without a note load unchanged. Failures are reported
-  with rate-limited `kwarn!` diagnostics (one per 5 s plus a suppressed count).
-
 - **PS/2 keyboard driver aligned with NeoKBD (#393)**: the orphan `ps2kbd.nem`
   NEM driver was removed. It tracked private `MODS`/`EXTENDED` state without
   receiving `EVENT_KEYBOARD_INPUT`, while IRQ1 decoded directly in `NeoKBD` —
