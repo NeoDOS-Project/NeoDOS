@@ -33,19 +33,6 @@
   `FsckStatusDeep`, `/F /DEEP` repairs with deep verification, and `/F` keeps
   the legacy repair path.
 
-- **Automatic NXE metadata (#86)**: every `.nxe` now carries a
-  `.note.neodos` note generated from its `Cargo.toml` by `neodev build`
-  (product name, version, description, authors, license, architecture,
-  dependencies and `[package.metadata.nxe]` overrides such as subsystem,
-  language, minimum kernel and manifest flags). The note is emitted in
-  ascending tag order with no timestamp, so identical inputs give identical
-  bytes; a missing `package.name`/`package.version` or an unknown
-  `[package.metadata.nxe]` key fails the build with a path-qualified error.
-  Injection appends a `PT_NOTE` segment and a non-allocated `SHT_NOTE` section
-  without touching any `PT_LOAD`, so the kernel loader and image layout are
-  unchanged, and re-running it is a no-op. `neodev nxe-meta` exposes the same
-  generator for inspection (`--blob`) and manual injection (`--inject`).
-
 ## v0.56.3 — 2026-12-06
 
 17 commits desde v0.56.2. Estabilidad (timer/APIC sin HPET, poweroff/reboot,
