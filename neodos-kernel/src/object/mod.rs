@@ -5,6 +5,7 @@ pub mod semaphore;
 pub mod section;
 pub mod namespace;
 pub mod power;
+pub mod resource;
 
 pub mod table;
 pub mod security;
@@ -38,6 +39,7 @@ pub fn ob_dispatch_wait(object_id: ObId) -> Option<bool> {
 pub fn register_object_tests() {
     use crate::{test_case, test_eq, test_false, test_true};
     namespace::register_namespace_tests();
+    resource::register_resource_tests();
 
     test_case!("ob_create_lookup", {
         let id = ob_create_object(ObType::Process, "test_proc", 42, 0, None).unwrap();

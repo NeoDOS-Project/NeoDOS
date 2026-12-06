@@ -138,6 +138,14 @@ pub(super) fn dispatch(
             {
                 return err_to_u64(SyscallError::Perm);
             }
+            // #87: the `\Resource\` namespace is a read-only view. Reject writes
+            // on the object name too, so a handle that somehow carried WRITE
+            // still cannot mutate an installed package.
+            if let Some(obj) = crate::object::ob_lookup(entry.object_id) {
+                if crate::object::resource::is_resource_path(obj.name_str()) {
+                    return err_to_u64(SyscallError::Perm);
+                }
+            }
             // Revalidate the current DACL, not only the access granted at open.
             if let Some(obj) = crate::object::ob_lookup(entry.object_id) {
                 let name = obj.name_str();

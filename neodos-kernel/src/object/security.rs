@@ -41,6 +41,13 @@ pub fn ob_open_path(
     desired_access: u32,
 ) -> Result<ObId, ObError> {
     ktrace!(crate::log::LogSubsys::Object, "ob_open_path '{}': begin", path_str);
+    // NXE-ECO-13 / #87: `\Resource\<app>\<path>` is a read-only virtual view
+    // over the installed package (`C:\Programs\<app>\...`). Handle it before
+    // the namespace lookup so a traversal spelling (`\Resource\app\..\...`)
+    // cannot be normalized into an unrelated object and bypass validation.
+    if crate::object::resource::is_resource_path(path_str) {
+        return crate::object::resource::open_resource(path_str, token, desired_access);
+    }
     // First try a regular lookup (finds object entries).
     if let Ok(kobj_id) = crate::object::namespace::ob_lookup_path(path_str) {
         ktrace!(crate::log::LogSubsys::Object, "ob_open_path '{}': namespace id={}", path_str, kobj_id);
