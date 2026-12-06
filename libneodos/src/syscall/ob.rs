@@ -769,8 +769,8 @@ pub fn sys_ob_wait(fd: u8) -> Result<(), i64> {
 }
 
 /// sys_ob_wait with a finite timeout (milliseconds; 0 = indefinite).
-/// On timeout the call returns `Ok(())`; the caller must re-check readiness
-/// (the kernel does not return a distinct timeout status).
+/// On expiry the call returns `Err(ETIMEDOUT)` (`-17`); a `Ok(())` means the
+/// object was actually ready.
 pub fn sys_ob_wait_timeout(fd: u8, timeout_ms: u64) -> Result<(), i64> {
     let handles = [fd as u64];
     let fd_ptr = handles.as_ptr() as u64;
@@ -780,7 +780,7 @@ pub fn sys_ob_wait_timeout(fd: u8, timeout_ms: u64) -> Result<(), i64> {
 
 /// sys_ob_wait with **write intent** (`wait_type = 2`, milliseconds; 0 =
 /// indefinite): blocks until the TCP socket has space in its send buffer, the
-/// connection changes state, or the timeout expires.
+/// connection changes state, or the timeout expires (`Err(ETIMEDOUT)`).
 ///
 /// Use it instead of `sys_ob_wait_timeout` when a send returned `EAGAIN`
 /// because the 16 KiB send buffer is full. `SocketSend` reports that case as

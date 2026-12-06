@@ -170,6 +170,7 @@ pub enum SyscallError {
     NoDev = 14,
     Busy = 15,
     Perm = 16,
+    Timeout = 17,
 }
 
 pub fn err_to_u64(e: SyscallError) -> u64 {
@@ -218,6 +219,7 @@ pub fn validate_abi() {
     assert!((err_to_u64(SyscallError::Inval) as i64) < 0);
     assert!((err_to_u64(SyscallError::NoEnt) as i64) < 0);
     assert!((err_to_u64(SyscallError::Perm) as i64) < 0);
+    assert!((err_to_u64(SyscallError::Timeout) as i64) < 0);
 
     kinfo!(LogSubsys::Syscall, "SSDT validated ({} assigned syscalls)", ASSIGNED.len());
 }

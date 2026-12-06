@@ -4,8 +4,13 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicBool, AtomicU64};
 use crate::object::ObId;
 use crate::security::token::Token;
+
+/// Sentinel for [`Kthread::wait_timeout_result`]: leave the syscall handler's
+/// return value untouched.
+pub const WAIT_RESULT_NONE: u64 = u64::MAX;
 
 // Constants (moved verbatim)
 pub const KERNEL_STACK_SIZE: usize = 16384;
@@ -238,6 +243,17 @@ pub struct Kthread {
     /// timer/syscall switch-out path, which saves `rsp` first and only then
     /// publishes the thread as Ready.
     pub yield_requested: bool,
+    /// Set by `kwait::deadline_tick` when this thread's finite wait deadline
+    /// expired. Consumed by the syscall/timer return hook, which then delivers
+    /// `wait_timeout_result` in the saved `RAX` slot of a Ring 3 frame.
+    /// Atomics because the deadline sweep and the resuming CPU are different
+    /// CPUs and the return hook must not take the scheduler lock.
+    pub timed_out: AtomicBool,
+    /// `RAX` value to deliver when the wait ends by deadline expiry. Only
+    /// meaningful for waits armed with a finite deadline (`sys_ob_wait` maps it
+    /// to `-Timeout`); `WAIT_RESULT_NONE` = keep the handler's value (poll and
+    /// sleep, whose `0` is already the right timeout result).
+    pub wait_timeout_result: AtomicU64,
     /// Phase 14-A: human-readable thread name (bounded, immutable after
     /// publication). Metadata only — never used for scheduling/identity.
     pub name: KernelName,

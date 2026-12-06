@@ -159,6 +159,13 @@ pub extern "C" fn syscall_trace_frame(frame_rsp: u64, phase: u64) {
     }
 }
 
+/// Deliver a staged KWait result into the saved Ring-3 `RAX` slot just before
+/// `iretq`. Implemented in the scheduler layer (`scheduler::wait_result`).
+///
+/// A blocked syscall has already computed its return value and its stack frame
+/// is abandoned until the thread is dispatched again; that is the only point
+/// where a deadline expiry can turn the value into `-Timeout` (`sys_ob_wait`)
+/// instead of the spurious success the handler returned before blocking.
 #[no_mangle]
 pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
     let old_thread = unsafe { crate::arch::x64::cpu_local::this_cpu_current_thread() };

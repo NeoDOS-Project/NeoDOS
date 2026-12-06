@@ -31,7 +31,7 @@ All wrappers return `Result<T, i64>` where `T` is the return type and `i64` is t
 | 0 | `exit` | Terminate process |
 | 1 | `yield` | Yield CPU |
 | 2 | `wait_alertable` | Alertable wait (dispatch pending APC) |
-| 3 | `sleep_ex` | Alertable sleep |
+| 3 | `sleep_ex` / `sleep_ms` | Alertable yield (`sys_sleep_ex`) or bounded sleep (`sys_sleep_ms`) |
 | 4 | `set_exception_handler` | Set SEH handler |
 | 10 | `brk` | Set program break |
 | 11 | `mmap` | Map memory (lazy) |
@@ -40,7 +40,7 @@ All wrappers return `Result<T, i64>` where `T` is the return type and `i64` is t
 | 21 | `read` | Read from file/pipe |
 | 22 | `dup2` | Duplicate file descriptor |
 | 23 | `close` | Close file descriptor |
-| 24 | `poll` | Poll multiple fds |
+| 24 | `poll` | Poll multiple fds (blocking up to the timeout) |
 | 25 | `loadlib` | Load NXL library |
 | 30 | `cursor_blink` | Toggle cursor blink |
 | 35 | `driver_unload` (admin) | Unload a NEM driver |

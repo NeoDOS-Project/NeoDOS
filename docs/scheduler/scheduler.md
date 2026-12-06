@@ -79,6 +79,28 @@ starving a higher-priority Ready thread (#382).
     BLOCKED → READY: wake_waiters() / wake_blocked_on_magic() + enqueue
 ```
 
+### Finite waits (KWait deadlines, #283)
+
+`kwait_block_with_deadline(reason, deadline_tsc)` publishes the thread `Blocked`
+and registers `(magic, deadline_tsc)` in the deadline table inside the same
+scheduler critical section (no SMP window where the tick can expire it with no
+waiter, #920). The deadline table is swept from two places:
+
+- the timer tick (BSP) via `deadline_tick_try`, which uses `try_lock` so a timer
+  IRQ never blocks on the registry (INV-3 / rule 3.5.1); and
+- the network pump (`net_tick`), which keeps socket deadlines serviced
+  independently of the timer.
+
+Expiry marks `Kthread::timed_out` and makes the waiter Ready through the same
+enqueue path as `kwait_wake`; normal readiness clears the flag (a real wake
+supersedes a timeout). Because blocking is published lazily — the handler
+returns and `syscall_try_resched` switches away — the timeout result is written
+into the saved Ring 3 `RAX` slot by `syscall_apply_wait_result` on the return
+path (syscall, timer and exception dispatch). `sys_ob_wait` stages
+`-ETIMEDOUT`; `sys_poll` and `sys_sleep_ex` keep `0`, their success/timeout
+value. `WaitReason::Sleep { id }` carries the TID so concurrent sleepers have
+distinct magics and do not expire each other.
+
 ### Thread creation flow
 
 ```text

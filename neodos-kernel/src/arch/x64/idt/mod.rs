@@ -34,6 +34,7 @@ core::arch::global_asm!(
     ".extern timer_handler_inner",
     ".extern timer_trace_iretq_frame",
     ".extern switch_out_clear",
+    ".extern syscall_apply_wait_result",
     ".global timer_handler_asm",
     "timer_handler_asm:",
     "push rbp",
@@ -63,6 +64,9 @@ core::arch::global_asm!(
     // #476: the old stack is physically abandoned here.
     "mov edi, 3",
     "call switch_out_clear_at",
+    // Deliver any staged KWait timeout into this thread's saved RAX.
+    "mov rdi, rsp",
+    "call syscall_apply_wait_result",
     "pop rax",
     "pop rbx",
     "pop rcx",
@@ -84,6 +88,7 @@ core::arch::global_asm!(
 core::arch::global_asm!(
     ".extern syscall_dispatch",
     ".extern syscall_try_resched",
+    ".extern syscall_apply_wait_result",
     ".extern syscall_resched_enabled",
     ".extern apc_dispatch_on_syscall_return",
     ".extern is_thread_terminated",
@@ -177,6 +182,8 @@ core::arch::global_asm!(
     "mov rdi, rsp",
     "mov rsi, 1",                         // phase 1 = frame about to be iretq'd
     "call syscall_trace_frame",
+    "mov rdi, rsp",
+    "call syscall_apply_wait_result",
     "pop rax",
     "pop rbx",
     "pop rcx",
@@ -369,6 +376,9 @@ fn exception_do_resched() -> ! {
             "mov rsp, {0}",
             // #476: old stack abandoned; clear its switch-out marker.
             "call {clr}",
+            // Deliver any staged KWait timeout into the resumed thread.
+            "mov rdi, rsp",
+            "call {hook}",
             "pop rax",
             "pop rbx",
             "pop rcx",
@@ -387,6 +397,7 @@ fn exception_do_resched() -> ! {
             "iretq",
             in(reg) next_rsp,
             clr = sym crate::scheduler::diag::kstack::switch_out_clear,
+            hook = sym crate::scheduler::wait_result::syscall_apply_wait_result,
             options(noreturn)
         );
     }
@@ -782,6 +793,10 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
 
         // v0.46: Timer Object tick — decrement running timers
         crate::object::timer::tick();
+        // Drain expired KWait deadlines here as well as from the network pump:
+        // a timed `sys_sleep_ex`/`sys_ob_wait` must wake even with no NIC, and
+        // `try_lock` keeps the IRQ path non-blocking (INV-3 / rule 3.5.1).
+        crate::kwait::deadline_tick_try(crate::hal::rdtsc());
         if crate::watchdog::watchdog_check() {
             crate::watchdog::watchdog_trigger();
         }
