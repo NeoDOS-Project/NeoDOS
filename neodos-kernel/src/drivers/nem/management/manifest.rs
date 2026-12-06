@@ -106,7 +106,6 @@ pub static DRIVER_MANIFEST: &[DriverDescriptor] = &[
         PciDeviceId { vendor: VIRTIO, device: 0x1042 },
     ]),
     DriverDescriptor::new_bridge("ACPI"),
-    DriverDescriptor::new_input("PS2KBD"),
     DriverDescriptor::new_input("PS2MOUSE"),
     DriverDescriptor::new_input("SERIAL"),
     DriverDescriptor::new_system("RTC"),

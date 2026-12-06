@@ -2,6 +2,130 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## v0.56.4 — 2026-12-06
+
+Cierre del milestone v0.56 (NXE/NXP Ecosystem) y del trabajo de entrada/FS:
+metadata NXE automática, validación de cabeceras, firmas Ed25519, namespace
+`\Resource\`, Unicode completo en teclado, fsck NE2 con snapshots y eviction
+de page-cache sin pérdida de datos. ABI de syscalls sin cambios (v8).
+
+### Kernel
+
+- **Keyboard Unicode beyond the BMP (#392)**: the keyboard pipeline is now u32
+  end to end — `KeyEntry`, `ComposeEntry`, pending dead keys and
+  `unicode_to_utf8` — and the `.kbd` format is version 2: each key column is a
+  32-bit codepoint (`u32::MAX` = no mapping) and compose results may be outside
+  the BMP, emitted as 4-byte UTF-8. Version 1 files are detected by the header
+  version and still parsed (16-bit codepoints, `0xFFFF` sentinel), so existing
+  layouts keep working; unknown versions are rejected without loading the
+  layout. `xkbcompile` and `kbdcompile` 0.2.0 emit v2 (the bundled
+  `data/keyboard/*.kbd` are regenerated), and the encoder maps invalid scalar
+  values to U+FFFD instead of writing malformed UTF-8.
+
+- **NXE header validation (#88)**: the process-creation path (`NEOSHELL`,
+  `sys_spawn`, Service Manager) and the boot `NeoInit` loader now run
+  `nxe::validate_nxe` before mapping an `.nxe`. The ELF layer rejects a bad
+  magic/class/endianness/version/machine/type, a truncated program-header
+  table, missing `PT_LOAD` segments, segments outside the file or with
+  `p_filesz > p_memsz`, and an entry point not contained in any segment
+  (a link-time `e_entry` of 0 is valid and maps to the slot code base).
+  When a `.note.neodos` note is present its header, name, type and every TLV
+  entry are bounds-checked (fixed-width tags must have their declared length,
+  `NEM_PRODUCT_NAME`/`NEM_PRODUCT_VER` are required). Metadata stays optional,
+  so existing binaries without a note load unchanged. Failures are reported
+  with rate-limited `kwarn!` diagnostics (one per 5 s plus a suppressed count).
+
+- **NXE Ed25519 signatures (#89)**: `.note.neodos` gains a real
+  `NEM_SIGNATURE` (`0x0011`, 64 bytes) verified by the kernel before
+  `load_elf`, over the whole file minus the signature bytes with a domain
+  separator. Policy
+  `\Registry\Machine\Software\NeoDOS\Security\NxeSignaturePolicy` is `off`
+  (default, warn-only), `warn` (one log per image) or `enforce` (reject with
+  `EPERM`); unsigned binaries keep loading under the default, while malformed
+  tags, duplicates and a missing trusted key are handled explicitly.
+  `libcrypto` 0.2.0 adds the `ed25519` feature (RFC 8032) and the new
+  `\...\NeoDOS\Security` key store is protected by the same DACL as `Trust`.
+
+- **`\Resource\` virtual Ob namespace (#87)**: `\Resource\<app>\<path>` is a
+  read-only view over an installed package, resolved by the kernel at
+  `ObOpen` time to `C:\Programs\<app>\resources\<path>`, then `res\`, then the
+  package root (the two documented `NEM_RES_DIR` values plus package-level
+  `config/`, `icons/` and custom `NEM_RES_DIR` directories). Path parsing
+  rejects `.`, `..`, drive letters, empty components and names over 48 bytes
+  with `EINVAL`; missing apps/files and directory targets return `ENOENT`;
+  `ACCESS_WRITE`/`ACCESS_DELETE` are denied with `EACCES` for every token and
+  `ObSetInfo(WriteContent)` refuses `\Resource\...` names. Handles are ordinary
+  `ObType::Filesystem` objects, so `ObQueryInfo(File)` and
+  `ObQueryInfo(ReadContent)` work unchanged; `\Resource` is a protected root
+  directory. Kernel tests cover parsing, traversal/absolute rejection,
+  `resources`/`res`/package-root resolution, read-only enforcement and missing
+  app/resource.
+
+- **Page-cache eviction never discards dirty data (#709)**: a full cache now
+  picks a clean victim, or a dirty page that belongs to the device being
+  accessed (written back to that device), and otherwise fails the I/O instead
+  of dropping another device's unflushed page. Eviction write errors are
+  propagated, eviction no longer copies the whole 4 KB page onto the kernel
+  stack, and raw-write invalidations are scoped by `dev_tag` so a device never
+  drops another device's cached page at the same LBA. Dirty pages discarded by
+  an intentional invalidation are counted (`CacheStats::dirty_discards`).
+  Regressions: dirty page on device A surviving cache pressure from device B,
+  visible failure when every slot holds another device's dirty data, and
+  device-scoped invalidation; plus the NE2 snapshot extraction under a
+  pre-filled cache.
+
+- **PS/2 keyboard driver aligned with NeoKBD (#393)**: the orphan `ps2kbd.nem`
+  NEM driver was removed. It tracked private `MODS`/`EXTENDED` state without
+  receiving `EVENT_KEYBOARD_INPUT`, while IRQ1 decoded directly in `NeoKBD` —
+  two input models with one dead decoder. IRQ1 is now the single PS/2 producer
+  and NeoKBD (`kbd_event_handler_direct` → `NeoKbd::process_scancode`) the
+  single decoder; the PS2KBD manifest descriptor, driver binding and image
+  packaging are gone. Kernel tests cover make/break modifiers, lock-key toggles
+  and the E0 extended prefix.
+
+- **NE2 FSCK detects corruption and preserves snapshots (#758)**: `fsck` now
+  walks every snapshot root and the security table, tracks per-domain block
+  ownership to report overlapping extents and doubly-referenced blocks, and
+  validates directory entries (`size <= extent_count*4096`, `inline_len <= 16`,
+  names matching B-tree keys, strictly increasing keys). `--deep` reads file
+  content and compares its CRC32 instead of being ignored. Repair keeps
+  `snapshot_table_lba`, the security tree and the rest of the reserved
+  superblock fields, and aborts without writing when a snapshot tree cannot be
+  fully enumerated; it still never deletes directory entries. New
+  `ObInfoClass::FsckStatusDeep` (55) and `FsckRepair` payload bit1 expose deep
+  mode to Ring 3.
+
+### Userland
+
+- **Automatic NXE metadata (#86)**: every `.nxe` now carries a
+  `.note.neodos` note generated from its `Cargo.toml` by `neodev build`
+  (product name, version, description, authors, license, architecture,
+  dependencies and `[package.metadata.nxe]` overrides such as subsystem,
+  language, minimum kernel and manifest flags). The note is emitted in
+  ascending tag order with no timestamp, so identical inputs give identical
+  bytes; a missing `package.name`/`package.version` or an unknown
+  `[package.metadata.nxe]` key fails the build with a path-qualified error.
+  Injection appends a `PT_NOTE` segment and a non-allocated `SHT_NOTE` section
+  without touching any `PT_LOAD`, so the kernel loader and image layout are
+  unchanged, and re-running it is a no-op. `neodev nxe-meta` exposes the same
+  generator for inspection (`--blob`) and manual injection (`--inject`).
+
+- **libneodos 0.8.0 — resource API (#87)**: `res::open(app, resource)`,
+  `res::read(fd, buf)` and `res::close(fd)` are the public spelling for
+  installed resources; `res_open_app` now builds `\Resource\<app>\<path>`
+  instead of a hardcoded VFS path and rejects traversal with `-EINVAL`.
+  `res_size` reads the `u64` size at offset 0 of `ObFileInfo`, so
+  `res_read_all` no longer reads the caller's whole scratch buffer.
+
+- **`nxesig` (#89)**: new host tool (`tools/nxesig`) that appends or rewrites
+  the `.note.neodos` signature TLV and signs deterministically, with `sign`,
+  `verify`, `info` and `keygen` commands. The development seed is documented
+  and must not be used for production; release images set `NXE_PUBLIC_KEY`.
+
+- **fsck.nxe 0.1.4 (#758)**: `/DEEP` verifies file content CRCs through
+  `FsckStatusDeep`, `/F /DEEP` repairs with deep verification, and `/F` keeps
+  the legacy repair path.
+
 ## v0.56.3 — 2026-12-06
 
 17 commits desde v0.56.2. Estabilidad (timer/APIC sin HPET, poweroff/reboot,

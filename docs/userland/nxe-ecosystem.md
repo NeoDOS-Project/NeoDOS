@@ -9,7 +9,7 @@
 ## 1. Design Principles
 
 1. **NXE stays ELF64.** The kernel ELF loader is unchanged. Zero format breakage.
-2. **Metadata via ELF note.** A `.note.neodos` section carries product info, version, deps, resources — ignored by the kernel, readable by tools.
+2. **Metadata via ELF note.** A `.note.neodos` section carries product info, version, deps, resources — validated by the kernel before execution (#88) and readable by tools.
 3. **Resources are files.** Every app gets a standard resource directory inside its package. No new kernel syscalls for resources.
 4. **NXP = container.** Packages bundle NXE(s) + NXL(s) + resources + manifest into a single `.nxp` file.
 5. **Ob namespace for resources.** Installed resources live at `\Resource\<app>\<path>` — accessible via standard `ob_open`/`ob_query_info(ReadContent)`.
@@ -21,17 +21,18 @@
 
 ### 2.1 Backwards compatibility
 
-NXE = ELF64 `ET_DYN` (PIE). The kernel loader in `elf.rs` only reads `PT_LOAD` segments. All extensions live in a **`.note.neodos`** ELF note section (type `SHT_NOTE`) that the kernel ignores.
+NXE = ELF64 `ET_DYN` (PIE). The kernel loader in `elf.rs` maps `PT_LOAD` segments (see `nxe.rs` for the header/metadata validation added in #88). All extensions live in a **`.note.neodos`** ELF note section (type `SHT_NOTE`) that the kernel validates when present and tools inspect.
 
 ### 2.2 NXE Metadata Note
 
 ```text
 Offset  Size  Field
 ──────  ────  ──────────────────────
-0       4     namesz: u32 = 8       ("NeoDOS\0\0")
+0       4     namesz: u32 = 7       ("NeoDOS\0", padded to 8)
 4       4     descsz: u32 = N       (metadata block size)
 8       4     type:  u32 = 1        (NT_NEODOS_META)
-12      8     name:  "NeoDOS\0\0"
+12      7     name:  "NeoDOS\0"
+19      1     pad:   0 (name area padded to 8)
 20      N     metadata block (TLV)
 ```
 
@@ -45,7 +46,10 @@ length: u16 LE
 value: [u8; length]
 ```
 
-Repeated until the descriptor is consumed. All tags are **optional**. Unknown tags are silently skipped.
+Repeated until the descriptor is consumed. All tags are **optional**, except
+`NEM_PRODUCT_NAME` and `NEM_PRODUCT_VER` when a metadata note is present.
+Unknown tags are silently skipped. The kernel validates the note and TLV bounds
+before execution (see `docs/userland/nxe-format.md` §2.1).
 
 ### 2.4 Metadata Tags
 
@@ -67,7 +71,7 @@ Repeated until the descriptor is consumed. All tags are **optional**. Unknown ta
 | `NEM_ORIGINAL_FILENAME` | 0x000E | UTF-8 string | Original NXE filename |
 | `NEM_BUILD_TIMESTAMP` | 0x000F | u64 LE | Unix timestamp of build |
 | `NEM_GIT_HASH` | 0x0010 | UTF-8 string | Git commit hash |
-| `NEM_RESERVED_SIGNATURE` | 0x0011 | blob | Reserved for digital signature |
+| `NEM_SIGNATURE` | 0x0011 | 64-byte blob | Ed25519 signature (see [security/nxe-signatures.md](../security/nxe-signatures.md)) |
 
 ### 2.5 Subsystem enum
 
@@ -86,17 +90,18 @@ Repeated until the descriptor is consumed. All tags are **optional**. Unknown ta
 | 2 | `NOASLR` | Disable ASLR for this binary |
 | 3 | `SINGLETON` | Only one instance allowed |
 
-### 2.7 Linker script update
+### 2.7 Linker script and generation
 
-The `libneodos/user.ld` linker script is extended to include the `.note.neodos` section:
+The `libneodos/user.ld` linker script already maps `.note*` input sections into
+an output `.note` section, so a `#[link_section = ".note.neodos"]` static is
+placed by the linker if a crate chooses to emit one itself.
 
-```ld
-.note : {
-    *(.note*)
-}
-```
-
-The metadata is emitted from Rust code using `#[link_section = ".note.neodos"]` on a static byte array. A build helper macro (`nxe_metadata!`) generates the binary TLV blob automatically.
+The supported path is automatic generation, though: `neodev build` reads each
+crate's `Cargo.toml` (`[package]` plus `[package.metadata.nxe]`) after linking
+and injects the note into the resulting `.nxe`. Generation is deterministic,
+idempotent and fails the build with a clear error when required fields are
+missing. See `docs/userland/nxe-format.md` §4 for the field mapping and the
+`neodev nxe-meta` command.
 
 ---
 
@@ -217,41 +222,68 @@ Resources are files within an installed package, served through the Object Manag
 ### 4.2 libneodos Resource API (`libneodos/src/res.rs`)
 
 ```rust
+/// Open a resource for a specific application (#87 spelling).
+/// Path is relative to the app's resource root.
+pub fn open(app: &str, resource: &str) -> Result<u8, i64>;
+
 /// Open a resource file for the current application.
-/// Path is relative to the package resource root.
 pub fn res_open(path: &str) -> Result<u8, i64>;
 
 /// Open a resource for a specific application.
 pub fn res_open_app(app: &str, path: &str) -> Result<u8, i64>;
 
 /// Open a localized resource (auto-resolve language).
-/// Falls back: {lang} → {lang-only} → en-US → first available.
+/// Falls back: {lang} → {lang-only} → en-US → unlocalized.
 pub fn res_open_locale(app: &str, path: &str) -> Result<u8, i64>;
 
-/// Read resource content into buffer.
+/// Read resource content into buffer (current handle offset).
+pub fn read(fd: u8, buf: &mut [u8]) -> Result<usize, i64>;
 pub fn res_read(fd: u8, buf: &mut [u8]) -> Result<usize, i64>;
 
-/// Get resource metadata.
+/// Get resource size (ObQueryInfo File).
 pub fn res_size(fd: u8) -> Result<u64, i64>;
 
-/// List resources in a package directory.
-pub fn res_enum(app: &str, dir: &str) -> Result<Vec<String>, i64>;
+/// Read the whole resource into a caller buffer.
+pub fn res_read_all(fd: u8, buf: &mut [u8]) -> Result<usize, i64>;
+
+/// Close a resource handle.
+pub fn close(fd: u8) -> Result<(), i64>;
 ```
+
+`res_enum`/directory enumeration of the virtual namespace is not implemented
+yet: only `\Resource` itself is a namespace directory object, application
+subdirectories are resolved on open and are not enumerable.
 
 ### 4.3 Resource resolution
 
-1. `res_open_app("neoshell", "locale/en-US/strings.nlt")`
-2. Constructs path: `\Global\FileSystem\C:\Programs\neoshell\resources\locale\en-US\strings.nlt`
-3. Calls `ob_open(path, READ)`
-4. Returns fd
+1. `res::open("neoshell", "locale/en-US/strings.nlt")`
+2. Constructs the Ob path `\Resource\neoshell\locale/en-US/strings.nlt`
+3. Calls `ob_open(path, READ)`; the kernel validates the path (rejects `.`,
+   `..`, drive letters and empty components), denies `WRITE`/`DELETE` and then
+   resolves the backing file under `C:\Programs\neoshell\` (VFS canonical
+   spelling first, then literal):
+   1. `resources\<path>` — default `NEM_RES_DIR`
+   2. `res\<path>` — short `NEM_RES_DIR` value
+   3. `<path>` — package root; covers package-level `config/`, `icons/` and any
+      custom `NEM_RES_DIR` directory installed at the app root
+4. The file's DACL is checked for `ACCESS_READ` and a `Filesystem` Ob object is
+   returned; `ObQueryInfo(File)` and `ObQueryInfo(ReadContent)` work as on any
+   VFS file.
+
+Read-only enforcement is explicit: `ACCESS_WRITE`/`ACCESS_DELETE` are rejected
+with `EACCES` (even for administrators), and `ObSetInfo(WriteContent)` refuses
+`\Resource\...` object names as a second line of defence. Missing app, missing
+file or a directory target return `ENOENT`; invalid/traversal paths return
+`EINVAL`.
 
 ### 4.4 Locale-aware resource resolution
 
-`res_open_locale` implements the fallback chain:
+`res_open_locale` implements the fallback chain (paths are relative to the
+app resource root, so the kernel adds `resources`/`res`/package root):
 
-1. `\{lang}\{path}` (e.g. `es-ES\strings.nlt`)
-2. `\{lang-only}\{path}` (e.g. `es\strings.nlt`)
-3. `\en-US\{path}`
+1. `locale\{lang}\{path}` (e.g. `locale\es-ES\strings.nlt`)
+2. `locale\{lang-only}\{path}` (e.g. `locale\es\strings.nlt`)
+3. `locale\en-US\{path}`
 4. `\{path}` (unlocalized fallback)
 
 ---
@@ -388,6 +420,21 @@ Commands:
 
 **Location:** `userbin/nxverify/` — Ring 3 .NXE binary.
 
+### 6.7 nxesig — Ed25519 signing (host tool)
+
+```text
+nxesig sign   <file.nxe> [--output <file>] [--key <hex-seed> | --key-file <path>]
+nxesig verify <file.nxe> [--key <hex-pubkey>]...
+nxesig info   <file.nxe>
+nxesig keygen [--seed <hex-seed>]
+```
+
+Appends or rewrites the `NEM_SIGNATURE` TLV in `.note.neodos` and signs the
+file; the kernel verifies it before execution under the Registry policy.
+See [`docs/security/nxe-signatures.md`](../security/nxe-signatures.md).
+
+**Location:** `tools/nxesig/` — host tool.
+
 ---
 
 ## 7. Integration with NeoDev
@@ -489,12 +536,14 @@ C:\Programs\<name>\          ← Application root
 
 | Module | Function | Description |
 |--------|----------|-------------|
+| `res` | `open(app, path)` | Open resource for any app (#87) |
 | `res` | `res_open(path)` | Open resource for current app |
 | `res` | `res_open_app(app, path)` | Open resource for any app |
 | `res` | `res_open_locale(app, path)` | Open localized resource |
-| `res` | `res_read(fd, buf)` | Read resource content |
+| `res` | `read(fd, buf)` / `res_read(fd, buf)` | Read resource content |
 | `res` | `res_size(fd)` | Get resource size |
-| `res` | `res_enum(app, dir)` | List resources |
+| `res` | `res_read_all(fd, buf)` | Read the whole resource |
+| `res` | `close(fd)` | Close a resource handle |
 | `i18n` | `i18n_load_from_package()` | Load NLT from own package |
 | `i18n` | `i18n_available_locales()` | List available locales |
 | `i18n` | `i18n_format(template, args)` | Format with `{0}` placeholders |

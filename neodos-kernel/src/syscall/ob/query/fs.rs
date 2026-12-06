@@ -11,6 +11,7 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObInfoClass::VolumeLabel as u32
         || info_class == ObInfoClass::Cwd as u32
         || info_class == ObInfoClass::FsckStatus as u32
+        || info_class == ObInfoClass::FsckStatusDeep as u32
         || info_class == ObInfoClass::FileSecurity as u32
 }
 
@@ -201,7 +202,10 @@ pub(super) fn dispatch(
             }
             copy_len as u64
         }
-        _ if info_class == ObInfoClass::FsckStatus as u32 => {
+        _ if info_class == ObInfoClass::FsckStatus as u32
+            || info_class == ObInfoClass::FsckStatusDeep as u32 =>
+        {
+            let deep = info_class == ObInfoClass::FsckStatusDeep as u32;
             if entry.obj_type() != Some(crate::object::ObType::Filesystem) {
                 return err_to_u64(SyscallError::Inval);
             }
@@ -221,7 +225,7 @@ pub(super) fn dispatch(
                     None => return result,
                 };
                 if let Some(fs) = vfs.drives[drive_idx].as_mut() {
-                    let _ = fs.fsck(false, false, &mut result);
+                    let _ = fs.fsck(false, deep, &mut result);
                 }
                 result
             });

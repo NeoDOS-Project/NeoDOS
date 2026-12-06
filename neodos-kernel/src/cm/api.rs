@@ -101,6 +101,15 @@ pub fn cm_unload_hive(mount_path: &str) -> Result<(), ()> {
     }
 }
 
+/// Native id of a mounted hive's root cell, or `None` when the hive is not
+/// mounted. Used by kernel components that address a hive by mount path
+/// instead of going through the namespace.
+pub fn cm_hive_root_native_id(mount_path: &str) -> Option<u64> {
+    let cm = CM_MANAGER.lock();
+    let idx = cm.hives.iter().position(|h| h.mount_path == mount_path)?;
+    Some(encode_cell(idx as u32, 0))
+}
+
 pub fn cm_open_key(key_native_id: u64, subkey_path: &str) -> Result<u64, ()> {
     let (hive_idx, cell_idx) = decode_cell(key_native_id);
     let cm = CM_MANAGER.lock();

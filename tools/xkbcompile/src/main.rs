@@ -1,5 +1,5 @@
 //! xkbcompile — convert an XKB layout (`/usr/share/X11/xkb/symbols/*`) into
-//! the NeoDOS `.kbd` format.
+//! the NeoDOS `.kbd` format (version 2: u32 codepoints, full Unicode UTF-8).
 //!
 //! Usage:
 //!   xkbcompile <layout> [variant] [--name TAG] [--lang TAG] [--out FILE]
@@ -23,25 +23,29 @@ const KBD_MAGIC: &[u8; 4] = b"KBD\0";
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct KeyEntry {
-    normal: u16,
-    shift: u16,
-    altgr: u16,
-    ctrl: u16,
+    normal: u32,
+    shift: u32,
+    altgr: u32,
+    ctrl: u32,
     flags: u8,
-    _pad: [u8; 7],
+    _pad: [u8; 3],
 }
 
 impl KeyEntry {
     fn empty() -> Self {
-        KeyEntry { normal: 0xFFFF, shift: 0xFFFF, altgr: 0xFFFF, ctrl: 0xFFFF, flags: 0, _pad: [0u8; 7] }
+        KeyEntry { normal: NONE, shift: NONE, altgr: NONE, ctrl: NONE, flags: 0, _pad: [0u8; 3] }
     }
 }
 
 struct Compose {
-    dead: u16,
-    base: u16,
-    result: u16,
+    dead: u32,
+    base: u32,
+    result: u32,
 }
+
+/// "No mapping" sentinel in `.kbd` v2 (the format stores u32 codepoints).
+const NONE: u32 = u32::MAX;
+const KBD_VERSION: u32 = 2;
 
 struct Args {
     layout: String,
@@ -83,7 +87,7 @@ fn main() {
     };
 
     let mut entries = vec![KeyEntry::empty(); 256];
-    let mut dead_labels: HashSet<u16> = HashSet::new();
+    let mut dead_labels: HashSet<u32> = HashSet::new();
 
     for (kname, syms) in &keymap {
         let ev = match keycodes.get(kname) {
@@ -131,7 +135,7 @@ fn main() {
         eprintln!("xkbcompile: cannot write {}: {e}", args.out.display());
         std::process::exit(1);
     }
-    let mapped = entries.iter().filter(|e| e.normal != 0xFFFF).count();
+    let mapped = entries.iter().filter(|e| e.normal != NONE).count();
     eprintln!(
         "xkbcompile: wrote {} ({} keys, {} compose) [{}]",
         args.out.display(), mapped, compose.len(), args.name
@@ -399,7 +403,7 @@ fn parse_keycodes(path: &Path) -> Result<BTreeMap<String, u16>, String> {
 // ── keysyms ─────────────────────────────────────────────────────────
 
 /// Map an XKB keysym name to `(codepoint, is_dead)`.
-fn symbol_to_char(name: &str) -> Option<(u16, bool)> {
+fn symbol_to_char(name: &str) -> Option<(u32, bool)> {
     let name = name.trim();
     if name.is_empty() || name == "NoSymbol" || name == "VoidSymbol" {
         return None;
@@ -407,28 +411,27 @@ fn symbol_to_char(name: &str) -> Option<(u16, bool)> {
     if let Some(rest) = name.strip_prefix("dead_") {
         return dead_label(rest).map(|cp| (cp, true));
     }
-    // Unicode keysym `U<hex>` (4-6 hex digits).
+    // Unicode keysym `U<hex>` (4-6 hex digits); full 32-bit scalar values are
+    // valid now that the `.kbd` format stores u32 codepoints.
     if let Some(hex) = name.strip_prefix('U') {
         if hex.len() >= 4 && hex.len() <= 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
             if let Ok(v) = u32::from_str_radix(hex, 16) {
-                if let Ok(cp) = u16::try_from(v) {
-                    return Some((cp, false));
+                if v <= 0x10FFFF {
+                    return Some((v, false));
                 }
             }
         }
     }
     if name.chars().count() == 1 {
         let c = name.chars().next().unwrap();
-        if (c as u32) < 0x80 {
-            return Some((c as u16, false));
-        }
+        return Some((c as u32, false));
     }
     named_keysym(name).map(|cp| (cp, false))
 }
 
 /// Spacing codepoint used as the compose key for each dead keysym (matches the
 /// convention of the `.klc`-derived layouts).
-fn dead_label(rest: &str) -> Option<u16> {
+fn dead_label(rest: &str) -> Option<u32> {
     Some(match rest {
         "grave" => 0x0060,
         "acute" => 0x00B4,
@@ -455,7 +458,7 @@ fn dead_label(rest: &str) -> Option<u16> {
     })
 }
 
-fn named_keysym(name: &str) -> Option<u16> {
+fn named_keysym(name: &str) -> Option<u32> {
     Some(match name {
         "space" => 0x20,
         "exclam" => 0x21,
@@ -660,7 +663,7 @@ fn named_keysym(name: &str) -> Option<u16> {
 
 // ── Compose ─────────────────────────────────────────────────────────
 
-fn parse_compose(path: &Path, dead_labels: &HashSet<u16>) -> Vec<Compose> {
+fn parse_compose(path: &Path, dead_labels: &HashSet<u32>) -> Vec<Compose> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(_) => return Vec::new(),
@@ -705,18 +708,18 @@ fn parse_compose(path: &Path, dead_labels: &HashSet<u16>) -> Vec<Compose> {
 }
 
 /// First Unicode codepoint of the `"..."` string after the `:`.
-fn compose_result(rest: &str) -> Option<u16> {
+fn compose_result(rest: &str) -> Option<u32> {
     let q = rest.find('"')? + 1;
     let end = rest[q..].find('"')? + q;
-    rest[q..end].chars().next().map(|c| c as u16)
+    rest[q..end].chars().next().map(|c| c as u32)
 }
 
 // ── .kbd writer ─────────────────────────────────────────────────────
 
 fn write_kbd(name: &str, lang: &str, entries: &[KeyEntry], compose: &[Compose]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(60 + 256 * 16 + 4 + compose.len() * 6);
+    let mut out = Vec::with_capacity(60 + 256 * 20 + 4 + compose.len() * 12);
     out.extend_from_slice(KBD_MAGIC);
-    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&KBD_VERSION.to_le_bytes());
 
     let mut name_bytes = [0u8; 32];
     let nlen = name.len().min(31);

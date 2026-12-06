@@ -16,7 +16,7 @@ version = "0.1.0"
 
 [[package]]
 name = "libcrypto"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "libi18n"
@@ -44,7 +44,7 @@ version = "0.4.0"
 
 [[package]]
 name = "libneodos"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "libconsole-abi",
  "libi18n",

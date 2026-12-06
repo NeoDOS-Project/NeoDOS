@@ -5,6 +5,13 @@
 > **Versión de NeoDOS:** v0.50+
 > **Dependencias:** Event Bus (existente), Registry/Cm (existente), Input Manager (existente), Ob (existente)
 >
+> **Decisión de implementación — Fase 2 (#393):** se descartó el
+> `hst_push_key_event()` descrito en este documento. El driver NEM `ps2kbd` se
+> eliminó y NeoKBD decodifica directamente desde IRQ1; `EVENT_KEYBOARD_INPUT`
+> queda como vía para futuras fuentes de entrada (ver §3.12.1). Las secciones
+> marcadas como *histórico* describen el estado previo a NeoKBD y se conservan
+> como registro del diseño.
+>
 > **Nota (post-implementación):** El binario `keyb.nxe` fue retirado; su
 > funcionalidad vive ahora en `userbin/neokey/`
 > (`NEOKEY show`, `NEOKEY layouts`, `NEOKEY layout <nombre>`). Los layouts se
@@ -14,9 +21,9 @@
 
 ---
 
-## 1. Research
+## 1. Research (histórico, pre-NeoKBD)
 
-### 1.1 Auditoría del flujo actual de teclado
+### 1.1 Auditoría del flujo actual de teclado (histórico, pre-NeoKBD)
 
 El flujo de eventos desde el hardware hasta el espacio de usuario tiene 7 etapas:
 
@@ -33,7 +40,10 @@ PS/2 IRQ (IDT handler)
   → console NXL → libneodos → neoshell
 ```
 
-### 1.2 Archivos clave existentes
+### 1.2 Archivos clave existentes (histórico)
+
+> Snapshot previo a NeoKBD. `drivers/ps2kbd/` ya no existe (#393); el teclado
+> PS/2 lo gestiona `neodos-kernel/src/input/kbd/`.
 
 | Archivo | Rol actual | Líneas |
 | --- | --- | --- |
@@ -97,9 +107,9 @@ Se necesita un **nuevo subsistema de kernel** que:
 
 ---
 
-## 2. Problem Analysis
+## 2. Problem Analysis (histórico, pre-NeoKBD)
 
-### 2.1 Estado actual
+### 2.1 Estado actual (histórico)
 
 El teclado en NeoDOS funciona, pero con limitaciones severas:
 
@@ -200,9 +210,9 @@ KeyboardDevice = 22,
 | `src/syscall/mod.rs` | Eliminar `KEYBOARD_LAYOUT: AtomicU8` (reemplazado por NeoKBD) |
 | `src/eventbus/mod.rs` | Añadir `EVENT_KEYDOWN = 27`, `EVENT_KEYUP = 28`, `EVENT_KEY_CHAR = 29`, `EVENT_KBD_MODIFIER = 30`, `EVENT_KBD_REPEAT = 31` |
 | `src/main.rs` | Añadir PHASE 3.875: `kbd::kbd_init()` (después de input init, antes de driver loader) |
-| `src/drivers/nem/management/boot_loader/mod.rs:165-172` | Mantener registro de PS2KBD para EVENT_KEYBOARD_INPUT (NeoKBD será handler adicional o reemplazo) |
+| `src/drivers/nem/management/boot_loader/mod.rs` | Sin cambios: IRQ1 llama a NeoKBD directamente; no hay driver PS2KBD que registrar (#393) |
 | `src/cm/mod.rs` | Añadir defaults Registry: `cm_ensure_default_values()` crear `\Registry\Machine\System\Keyboard\*` |
-| `drivers/ps2kbd/src/lib.rs` | **Simplificar**: eliminar layout tables, dead keys, UTF-8 encode. Mantener solo modifier tracking + scancode→event. Emitir eventos estructurados via nueva HST. |
+| `drivers/ps2kbd/` | **Eliminado** (#393): la decodificación pertenece a NeoKBD y el path directo desde IRQ1 ya la ejecuta. Ver §3.12.1. |
 | `libneodos/src/keyboard.rs` (nuevo) | Wrappers: `kbd_get_layout()`, `kbd_set_layout()`, `kbd_list_layouts()`, `kbd_get_repeat()`, `kbd_set_repeat()`, `kbd_get_state()`, `kbd_set_leds()` |
 | `libneodos/src/lib.rs` | Añadir `pub mod keyboard;` |
 | `userbin/keyb/src/main.rs` | Actualizar para usar nuevas APIs libneodos |
@@ -213,37 +223,62 @@ KeyboardDevice = 22,
 ### 3.6 Formato de layout `.kbd`
 
 Archivo binario para carga dinámica desde `C:\System\Keyboard\*.kbd` (no compilado en el driver).
+La versión actual es **v2**, que almacena codepoints Unicode de 32 bits y permite
+caracteres fuera del BMP (UTF-8 de 4 bytes al entregar al user space). El kernel
+sigue leyendo archivos **v1** (u16) de forma transparente; la versión se
+autodetecta por el campo `Version` de la cabecera.
+
+#### Cabecera común (v1 y v2)
 
 ```text
 ┌──────────────────────────────────────────────┐
 │ Magic: "KBD\0" (4 bytes)                     │
-│ Version: u32 LE = 1                          │
+│ Version: u32 LE (1 = legacy, 2 = actual)      │
 │ Name: [32] UTF-8 null-terminated             │
-│   ej. "US", "Spanish", "French"              │
+│   ej. "en-US", "es-ES", "fr-FR"              │
 │ LangTag: [16] UTF-8 null-terminated          │
 │   ej. "en-US", "es-ES", "fr-FR"             │
 │ ScancodeCount: u32 LE (max 256)              │
-│ ┌─── KeyTable[ScancodeCount] ────────────┐  │
-│ │  KeyEntry:                               │  │
-│ │    normal: u16 (codepoint o 0xFFFF si no)│  │
-│ │    shift: u16                            │  │
-│ │    altgr: u16                            │  │
-│ │    ctrl: u16                             │  │
-│ │    flags: u8  (bit 0=dead_normal         │  │
-│ │                 bit 1=dead_shift         │  │
-│ │                 bit 2=dead_altgr         │  │
-│ │                 bit 3=virt_key)          │  │
-│ │    _pad: [7]                             │  │  (aligned to 16 bytes)
-│ └─────────────────────────────────────────┘  │
-│ ComposeCount: u32 LE                         │
-│ ┌─── ComposeTable[ComposeCount] ─────────┐   │
-│ │  ComposeEntry: { dead: u16, base: u16,  │   │
-│ │                  result: u16 }           │   │
-│ └─────────────────────────────────────────┘   │
 └──────────────────────────────────────────────┘
 ```
 
-Tamaño por layout (~256 scancodes): `16 + 32 + 16 + 4 + (256×16) + 4 + (N×6)` ≈ 4.2 KB + compose tables.
+#### v2 (actual)
+
+```text
+KeyTable[ScancodeCount] — KeyEntryV2, 20 bytes, sin padding implícito:
+  normal: u32 LE     codepoint Unicode o 0xFFFFFFFF = sin mapping
+  shift:  u32 LE
+  altgr:  u32 LE
+  ctrl:   u32 LE
+  flags:  u8         bit 0=dead_normal, bit 1=dead_shift,
+                     bit 2=dead_altgr, bit 3=virt_key
+  _pad:   [3] u8
+
+ComposeCount: u32 LE
+ComposeTable[ComposeCount] — ComposeEntryV2, 12 bytes:
+  dead:   u32 LE
+  base:   u32 LE
+  result: u32 LE     puede ser > U+FFFF
+```
+
+#### v1 (legacy, solo lectura)
+
+```text
+KeyTable[ScancodeCount] — 16 bytes:
+  normal/shift/altgr/ctrl: u16 LE (0xFFFF = sin mapping)
+  flags: u8, _pad: [7] u8
+
+ComposeCount: u32 LE
+ComposeTable[ComposeCount] — 6 bytes:
+  dead/base/result: u16 LE
+```
+
+Al parsear v1, el kernel convierte `0xFFFF` al sentinel interno
+`u32::MAX`. Una versión desconocida se rechaza (`-Inval`, el layout no se carga)
+sin afectar al resto del sistema.
+
+Tamaño v2 con 256 scancodes y N entradas de compose:
+`60 + 256×20 + 4 + N×12` ≈ 5.2 KB + compose.
 
 ### 3.7 Registry structure
 
@@ -269,7 +304,7 @@ pub struct NeoKbd {
     active_layout: KbdLayoutRef,
     layouts: Vec<KbdLayoutRef>,     // layouts cargados desde disco
     modifiers: ModifierState,
-    dead_key: Option<u16>,
+    dead_key: Option<u32>,          // codepoint Unicode completo
     repeat: RepeatState,
     hotkeys: HotkeyRegistry,
 }
@@ -302,12 +337,12 @@ pub struct KbdLayoutInfo {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct KeyEntry {
-    pub normal: u16,        // codepoint or 0xFFFF = none
-    pub shift: u16,
-    pub altgr: u16,
-    pub ctrl: u16,
+    pub normal: u32,        // codepoint Unicode o u32::MAX = none
+    pub shift: u32,
+    pub altgr: u32,
+    pub ctrl: u32,
     pub flags: u8,          // bit 0 = dead_normal, bit 1 = dead_shift, etc.
-    _pad: [u8; 7],
+    _pad: [u8; 3],
 }
 
 pub struct ModifierState {
@@ -418,15 +453,30 @@ El cambio es **progresivo**:
 - Las aplicaciones legacy (neoshell, KEYB) siguen funcionando igual
 - Las nuevas APIs permiten consultar layout por nombre, listar layouts, configurar repeat
 
-**Fase 2 (NeoKBD como gestor principal):**
+**Fase 2 (NeoKBD como gestor principal) — implementada con la Opción B:**
 
-- El ps2kbd NEM driver se simplifica: elimina layout tables, dead keys, UTF-8 encode
-- ps2kbd solo trackea modificadores y emite eventos (scancode + make/break)
-- NeoKBD recibe el evento, traduce, gestiona dead keys, compone Unicode
+- El driver NEM `ps2kbd` se **elimina** (no se simplifica): era un decodificador
+  huérfano con estado `MODS`/`EXTENDED` propio que ya no recibía eventos.
+- IRQ1 (`keyboard_handler`) entrega el scancode directamente a
+  `kbd_event_handler_direct()` → `NeoKbd::process_scancode()`.
+- NeoKBD traduce, gestiona dead keys, compone Unicode y hace push de bytes
 - NeoKBD llama a `input::push_byte()` con los bytes UTF-8 resultantes (compatible hacia atrás)
 - Las nuevas APIs (`kbd_get_state()`, `kbd_set_leds()`) funcionan desde Fase 1
 
 **El flujo de bytes hacia VT queue se mantiene inalterado.** NeoShell y todas las aplicaciones existentes no necesitan cambios.
+
+#### 3.12.1 Por qué Opción B (eliminar el driver) y no Opción A (`hst_push_key_event`)
+
+La Opción A exigía que IRQ1 publicase `EVENT_KEYBOARD_INPUT`, que el driver NEM
+recibiese el evento y llamase de vuelta al kernel vía HST para que NeoKBD
+decodificase. Eso añade en el camino caliente: dispatch del Event Bus, cambio de
+dominio kernel→driver→kernel y una segunda copia del estado. El propio código ya
+documenta el fallo que motivó el path directo: el dispatch diferido no está
+garantizado antes de comprobar un waiter de `READB`, lo que dejó el teclado
+muerto. La Opción B mantiene un único dueño de la decodificación (NeoKBD), no
+introduce latencia ni estado duplicado, es testeable sin QEMU y elimina el
+driver que no cumplía el diseño. `EVENT_KEYBOARD_INPUT` se conserva congelado
+para otras fuentes (USB HID, mux) y desemboca en el mismo decodificador.
 
 ### 3.13 Múltiples dispositivos de entrada (futuro)
 
@@ -434,7 +484,7 @@ El diseño prepara para múltiples teclados:
 
 ```rust
 pub struct KeyboardDevice {
-    pub device_id: u32,         // Event Bus device_id (3=ps2kbd, 4=usbkbd, ...)
+    pub device_id: u32,         // Event Bus device_id (3=PS/2 IRQ, 4=usbkbd, ...)
     pub instance: KbdInstance,  // Estado independiente por dispositivo
     pub active: bool,
 }
@@ -488,15 +538,15 @@ Cada dispositivo tiene su propio estado de modificadores, dead key pendiente, y 
 | **Syscall dispatch (`ob.rs`)** | Medio | Añadir match arms en `handler_ob_query_info` para clases 35–37 y en `handler_ob_set_info` para clases 43–47. Validar ObType::KeyboardDevice. |
 | **Syscall globals** | Bajo | Eliminar `KEYBOARD_LAYOUT: AtomicU8`. Reemplazar por `KBD` global. |
 | **Boot sequence** | Bajo | Nueva PHASE 3.875: `kbd::kbd_init()`. Después de input init (3.7), antes de driver loader (3.85). |
-| **ps2kbd NEM driver** | Alto (Fase 2) | Simplificar: eliminar ~150 líneas de lógica de layout/dead keys/UTF-8. Mantener solo tracking de modificadores y push de eventos. |
-| **ps2kbd build.rs** | Alto (Fase 2) | Eliminar generación de kbd_layout.rs. Los layouts ahora son archivos `.kbd`. |
-| **Boot loader** | Bajo | Mantener registro de PS2KBD para EVENT_KEYBOARD_INPUT (no cambiar binding). |
+| **ps2kbd NEM driver** | Alto (Fase 2) | **Eliminado** (#393). NeoKBD es el único dueño de la decodificación; el driver era código muerto con estado propio. |
+| **ps2kbd build.rs / layouts** | Alto (Fase 2) | Eliminados con el driver; los layouts son archivos `.kbd`. |
+| **Boot loader** | Bajo | Sin registro PS2KBD: ningún `.nem` se bindea a `EVENT_KEYBOARD_INPUT`. |
 | **libneodos** | Medio | Nuevo módulo `keyboard.rs`. 7 nuevas funciones públicas. |
 | **userbin/keyb** | Medio | Refactorizar para usar `kbd_list_layouts()`, `kbd_get_layout()` (nombres, no índices). |
 | **userbin/neocfg** | Bajo | El módulo Keyboard ya usa nombres de layout (diseñado en `neocfg-design.md`). Sin cambios. |
 | **Documentation** | Medio | Actualizar `docs/objects.md`, `docs/syscalls.md`, nuevo `docs/keyboard.md`. |
 
-**No cambian:** Scheduler, VFS, Memory, HAL, Drivers (excepto ps2kbd), ABI freeze (los eventos 27–31 están fuera del rango 0–15 congelado).
+**No cambian:** Scheduler, VFS, Memory, HAL, el resto de drivers, ABI freeze (los eventos 27–31 están fuera del rango 0–15 congelado).
 
 ---
 
@@ -761,7 +811,7 @@ pub struct KbdCaps {
 2. Crear `src/input/kbd/layout.rs`:
    - `KbdLayout` struct con nombre, lang_tag, `[KeyEntry; 256]`, `Vec<ComposeEntry>`
    - `load_kbd(path: &str) -> Result<KbdLayout, ()>`: parsea archivo `.kbd` binario
-   - `lookup(scancode, mods) -> Option<u16>`: retorna codepoint para scancode + modifiers
+   - `lookup(scancode, mods) -> Option<u32>`: retorna codepoint para scancode + modifiers
 3. Añadir `pub mod kbd;` a `src/lib.rs`
 4. Añadir PHASE 3.875 en `main.rs` (después de `input::init()`, antes de driver loader):
 
@@ -850,24 +900,22 @@ object::namespace::ob_insert_object("\\Device\\Keyboard", kbd_id);
 2. Al recibir KeyUp: cancelar timer
 3. Configuración leída desde `KbdConfig` (cargado de Registry en init, actualizable vía Ob)
 
-### Step 8: Simplificar ps2kbd NEM driver (Fase 2, 1 day)
+### Step 8: Retirar el driver ps2kbd NEM (Fase 2) — Opción B (#393)
 
-**Archivos:** `drivers/ps2kbd/src/lib.rs`, `drivers/ps2kbd/build.rs`, `drivers/ps2kbd/layouts/`
+**Estado: implementado.** El plan original de "simplificar" el driver se sustituye
+por su eliminación:
 
-1. Eliminar de `lib.rs`:
-   - `klc_layout` module include
-   - `translate_scancode()` (reemplazar por evento raw)
-   - `encode_utf8_first()`
-   - `LAYOUT` atomic
-   - `DEAD_KEY` atomic
-   - `OUTPUT_PENDING0/1` atomics
-2. Simplificar `process_scancode()`:
-   - Actualizar modificadores (make → set, break → clear, toggle para Caps/Num)
-   - Emitir evento vía nueva función `hst_push_key_event(scancode, make_break)`
-   - No llamar a `hst_push_input_byte()` directamente
-3. Añadir nueva HST call `hst_push_key_event(scancode: u8, is_make: u8)`:
-   - Llama a `kbd::kbd_event(scancode, is_make)`
-   - NeoKBD hace el resto (traducción, composición, push bytes)
+**Archivos:** `drivers/ps2kbd/` (eliminado), `neodos-kernel/src/input/kbd/`,
+`neodos-kernel/src/drivers/nem/management/{manifest,driver_manager,dependency}`.
+
+1. Eliminar `drivers/ps2kbd/` (fuente, `build_nem.py`, layouts, toolchain).
+2. Quitar el descriptor `PS2KBD` del manifest, el binding `EVENT_KEYBOARD_INPUT`
+   del `driver_manager` y el registro implícito del boot loader.
+3. Mantener el path directo IRQ1 → `kbd_event_handler_direct()` →
+   `NeoKbd::process_scancode()`: un único dueño de la decodificación.
+4. No se añade `hst_push_key_event()`: el Event Bus sigue disponible para
+   futuras fuentes y converge en la misma función de decodificación.
+5. Tests kernel de make/break, Caps/Num/Scroll, prefijo E0 y modificadores.
 
 ### Step 9: libneodos wrappers (0.5 day)
 
@@ -910,7 +958,10 @@ object::namespace::ob_insert_object("\\Device\\Keyboard", kbd_id);
 ## Appendix A: Archivos .kbd soportados inicialmente
 
 Los layouts se generan con `tools/xkbcompile` desde los XKB del sistema
-(`/usr/share/X11/xkb/symbols/*`), sin ficheros `.klc` intermedios:
+(`/usr/share/X11/xkb/symbols/*`), sin ficheros `.klc` intermedios, y se emiten
+en formato `.kbd` v2 (codepoints u32). `tools/kbdcompile` (KLC) también emite
+v2. Para regenerar un layout legacy basta volver a compilarlo: el kernel lee
+ambas versiones, por lo que la migración de los datos no es obligatoria.
 
 | Archivo | Layout XKB | Nombre | LangTag | Teclas | Compose |
 | --- | --- | --- | --- | --- | --- |
@@ -929,11 +980,11 @@ niveles 1-3, keysyms exóticos) están en `tools/xkbcompile/README.md`.
 ## Appendix B: Mapa de migración ps2kbd → NeoKBD
 
 ```text
-Fase 1                          Fase 2 (target)
+Fase 1                          Fase 2 implementada (#393)
 ══════════════════════════       ══════════════════════════
-ps2kbd: layout + dead keys      ps2kbd: solo raw scancodes
-ps2kbd: hst_push_input_byte()   ps2kbd: hst_push_key_event()
-NeoKBD: API + estado (consulta) NeoKBD: API + estado + TRADUCCIÓN
+ps2kbd: layout + dead keys      ps2kbd: ELIMINADO
+ps2kbd: hst_push_input_byte()   IRQ1 → kbd_event_handler_direct()
+NeoKBD: API + estado (consulta) NeoKBD: API + estado + DECODIFICACIÓN
 NeoKBD: NO traduce (solo API)   NeoKBD: layout engine + dead keys
 KEYBOARD_LAYOUT eliminado       KEYBOARD_LAYOUT eliminado
 layout via Registry + .kbd      layout via Registry + .kbd
@@ -942,7 +993,8 @@ ObType::KeyboardDevice          ObType::KeyboardDevice
 \Global\Info\Keyboard (legado)  \Global\Info\Keyboard (eliminar)
 ```
 
-La Fase 1 no rompe nada existente. La Fase 2 elimina el driver NEM legacy de traducción.
+La Fase 1 no rompe nada existente. La Fase 2 elimina el driver NEM de traducción
+y deja a NeoKBD como único dueño de la decodificación.
 
 ---
 

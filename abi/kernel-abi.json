@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "tools/abi-manifest",
-  "kernel_version": "0.56.3",
+  "kernel_version": "0.56.4",
   "abi": {
     "syscall": 8,
     "nem": {
@@ -14,7 +14,7 @@
   "counts": {
     "syscalls": 37,
     "ob_types": 24,
-    "ob_info_classes": 55,
+    "ob_info_classes": 56,
     "ob_set_info_classes": 57
   },
   "syscalls": [
@@ -137,7 +137,8 @@
     { "value": 51, "name": "TokenInfo" },
     { "value": 52, "name": "SessionInfo" },
     { "value": 53, "name": "SamUsers" },
-    { "value": 54, "name": "PowerPlanInfo" }
+    { "value": 54, "name": "PowerPlanInfo" },
+    { "value": 55, "name": "FsckStatusDeep" }
   ],
   "ob_set_info_classes": [
     { "value": 0, "name": "ProcessPriority" },

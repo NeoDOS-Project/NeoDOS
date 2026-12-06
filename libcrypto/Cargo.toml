@@ -1,6 +1,6 @@
 [package]
 name = "libcrypto"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "Cryptographic primitives for NeoDOS userland (TLS/updates)"
 
@@ -10,7 +10,14 @@ path = "src/lib.rs"
 crate-type = ["lib"]
 test = true
 
+[features]
+default = []
+# Ed25519 signing/verification (RFC 8032). Off by default so builds that do
+# not verify signatures keep a zero-dependency footprint.
+ed25519 = ["dep:ed25519-compact"]
+
 [dependencies]
+ed25519-compact = { version = "2", default-features = false, optional = true }
 
 [profile.release]
 panic = "abort"

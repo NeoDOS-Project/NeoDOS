@@ -100,15 +100,15 @@ partition 2.
 | Constant | Value | Description |
 | ---------- | ------- | ------------- |
 | `BOOTINFO_MAGIC` | `0x4E444F53` | "NDOS" magic in BootInfo |
-| `KERNEL_VERSION_CODE` | `(56 << 8) \| 3` = `0x3803` | v0.56.3 |
-| `BOOT_VERSION` | `(56 << 8) \| 3` = `0x3803` | Bootloader version (v0.56.3); must equal `KERNEL_VERSION_CODE` |
+| `KERNEL_VERSION_CODE` | `(56 << 8) \| 4` = `0x3804` | v0.56.4 |
+| `BOOT_VERSION` | `(56 << 8) \| 4` = `0x3804` | Bootloader version (v0.56.4); must equal `KERNEL_VERSION_CODE` |
 
 The bootloader version (`boot_info.version`) is compared against
 `KERNEL_VERSION_CODE` at kernel entry (`neodos-kernel/src/boot/mod.rs`). A
 mismatch is non-fatal but produces a `kwarn!(Kernel, "Version mismatch...")` on
 the serial console. Both values follow the project version and must be bumped
 together, as described in `skills/release/SKILL.md`. Current state:
-kernel and bootloader both use `0x3803` (v0.56.3); keep
+kernel and bootloader both use `0x3804` (v0.56.4); keep
 `BOOT_VERSION`, `KERNEL_VERSION_CODE` and both `Cargo.toml` versions in sync.
 
 ## RAM Disk

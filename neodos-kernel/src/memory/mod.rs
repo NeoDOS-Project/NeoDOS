@@ -159,6 +159,17 @@ unsafe fn reserve_firmware_paging_frames() {
 /// code and stacks; allocator metadata must never live there.
 const USER_WINDOW: (u64, u64) = (0x0040_0000, 0x0240_0000);
 
+/// Per-process heap virtual range (mirror of
+/// `arch::x64::paging::PROCESS_HEAP_BASE` + 16 slots of 2 MiB).
+///
+/// `init_heap_demand_paging` splits these 2 MiB pages and marks the leaves
+/// USER_ACCESSIBLE, while `heap_alloc_page` maps arbitrary frames at those
+/// virtual addresses. The physical frames in this identity-mapped range must
+/// never enter the buddy free lists: a kernel page table or slab placed there
+/// faults under SMAP (and would be writable from Ring 3). Heap pages allocate
+/// frames from the rest of RAM.
+const PROCESS_HEAP_WINDOW: (u64, u64) = (0x1000_0000, 0x1000_0000 + 16 * 0x20_0000);
+
 #[inline]
 fn overlaps_window(start: u64, size: u64) -> bool {
     start < USER_WINDOW.1 && start + size > USER_WINDOW.0
@@ -426,6 +437,12 @@ pub fn init(boot_info: &crate::BootInfo) {
     // and stacks, so the buddy allocator must never hand them to the kernel:
     // a page table or heap object placed there would be writable from Ring 3.
     buddy::mark_used_region(USER_WINDOW.0, USER_WINDOW.1 - USER_WINDOW.0);
+    // Process heaps are identity-mapped USER_ACCESSIBLE; never hand their
+    // frames to the kernel (SMAP fault / Ring 3 exposure).
+    buddy::mark_used_region(
+        PROCESS_HEAP_WINDOW.0,
+        PROCESS_HEAP_WINDOW.1 - PROCESS_HEAP_WINDOW.0,
+    );
 
     // Firmware page tables and read-only (W^X) RAM are still live: keep them
     // out of the buddy allocator until the kernel installs its own tables.

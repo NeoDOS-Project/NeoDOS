@@ -91,7 +91,7 @@ C:\
 │   ├── System\                        # TODOS los .NXE de sistema
 │   │   ├── config\                      # hives: SYSTEM.hiv (+ SOFTWARE/SAM/SECURITY/DEFAULT)
 │   │   ├── drivers\                     # .NEM SYSTEM
-│   │   │   └── BOOT\                    # .NEM boot-critical (ps2kbd, serial, rtc…)
+│   │   │   └── BOOT\                    # .NEM boot-critical (ps2mouse, serial, rtc…)
 │   │   ├── Keyboard\                    # en-US.kbd, es-ES.kbd
 │   │   ├── Globalization\<lang>\        # *.nlt
 │   │   ├── Fonts\

@@ -116,6 +116,7 @@ pub(super) fn dispatch(
                 Ok(c) => c,
                 Err(crate::usermode::CreateProcessError::NotFound) => return err_to_u64(SyscallError::NoEnt),
                 Err(crate::usermode::CreateProcessError::InvalidElf) => return err_to_u64(SyscallError::Inval),
+                Err(crate::usermode::CreateProcessError::SignatureRejected) => return err_to_u64(SyscallError::Perm),
                 Err(crate::usermode::CreateProcessError::NoMemory) => return err_to_u64(SyscallError::NoMem),
             };
             let child_pid = created.pid;

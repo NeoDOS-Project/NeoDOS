@@ -72,8 +72,8 @@ mod id_index; // NEODOS-05 (#635): O(1) id index (Obj table + scheduler)
 // Cross-cutting infrastructure now lives under `infra/`.
 mod infra;
 pub use infra::{
-    boot_benchmark, cpu, elf, globals, handle, invariants, lock_order,
-    trace, work_queue,
+    boot_benchmark, cpu, elf, globals, handle, invariants, lock_order, nxe,
+    nxe_sign, trace, work_queue,
 };
 pub use boot::abi_freeze;
 pub use syscall::{nxl, usermode};
@@ -87,7 +87,7 @@ pub const KERNEL_GIT_REV: &str = env!("NEODOS_GIT_REV");
 pub const KERNEL_CODENAME: &str = "The Rusty DOS Revival";
 
 const BOOTINFO_MAGIC: u32 = 0x4E444F53; // "NDOS" in ASCII
-const KERNEL_VERSION_CODE: u32 = (56) << 8 | 3; // v0.56.3
+const KERNEL_VERSION_CODE: u32 = (56) << 8 | 4; // v0.56.4
 
 #[repr(C)]
 pub struct BootInfo {

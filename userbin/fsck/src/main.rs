@@ -51,7 +51,7 @@ fn trim_ascii(s: &[u8]) -> &[u8] {
 use libneoutil::to_ob_path;
 
 fn print_help() {
-    write_str(b"\r\nFSCK [drive:] [/F]\r\n  Check filesystem integrity on a NeoDOS volume.\r\n  Without /F, only checks and reports errors.\r\n  With /F, attempts to repair detected issues.\r\n\r\n  FSCK C:             check-only on C:\r\n  FSCK C: /F          check and repair C:\r\n\r\n");
+    write_str(b"\r\nFSCK [drive:] [/F] [/DEEP]\r\n  Check filesystem integrity on a NeoDOS volume.\r\n  Without /F, only checks and reports errors.\r\n  With /F, attempts to repair detected issues.\r\n  With /DEEP, also reads file content and verifies its CRC32.\r\n\r\n  FSCK C:                  check-only on C:\r\n  FSCK C: /F               check and repair C:\r\n  FSCK C: /DEEP            check metadata and file content\r\n  FSCK C: /F /DEEP         repair and verify file content\r\n\r\n");
 }
 
 fn write_u32(mut v: u32) {
@@ -121,9 +121,13 @@ pub extern "C" fn _start() -> ! {
         current_drive()
     };
 
-    let repair = core::str::from_utf8(arg_str)
-        .map(|s| s.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("/F")))
-        .unwrap_or(false);
+    let args_str = core::str::from_utf8(arg_str).unwrap_or("");
+    let repair = args_str
+        .split_ascii_whitespace()
+        .any(|t| t.eq_ignore_ascii_case("/F"));
+    let deep = args_str
+        .split_ascii_whitespace()
+        .any(|t| t.eq_ignore_ascii_case("/DEEP"));
 
     let drive_str = [drive, b':', b'\\'];
     let vfs_str = core::str::from_utf8(&drive_str).unwrap_or("C:\\");
@@ -147,10 +151,15 @@ pub extern "C" fn _start() -> ! {
     };
 
     if repair {
-        let _ = syscall::ob_fsck_repair(fd, true);
+        let _ = syscall::ob_fsck_repair_ex(fd, true, deep);
     }
 
-    match syscall::ob_fsck_status(fd) {
+    let status = if deep {
+        syscall::ob_fsck_status_deep(fd)
+    } else {
+        syscall::ob_fsck_status(fd)
+    };
+    match status {
         Ok(stats) => {
             print_report(&stats, drive);
         }

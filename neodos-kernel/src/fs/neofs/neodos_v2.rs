@@ -143,7 +143,7 @@ impl BTreeIO for NeoDosFsV2 {
                 // Invalidate page cache for these sectors — a freed data block
                 // may have dirty pages left over from file_write, which would
                 // overwrite B-tree metadata on flush.
-                pc.invalidate_range(abs_sector, abs_sector + 8);
+                pc.invalidate_range(dev_id as u64, abs_sector, abs_sector + 8);
                 true
             })
         });
@@ -378,7 +378,7 @@ impl NeoDosFsV2 {
                     sec.copy_from_slice(&buf[i * 512..(i + 1) * 512]);
                     if dev.write_sector(sector_lba + i as u64, &sec).is_err() { return false; }
                 }
-                pc.invalidate_range(sector_lba, sector_lba + 8);
+                pc.invalidate_range(dev_id as u64, sector_lba, sector_lba + 8);
                 true
             })
         })
@@ -908,7 +908,7 @@ fn read_superblock_raw(io_stack: &IoStack) -> Result<[u8; 512], ()> {
 fn invalidate_cache(io_stack: &IoStack, start_sector: u64, count: u64) {
     let abs = io_stack.translate_lba(start_sector);
     crate::globals::with_page_cache(|pc| {
-        pc.invalidate_range(abs, abs + count);
+        pc.invalidate_range(io_stack.device_id as u64, abs, abs + count);
     });
 }
 
@@ -1260,7 +1260,14 @@ impl FileSystem for NeoDosFsV2 {
         const MAX_EXTRACT: u64 = 64 * 1024 * 1024;
         if size > MAX_EXTRACT { return Err(VfsError::IOError); }
         let mut data = alloc::vec![0u8; size as usize];
-        if size > 0 { self.read_entry_bytes(&entry, 0, &mut data)?; }
+        if size > 0 {
+            // A short read would leave the tail zeroed and silently extract a
+            // truncated file. Report it instead (#709).
+            let n = self.read_entry_bytes(&entry, 0, &mut data)?;
+            if n as u64 != size {
+                return Err(VfsError::IOError);
+            }
+        }
         let (parent, name) = self.resolve_parent_inode(dst).ok_or(VfsError::NotFound)?;
         if self.lookup(parent, &name).is_ok() { let _ = self.remove_file(parent, &name); }
         let node = self.create(parent, &name)?;
@@ -1274,12 +1281,8 @@ impl FileSystem for NeoDosFsV2 {
         self.snapshot_dirty = true;
         self.save_sb().map_err(|_| VfsError::IOError)
     }
-    fn fsck(&mut self, repair: bool, _deep: bool, stats: &mut crate::fs::fsck::FsckStatsRaw) -> Result<(), VfsError> {
-        let s = if repair {
-            <Self as crate::fs::fsck::FsckTrait>::repair(self)
-        } else {
-            <Self as crate::fs::fsck::FsckTrait>::check(self)
-        };
+    fn fsck(&mut self, repair: bool, deep: bool, stats: &mut crate::fs::fsck::FsckStatsRaw) -> Result<(), VfsError> {
+        let s = crate::fs::fsck::ne2::fsck_ne2(&self.io_stack, repair, deep);
         *stats = s.to_raw();
         Ok(())
     }
@@ -1964,6 +1967,59 @@ pub fn register_neodos_v2_tests() {
         crate::test_true!(fs2.lookup(0, "B.TXT").is_err());
         crate::test_true!(fs2.lookup(0, "B_REC.TXT").is_ok());
 
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_snapshot_extract_file_full_cache", {
+        // #709: the same flow as `neofs_v2_snapshot_extract_file`, but with the
+        // global page cache already full of pages from another device (the
+        // situation created at boot by loading many keyboard layouts). Every
+        // cache miss must evict a foreign page, and the extracted bytes must
+        // still come from this device.
+        let filler_id = crate::fs::fsck::register_test_device(alloc::vec![[0u8; 512]; 2048]);
+        let filled = crate::globals::with_page_cache(|pc| {
+            crate::globals::with_block_devices(|bdevs| {
+                let Some(dev) = bdevs.get(filler_id) else { return 0usize };
+                let mut ok = 0usize;
+                for i in 0..pc.capacity() as u64 {
+                    if pc.read_page(0, 0, 0, i * 8, filler_id as u64, dev).is_ok() {
+                        ok += 1;
+                    }
+                }
+                ok
+            })
+        });
+        let entries = crate::globals::with_page_cache(|pc| pc.entry_count());
+        crate::test_true!(filled > 0);
+        crate::test_true!(entries > 0);
+
+        let sectors = alloc::vec![[0u8; 512]; 8192];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 1024, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "A.TXT").unwrap();
+        let a = fs.lookup(0, "A.TXT").unwrap().inode;
+        fs.write(a, 0, b"hello v1").unwrap();
+        fs.create(0, "B.TXT").unwrap();
+        let b = fs.lookup(0, "B.TXT").unwrap().inode;
+        let big = alloc::vec![0xABu8; 5000];
+        fs.write(b, 0, &big).unwrap();
+
+        let id = fs.snapshot_create().unwrap();
+        fs.write(a, 0, b"hello v2").unwrap();
+        fs.remove_file(0, "B.TXT").unwrap();
+        crate::test_eq!(fs.snapshot_extract(id, "\\B.TXT", "\\B_REC.TXT").unwrap(), 5000);
+
+        let b_rec = fs.lookup(0, "B_REC.TXT").unwrap().inode;
+        let mut buf = alloc::vec![0u8; 5000];
+        crate::test_eq!(fs.read(b_rec, 0, &mut buf).unwrap(), 5000);
+        crate::test_true!(buf.iter().all(|&x| x == 0xAB));
+
+        drop(fs);
+        crate::globals::with_page_cache(|pc| pc.invalidate_device(filler_id as u64));
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(filler_id);
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 

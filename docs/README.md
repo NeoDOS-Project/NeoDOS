@@ -76,6 +76,7 @@
 | [Security](security/security.md) | SID, Token, ACL, SAM, SeAccessCheck |
 | [Security audit 2026-11](security/audit-2026-11.md) | Full audit: findings, fixes and regression tests (#112) |
 | [Trust store](security/trust-store.md) | System bundle, user CAs, authorization, revalidation |
+| [NXE signatures](security/nxe-signatures.md) | Ed25519 NXE signing, key store, load policy, `nxesig` |
 
 ## Registry
 
