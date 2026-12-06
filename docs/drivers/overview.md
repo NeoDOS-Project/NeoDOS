@@ -22,6 +22,19 @@ FAT32 is a `FileSystem` and lives in `src/fs/fat32.rs`, with its FSCK in
 `src/fs/fsck/fat32.rs`. Historical paths under `crate::drivers::<name>` are kept
 resolving through re-exports in `src/drivers/mod.rs`.
 
+### Input devices: no keyboard NEM driver
+
+The PS/2 keyboard is **kernel-owned**: hardware init lives in `src/drivers/hw/ps2.rs`
+and IRQ1 feeds raw scancodes straight into NeoKBD (`src/input/kbd/`), which owns
+scancode decoding, modifiers, dead keys, layouts and hotkeys. There is no
+`ps2kbd.nem`. The historical driver was removed in #393 because it had become an
+orphan decoder: it tracked private `MODS`/`EXTENDED` state but no longer received
+`EVENT_KEYBOARD_INPUT` (the IRQ decoded directly), so it duplicated state and never
+produced output. `EVENT_KEYBOARD_INPUT` stays as a producer path for other/future
+input sources and converges on the same NeoKBD decoder. The PS/2 mouse
+(`ps2mouse.nem`), serial (`serial.nem`) and RTC (`rtc.nem`) NEM drivers are
+unaffected.
+
 ## NEM v2/v3 Format
 
 Source: `src/drivers/nem/format.rs`, `src/drivers/nem/loader/v3loader.rs`.

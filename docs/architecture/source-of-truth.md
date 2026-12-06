@@ -581,18 +581,24 @@ was intentional).
 
 ### 11.2 Input Flow
 
-**Rule 11.2.1**: Input flow: PS/2 IRQ1 → scancode → event bus (`EVENT_KEYBOARD_INPUT`) →
-NEM ps2kbd driver translates scancode to ASCII → `hst_push_input_byte(byte)` →
-`VtInputQueue::push(byte)` on the **currently active VT's queue**.
+**Rule 11.2.1**: Input flow: PS/2 IRQ1 (`keyboard_handler`) → scancode →
+NeoKBD (`kbd_event_handler_direct` → `NeoKbd::process_scancode`) → decoded UTF-8 →
+`VtInputQueue::push(byte)` on the **currently active VT's queue**. The decode runs
+synchronously in IRQ context (locking `KBD` with `try_lock`; contention falls back to
+the lock-free pending-scancode queue). There is **no** ps2kbd NEM driver: the PS/2
+keyboard is kernel-owned (see Rule 11.6.2). `EVENT_KEYBOARD_INPUT` remains a valid
+producer path for other/future input sources and funnels into the same NeoKBD decoder.
 
 **Rule 11.2.2**: `sys_read(fd=0)` reads from the **calling process's VT queue**, determined by
 `eprocess.vt_num`. Each process has a `vt_num` field (u8) inherited from its parent at
 spawn time.
 
-**Rule 11.2.3**: Keyboard input flows through NeoKBD (`src/input/kbd/`). The PS/2 IRQ handler
-pushes raw scancodes to the Event Bus as `EVENT_KEYBOARD_INPUT`. NeoKBD processes them
-through the layout engine, producing `EVENT_KEYDOWN` (27), `EVENT_KEYUP` (28),
-`EVENT_KEY_CHAR` (29), and `EVENT_KBD_MODIFIER` (30) events. Layout switching is via
+**Rule 11.2.3**: Keyboard input flows through NeoKBD (`src/input/kbd/`), which is the
+single owner of scancode decoding. The PS/2 IRQ handler calls it directly; the
+`EVENT_KEYBOARD_INPUT` dispatch path reaches the same decode function for other
+producers. NeoKBD processes scancodes through the layout engine, producing
+`EVENT_KEYDOWN` (27), `EVENT_KEYUP` (28), `EVENT_KEY_CHAR` (29), and
+`EVENT_KBD_MODIFIER` (30) events. Layout switching is via
 `ob_set_info(KeyboardSetLayout=43)` on `\Device\Keyboard`.
 
 **Rule 11.2.4**: The input system produces sentinel bytes `0x01` (up arrow) and `0x02`
@@ -647,9 +653,14 @@ layout files from `C:\System\Keyboard\` at boot and exposes them through `\Devic
 (ObType::KeyboardDevice = 22). Layouts are compiled from `.klc` source files by
 `tools/kbdcompile/` and bundled into the disk image.
 
-**Rule 11.6.2**: The PS/2 driver (`ps2kbd.nem`) emits raw scancodes — it no longer performs
-layout translation. NeoKBD handles scancode → Unicode conversion, dead key composition,
-modifier tracking, and hotkey dispatch (Ctrl+Alt+Del → poweroff, Alt+F1-F8 → VT switch).
+**Rule 11.6.2**: NeoKBD owns scancode decoding for the PS/2 keyboard. The IRQ handler
+feeds raw scancodes directly into NeoKBD, which handles scancode → Unicode conversion,
+dead key composition, modifier tracking, and hotkey dispatch (Ctrl+Alt+Del → poweroff,
+Alt+F1-F8 → VT switch). The former `ps2kbd.nem` NEM driver was removed (#393): it had
+become an orphan decoder with private `MODS`/`EXTENDED` state that never received
+events, while the kernel decoded in the IRQ. Hardware init stays in the kernel PS/2
+module (`src/drivers/hw/ps2.rs`). A NEM keyboard driver may only be reintroduced
+together with a real HST event path and no duplicate decoding.
 
 **Rule 11.6.3**: Layout switching is via `ob_set_info(KeyboardSetLayout=43)` on
 `\Device\Keyboard` with a layout name string (e.g., "es-ES", "en-US"). The `neokey.nxe`

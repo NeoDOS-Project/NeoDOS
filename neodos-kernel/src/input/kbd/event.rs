@@ -82,10 +82,14 @@ fn kbd_process_internal(scancode: u8, source: &'static str, seq: u64) {
     }
 }
 
-/// Direct IRQ path — deprecated after fix (kept for forensics).
-/// Previously called synchronously from keyboard_handler (IRQ 33) — now unused.
-/// Increments DIRECT counter and uses shared SEQ to correlate with queued copy.
-#[allow(dead_code)]
+/// Direct IRQ path — the only producer for the PS/2 keyboard.
+///
+/// Called synchronously from `keyboard_handler` (IRQ 33). The Event Bus path
+/// (`kbd_event_handler`) exists for other/future input sources but is not used
+/// by PS/2: a deferred `EVENT_KEYBOARD_INPUT` dispatch is not guaranteed to run
+/// before a blocked `READB` waiter is checked (see the note in `keyboard_handler`).
+/// Both paths converge on [`kbd_process_internal`], so NeoKBD remains the single
+/// owner of scancode decoding regardless of the source.
 pub fn kbd_event_handler_direct(scancode: u8) -> u64 {
     let seq = KBD_SEQ.fetch_add(1, Ordering::Relaxed);
     KBD_DIRECT_CNT.fetch_add(1, Ordering::Relaxed);

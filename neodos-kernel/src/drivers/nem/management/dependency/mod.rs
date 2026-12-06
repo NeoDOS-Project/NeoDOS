@@ -191,24 +191,24 @@ pub fn register_dependency_tests() {
 
     test_case!("dep_graph_single_driver", {
         let mut g = DependencyGraph::new();
-        g.add_driver("PS2KBD");
+        g.add_driver("PS2MOUSE");
         test_eq!(g.driver_count(), 1);
         test_eq!(g.has_cycle(), false);
         let order = g.resolve_order().unwrap();
         test_eq!(order.len(), 1);
-        test_eq!(order[0], "PS2KBD");
+        test_eq!(order[0], "PS2MOUSE");
     });
 
     test_case!("dep_graph_simple_order", {
         let mut g = DependencyGraph::new();
-        g.add_driver("PS2KBD");
+        g.add_driver("PS2MOUSE");
         g.add_driver("SERIAL");
-        g.add_driver("KBD_MUX");
-        g.add_dependency("KBD_MUX", "PS2KBD").unwrap();
+        g.add_driver("MOUSE_MUX");
+        g.add_dependency("MOUSE_MUX", "PS2MOUSE").unwrap();
         let order = g.resolve_order().unwrap();
         test_eq!(order.len(), 3);
-        let ps2_pos = order.iter().position(|n| n == "PS2KBD").unwrap();
-        let mux_pos = order.iter().position(|n| n == "KBD_MUX").unwrap();
+        let ps2_pos = order.iter().position(|n| n == "PS2MOUSE").unwrap();
+        let mux_pos = order.iter().position(|n| n == "MOUSE_MUX").unwrap();
         test_true!(ps2_pos < mux_pos);
     });
 
@@ -274,15 +274,15 @@ pub fn register_dependency_tests() {
 
     test_case!("dep_symbol_extract", {
         use crate::nem::NemSymbol;
-        let strtab = b"__dep_PS2KBD\0__dep_SERIAL\0other_sym\0";
+        let strtab = b"__dep_PS2MOUSE\0__dep_SERIAL\0other_sym\0";
         let symbols = [
             NemSymbol { name_off: 0, value: 0, section: 0xFFFF, info: 0, _pad1: 0, _pad2: 0 },
-            NemSymbol { name_off: 13, value: 0, section: 0xFFFF, info: 0, _pad1: 0, _pad2: 0 },
-            NemSymbol { name_off: 26, value: 0, section: 0xFFFF, info: 0, _pad1: 0, _pad2: 0 },
+            NemSymbol { name_off: 15, value: 0, section: 0xFFFF, info: 0, _pad1: 0, _pad2: 0 },
+            NemSymbol { name_off: 28, value: 0, section: 0xFFFF, info: 0, _pad1: 0, _pad2: 0 },
         ];
         let deps = resolve_nem_symbol_dependencies(&symbols, strtab);
         test_eq!(deps.len(), 2);
-        test_true!(deps.contains(&"PS2KBD".to_string()));
+        test_true!(deps.contains(&"PS2MOUSE".to_string()));
         test_true!(deps.contains(&"SERIAL".to_string()));
     });
 
@@ -298,11 +298,11 @@ pub fn register_dependency_tests() {
 
     test_case!("dep_case_insensitive", {
         let mut g = DependencyGraph::new();
-        g.add_driver("PS2KBD");
-        g.add_dependency("kbd_mux", "ps2kbd").unwrap();
-        let deps = g.dependencies_of("KBD_MUX");
+        g.add_driver("PS2MOUSE");
+        g.add_dependency("mouse_mux", "ps2mouse").unwrap();
+        let deps = g.dependencies_of("MOUSE_MUX");
         test_eq!(deps.len(), 1);
-        test_eq!(deps[0], "PS2KBD");
+        test_eq!(deps[0], "PS2MOUSE");
     });
 
     test_case!("dep_multiple_drivers_order", {
