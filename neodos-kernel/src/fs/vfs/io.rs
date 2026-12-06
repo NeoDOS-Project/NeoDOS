@@ -141,7 +141,7 @@ impl IoStack {
         // (e.g. FSCK repairing a block that was just written to the device).
         if self.cache_level == PageCacheLevel::L1 {
             crate::globals::with_page_cache(|cache_lock| {
-                cache_lock.invalidate_range(abs_lba, abs_lba + count);
+                cache_lock.invalidate_range(self.device_id as u64, abs_lba, abs_lba + count);
             });
         }
 

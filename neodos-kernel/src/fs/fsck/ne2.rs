@@ -946,6 +946,7 @@ pub fn register_tests() {
         let mut corrupt = io.read_sector(9).unwrap();
         corrupt[10] ^= 0xFF;
         let _ = io.write_sector(9, &corrupt);
+        crate::globals::with_page_cache(|pc| pc.invalidate_range(dev_id as u64, 8, 16));
 
         let stats = fsck_ne2(&io, false, false);
         crate::test_true!(stats.errors > 0);

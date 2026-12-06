@@ -208,7 +208,17 @@ The page cache is global:
 pub static PAGE_CACHE: Mutex<PageCache>;
 ```
 
-Write-back: dirty entries are written to disk when evicted or on explicit sync.
+Pages are keyed by `(dev_tag, lba)` so two block devices never alias on the same
+LBA. File data is written through (`file_write` flushes its new extent before the
+metadata is published); other dirty pages are written back on eviction or on
+explicit sync.
+
+Eviction is device-safe (#709): it first picks a clean page, then a dirty page
+that belongs to the device being accessed (written to that device), and
+otherwise returns an error. A dirty page is never discarded silently and never
+written to another device. Invalidations triggered by a raw device write are
+scoped to that device as well; dropping a dirty page there is intentional (the
+raw write is authoritative), counted in `CacheStats::dirty_discards`.
 
 ## Registry & Mount Layering (NEODOS-07 / #637)
 

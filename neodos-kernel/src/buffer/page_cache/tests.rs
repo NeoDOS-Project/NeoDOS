@@ -84,14 +84,14 @@ pub fn register_tests() {
 
     test_case!("page_cache_invalidate_noop_empty", {
         let mut pc = PageCache::new();
-        pc.invalidate_inode(0, 42);
+        pc.invalidate_inode(0, 0, 42);
         test_eq!(pc.entry_count(), 0);
     });
 
     test_case!("page_cache_invalidate_multiple", {
         let mut pc = PageCache::new();
-        pc.invalidate_inode(0, 1);
-        pc.invalidate_inode(0, 2);
+        pc.invalidate_inode(0, 0, 1);
+        pc.invalidate_inode(0, 0, 2);
         test_eq!(pc.entry_count(), 0);
     });
 
@@ -132,6 +132,7 @@ pub fn register_tests() {
         test_eq!(stats.dirty_count, 0);
         test_eq!(stats.pending_writes, 0);
         test_eq!(stats.hash_table_len, 0);
+        test_eq!(stats.dirty_discards, 0);
     });
 
     test_case!("page_cache_hit_rate_zero", {
@@ -146,10 +147,10 @@ pub fn register_tests() {
 
     test_case!("page_cache_invalidate_leaves_other_inodes", {
         let mut pc = PageCache::new();
-        pc.invalidate_inode(0, 1);
-        pc.invalidate_inode(0, 2);
+        pc.invalidate_inode(0, 0, 1);
+        pc.invalidate_inode(0, 0, 2);
         test_eq!(pc.entry_count(), 0);
-        pc.invalidate_inode(0, 1);
+        pc.invalidate_inode(0, 0, 1);
         test_eq!(pc.entry_count(), 0);
     });
 
@@ -165,7 +166,7 @@ pub fn register_tests() {
         test_eq!(pc.dirty_count(), 0);
         pc.mark_dirty(0, 1, 0);
         test_eq!(pc.dirty_count(), 0);
-        pc.invalidate_inode(0, 0);
+        pc.invalidate_inode(0, 0, 0);
         test_eq!(pc.dirty_count(), 0);
         test_eq!(pc.peek_inode(0, 1, 0), None);
     });
@@ -211,6 +212,71 @@ pub fn register_tests() {
         test_eq!(pc.dirty_count(), 1);
         pc.flush_range(7, 8, 16, &mut dev).unwrap();
         test_eq!(dev.read_sector(8).unwrap()[0], 0x22);
+        test_eq!(pc.dirty_count(), 0);
+    });
+
+    // #709: full-cache pressure with another device must not discard a dirty
+    // page. The old `evict_lru` fell back to the LRU tail even when it belonged
+    // to a different device and dropped it without flushing.
+    test_case!("page_cache_eviction_preserves_foreign_dirty_page", {
+        let mut pc = PageCache::new();
+        let mut a = TestDevice { sectors: alloc::vec![[0u8; 512]; 16] };
+        let mut b = TestDevice { sectors: alloc::vec![[0u8; 512]; 8192] };
+
+        {
+            let data = pc.get_page_mut(0, 1, 0, 0, 1, &mut a).unwrap();
+            data[0] = 0xA1;
+        }
+        // Fill every remaining slot with dirty pages of device B, then keep
+        // dirtying B pages so each new access must evict something. The oldest
+        // page is A's, which must survive (it cannot be written to B).
+        for i in 0..pc.capacity() as u64 {
+            let data = pc.get_page_mut(0, 2, 0, i * 8, 2, &mut b).unwrap();
+            data[0] = (i as u8).wrapping_add(1);
+        }
+        // A's page is still cached and can be written to its own device.
+        pc.flush(1, &mut a).unwrap();
+        test_eq!(a.read_sector(0).unwrap()[0], 0xA1);
+    });
+
+    // #709: when the whole cache holds dirty pages of another device there is
+    // no correct victim. Failing is fine; silently dropping one is not.
+    test_case!("page_cache_pressure_fails_instead_of_dropping", {
+        let mut pc = PageCache::new();
+        let mut a = TestDevice { sectors: alloc::vec![[0u8; 512]; 8192] };
+        let mut b = TestDevice { sectors: alloc::vec![[0u8; 512]; 8192] };
+
+        for i in 0..pc.capacity() as u64 {
+            let data = pc.get_page_mut(0, 1, 0, i * 8, 1, &mut a).unwrap();
+            data[0] = 0x33;
+        }
+        test_eq!(pc.dirty_count(), pc.capacity());
+        // Device B cannot evict a dirty page of A: it must report the error and
+        // keep every page intact.
+        test_true!(pc.get_page_mut(0, 2, 0, 0, 2, &mut b).is_err());
+        test_eq!(pc.dirty_count(), pc.capacity());
+        pc.flush(1, &mut a).unwrap();
+        test_eq!(a.read_sector(0).unwrap()[0], 0x33);
+    });
+
+    // #709: a raw write on one device must only invalidate *its* cached pages,
+    // never another device's page at the same LBA (which may be dirty).
+    test_case!("page_cache_invalidate_range_is_device_scoped", {
+        let mut pc = PageCache::new();
+        let mut a = TestDevice { sectors: alloc::vec![[0u8; 512]; 16] };
+        let mut b = TestDevice { sectors: alloc::vec![[0u8; 512]; 16] };
+
+        {
+            let data = pc.get_page_mut(0, 1, 0, 8, 1, &mut a).unwrap();
+            data[0] = 0xA1;
+        }
+        {
+            let data = pc.get_page_mut(0, 1, 0, 8, 2, &mut b).unwrap();
+            data[0] = 0xB2;
+        }
+        pc.invalidate_range(2, 8, 16);
+        pc.flush(1, &mut a).unwrap();
+        test_eq!(a.read_sector(8).unwrap()[0], 0xA1);
         test_eq!(pc.dirty_count(), 0);
     });
 }
