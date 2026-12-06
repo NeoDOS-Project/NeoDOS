@@ -57,9 +57,9 @@ impl<const N: usize> HashTable<N> {
                 HT_EMPTY => {
                     let slot = first_tombstone.unwrap_or(idx);
                     self.entries[slot] = HashEntry { key, value };
-                    if first_tombstone.is_none() {
-                        self.len += 1;
-                    }
+                    // A fresh key always adds one live entry, whether it lands
+                    // in an empty slot or reuses a tombstone.
+                    self.len += 1;
                     return true;
                 }
                 HT_TOMBSTONE if first_tombstone.is_none() => {
@@ -72,6 +72,14 @@ impl<const N: usize> HashTable<N> {
                 _ => {}
             }
             idx = (idx + 1) % N;
+        }
+        // The table can be all tombstones with len == 0; reuse one instead of
+        // silently failing (which dropped every page cache insert after enough
+        // evictions).
+        if let Some(slot) = first_tombstone {
+            self.entries[slot] = HashEntry { key, value };
+            self.len += 1;
+            return true;
         }
         false
     }
