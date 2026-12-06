@@ -6,19 +6,6 @@
 
 ### Kernel
 
-- **Page-cache eviction never discards dirty data (#709)**: a full cache now
-  picks a clean victim, or a dirty page that belongs to the device being
-  accessed (written back to that device), and otherwise fails the I/O instead
-  of dropping another device's unflushed page. Eviction write errors are
-  propagated, eviction no longer copies the whole 4 KB page onto the kernel
-  stack, and raw-write invalidations are scoped by `dev_tag` so a device never
-  drops another device's cached page at the same LBA. Dirty pages discarded by
-  an intentional invalidation are counted (`CacheStats::dirty_discards`).
-  Regressions: dirty page on device A surviving cache pressure from device B,
-  visible failure when every slot holds another device's dirty data, and
-  device-scoped invalidation; plus the NE2 snapshot extraction under a
-  pre-filled cache.
-
 - **PS/2 keyboard driver aligned with NeoKBD (#393)**: the orphan `ps2kbd.nem`
   NEM driver was removed. It tracked private `MODS`/`EXTENDED` state without
   receiving `EVENT_KEYBOARD_INPUT`, while IRQ1 decoded directly in `NeoKBD` —
