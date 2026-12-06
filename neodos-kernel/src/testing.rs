@@ -292,6 +292,10 @@ pub fn register_tests() {
     crate::hal::pci::register_tests();
     // HPET/MCFG ownership tests
     crate::timers::hpet::register_tests();
+    // Timer source / HAL clock-rate consistency
+    crate::timers::register_tests();
+    // APIC timer calibration math + PIT reference divisor
+    crate::timers::apic::register_tests();
     // A2.2: I/O APIC tests
     crate::interrupts::ioapic::register_tests();
     // MSI / MSI-X delivery tests (#676)

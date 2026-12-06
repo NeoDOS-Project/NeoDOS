@@ -1,15 +1,16 @@
 //! Power management module.
 //!
-//! The ready path is implemented over [`PowerOps`]: plan selection (the
-//! kernel/set-plan class is still pending), shutdown and reboot. Without a
-//! Power Manager the module degrades to the `not available` message.
+//! The ready path is implemented over [`PowerOps`]: the active plan is marked
+//! in the plan menu (one of the three built-in plans), a selected plan is
+//! applied, and shutdown/reboot are available. Without a Power Manager the
+//! module degrades to the `not available` message.
 
 use alloc::{boxed::Box, vec, vec::Vec};
 
 use crate::i18n_keys as k;
 use crate::model::{Intent, MenuItem, Text, View};
 use crate::module::{CfgModule, ModuleId, ModuleSession, Transition};
-use crate::platform::{CfgPlatform, PowerPlan};
+use crate::platform::{CfgError, CfgPlatform, PowerPlan};
 
 /// Power plans / actions.
 pub struct PowerModule;
@@ -41,6 +42,41 @@ const PLANS: [PowerPlan; 3] = [
     PowerPlan::PowerSaver,
 ];
 
+const PLAN_LABELS: [u32; 3] = [
+    k::POWER_PLAN_BALANCED,
+    k::POWER_PLAN_PERFORMANCE,
+    k::POWER_PLAN_POWERSAVER,
+];
+
+const PLAN_ACTIVE_LABELS: [u32; 3] = [
+    k::POWER_PLAN_BALANCED_ACTIVE,
+    k::POWER_PLAN_PERFORMANCE_ACTIVE,
+    k::POWER_PLAN_POWERSAVER_ACTIVE,
+];
+
+const SHUTDOWN_INDEX: usize = 3;
+const REBOOT_INDEX: usize = 4;
+
+fn plan_index(plan: PowerPlan) -> usize {
+    PLANS.iter().position(|p| *p == plan).unwrap_or(0)
+}
+
+fn message(key: u32) -> View {
+    View::Message {
+        title: Text::Key(k::MODULE_POWER_NAME),
+        body: vec![Text::Key(key), Text::Key(k::PRESS_KEY)],
+    }
+}
+
+/// Message for a failed operation: a missing subsystem is reported as such,
+/// everything else uses the operation-specific fallback.
+fn failure_key(err: &CfgError, fallback: u32) -> u32 {
+    match err {
+        CfgError::ModuleUnavailable => k::POWER_NOT_AVAILABLE,
+        _ => fallback,
+    }
+}
+
 struct PowerSession {
     selected: Option<usize>,
     notice: Option<u32>,
@@ -53,8 +89,20 @@ impl PowerSession {
         }
         env.power()
             .and_then(|p| p.active_plan().ok())
-            .map(|p| PLANS.iter().position(|x| *x == p).unwrap_or(0))
+            .map(plan_index)
             .unwrap_or(0)
+    }
+
+    fn action(&mut self, result: Result<(), CfgError>) -> Transition {
+        match result {
+            // On success the kernel does not return; a returned `Ok` means the
+            // panel can exit normally.
+            Ok(()) => Transition::Exit,
+            Err(err) => {
+                self.notice = Some(failure_key(&err, k::POWER_ACTION_FAILED));
+                Transition::Stay
+            }
+        }
     }
 
     fn apply(&mut self, env: &dyn CfgPlatform, index: usize) -> Transition {
@@ -65,49 +113,50 @@ impl PowerSession {
             0..=2 => {
                 self.notice = match power.set_active_plan(PLANS[index]) {
                     Ok(()) => None,
-                    Err(_) => Some(k::POWER_PLAN_FAILED),
+                    Err(err) => Some(failure_key(&err, k::POWER_PLAN_FAILED)),
                 };
+                Transition::Stay
             }
-            3 => {
-                let _ = power.shutdown();
-                return Transition::Exit;
+            SHUTDOWN_INDEX => {
+                let result = power.shutdown();
+                self.action(result)
             }
-            4 => {
-                let _ = power.reboot();
-                return Transition::Exit;
+            REBOOT_INDEX => {
+                let result = power.reboot();
+                self.action(result)
             }
-            _ => {}
+            _ => Transition::Stay,
         }
-        Transition::Stay
     }
 }
 
 impl ModuleSession for PowerSession {
     fn view(&self, env: &dyn CfgPlatform) -> View {
         let Some(power) = env.power() else {
-            return View::Message {
-                title: Text::Key(k::MODULE_POWER_NAME),
-                body: vec![Text::Key(k::POWER_NOT_AVAILABLE), Text::Key(k::PRESS_KEY)],
-            };
+            return message(k::POWER_NOT_AVAILABLE);
         };
         if let Some(key) = self.notice {
-            return View::Message {
-                title: Text::Key(k::MODULE_POWER_NAME),
-                body: vec![Text::Key(key), Text::Key(k::PRESS_KEY)],
-            };
+            return message(key);
         }
-        let current = power
-            .active_plan()
-            .map(|p| PLANS.iter().position(|x| *x == p).unwrap_or(0))
-            .unwrap_or(0);
-        let selected = self.selected.unwrap_or(current).min(4);
-        let items = vec![
-            MenuItem::new(Text::Key(k::POWER_PLAN_BALANCED)),
-            MenuItem::new(Text::Key(k::POWER_PLAN_PERFORMANCE)),
-            MenuItem::new(Text::Key(k::POWER_PLAN_POWERSAVER)),
-            MenuItem::new(Text::Key(k::POWER_SHUTDOWN)),
-            MenuItem::new(Text::Key(k::POWER_REBOOT)),
-        ];
+        let active = match power.active_plan() {
+            Ok(plan) => plan_index(plan),
+            Err(err) => return message(failure_key(&err, k::POWER_ACTION_FAILED)),
+        };
+        let selected = self.selected.unwrap_or(active).min(REBOOT_INDEX);
+        let mut items: Vec<MenuItem> = PLANS
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                let label = if index == active {
+                    PLAN_ACTIVE_LABELS[index]
+                } else {
+                    PLAN_LABELS[index]
+                };
+                MenuItem::new(Text::Key(label))
+            })
+            .collect();
+        items.push(MenuItem::new(Text::Key(k::POWER_SHUTDOWN)));
+        items.push(MenuItem::new(Text::Key(k::POWER_REBOOT)));
         View::Menu {
             title: Text::Key(k::MODULE_POWER_NAME),
             items,
@@ -125,14 +174,13 @@ impl ModuleSession for PowerSession {
             }
             Intent::Down => {
                 self.notice = None;
-                self.selected = Some(self.current(env).saturating_add(1).min(4));
+                self.selected = Some(self.current(env).saturating_add(1).min(REBOOT_INDEX));
                 Transition::Stay
             }
             Intent::Select(index) => {
                 self.notice = None;
-                self.selected = Some(index.min(4));
-                let index = self.selected.unwrap();
-                self.apply(env, index)
+                self.selected = Some(index.min(REBOOT_INDEX));
+                self.apply(env, self.selected.unwrap())
             }
             Intent::Activate => {
                 if self.notice.is_some() {
@@ -161,6 +209,36 @@ mod tests {
     use crate::mocks::{MockPlatform, MockPower};
     use crate::platform::PowerOps;
 
+    fn menu(env: &MockPlatform) -> (usize, Vec<u32>) {
+        let session = PowerModule.create();
+        match session.view(env) {
+            View::Menu {
+                items, selected, ..
+            } => {
+                let labels = items
+                    .iter()
+                    .map(|item| match item.label {
+                        Text::Key(key) => key,
+                        Text::Owned(_) => panic!("power labels are i18n keys"),
+                    })
+                    .collect();
+                (selected, labels)
+            }
+            other => panic!("expected Power menu, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_indexes_round_trip() {
+        for (index, plan) in PLANS.iter().enumerate() {
+            assert_eq!(plan.index() as usize, index);
+            assert_eq!(PowerPlan::from_index(index as u32), *plan);
+            assert_eq!(plan_index(*plan), index);
+        }
+        // Unknown indexes degrade to Balanced instead of panicking.
+        assert_eq!(PowerPlan::from_index(99), PowerPlan::Balanced);
+    }
+
     #[test]
     fn missing_manager_shows_not_available() {
         let env = MockPlatform::default();
@@ -169,19 +247,100 @@ mod tests {
     }
 
     #[test]
-    fn selects_a_plan_and_exposes_actions() {
+    fn unavailable_manager_error_shows_not_available() {
         let mut env = MockPlatform::default();
-        env.power = Some(MockPower::new(PowerPlan::Balanced));
-        let mut session = PowerModule.create();
+        env.power = Some(
+            MockPower::new(PowerPlan::Balanced).with_active_error(CfgError::ModuleUnavailable),
+        );
+        let session = PowerModule.create();
         match session.view(&env) {
-            View::Menu { items, selected, .. } => {
-                assert_eq!(selected, 0);
-                assert_eq!(items.len(), 5);
+            View::Message { body, .. } => {
+                assert!(body.contains(&Text::Key(k::POWER_NOT_AVAILABLE)));
             }
-            _ => panic!("expected power menu"),
+            other => panic!("expected not-available message, got {other:?}"),
         }
-        assert_eq!(session.update(&env, Intent::Down), Transition::Stay);
+    }
+
+    #[test]
+    fn active_plan_is_marked_and_preselected() {
+        for (index, plan) in PLANS.iter().enumerate() {
+            let env = MockPlatform::with_power(*plan);
+            let (selected, labels) = menu(&env);
+            assert_eq!(selected, index, "active plan must be preselected");
+            assert_eq!(labels[index], PLAN_ACTIVE_LABELS[index]);
+            for (other, label) in labels.iter().take(3).enumerate() {
+                if other != index {
+                    assert_eq!(*label, PLAN_LABELS[other]);
+                }
+            }
+            assert_eq!(labels.len(), 5);
+        }
+    }
+
+    #[test]
+    fn selecting_each_plan_applies_it() {
+        for (index, plan) in PLANS.iter().enumerate() {
+            let env = MockPlatform::with_power(PowerPlan::Balanced);
+            let mut session = PowerModule.create();
+            assert_eq!(
+                session.update(&env, Intent::Select(index)),
+                Transition::Stay
+            );
+            assert_eq!(
+                env.power.as_ref().unwrap().active_plan().unwrap(),
+                *plan,
+                "selecting entry {index} must apply {plan:?}"
+            );
+            let (selected, labels) = menu(&env);
+            assert_eq!(selected, index);
+            assert_eq!(labels[index], PLAN_ACTIVE_LABELS[index]);
+        }
+    }
+
+    #[test]
+    fn failed_plan_change_shows_a_notice() {
+        let mut env = MockPlatform::default();
+        env.power =
+            Some(MockPower::new(PowerPlan::Balanced).with_set_error(CfgError::PermissionDenied));
+        let mut session = PowerModule.create();
+        assert_eq!(session.update(&env, Intent::Select(1)), Transition::Stay);
+        match session.view(&env) {
+            View::Message { body, .. } => {
+                assert!(body.contains(&Text::Key(k::POWER_PLAN_FAILED)));
+            }
+            other => panic!("expected failure message, got {other:?}"),
+        }
+        // The next key returns to the menu instead of leaving the module.
         assert_eq!(session.update(&env, Intent::Activate), Transition::Stay);
-        assert_eq!(env.power.as_ref().unwrap().active_plan().unwrap(), PowerPlan::Performance);
+        assert!(matches!(session.view(&env), View::Menu { .. }));
+    }
+
+    #[test]
+    fn shutdown_and_reboot_are_dispatched() {
+        let env = MockPlatform::with_power(PowerPlan::Balanced);
+        let mut session = PowerModule.create();
+        assert_eq!(session.update(&env, Intent::Select(3)), Transition::Exit);
+        assert!(env.power.as_ref().unwrap().shutdown_called.get());
+        assert!(!env.power.as_ref().unwrap().reboot_called.get());
+
+        let mut session = PowerModule.create();
+        assert_eq!(session.update(&env, Intent::Select(4)), Transition::Exit);
+        assert!(env.power.as_ref().unwrap().reboot_called.get());
+    }
+
+    #[test]
+    fn failed_shutdown_stays_in_the_module() {
+        let mut env = MockPlatform::default();
+        env.power = Some(
+            MockPower::new(PowerPlan::Balanced).with_shutdown_error(CfgError::ModuleUnavailable),
+        );
+        let mut session = PowerModule.create();
+        assert_eq!(session.update(&env, Intent::Select(3)), Transition::Stay);
+        match session.view(&env) {
+            View::Message { body, .. } => {
+                assert!(body.contains(&Text::Key(k::POWER_NOT_AVAILABLE)));
+            }
+            other => panic!("expected not-available message, got {other:?}"),
+        }
     }
 }

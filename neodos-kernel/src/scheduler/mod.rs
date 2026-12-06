@@ -19,7 +19,7 @@ pub mod snapshot;
 pub mod accounting;
 pub mod diag;
 
-pub use types::{Kthread, Eprocess, ThreadState, MmapRegion, KernelName, NAME_MAX, KERNEL_STACK_SIZE, IDLE_STACK_SIZE, IDLE_TIME_SLICE, PRIORITY_HIGH, PRIORITY_ABOVE_NORMAL, PRIORITY_NORMAL, PRIORITY_IDLE, PRIORITY_COUNT, TIME_SLICES, BOOT_TID, IDLE_TID, AGING_INTERVAL_TICKS, MAX_STARVATION_TICKS, TEB_SIZE, STACK_CANARY};
+pub use types::{Kthread, Eprocess, ThreadState, MmapRegion, KernelName, NAME_MAX, KERNEL_STACK_SIZE, IDLE_STACK_SIZE, IDLE_TIME_SLICE, PRIORITY_HIGH, PRIORITY_ABOVE_NORMAL, PRIORITY_NORMAL, PRIORITY_IDLE, PRIORITY_COUNT, TIME_SLICES, BOOT_TID, IDLE_TID, AGING_INTERVAL_TICKS, MAX_STARVATION_TICKS, TEB_SIZE, STACK_CANARY, WAIT_RESULT_NONE};
 pub use stack::{AlignedKStack, check_kernel_stack_canary, check_kernel_stack_canary_sized, kernel_stack_canary_addr, spawn_net_kthread, init_ring3_frame};
 pub use schedule::{sched_forensic_enable, sched_forensic_verbose_enable, sched_forensic_verbose};
 pub use snapshot::{
@@ -170,6 +170,68 @@ pub fn preempt_disabled() -> bool {
     }
     let cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as usize;
     cpu < PREEMPT_COUNT.len() && PREEMPT_COUNT[cpu].load(Ordering::Acquire) > 0
+}
+
+/// Spinlock that disables scheduler preemption while held.
+///
+/// Use it for locks reachable from a syscall that runs with IF=0 (`int 0x80`):
+/// a plain `spin::Mutex` holder can be descheduled by the timer, leaving the
+/// syscall spinning forever on the only vCPU (#917). Unlike [`IrqMutex`] this
+/// keeps interrupts enabled, so another CPU can still take IPIs/timers and a
+/// cross-CPU holder always makes progress.
+///
+/// [`IrqMutex`]: crate::hal::irql::IrqMutex
+pub struct PreemptMutex<T> {
+    inner: spin::Mutex<T>,
+}
+
+impl<T> PreemptMutex<T> {
+    pub const fn new(val: T) -> Self {
+        PreemptMutex { inner: spin::Mutex::new(val) }
+    }
+
+    #[inline]
+    pub fn lock(&self) -> PreemptMutexGuard<'_, T> {
+        preempt_disable();
+        let lock = self.inner.lock();
+        PreemptMutexGuard { lock }
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<PreemptMutexGuard<'_, T>> {
+        preempt_disable();
+        match self.inner.try_lock() {
+            Some(lock) => Some(PreemptMutexGuard { lock }),
+            None => {
+                preempt_enable();
+                None
+            }
+        }
+    }
+}
+
+/// Guard returned by [`PreemptMutex::lock`]; re-enables preemption on drop.
+pub struct PreemptMutexGuard<'a, T: 'a + ?Sized> {
+    lock: spin::MutexGuard<'a, T, spin::relax::Spin>,
+}
+
+impl<'a, T: ?Sized> core::ops::Deref for PreemptMutexGuard<'a, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.lock
+    }
+}
+
+impl<'a, T: ?Sized> core::ops::DerefMut for PreemptMutexGuard<'a, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.lock
+    }
+}
+
+impl<'a, T: ?Sized> Drop for PreemptMutexGuard<'a, T> {
+    fn drop(&mut self) {
+        preempt_enable();
+    }
 }
 
 
@@ -442,6 +504,8 @@ impl Scheduler {
             is_idle: false,
             is_kernel: true,
             yield_requested: false,
+            timed_out: core::sync::atomic::AtomicBool::new(false),
+            wait_timeout_result: core::sync::atomic::AtomicU64::new(WAIT_RESULT_NONE),
             name: KernelName::from_str("boot"),
         };
         eprocesses.push(Some(boot_eproc));
@@ -884,6 +948,8 @@ pub fn wake_thread_joiner(tid: u32) {
 }
 
 
+
+pub mod wait_result;
 
 pub mod tests;
 pub use tests::register_tests;

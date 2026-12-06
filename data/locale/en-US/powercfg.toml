@@ -1,0 +1,21 @@
+[meta]
+app = "powercfg"
+language = "en-US"
+
+[ids]
+"usage" = 1001
+"usage.line2" = 1002
+"plan" = 1003
+"set.ok" = 1004
+"policy.ok" = 1005
+"err.arg" = 1006
+"err.api" = 1007
+
+[strings]
+"usage" = "POWERCFG"
+"usage.line2" = "  /QUERY | /SET:<0-2> | /POLICY:<id>:<value>"
+"plan" = "active plan"
+"set.ok" = "power plan set"
+"policy.ok" = "policy updated"
+"err.arg" = "powercfg: invalid argument"
+"err.api" = "powercfg: power manager unavailable"

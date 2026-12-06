@@ -93,6 +93,8 @@ pub enum ObInfoClass {
     SessionInfo = 52,
     /// Local SAM accounts (`ObSamUserInfo[]`); used by `NET USER` listing.
     SamUsers = 53,
+    /// Active power plan snapshot (#62).
+    PowerPlanInfo = 54,
 }
 
 pub mod ob_type {
@@ -159,6 +161,11 @@ pub enum ObSetInfoClass {
     PowerShutdown = 37,
     PowerReboot = 38,
     FsckRepair = 39,
+    /// Switch the active power plan (u32 LE index; 0=Balanced, 1=Performance,
+    /// 2=PowerSaver); persisted in the Registry (#62).
+    PowerSetPlan = 41,
+    /// Set one policy of the active plan (`PowerPolicyUpdate` payload) (#62).
+    PowerSetPolicy = 42,
     KeyboardSetLayout = 43,
     KeyboardSetRepeatDelay = 44,
     KeyboardSetRepeatRate = 45,
@@ -284,6 +291,40 @@ pub struct ObSessionInfo {
     pub user_sid: [u8; 40],
     pub username: [u8; 32],
 }
+
+/// Active power plan snapshot returned by
+/// `ob_query_info(PowerPlanInfo=54)` on `\System\PowerManager` (#62).
+///
+/// `name` is NUL-padded ASCII. Policy ids are the `POWER_POLICY_*` constants.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PowerPlanInfo {
+    pub active_index: u32,
+    pub plan_count: u32,
+    pub display_timeout_minutes: u32,
+    pub sleep_timeout_minutes: u32,
+    pub hibernate_enabled: u32,
+    pub cpu_policy: u32,
+    pub lid_action: u32,
+    pub power_button_action: u32,
+    pub name: [u8; 32],
+}
+
+/// Payload for `ob_set_info(PowerSetPolicy=42)` (#62).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PowerPolicyUpdate {
+    pub policy_id: u32,
+    pub value: u32,
+}
+
+/// Power policy ids for [`PowerPolicyUpdate`].
+pub const POWER_POLICY_DISPLAY_TIMEOUT: u32 = 0;
+pub const POWER_POLICY_SLEEP_TIMEOUT: u32 = 1;
+pub const POWER_POLICY_HIBERNATE_ENABLED: u32 = 2;
+pub const POWER_POLICY_CPU_POLICY: u32 = 3;
+pub const POWER_POLICY_LID_ACTION: u32 = 4;
+pub const POWER_POLICY_POWER_BUTTON_ACTION: u32 = 5;
 
 /// Credentials for `ObSetInfoClass::SessionLogon`. Both fields are
 /// NUL-terminated UTF-8.
@@ -728,8 +769,8 @@ pub fn sys_ob_wait(fd: u8) -> Result<(), i64> {
 }
 
 /// sys_ob_wait with a finite timeout (milliseconds; 0 = indefinite).
-/// On timeout the call returns `Ok(())`; the caller must re-check readiness
-/// (the kernel does not return a distinct timeout status).
+/// On expiry the call returns `Err(ETIMEDOUT)` (`-17`); a `Ok(())` means the
+/// object was actually ready.
 pub fn sys_ob_wait_timeout(fd: u8, timeout_ms: u64) -> Result<(), i64> {
     let handles = [fd as u64];
     let fd_ptr = handles.as_ptr() as u64;
@@ -739,7 +780,7 @@ pub fn sys_ob_wait_timeout(fd: u8, timeout_ms: u64) -> Result<(), i64> {
 
 /// sys_ob_wait with **write intent** (`wait_type = 2`, milliseconds; 0 =
 /// indefinite): blocks until the TCP socket has space in its send buffer, the
-/// connection changes state, or the timeout expires.
+/// connection changes state, or the timeout expires (`Err(ETIMEDOUT)`).
 ///
 /// Use it instead of `sys_ob_wait_timeout` when a send returned `EAGAIN`
 /// because the 16 KiB send buffer is full. `SocketSend` reports that case as
@@ -783,28 +824,69 @@ pub fn sys_ob_destroy(fd: u8) -> Result<(), i64> {
     if r < 0 { Err(r) } else { Ok(()) }
 }
 
+/// Query the active power plan (index, count, policies and name) (#62).
+pub fn ob_power_plan_info() -> Result<PowerPlanInfo, i64> {
+    let fd = sys_ob_open("\\System\\PowerManager", ob_access::READ)?;
+    let mut info = PowerPlanInfo::default();
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            &mut info as *mut PowerPlanInfo as *mut u8,
+            core::mem::size_of::<PowerPlanInfo>(),
+        )
+    };
+    let result = sys_ob_query_info(fd, ObInfoClass::PowerPlanInfo, bytes);
+    let _ = sys_close(fd);
+    result.map(|_| info)
+}
+
+/// Switch the active power plan (0 = Balanced, 1 = Performance, 2 = PowerSaver)
+/// and persist it in the Registry (#62).
+pub fn ob_power_set_plan(index: u32) -> Result<(), i64> {
+    let fd = sys_ob_open("\\System\\PowerManager", ob_access::WRITE)?;
+    let result = sys_ob_set_info(fd, ObSetInfoClass::PowerSetPlan, &index.to_le_bytes());
+    let _ = sys_close(fd);
+    result
+}
+
+/// Set one policy of the active plan and persist it in the Registry (#62).
+///
+/// Policy ids are the `POWER_POLICY_*` constants.
+pub fn ob_power_set_policy(policy_id: u32, value: u32) -> Result<(), i64> {
+    let fd = sys_ob_open("\\System\\PowerManager", ob_access::WRITE)?;
+    let update = PowerPolicyUpdate { policy_id, value };
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            &update as *const PowerPolicyUpdate as *const u8,
+            core::mem::size_of::<PowerPolicyUpdate>(),
+        )
+    };
+    let result = sys_ob_set_info(fd, ObSetInfoClass::PowerSetPolicy, bytes);
+    let _ = sys_close(fd);
+    result
+}
+
 /// Open the PowerManager object and perform a shutdown.
+///
+/// The kernel shutdown path never returns. If the open/set fails, exit with an
+/// error instead of spinning: a persistent loop would leave the shell blocked
+/// waiting on this child forever.
 pub fn ob_power_shutdown() -> ! {
-    match sys_ob_open("\\System\\PowerManager", ob_access::WRITE) {
-        Ok(fd) => {
-            let _ = sys_ob_set_info(fd, ObSetInfoClass::PowerShutdown, &[]);
-            let _ = sys_close(fd);
-        }
-        Err(_) => {}
+    if let Ok(fd) = sys_ob_open("\\System\\PowerManager", ob_access::WRITE) {
+        let _ = sys_ob_set_info(fd, ObSetInfoClass::PowerShutdown, &[]);
+        let _ = sys_close(fd);
     }
-    loop {}
+    crate::syscall::sys_exit(1)
 }
 
 /// Open the PowerManager object and perform a reboot.
+///
+/// See [`ob_power_shutdown`] for the error path.
 pub fn ob_power_reboot() -> ! {
-    match sys_ob_open("\\System\\PowerManager", ob_access::WRITE) {
-        Ok(fd) => {
-            let _ = sys_ob_set_info(fd, ObSetInfoClass::PowerReboot, &[]);
-            let _ = sys_close(fd);
-        }
-        Err(_) => {}
+    if let Ok(fd) = sys_ob_open("\\System\\PowerManager", ob_access::WRITE) {
+        let _ = sys_ob_set_info(fd, ObSetInfoClass::PowerReboot, &[]);
+        let _ = sys_close(fd);
     }
-    loop {}
+    crate::syscall::sys_exit(1)
 }
 
 // Service Manager syscall (RAX=77)

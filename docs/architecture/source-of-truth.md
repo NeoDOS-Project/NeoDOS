@@ -680,8 +680,9 @@ enum WaitReason {
 }
 ```
 
-**Rule 12.1.1**: KWait encodes the reason type as a 16-bit tag in the upper half
-(0x0001–0x0007) and the instance ID in the lower 16 bits: `magic = (tag << 16) | id`.
+**Rule 12.1.1**: KWait encodes the reason type as a 32-bit tag in the upper
+32 bits (0x0001–0x000E) and the full instance ID in the lower 32 bits:
+`magic = (tag << 32) | id`. `WaitReason::Sleep { id }` uses the TID as its id.
 
 **Rule 12.1.2**: `kwait_block(reason)` sets the current thread's state to `Blocked`
 with the encoded magic as `waiting_for`, then sets `NEED_RESCHED`.
@@ -701,7 +702,7 @@ MUST be appended to the end.
 | Thread join (scheduler ad-hoc) | `kwait_block(ThreadJoin(tid))` | API ready |
 | Child exit (scheduler ad-hoc) | `kwait_block(ChildExit(pid))` | API ready |
 | `sys_wait_alertable` | `kwait_block(Alertable)` | Planned v0.50 |
-| `sys_sleep_ex` | `kwait_block(Timer(ms))` | Planned v0.50 |
+| `sys_sleep_ex` | `kwait_block(Sleep { id } + deadline)` | Implemented (#283) |
 
 ### 12.3 ABI Freeze
 

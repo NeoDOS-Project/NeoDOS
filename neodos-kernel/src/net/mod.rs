@@ -91,7 +91,7 @@ pub static NETPUMP_PTR: unsafe extern "C" fn() = netpump_entry_wrapper;
 /// `netd` network service (see #362/#372). It must stay in Ring 0 so RX keeps
 /// flowing even when no userland thread is scheduled.
 pub fn netpump_entry() -> ! {
-    crate::serial_println!("[NET] netpump running");
+    kdebug!(crate::log::LogSubsys::Net, "[NET] netpump running");
     let mut iters: u64 = 0;
     let mut last_cpu: u32 = u32::MAX;
     loop {
@@ -102,7 +102,7 @@ pub fn netpump_entry() -> ! {
         let cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
         if cpu != last_cpu {
             if last_cpu != u32::MAX {
-                crate::serial_println!("[NET] netpump migrated cpu={} -> {}", last_cpu, cpu);
+                kdebug!(crate::log::LogSubsys::Net, "[NET] netpump migrated cpu={} -> {}", last_cpu, cpu);
             }
             last_cpu = cpu;
         }
@@ -111,7 +111,7 @@ pub fn netpump_entry() -> ! {
         // hot path so it never floods serial during normal operation.
         if iters <= 5 || iters % 1_000_000 == 0 {
             use core::sync::atomic::Ordering::Relaxed;
-            crate::serial_println!(
+            kdebug!(crate::log::LogSubsys::Net,
                 "[NET] netpump cpu={} rx={} tx={} arp_rx={} arp_tx={} icmp_rx={} icmp_tx={}",
                 cpu,
                 crate::net::counters::COUNTERS.rx_packets.load(Relaxed),

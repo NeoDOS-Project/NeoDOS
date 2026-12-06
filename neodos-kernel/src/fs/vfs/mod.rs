@@ -26,6 +26,8 @@ pub enum VfsError {
     AlreadyMounted,
     NotMounted,
     DirectoryNotEmpty,
+    /// The name does not fit in a directory entry (`NAME_MAX` bytes).
+    NameTooLong,
 }
 
 impl fmt::Display for VfsError {
@@ -49,6 +51,13 @@ pub struct VfsNode {
 
 pub const MODE_DIR: u16 = 0x40;
 pub const MODE_FILE: u16 = 0x80;
+
+/// Maximum length in bytes of a single path component (file/directory name).
+///
+/// `DirEntryV2` stores the name inline in a fixed 128-byte record, so the
+/// on-disk limit is part of the VFS contract: entry points reject longer
+/// names with [`VfsError::NameTooLong`] instead of truncating the B-tree key.
+pub const NAME_MAX: usize = 48;
 
 pub struct DirEntry {
     pub name: String,
@@ -460,11 +469,21 @@ impl Vfs {
         }
     }
 
+    /// Reject a single path component that does not fit a directory entry.
+    /// Never truncate: the B-tree key and the serialized name must match.
+    fn validate_name(name: &str) -> Result<(), VfsError> {
+        if name.len() > NAME_MAX {
+            return Err(VfsError::NameTooLong);
+        }
+        Ok(())
+    }
+
     pub fn mkdir(&mut self, path: &str) -> Result<VfsNode, VfsError> {
         let (drive_letter, rest) = Self::split_drive(path)?;
         let drive_idx = Self::drive_index(drive_letter).ok_or(VfsError::InvalidPath)?;
 
         let (parent_path, leaf) = Self::split_parent_leaf(rest);
+        Self::validate_name(leaf)?;
 
         let (parent_components, n) = split_components(parent_path)?;
 
@@ -479,6 +498,7 @@ impl Vfs {
         let drive_idx = Self::drive_index(drive_letter).ok_or(VfsError::InvalidPath)?;
 
         let (parent_path, leaf) = Self::split_parent_leaf(rest);
+        Self::validate_name(leaf)?;
 
         let (parent_components, n) = split_components(parent_path)?;
 
@@ -522,12 +542,15 @@ impl Vfs {
 
         let (parent_path, leaf) = Self::split_parent_leaf(rest);
 
+        // Extract just the leaf name from new_name (user may pass full path)
+        // and validate it before resolving anything: an oversized name must
+        // report NameTooLong, not NoEnt or IOError (#759).
+        let new_leaf = new_name.rsplit(['\\', '/']).next().unwrap_or(new_name);
+        Self::validate_name(new_leaf)?;
+
         let (parent_components, n) = split_components(parent_path)?;
 
         let (drive_idx, parent_inode) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
-
-        // Extract just the leaf name from new_name (user may pass full path)
-        let new_leaf = new_name.rsplit(['\\', '/']).next().unwrap_or(new_name);
 
         let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
         fs.rename(parent_inode, leaf, new_leaf)

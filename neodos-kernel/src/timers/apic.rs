@@ -164,10 +164,23 @@ pub fn init_apic_timer() -> bool {
 /// calibrated bus frequency, the legacy PIC or HPET. Used by APs after the BSP
 /// has already run `init_apic_timer`.
 pub fn init_apic_enable() -> bool {
-    if !is_apic_present() {
+    // CPUID.01H:EDX[9] — local APIC present on this package.
+    if unsafe { core::arch::x86_64::__cpuid(1) }.edx & (1 << 9) == 0 {
         return false;
     }
     unsafe {
+        // Software may enable the local APIC through IA32_APIC_BASE bit 11
+        // even when firmware left it disabled. Without it the I/O APIC has no
+        // delivery target and every IOAPIC interrupt (keyboard, timer) is
+        // dropped. This is the single-CPU BSP path: APs call this from their
+        // own bring-up, but a 1-vCPU machine has no AP to run it.
+        let base_msr = rdmsr(IA32_APIC_BASE);
+        if base_msr & IA32_APIC_BASE_ENABLE == 0 {
+            crate::hal::raw::raw_write_msr(
+                IA32_APIC_BASE,
+                base_msr | IA32_APIC_BASE_ENABLE,
+            );
+        }
         if APIC_BASE == 0 {
             set_apic_base(rdmsr(IA32_APIC_BASE) & IA32_APIC_BASE_ADDR_MASK);
         }
@@ -217,8 +230,17 @@ unsafe fn calibrate_apic_bus() -> u64 {
     // Check if HPET is available for calibration
     let hpet_base = crate::timers::hpet::hpet_mmio_base();
     if hpet_base == 0 {
-        kwarn!(LogSubsys::Apic, "No HPET available for calibration");
-        return 0;
+        // No ACPI HPET table (e.g. VirtualBox): measure the APIC counter
+        // directly against PIT channel 2 through the HAL reference clock. This
+        // avoids depending on the TSC calibration (and on the assumption that
+        // the TSC is stable), and works the same with HPET on or off.
+        kwarn!(LogSubsys::Apic, "No HPET available for calibration, using PIT channel 2");
+        let khz = calibrate_apic_bus_pit();
+        if khz != 0 {
+            return khz;
+        }
+        kwarn!(LogSubsys::Apic, "PIT calibration failed, using TSC");
+        return calibrate_apic_bus_tsc();
     }
 
     // HPET counter frequency in Hz
@@ -267,22 +289,108 @@ unsafe fn calibrate_apic_bus() -> u64 {
         return 0;
     }
 
-    // Counter ran at bus_khz / 16 KHz
-    // elapsed / bus_khz * 16 ticks in CALIBRATION_US / 1000 ms
-    // bus_khz = elapsed * 16 * 1000 / CALIBRATION_US / 1000
-    //         = elapsed * 16 / CALIBRATION_US
-    // Wait, let me re-derive:
-    //   elapsed_ticks = (bus_freq_hz / 16) * (CALIBRATION_US / 1_000_000)
-    //   bus_freq_hz = elapsed_ticks * 16 * 1_000_000 / CALIBRATION_US
-    //   bus_freq_khz = bus_freq_hz / 1000 = elapsed_ticks * 16_000 / CALIBRATION_US
-    let bus_khz = (elapsed as u64) * 16_000 / (CALIBRATION_US as u64);
+    let bus_khz = bus_khz_from_elapsed(elapsed as u64, CALIBRATION_US);
 
-    if bus_khz > 10_000_000 {
+    if bus_khz > MAX_PLAUSIBLE_BUS_KHZ {
         // Sanity check: bus frequency shouldn't exceed 10 GHz
         // This likely means the calibration loop didn't work correctly
         return 2_000_000; // default fallback: 2 GHz
     }
 
+    bus_khz
+}
+
+/// Upper bound used to reject a calibration sample: no x86 APIC bus runs above
+/// 10 GHz, so a larger value means the measurement loop failed.
+const MAX_PLAUSIBLE_BUS_KHZ: u64 = 10_000_000;
+
+/// Convert the number of APIC timer ticks observed in `calibration_us`
+/// microseconds into the bus frequency in kHz.
+///
+/// The counter runs at `bus / 16` (divider 16), so
+/// `bus_khz = elapsed * 16 * 1000 / calibration_us`.
+#[inline]
+fn bus_khz_from_elapsed(elapsed: u64, calibration_us: u32) -> u64 {
+    if calibration_us == 0 || elapsed == 0 {
+        return 0;
+    }
+    elapsed.saturating_mul(16_000) / calibration_us as u64
+}
+
+/// Calibrate the APIC bus frequency directly against PIT channel 2.
+///
+/// Takes three 10 ms samples and keeps the median to reject a sample disturbed
+/// by an SMI or emulator jitter. Uses only the HAL reference clock and the
+/// APIC counter, so it does not depend on HPET or the TSC.
+unsafe fn calibrate_apic_bus_pit() -> u64 {
+    const CALIBRATION_US: u32 = 10_000;
+    const INITIAL_COUNT: u32 = 0xFFFF_FFFF;
+
+    apic_write(APIC_LVT_TIMER, 32 | APIC_LVT_TIMER_ONE_SHOT);
+    apic_write(APIC_TIMER_DIVIDER, APIC_DIVIDE_16);
+
+    let mut samples = [0u64; 3];
+    for sample in samples.iter_mut() {
+        apic_write(APIC_TIMER_INIT_COUNT, INITIAL_COUNT);
+        let (start, end) = crate::hal::timebase_measure_us(CALIBRATION_US, || {
+            apic_read(APIC_TIMER_CUR_COUNT) as u64
+        });
+        let elapsed = start.wrapping_sub(end);
+        if elapsed == 0 {
+            return 0;
+        }
+        *sample = elapsed;
+    }
+
+    // Median of three without sorting (no allocation in early boot).
+    let a = samples[0];
+    let b = samples[1];
+    let c = samples[2];
+    let elapsed = a + b + c
+        - a.min(b).min(c)
+        - a.max(b).max(c);
+    let bus_khz = bus_khz_from_elapsed(elapsed, CALIBRATION_US);
+    if bus_khz < 1_000 || bus_khz > MAX_PLAUSIBLE_BUS_KHZ {
+        return 0;
+    }
+    bus_khz
+}
+
+/// Calibrate the APIC bus frequency against the calibrated TSC.
+///
+/// Used when the HPET is absent. `tsc_khz()` is in TSC ticks per millisecond,
+/// and the APIC counter runs at `bus / 16`, so a 1 ms window yields
+/// `bus_khz = elapsed * 16`.
+unsafe fn calibrate_apic_bus_tsc() -> u64 {
+    let tsc_khz = crate::hal::tsc_khz();
+    if tsc_khz == 0 {
+        kerror!(LogSubsys::Apic, "TSC not calibrated; cannot measure APIC bus");
+        return 0;
+    }
+
+    apic_write(APIC_LVT_TIMER, 32 | APIC_LVT_TIMER_ONE_SHOT);
+    const CALIBRATION_US: u32 = 1000;
+    let initial_count: u32 = 0xFFFF_FFFF;
+    apic_write(APIC_TIMER_DIVIDER, APIC_DIVIDE_16);
+    apic_write(APIC_TIMER_INIT_COUNT, initial_count);
+
+    // One millisecond in TSC ticks (tsc_khz is ticks/ms).
+    let wait_ticks = tsc_khz * CALIBRATION_US as u64 / 1000;
+    let start = crate::hal::rdtsc();
+    while crate::hal::rdtsc().wrapping_sub(start) < wait_ticks {
+        crate::hal::raw::raw_pause();
+    }
+
+    let remaining = apic_read(APIC_TIMER_CUR_COUNT);
+    let elapsed = initial_count.wrapping_sub(remaining);
+    if elapsed == 0 {
+        return 0;
+    }
+
+    let bus_khz = bus_khz_from_elapsed(elapsed as u64, CALIBRATION_US);
+    if bus_khz == 0 || bus_khz > MAX_PLAUSIBLE_BUS_KHZ {
+        return 2_000_000;
+    }
     bus_khz
 }
 
@@ -301,3 +409,23 @@ fn divider_value(div_reg: u32) -> u64 {
 }
 
 
+/// Register APIC timer calibration regression tests.
+pub fn register_tests() {
+    use crate::test_case;
+    use crate::test_eq;
+
+    // 1 GHz bus with divider 16: 625_000 counter ticks per 10 ms.
+    test_case!("apic_bus_khz_from_elapsed", {
+        test_eq!(bus_khz_from_elapsed(625_000, 10_000), 1_000_000);
+        test_eq!(bus_khz_from_elapsed(62_500, 1_000), 1_000_000);
+        test_eq!(bus_khz_from_elapsed(0, 10_000), 0);
+        test_eq!(bus_khz_from_elapsed(625_000, 0), 0);
+    });
+
+    // The PIT divisor for the 10 ms reference window must stay 11932.
+    test_case!("hal_pit_divisor_10ms", {
+        test_eq!(crate::hal::pit_divisor_for_us(10_000), 11_932);
+        test_eq!(crate::hal::pit_divisor_for_us(1_000), 1_193);
+        test_eq!(crate::hal::pit_divisor_for_us(0), 1);
+    });
+}

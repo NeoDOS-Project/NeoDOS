@@ -8,14 +8,15 @@ use core::mem::size_of;
 
 use libneocfg::{
     AboutInfo, CertEntry, CertImport, CertOps, CertRejection, CfgError, CfgPlatform, CpuInfo,
-    DriveInfo, LocaleOps, LocaleScope, LocaleSource, MemInfo, PowerOps, ServiceInfo, VersionInfo,
+    DriveInfo, LocaleOps, LocaleScope, LocaleSource, MemInfo, PowerOps, PowerPlan, ServiceInfo,
+    VersionInfo,
 };
 use libneodos::i18n;
 use libneodos::keyboard;
-use libneodos::sysinfo;
 use libneodos::syscall::{
-    self, ob_access, MemInfo as SysMemInfo, ObEnumEntry, ObInfoClass,
+    self, ob_access, MemInfo as SysMemInfo, ObEnumEntry, ObInfoClass, ObSetInfoClass,
 };
+use libneodos::sysinfo;
 
 /// Syscall ABI revision (`docs/kernel/syscalls.md`).
 const SYSCALL_ABI: u32 = 8;
@@ -32,16 +33,17 @@ struct Aligned<const N: usize>([u8; N]);
 pub struct NeodosPlatform {
     locale: Option<NeodosLocale>,
     certs: NeodosCerts,
+    power: NeodosPower,
 }
 
 impl NeodosPlatform {
     pub fn new() -> Self {
-        // The i18n runtime (libneodos::i18n) is implemented, so locale ops are
-        // available. The Power Manager plan API is not exposed by libneodos yet,
-        // so `power()` stays `None` until #326 wires it.
+        // The i18n runtime (libneodos::i18n) and the Power Manager plan API
+        // (`ob_power_plan_info`/`ob_power_set_plan`) are both available.
         NeodosPlatform {
             locale: Some(NeodosLocale),
             certs: NeodosCerts,
+            power: NeodosPower,
         }
     }
 }
@@ -185,12 +187,7 @@ impl CfgPlatform for NeodosPlatform {
     }
 
     fn power(&self) -> Option<&dyn PowerOps> {
-        // The kernel registers `\System\PowerManager` and stores the active
-        // plan in the registry, but there is no Ob class to read or set the
-        // plan yet. The module's ready path is implemented in libneocfg over
-        // `PowerOps`; this seam stays `None` until that class lands (shutdown
-        // and reboot set classes 37/38 already exist).
-        None
+        Some(&self.power)
     }
 
     fn locale(&self) -> Option<&dyn LocaleOps> {
@@ -199,6 +196,56 @@ impl CfgPlatform for NeodosPlatform {
 
     fn certificates(&self) -> Option<&dyn CertOps> {
         Some(&self.certs)
+    }
+}
+
+/// Power Manager operations over the Ob power-plan ABI (#62).
+struct NeodosPower;
+
+/// Object path of the Power Manager singleton.
+const POWER_MANAGER: &str = "\\System\\PowerManager";
+
+/// Map a syscall error to the seam's error taxonomy.
+///
+/// A missing object means the subsystem is absent; a denied handle is a
+/// security failure. Everything else is surfaced as a raw I/O code.
+fn power_error(code: i64) -> CfgError {
+    match code {
+        syscall::ENOENT | syscall::ENODEV => CfgError::ModuleUnavailable,
+        syscall::EACCES | syscall::EPERM => CfgError::PermissionDenied,
+        other => CfgError::Io(other),
+    }
+}
+
+impl NeodosPower {
+    /// Send a payload-less action (`PowerShutdown`/`PowerReboot`).
+    ///
+    /// On success the kernel does not return. Any return value is therefore an
+    /// error, which the module reports instead of exiting the panel.
+    fn action(&self, class: ObSetInfoClass) -> Result<(), CfgError> {
+        let fd = syscall::sys_ob_open(POWER_MANAGER, ob_access::WRITE).map_err(power_error)?;
+        let result = syscall::sys_ob_set_info(fd, class, &[]);
+        let _ = syscall::sys_close(fd);
+        result.map_err(power_error)
+    }
+}
+
+impl PowerOps for NeodosPower {
+    fn active_plan(&self) -> Result<PowerPlan, CfgError> {
+        let info = syscall::ob_power_plan_info().map_err(power_error)?;
+        Ok(PowerPlan::from_index(info.active_index))
+    }
+
+    fn set_active_plan(&self, plan: PowerPlan) -> Result<(), CfgError> {
+        syscall::ob_power_set_plan(plan.index()).map_err(power_error)
+    }
+
+    fn shutdown(&self) -> Result<(), CfgError> {
+        self.action(ObSetInfoClass::PowerShutdown)
+    }
+
+    fn reboot(&self) -> Result<(), CfgError> {
+        self.action(ObSetInfoClass::PowerReboot)
     }
 }
 

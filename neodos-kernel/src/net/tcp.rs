@@ -1,8 +1,7 @@
 use super::types::{Ipv4Addr, SocketAddrV4, TcpState};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use spin::Mutex;
-use lazy_static::lazy_static;
+use crate::scheduler::PreemptMutex;
 use crate::net::ipv4::{Ipv4Header, IPV4_HDR_MIN_LEN, IPV4_PROTO_TCP};
 
 pub const TCP_HDR_MIN_LEN: usize = 20;
@@ -271,13 +270,13 @@ impl TcpControlBlock {
     }
 }
 
-lazy_static! {
-    pub static ref TCP: Mutex<TcpControlBlock> = Mutex::new(TcpControlBlock::new());
-}
+/// TCP connection table. `PreemptMutex` for the same reason as the socket
+/// table: a syscall (IF=0) must not spin forever on a descheduled holder.
+pub static TCP: PreemptMutex<TcpControlBlock> = PreemptMutex::new(TcpControlBlock::new());
 
 /// Serialize transmitters: snapshot/send/commit must not interleave across
 /// CPUs. Leaf-first lock (never held while taking others in reverse order).
-static FLUSH_LOCK: Mutex<()> = Mutex::new(());
+static FLUSH_LOCK: PreemptMutex<()> = PreemptMutex::new(());
 
 fn tsc_per_us() -> u64 {
     (crate::hal::tsc_khz() / 1000).max(1)

@@ -1,7 +1,7 @@
 //! Syscall reschedule path — extracted from mod.rs (mechanical split)
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use crate::log::LogSubsys;
 use crate::scheduler::{self, ThreadState};
 
@@ -27,6 +27,20 @@ static SAVED_USER_RSP: [AtomicU64; crate::arch::x64::cpu_local::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::x64::cpu_local::MAX_CPUS];
 static SAVED_USER_RIP: [AtomicU64; crate::arch::x64::cpu_local::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::x64::cpu_local::MAX_CPUS];
+/// TID that wrote the per-CPU frame above. A blocking syscall can be preempted
+/// and another thread can run its own syscall on the same CPU before the first
+/// one resumes; that is legitimate and must not be reported as corruption.
+static SAVED_USER_TID: [AtomicU32; crate::arch::x64::cpu_local::MAX_CPUS] =
+    [const { AtomicU32::new(0) }; crate::arch::x64::cpu_local::MAX_CPUS];
+
+/// TID of the thread currently installed on this CPU (lock-free KPRCB read).
+#[inline]
+fn current_tid_lockfree() -> u32 {
+    unsafe {
+        let p = crate::arch::x64::cpu_local::this_cpu_current_thread();
+        if p.is_null() { 0 } else { (*p).tid }
+    }
+}
 
 /// Index of the CPU currently executing the syscall path.
 ///
@@ -102,12 +116,18 @@ pub extern "C" fn syscall_trace_frame(frame_rsp: u64, phase: u64) {
     if phase == 0 && cs & 3 == 3 {
         SAVED_USER_RSP[cpu].store(user_rsp, Ordering::Relaxed);
         SAVED_USER_RIP[cpu].store(rip, Ordering::Relaxed);
+        SAVED_USER_TID[cpu].store(current_tid_lockfree(), Ordering::Relaxed);
     }
 
     if phase == 1 && cs & 3 == 3 {
         let saved_rsp = SAVED_USER_RSP[cpu].load(Ordering::Relaxed);
         let saved_rip = SAVED_USER_RIP[cpu].load(Ordering::Relaxed);
-        if saved_rsp != user_rsp || saved_rip != rip {
+        // Another thread ran a syscall on this CPU between this thread's
+        // phase-0 and phase-1 (e.g. a blocking syscall was preempted): the
+        // saved frame belongs to the other thread, so there is nothing to
+        // compare.
+        let same_thread = SAVED_USER_TID[cpu].load(Ordering::Relaxed) == current_tid_lockfree();
+        if same_thread && (saved_rsp != user_rsp || saved_rip != rip) {
             // Take the scheduler lock only for a report that will actually be
             // printed; doing it on the common path made every syscall a global
             // contention point.
@@ -139,6 +159,13 @@ pub extern "C" fn syscall_trace_frame(frame_rsp: u64, phase: u64) {
     }
 }
 
+/// Deliver a staged KWait result into the saved Ring-3 `RAX` slot just before
+/// `iretq`. Implemented in the scheduler layer (`scheduler::wait_result`).
+///
+/// A blocked syscall has already computed its return value and its stack frame
+/// is abandoned until the thread is dispatched again; that is the only point
+/// where a deadline expiry can turn the value into `-Timeout` (`sys_ob_wait`)
+/// instead of the spurious success the handler returned before blocking.
 #[no_mangle]
 pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
     let old_thread = unsafe { crate::arch::x64::cpu_local::this_cpu_current_thread() };

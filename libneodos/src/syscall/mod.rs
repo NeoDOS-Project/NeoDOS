@@ -20,6 +20,11 @@ pub const EIO: i64 = -13;
 pub const ENODEV: i64 = -14;
 pub const EBUSY: i64 = -15;
 pub const EPERM: i64 = -16;
+/// A blocking wait with a finite timeout expired before the object became
+/// ready (`sys_ob_wait`).
+pub const ETIMEDOUT: i64 = -17;
+/// Name does not fit in a directory entry (NE2: 48 bytes).
+pub const ENAMETOOLONG: i64 = -18;
 
 fn ret(val: i64) -> Result<u64, i64> {
     if val < 0 { Err(val) } else { Ok(val as u64) }

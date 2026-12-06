@@ -61,6 +61,8 @@ pub fn set_info_allows_empty_payload(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::SocketClose as u32
         || info_class == ObSetInfoClass::SessionLock as u32
         || info_class == ObSetInfoClass::SessionLogoff as u32
+        || info_class == ObSetInfoClass::PowerShutdown as u32
+        || info_class == ObSetInfoClass::PowerReboot as u32
         || info_class == ObSetInfoClass::FlushFile as u32
         // RegistryDeleteKey with an empty payload deletes the key itself.
         || info_class == ObSetInfoClass::RegistryDeleteKey as u32
@@ -180,6 +182,10 @@ pub fn register_ob_set_tests() {
         test_true!(set_info_allows_empty_payload(C::SocketClose as u32));
         test_true!(set_info_allows_empty_payload(C::FileDelete as u32));
         test_true!(set_info_allows_empty_payload(C::SetForegroundProcess as u32));
+        // Power shutdown/reboot carry no payload; the userland wrappers pass an
+        // empty slice (#510).
+        test_true!(set_info_allows_empty_payload(C::PowerShutdown as u32));
+        test_true!(set_info_allows_empty_payload(C::PowerReboot as u32));
         // Payload-carrying classes still require a non-empty, valid buffer.
         test_true!(!set_info_allows_empty_payload(C::SocketSend as u32));
         test_true!(!set_info_allows_empty_payload(C::SocketConnect as u32));
@@ -224,17 +230,33 @@ pub fn register_ob_set_tests() {
         // Complete coverage guard (NEODOS-06/#636, CH-06/#510, AUD-006/#526):
         // every ObInfoClass variant must be routed by a query domain.
         // Bump the upper bound when a new variant is appended.
-        for c in 0..=crate::object::types::ObInfoClass::SamUsers as u32 {
+        for c in 0..=crate::object::types::ObInfoClass::PowerPlanInfo as u32 {
             test_true!(crate::syscall::ob::query::info_class_handled(c));
         }
         // Every defined ObSetInfoClass variant must be routed.
         for c in [
             0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-            22, 23, 24, 25, 26, 27, 28, 29, 33, 34, 35, 36, 37, 38, 39, 43, 44, 45, 46, 47,
-            49, 50, 51, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+            22, 23, 24, 25, 26, 27, 28, 29, 33, 34, 35, 36, 37, 38, 39, 41, 42, 43, 44, 45,
+            46, 47, 49, 50, 51, 55, 56, 57, 58, 59, 60, 61, 62, 63,
         ] {
             test_true!(set_class_handled(c));
         }
+    });
+
+    test_case!("power_plan_abi_layout", {
+        use crate::object::types::{ObPowerPlanInfo, ObPowerPolicyUpdate};
+        use crate::test_eq;
+        // ABI-stable payloads shared with libneodos.
+        test_eq!(core::mem::size_of::<ObPowerPlanInfo>(), 64);
+        test_eq!(core::mem::size_of::<ObPowerPolicyUpdate>(), 8);
+        // The plan classes carry a payload; they must not be added to the
+        // empty-payload allowlist.
+        test_true!(!set_info_allows_empty_payload(
+            crate::object::types::ObSetInfoClass::PowerSetPlan as u32
+        ));
+        test_true!(!set_info_allows_empty_payload(
+            crate::object::types::ObSetInfoClass::PowerSetPolicy as u32
+        ));
     });
 
     test_case!("flush_file_requires_write_access", {

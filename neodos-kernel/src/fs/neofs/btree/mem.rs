@@ -23,7 +23,7 @@ impl BTreeIO for MemBTreeIO {
     fn write_node(&mut self, node: &BTreeNode) -> Option<u64> {
         let lba = self.next_lba; self.next_lba += 1;
         let mut buf = [0u8; NODE_SIZE];
-        node.serialize(&mut buf);
+        node.serialize(&mut buf).ok()?;
         self.nodes.push((lba, buf));
         Some(lba)
     }

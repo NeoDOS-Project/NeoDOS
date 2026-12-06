@@ -2,6 +2,98 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## v0.56.3 — 2026-12-06
+
+17 commits desde v0.56.2. Estabilidad (timer/APIC sin HPET, poweroff/reboot,
+locks de red, timeouts de KWait), validación NE2 y planes de energía por Ob.
+ABI de syscalls sin cambios (v8).
+
+### Kernel
+
+- **KWait finite timeouts (#283)**: `sys_ob_wait`'s `R8` timeout now reports a
+  distinct `-ETIMEDOUT` (`SyscallError::Timeout = 17`) instead of a spurious
+  success; `sys_poll` honours its `RDX` timeout by blocking with a finite
+  deadline, and `sys_sleep_ex` accepts a duration in `RBX` ms (`sys_sleep_ms`
+  in libneodos) with the legacy no-arg yield preserved. Deadlines are swept
+  from the timer tick through an IRQ-safe `try_lock` variant, so timed waits
+  wake without a NIC and without busy-waiting. `WaitReason::Sleep { id }` is a
+  new appended magic tag (per-TID id), and the timeout status is delivered in
+  the saved Ring 3 `RAX` slot on the return path.
+
+- **NE2 entry validation (#759)**: `create`, `mkdir` and `rename` reject names
+  longer than `NAME_MAX` (48 bytes) with `NameTooLong` (18) instead of storing a
+  B-tree key that the fixed 128-byte `DirEntryV2` truncates. `file_read` caps
+  reads to `extent_count * 4096` and returns `IOError` when `size` exceeds the
+  extents, the file CRC32 is recomputed for every size (not only <= 64 KiB),
+  recreating an existing file truncates it and returns its extents to the
+  freelist, and `BTreeNode::serialize` fails before publishing `num_entries`
+  when the entries do not fit. VFS errors now map to their syscall status
+  (`AlreadyExists` -> `Exist`, `NotFound` -> `NoEnt`, `NoSpace` -> `NoMem`)
+  instead of every failure becoming `EIO`.
+
+- **Quiet production logs**: per-keystroke `[READB]` traces and the periodic
+  `[NET] netpump` snapshot are now `kdebug!` (suppressed at the default WARN
+  level) instead of unconditional serial output. Boot milestones and warnings
+  remain.
+
+- **Socket wait deadlines are armed atomically (#920)**: `kwait_block_with_deadline`
+  registers the finite timeout inside the scheduler critical section that
+  publishes the thread `Blocked`. Registering it before the block let
+  `deadline_tick` on another CPU expire it with no waiter, so the 2-vCPU netcli
+  accept could sleep forever. The deadline table is also a `PreemptMutex`.
+
+- **Deterministic loopback tests (#920)**: `netcli` 0.1.2 retries the loopback
+  self-test with a fresh port and closes failed sockets, printing progress so a
+  slow exchange is not reported as a stall; `cmdtest` 0.1.13 retries the
+  loopback ICMP ping up to five times. The 2-vCPU loopback pump can rarely drop
+  an exchange; the tests now tolerate it without masking a real failure.
+
+- **Network locks disable preemption (#917)**: `TCP`, the socket table and the
+  TCP transmit lock are now `PreemptMutex` instead of `spin::Mutex`. Syscalls
+  run with IF=0 (`int 0x80` gate), so a plain spinlock held by a kernel thread
+  that the timer descheduled made `socket_bind`/`tcp_get_state` spin forever on
+  the only vCPU with the timer interrupt pending (`IRR=32`). Disabling
+  preemption (not interrupts) keeps the holder running so it releases, while
+  another CPU can still take timers/IPIs. Statically initialized, no
+  `lazy_static` state. Verified 1/2/4 vCPU without retries.
+
+- **Timer preemption without HPET**: the BSP local APIC is enabled
+  unconditionally and the APIC timer is initialised on every machine. Without
+  an ACPI HPET table it is measured directly against PIT channel 2 through the
+  HAL reference clock (`hal::timebase_measure_us`), with the TSC as a last
+  resort. PIT channel 0 is programmed only as a real fallback. This restores
+  timer ticks and keyboard IRQs on VirtualBox, so a 1-vCPU shell wakes from
+  `READB` and children are dispatched on 2 vCPUs again. The Service Manager
+  keeps preemption disabled while spawning a service, and `[SYSCALL_CORRUPT]`
+  now only compares frames from the same TID (#902, #917).
+- **Power off/reboot fixed**: `PowerShutdown`/`PowerReboot` carry no payload, so
+  `ObSetInfo` now accepts an empty buffer for them instead of returning
+  `EINVAL`. The `poweroff`/`reboot` NXEs exit with an error on failure instead
+  of spinning and leaving the shell blocked, and the bootstrap thread is no
+  longer published `Ready` by a timeslice expiry without being enqueued (it
+  stranded the boot sequence at 1 vCPU once timer preemption worked). Verified
+  in QEMU (q35) and VirtualBox; the ACPI S5/reset paths are documented in
+  `docs/services/power-manager.md` (#510).
+- **Power plans via Ob (#62)**: `ObInfoClass::PowerPlanInfo=54` returns an
+  `ObPowerPlanInfo` snapshot (index, count, policies, name);
+  `ObSetInfoClass::PowerSetPlan=41` switches the active plan and
+  `PowerSetPolicy=42` updates one policy. Both load/save under `SYSTEM\Power`
+  and load/exist-on-create instead of failing when the shipped keys are already
+  present. libneodos 0.7.0 exposes `ob_power_plan_info`,
+  `ob_power_set_plan` and `ob_power_set_policy`; `powercfg.nxe` 0.1.0 provides
+  `/QUERY`, `/SET:<n>` and `/POLICY:<id>:<value>` in the three shipped locales.
+
+### Userland
+
+- **NeoCfg Power module (#98, #62)**: the Power module consumes the Ob
+  power-plan API through `PowerOps`. It reports the active plan (marked and
+  preselected among the three built-in plans), applies and persists a selected
+  plan, and keeps shutdown/reboot. A missing `\System\PowerManager` degrades to
+  the existing not-available message; failed plan changes or power actions show
+  a notice instead of exiting the panel or panicking. `libneocfg` and
+  `neocfg` are now 0.4.0, with host tests for index mapping, active marking,
+  selection and error paths.
+
 ## v0.56.2 — 2026-12-04
 
 2 commits desde v0.56.1. Endurecimiento de kernel y cierre del almacén de

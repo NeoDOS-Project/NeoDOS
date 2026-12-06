@@ -2,6 +2,8 @@ use spin::Mutex;
 use lazy_static::lazy_static;
 use core::cmp;
 
+use crate::memory::slab;
+
 const PAGE_SIZE: u64 = 4096;
 pub const MAX_ORDER: usize = 10;
 pub const MAX_FREE_SLOTS: usize = 512;
@@ -19,7 +21,15 @@ pub struct BuddyAllocator {
     total_pages: u64,
     /// Highest frame index the bitmap manages (index bound, not a count).
     frame_limit: usize,
+    /// Ranges reserved after `init_from_regions` (kernel image, boot stack,
+    /// user window, firmware tables…). Freeing one of these frames is an
+    /// ownership violation, not a free (#666).
+    reserved: [(u64, u64); MAX_RESERVED_RANGES],
+    reserved_count: usize,
 }
+
+/// How many reserved ranges the buddy free-path audit remembers.
+pub const MAX_RESERVED_RANGES: usize = 64;
 
 unsafe impl Send for BuddyAllocator {}
 unsafe impl Sync for BuddyAllocator {}
@@ -35,6 +45,8 @@ impl BuddyAllocator {
             free_pages: 0,
             total_pages: 0,
             frame_limit: 0,
+            reserved: [(0, 0); MAX_RESERVED_RANGES],
+            reserved_count: 0,
         }
     }
 
@@ -56,6 +68,29 @@ impl BuddyAllocator {
         } else {
             true
         }
+    }
+
+    /// True when `frame` lies in a range reserved after init.
+    fn frame_is_reserved(&self, frame: usize) -> bool {
+        let addr = Self::frame_to_page(frame);
+        self.reserved[..self.reserved_count]
+            .iter()
+            .any(|&(start, end)| addr >= start && addr < end)
+    }
+
+    /// True when the block that would contain `frame` at `order` (or any
+    /// larger order) is already in a free list: a double free or a free of a
+    /// never-allocated frame that happens to be inside a free block.
+    fn block_is_free(&self, frame: usize, order: usize) -> bool {
+        for o in order..=MAX_ORDER {
+            let start = frame & !((1usize << o) - 1);
+            let addr = Self::frame_to_page(start);
+            let count = self.free_counts[o] as usize;
+            if self.free_slots[o][..count].iter().any(|&a| a == addr) {
+                return true;
+            }
+        }
+        false
     }
 
     fn page_to_frame(page: u64) -> usize {
@@ -220,7 +255,28 @@ impl BuddyAllocator {
     pub fn free_frames(&mut self, addr: u64, order: usize) {
         let order = order.min(MAX_ORDER);
         let needed_pages = 1usize << order;
+        let block_bytes = (needed_pages as u64) * PAGE_SIZE;
         let mut frame = Self::page_to_frame(addr);
+
+        // INV-5 (#666): reject double/invalid frees instead of corrupting the
+        // free lists. Violations are recorded through the shared FREE_BAD
+        // machinery and the frame is leaked (never marked free).
+        let violation = if addr % block_bytes != 0 {
+            Some(slab::FreeBadKind::Misaligned)
+        } else if frame.saturating_add(needed_pages) > self.frame_limit {
+            Some(slab::FreeBadKind::OutOfRange)
+        } else if self.block_is_free(frame, order) {
+            Some(slab::FreeBadKind::AlreadyFree)
+        } else if self.frame_is_reserved(frame) {
+            Some(slab::FreeBadKind::NotOwned)
+        } else {
+            None
+        };
+        if let Some(kind) = violation {
+            slab::record_free_bad_at(kind, "buddy", addr, frame as u64);
+            return;
+        }
+
         let mut cur_order = order;
 
         self.bitmap_clear(frame);
@@ -253,6 +309,15 @@ impl BuddyAllocator {
     }
 
     pub fn mark_used_region(&mut self, start: u64, size: u64) {
+        // Remember the reservation for the free-path audit. Ranges are
+        // page-rounded and kept verbatim (no merging needed for a membership
+        // test); beyond the table capacity the audit degrades gracefully.
+        if size > 0 && self.reserved_count < MAX_RESERVED_RANGES {
+            let lo = start & !(PAGE_SIZE - 1);
+            let hi = (start + size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+            self.reserved[self.reserved_count] = (lo, hi);
+            self.reserved_count += 1;
+        }
         let first = (start / PAGE_SIZE) as usize;
         let last = (start + size).div_ceil(PAGE_SIZE) as usize;
         let limit = self.frame_limit.min(self.bitmap_words * 64);

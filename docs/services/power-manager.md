@@ -44,8 +44,9 @@
 
 #### libneodos
 
-- `sys_poweroff()` (RAX=42): wrapper no-return.
-- No hay `sys_reboot()`, `sys_suspend()`, wrappers de plan de energía.
+- `ob_power_shutdown()` / `ob_power_reboot()`: wrappers no-return sobre `\System\PowerManager`.
+- `ob_power_plan_info()`, `ob_power_set_plan()` y `ob_power_set_policy()`:
+  consulta y configuración del plan activo (libneodos 0.7.0, #62).
 
 #### Shell
 
@@ -60,16 +61,16 @@
 | -------------- | -------- | ------- |
 | Apagado básico | ✅ | `ob_open(\\System\\PowerManager)` + `ob_set_info(PowerShutdown)` — via Object Manager |
 | Reboot | ✅ | `ob_open(\\System\\PowerManager)` + `ob_set_info(PowerReboot)` — via Object Manager |
-| Reinicio básico | ❌ | No hay syscall dedicada |
-| ACPI FADT parse | ❌ | No existe |
-| ACPI S5 (sleep type) | ❌ | No existe |
-| Planes de energía | ❌ | No existe |
-| Configuración persistente | ✅ | Registry (Cm) — usado por Services, Network |
-| Coordinación con procesos | ❌ | Apagado actual es inmediato |
+| Reinicio básico | ✅ | `ObSetInfoClass::PowerReboot = 38` |
+| ACPI FADT parse | ✅ | `services/power/acpi.rs` (RSDP → RSDT/XSDT → FADT/DSDT) |
+| ACPI S5 (sleep type) | ✅ | `PM1a_CNT_BLK`/`PM1b` + `_S5_`; HAL hook |
+| Planes de energía | ✅ | 3 planes en RAM, persistidos en `SYSTEM\Power\Plans` (#62) |
+| Configuración persistente | ✅ | Registry (Cm): `ActivePlan` y políticas por plan |
+| Coordinación con procesos | ✅ | `coordinator::shutdown/reboot` (hives, cache, `EVENT_SHUTDOWN`) |
 | Suspensión/Hibernación | ❌ | No existe |
 | Eventos de power (botón, tapa) | ❌ | No existen |
-| API de power en libneodos | ❌ | Solo `sys_poweroff()` |
-| HAL primitives para power | ❌ | Solo `poweroff()` bruto |
+| API de power en libneodos | ✅ | `ob_power_shutdown/reboot`, `ob_power_plan_info`, `ob_power_set_plan/policy` |
+| HAL primitives para power | ✅ | Hooks ACPI S5/reset + puertos legacy |
 
 ---
 
@@ -79,17 +80,22 @@
 
 1. ~~**`sys_poweroff` es una syscall directa (RAX=42)**, no integrada en el Object Manager.~~ ✅ **CORREGIDO**: Power management via `ob_open(\\System\\PowerManager)` + `ob_set_info(PowerShutdown/Reboot)` (RAX=43). Syscall 42 eliminada.
 
-2. **API incompleta.** Shutdown y reboot implementados. Falta `suspend()`, `hibernate()`, consulta de estado.
+2. **API incompleta.** Shutdown, reboot, consulta de plan y cambio de plan/política implementados. Falta `suspend()`/`hibernate()` y una consulta general de estado del sistema.
 
 3. ~~**Sin reinicio.** `sys_poweroff` solo apaga.~~ ✅ **CORREGIDO**: `reboot()` en HAL + `power_reboot()` en PowerManager. Watchdog usa correctamente reboot.
 
-4. **Sin ACPI real.** La `poweroff()` actual usa puertos QEMU específicos. En hardware real sin QEMU, solo funciona el PS/2 reset (`outb(0x64, 0xFE)`) que no apaga limpiamente. El ACPI PM1a register para S5 no se usa.
+4. **ACPI S5 implementado, hardware real sin validar.** `poweroff()` escribe el
+   `PM1a_CNT_BLK` (y `PM1b` si existe) con `SLP_TYPa | SLP_EN` tras parsear
+   `_S5_` del DSDT; después prueba los puertos de apagado de QEMU/VirtualBox y
+   termina en `halt()` si ninguno responde. `reboot()` usa el reset register del
+   FADT, `0xCF9=0x06` y el reset del controlador PS/2. QEMU (q35) y VirtualBox
+   están verificados; falta probarlo en hardware real sin QEMU.
 
-5. **Sin planes de energía.** No hay perfiles (Balanced, Performance, Power Saver). El sistema siempre opera al mismo nivel.
+5. ~~**Sin planes de energía.** No hay perfiles (Balanced, Performance, Power Saver). El sistema siempre opera al mismo nivel.~~ ✅ **CORREGIDO**: tres planes persistidos en `SYSTEM\Power`, con consulta y cambio vía `ob_power_plan_info`/`ob_power_set_plan` (#62).
 
 6. **Sin eventos de power.** No se detecta botón de encendido, cierre de tapa, batería baja. `EVENT_SHUTDOWN` existe pero solo se dispara desde `handler_poweroff`.
 
-7. **Sin API para aplicaciones.** Neoshell, NeoCfg, y futura GUI no tienen forma de consultar estado de energía ni cambiarlo más allá del apagado total.
+7. ~~**Sin API para aplicaciones.** Neoshell, NeoCfg, y futura GUI no tienen forma de consultar estado de energía ni cambiarlo más allá del apagado total.~~ ✅ **CORREGIDO**: libneodos expone los wrappers de apagado/reinicio y de planes; `powercfg` y el módulo Power de NeoCfg ya los consumen. La suspensión/hibernación y los eventos de tapa/botón siguen pendientes.
 
 ### Why existing abstractions can't solve it
 
@@ -260,22 +266,23 @@ pub const EVENT_POWER_SOURCE_CHANGE: EventType = 26; // AC ↔ battery switch (f
 
 | Class | Name | Description |
 | ------- | ------ | ------------- |
-| 32 | PowerPlanInfo | Get active plan info: name, policies |
-| 33 | PowerStatus | Get system power state: state, capabilities |
-| 34 | PowerSystemState | Get overall system power state enum |
+| 32 | PowerState | Get the `PowerSystemState` enum (LE u32) |
+| 54 | PowerPlanInfo | Get active plan info: index, count, policies, name (`ObPowerPlanInfo`, 64 bytes) |
+| 33/34 | PowerStatus / PowerSystemState | Future; not in the current ABI |
 
-#### New ObSetInfoClass variants (power)
+#### ObSetInfoClass variants (power)
 
 | Class | Name | Description |
 | ------- | ------ | ------------- |
-| 37 | PowerShutdown | Initiate coordinated shutdown |
-| 38 | PowerReboot | Initiate coordinated reboot |
-| 39 | PowerSuspend | Initiate S3 suspend (future) |
-| 40 | PowerHibernate | Initiate S4 hibernate (future) |
-| 41 | PowerSetPlan | Switch active power plan |
-| 42 | PowerSetPolicy | Modify a policy value in the active plan |
+| 37 | PowerShutdown | Initiate coordinated shutdown (empty payload) |
+| 38 | PowerReboot | Initiate coordinated reboot (empty payload) |
+| 39/40 | PowerSuspend / PowerHibernate | Future; not in the current ABI |
+| 41 | PowerSetPlan | Switch active power plan (u32 LE index) |
+| 42 | PowerSetPolicy | Modify a policy value in the active plan (`ObPowerPolicyUpdate`) |
 
-These extend the existing class tables in `src/syscall/ob/`.
+Persistence lives under `SYSTEM\Power` (`ActivePlan` and
+`Power\Plans\<name>\*`). These extend the existing class tables in
+`src/syscall/ob/`.
 
 ### 3.5 New files/modules
 
@@ -359,24 +366,32 @@ All values created by `cm_ensure_default_values()` at boot if `ActivePlan` key d
 ### 3.9 libneodos API
 
 ```rust
-// Power Manager wrapper
-pub fn power_shutdown() -> !;
-pub fn power_reboot() -> !;
-pub fn power_suspend() -> Result<(), i64>;
-pub fn power_hibernate() -> Result<(), i64>;
-pub fn power_get_active_plan() -> Result<PowerPlanInfo, i64>;
-pub fn power_set_active_plan(plan: PowerPlanName) -> Result<(), i64>;
-pub fn power_set_policy(policy: PowerPolicy, value: u32) -> Result<(), i64>;
+// Power Manager wrappers (libneodos)
+pub fn ob_power_shutdown() -> !;
+pub fn ob_power_reboot() -> !;
+pub fn ob_power_plan_info() -> Result<PowerPlanInfo, i64>;
+pub fn ob_power_set_plan(index: u32) -> Result<(), i64>;
+pub fn ob_power_set_policy(policy_id: u32, value: u32) -> Result<(), i64>;
+// suspend/hibernate: future
 
-// Data types
+// Data types (ABI-stable, 64 bytes; shared with the kernel)
 #[repr(C)]
 pub struct PowerPlanInfo {
-    pub active_plan: u32,
-    pub display_timeout: u32,
-    pub sleep_timeout: u32,
-    pub hibernate_enabled: u8,
+    pub active_index: u32,
+    pub plan_count: u32,
+    pub display_timeout_minutes: u32,
+    pub sleep_timeout_minutes: u32,
+    pub hibernate_enabled: u32,
+    pub cpu_policy: u32,
     pub lid_action: u32,
     pub power_button_action: u32,
+    pub name: [u8; 32],
+}
+
+#[repr(C)]
+pub struct PowerPolicyUpdate {
+    pub policy_id: u32,
+    pub value: u32,
 }
 
 #[repr(C)]
@@ -441,7 +456,7 @@ pub struct PowerSystemStatus {
 | **Boot sequence** | Low | Add PHASE 3.883 in `main.rs` |
 | **libneodos** | Medium | Add power wrappers and data types |
 | **Neoshell** | Low | Add `REBOOT` built-in, update `POWEROFF` path |
-| **NeoCfg** | Low | Future: power plan management UI |
+| **NeoCfg** | Low | Módulo Power implementado: plan activo (uno de 3), cambio de plan, apagado y reinicio sobre `ob_power_*` |
 | **Watchdog** | Low | Update `watchdog_reset_system()` to use `PowerManager::reboot()` |
 | **Crash dump** | Low | Ensure crash dump path still works before `poweroff()` |
 | **Documentation** | Medium | Update `docs/kernel/syscalls.md`, `docs/kernel/objects.md`, create `docs/services/power-manager.md` |

@@ -708,6 +708,47 @@ pub fn register_stress_tests() {
         test_true!(buddy::is_free_frame(p));
     });
 
+    test_case!("buddy_double_free_is_rejected", {
+        // #666 INV-5: a second free must be recorded as FREE_BAD and must not
+        // change the free count or the free lists.
+        let (bad_before, _) = crate::memory::slab::free_bad_stats();
+        let free_before = buddy::free_pages();
+        let p = allocate_frame().expect("alloc failed");
+        free_frame(p);
+        let free_after_first = buddy::free_pages();
+        test_eq!(free_after_first, free_before);
+        free_frame(p);
+        let (bad_after, _) = crate::memory::slab::free_bad_stats();
+        test_eq!(bad_after, bad_before + 1);
+        test_eq!(buddy::free_pages(), free_after_first);
+        // The allocator must still work after the rejected free.
+        let q = allocate_frame().expect("alloc after double free");
+        free_frame(q);
+    });
+
+    test_case!("buddy_invalid_free_reserved_is_rejected", {
+        // Frame 0 belongs to reserved low memory (#666): freeing it is an
+        // ownership violation, not a valid release.
+        let (bad_before, _) = crate::memory::slab::free_bad_stats();
+        let free_before = buddy::free_pages();
+        free_frame(0);
+        let (bad_after, _) = crate::memory::slab::free_bad_stats();
+        test_eq!(bad_after, bad_before + 1);
+        test_eq!(buddy::free_pages(), free_before);
+    });
+
+    test_case!("buddy_misaligned_and_out_of_range_frees_are_rejected", {
+        let (bad_before, _) = crate::memory::slab::free_bad_stats();
+        let free_before = buddy::free_pages();
+        let p = allocate_frame().expect("alloc failed");
+        free_frames(p + 1, 0); // misaligned
+        free_frames(u64::MAX & !0xFFF, 0); // beyond the managed frames
+        let (bad_after, _) = crate::memory::slab::free_bad_stats();
+        test_eq!(bad_after, bad_before + 2);
+        test_eq!(buddy::free_pages(), free_before - 1);
+        free_frame(p);
+    });
+
     test_case!("buddy_reserve_after_init_takes_effect", {
         // Regression for #714: reserving a range after `init_from_regions`
         // must remove it from the published free lists, not just flip bitmap
@@ -727,6 +768,35 @@ pub fn register_stress_tests() {
             let p = alloc_frames(order).expect("alloc failed");
             free_frames(p, order);
         }
+    });
+
+    test_case!("kernel_data_pages_are_nx", {
+        // #650: a kernel data page must be non-executable when NX is active.
+        use crate::arch::x64::probe::{probe_exec, probe_last_error};
+        use x86_64::structures::idt::PageFaultErrorCode;
+        #[repr(C, align(4096))]
+        struct WxPage([u8; 4096]);
+        static mut WX_PAGE: WxPage = WxPage([0; 4096]);
+        if !crate::arch::x64::features::nx_enabled() {
+            return Ok(());
+        }
+        let addr = core::ptr::addr_of_mut!(WX_PAGE) as u64;
+        // `ret`, in case the page were executable by mistake.
+        unsafe { core::ptr::write_volatile(addr as *mut u8, 0xC3); }
+        test_true!(probe_exec(addr).is_none());
+        let e = probe_last_error();
+        test_true!(e & PageFaultErrorCode::INSTRUCTION_FETCH.bits() != 0);
+        test_true!(e & PageFaultErrorCode::PROTECTION_VIOLATION.bits() != 0);
+    });
+
+    test_case!("kernel_text_pages_stay_executable", {
+        use crate::arch::x64::probe::probe_exec;
+        if !crate::arch::x64::features::nx_enabled() {
+            return Ok(());
+        }
+        extern "C" fn wx_text_probe() {}
+        let addr = wx_text_probe as usize as u64;
+        test_true!(probe_exec(addr).is_some());
     });
 
     test_case!("buddy_stress_100k_cycles", {

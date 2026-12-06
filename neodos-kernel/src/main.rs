@@ -87,7 +87,7 @@ pub const KERNEL_GIT_REV: &str = env!("NEODOS_GIT_REV");
 pub const KERNEL_CODENAME: &str = "The Rusty DOS Revival";
 
 const BOOTINFO_MAGIC: u32 = 0x4E444F53; // "NDOS" in ASCII
-const KERNEL_VERSION_CODE: u32 = (56) << 8 | 2; // v0.56.2
+const KERNEL_VERSION_CODE: u32 = (56) << 8 | 3; // v0.56.3
 
 #[repr(C)]
 pub struct BootInfo {

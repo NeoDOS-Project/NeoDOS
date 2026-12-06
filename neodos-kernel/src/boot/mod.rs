@@ -92,19 +92,40 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         println!("[!] ACPI power management not available");
     }
     timers::init();
+    // The BSP must enable its local APIC even when no AP exists and even when
+    // the HPET/APIC-timer path is unavailable: otherwise the I/O APIC has no
+    // delivery target and both the timer (IRQ0) and keyboard (IRQ1) stay
+    // silent. AP bring-up does this for every AP; the BSP has no such path on
+    // a 1-vCPU machine.
+    if timers::apic::init_apic_enable() {
+        println!("[+] BSP local APIC enabled");
+    } else {
+        println!("[!] BSP local APIC not available");
+    }
     arch::x64::smp::set_timer_hooks(
         timers::apic::init_apic_enable,
         timers::apic::init_apic_timer_ap,
         timers::hpet::dump_madt,
     );
     arch::x64::paging::set_teb_writer(exception::init_teb_at);
-    if timers::active() == timers::TimerSource::Hpet {
-        println!("[+] Initializing APIC timer...");
-        if timers::apic::init_apic_timer() {
-            timers::set_active(timers::TimerSource::ApicTimer);
-            println!("[+] APIC timer active ({} KHz bus)", timers::apic::apic_bus_khz());
-        } else {
-            println!("[+] APIC timer not available, using HPET");
+    // Prefer the local APIC timer on every machine. It calibrates against the
+    // HPET when present and against the calibrated TSC otherwise, so a system
+    // without an ACPI HPET table (VirtualBox) still gets a periodic 1 kHz
+    // tick. Previously the APIC timer was only set up when HPET existed; the
+    // PIT fallback was never programmed and delivered nothing, leaving the
+    // scheduler with no timer-driven preemption at all.
+    println!("[+] Initializing APIC timer...");
+    if timers::apic::init_apic_timer() {
+        timers::set_active(timers::TimerSource::ApicTimer);
+        // The HAL clock was registered with the fallback (PIT) rate during
+        // timers::init(); publish the APIC timer's 1 kHz so uptime does not
+        // run 55x fast.
+        timers::register_hal_hooks();
+        println!("[+] APIC timer active ({} KHz bus)", timers::apic::apic_bus_khz());
+    } else {
+        println!("[!] APIC timer not available, keeping {:?}", timers::active());
+        if timers::active() == timers::TimerSource::Pit {
+            timers::program_pit_channel0();
         }
     }
 

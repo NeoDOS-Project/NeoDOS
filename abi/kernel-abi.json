@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "tools/abi-manifest",
-  "kernel_version": "0.56.2",
+  "kernel_version": "0.56.3",
   "abi": {
     "syscall": 8,
     "nem": {
@@ -14,8 +14,8 @@
   "counts": {
     "syscalls": 37,
     "ob_types": 24,
-    "ob_info_classes": 54,
-    "ob_set_info_classes": 55
+    "ob_info_classes": 55,
+    "ob_set_info_classes": 57
   },
   "syscalls": [
     { "rax": 0, "name": "exit", "handler": "handler_exit", "permission": "user" },
@@ -136,7 +136,8 @@
     { "value": 50, "name": "FileSecurity" },
     { "value": 51, "name": "TokenInfo" },
     { "value": 52, "name": "SessionInfo" },
-    { "value": 53, "name": "SamUsers" }
+    { "value": 53, "name": "SamUsers" },
+    { "value": 54, "name": "PowerPlanInfo" }
   ],
   "ob_set_info_classes": [
     { "value": 0, "name": "ProcessPriority" },
@@ -176,6 +177,8 @@
     { "value": 37, "name": "PowerShutdown" },
     { "value": 38, "name": "PowerReboot" },
     { "value": 39, "name": "FsckRepair" },
+    { "value": 41, "name": "PowerSetPlan" },
+    { "value": 42, "name": "PowerSetPolicy" },
     { "value": 43, "name": "KeyboardSetLayout" },
     { "value": 44, "name": "KeyboardSetRepeatDelay" },
     { "value": 45, "name": "KeyboardSetRepeatRate" },

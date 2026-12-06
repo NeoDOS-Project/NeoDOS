@@ -68,6 +68,26 @@ A page fault occurring while IRQL >= DISPATCH_LEVEL triggers a `BUGCHECK(KI_EXCE
 - Scheduler global helpers (run queue operations)
 - `src/fs/pipe.rs` (pipe buffer access from DISPATCH context)
 
+## Timer Sources
+
+The periodic tick does not depend on the I/O APIC IRQ0 route being backed by a
+running PIT:
+
+- **APIC timer (preferred)**: the local APIC LVT timer runs in periodic mode at
+  1 kHz on vector 32. It is calibrated against the HPET when an ACPI HPET table
+  exists; otherwise it is measured directly against PIT channel 2 through the
+  HAL reference clock (`hal::timebase_measure_us`). The TSC is the last-resort
+  fallback. The BSP enables its local APIC before interrupts are unmasked;
+  every AP does it in its own bring-up.
+- **PIT fallback**: only when the APIC timer cannot be initialised, channel 0 of
+  the 8254 is programmed in mode 2 at the legacy 18.2 Hz rate and delivered
+  through I/O APIC pin 2 / vector 32.
+
+Do not assume that a machine without an ACPI HPET table has a running PIT:
+firmware may leave channel 0 stopped. The kernel programs it explicitly only as
+a fallback. Once the active source is known, the HAL clock rate
+(`get_tick_rate()`) must match it, or `uptime` is scaled by the wrong factor.
+
 ## I/O APIC
 
 File: `src/interrupts/ioapic.rs`. Detected via MADT (ACPI Multiple APIC Description Table). Legacy PIC is masked and disabled during initialization.

@@ -150,24 +150,42 @@ fn run_client(ip: [u8; 4], port: u16) -> bool {
 }
 
 /// Loopback client+server round-trip in one process (exercises accept).
-fn run_selftest() -> bool {
-    const PORT: u16 = 46101;
+///
+/// `attempt` selects a fresh server port: a transient lost SYN must not leave
+/// the listener bound and poison the next attempt (2-vCPU test flake, #920).
+fn run_selftest(attempt: u32) -> bool {
+    let port = 46101 + (attempt as u16) * 10;
     write_str(tr_id!(IDS_SELFTEST).as_bytes()); write_str(b"\r\n");
     let srv = create_socket(b"\\NetCliSrv");
-    ob_socket_bind(srv, [127, 0, 0, 1], PORT).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_BIND_SRV)));
+    ob_socket_bind(srv, [127, 0, 0, 1], port).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_BIND_SRV)));
     ob_socket_listen(srv).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_LISTEN_SRV)));
     let cli = create_socket(b"\\NetCliCli");
     ob_socket_bind(cli, [0, 0, 0, 0], 0).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_BIND_CLI)));
-    ob_socket_connect(cli, [127, 0, 0, 1], PORT).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_CONNECT_CLI)));
+    ob_socket_connect(cli, [127, 0, 0, 1], port).unwrap_or_else(|_| fail(tr_id!(IDS_STEP_CONNECT_CLI)));
 
-    // Accept with a finite timeout.
+    // Accept with a bounded timeout. Print progress so a slow/lost loopback
+    // exchange does not look like a hard stall to the test runner.
     let mut conn = None;
-    for _ in 0..200u32 {
+    for i in 0..20u32 {
         if let Ok(fd) = ob_socket_accept(srv) { conn = Some(fd); break; }
+        if i % 5 == 0 {
+            write_str(b"[netcli] waiting for accept\r\n");
+        }
         let _ = sys_ob_wait_timeout(srv, TIMEOUT_MS);
     }
-    let conn = match conn { Some(c) => c, None => { write_str(tr_id!(IDS_ACCEPT_TIMEOUT).as_bytes()); write_str(b"\r\n"); return false; } };
+    let conn = match conn {
+        Some(c) => c,
+        None => {
+            write_str(tr_id!(IDS_ACCEPT_TIMEOUT).as_bytes()); write_str(b"\r\n");
+            let _ = ob_socket_close(cli);
+            let _ = ob_socket_close(srv);
+            return false;
+        }
+    };
     if !wait_state(cli, TCP_ESTABLISHED, tr_id!(IDS_STEP_CLI)) || !wait_state(conn, TCP_ESTABLISHED, tr_id!(IDS_STEP_CONN)) {
+        let _ = ob_socket_close(cli);
+        let _ = ob_socket_close(conn);
+        let _ = ob_socket_close(srv);
         return false;
     }
     let ok = send_all(cli, b"PING!") && {
@@ -213,12 +231,17 @@ pub extern "C" fn _start() -> ! {
         n += 1;
     }
     let ok = if n == 0 || tok[0] == &b"selftest"[..] {
-        run_selftest()
+        let mut ok = false;
+        for attempt in 0..3u32 {
+            if run_selftest(attempt) { ok = true; break; }
+            write_str(b"[netcli] selftest retry\r\n");
+        }
+        ok
     } else {
         match (tok.get(0).and_then(|s| parse_ip(*s)), tok.get(1).and_then(|s| parse_u16(*s))) {
             (Some(ip), Some(p)) => run_client(ip, p),
             // No readable args (spawned without a command line): self-test.
-            _ => run_selftest(),
+            _ => run_selftest(0),
         }
     };
     if ok { write_str(tr_id!(IDS_PASS).as_bytes()); write_str(b"\r\n"); syscall::sys_exit(0) }

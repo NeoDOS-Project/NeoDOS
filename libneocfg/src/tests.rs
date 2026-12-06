@@ -130,10 +130,16 @@ fn power_module_opens_plan_menu_when_manager_exists() {
         app.run(&platform).unwrap();
     }
     match &ui.views[1] {
-        View::Menu { title, items, selected, .. } => {
+        View::Menu {
+            title,
+            items,
+            selected,
+            ..
+        } => {
             assert_eq!(*title, Text::Key(k::MODULE_POWER_NAME));
             assert_eq!(items.len(), 5);
-            // Active plan (Performance) is preselected.
+            // Active plan (Performance) is marked and preselected.
+            assert_eq!(items[1].label, Text::Key(k::POWER_PLAN_PERFORMANCE_ACTIVE));
             assert_eq!(*selected, 1);
         }
         other => panic!("expected Power menu, got {other:?}"),

@@ -203,6 +203,8 @@ pub enum ObInfoClass {
     SessionInfo = 52,
     /// Local SAM accounts (`ObSamUserInfo[]`) for `NET USER` listing.
     SamUsers = 53,
+    /// Active power plan: index, count, policies and name (#62).
+    PowerPlanInfo = 54,
 }
 
 /// Info classes for sys_ob_set_info (RAX=43).
@@ -247,6 +249,11 @@ pub enum ObSetInfoClass {
     PowerShutdown = 37,
     PowerReboot = 38,
     FsckRepair = 39,
+    /// Switch the active power plan (u32 index; Balanced=0, Performance=1,
+    /// PowerSaver=2). Persisted under `CurrentControlSet\Control\Power` (#62).
+    PowerSetPlan = 41,
+    /// Set one policy of the active plan (`ObPowerPolicyUpdate` payload).
+    PowerSetPolicy = 42,
     KeyboardSetLayout = 43,
     KeyboardSetRepeatDelay = 44,
     KeyboardSetRepeatRate = 45,
@@ -300,4 +307,31 @@ pub struct ObEnumEntry {
     pub mode: u16,
     pub _pad: [u8; 2],
     pub size: u32,
+}
+
+/// ABI-stable active-plan snapshot written by
+/// `ob_query_info(PowerPlanInfo=54)` on `\System\PowerManager` (#62).
+///
+/// `name` is NUL-padded ASCII. Policy ids: 0 display timeout, 1 sleep timeout,
+/// 2 hibernate enabled, 3 CPU policy, 4 lid action, 5 power-button action.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ObPowerPlanInfo {
+    pub active_index: u32,
+    pub plan_count: u32,
+    pub display_timeout_minutes: u32,
+    pub sleep_timeout_minutes: u32,
+    pub hibernate_enabled: u32,
+    pub cpu_policy: u32,
+    pub lid_action: u32,
+    pub power_button_action: u32,
+    pub name: [u8; 32],
+}
+
+/// Payload for `ob_set_info(PowerSetPolicy=42)` (#62).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObPowerPolicyUpdate {
+    pub policy_id: u32,
+    pub value: u32,
 }

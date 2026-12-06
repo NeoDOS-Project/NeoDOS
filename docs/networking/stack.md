@@ -179,7 +179,21 @@ up to the backlog and `MAX_SOCKETS`, concurrent — connections without
 cross-talk. A SYN-ACK is never routed to a listener; it reaches the client
 connection.
 
+The loopback self-tests (`netcli`, `cmdtest` PING) bound their retries and
+print progress: a rare dropped loopback exchange on 2 vCPU must surface as a
+retry, not as a test-runner stall (#920).
+
 ### Blocking and timeouts
+
+The TCP connection table, the socket table and the TCP transmit lock are
+`PreemptMutex`es: acquiring them disables scheduler preemption. This matters
+because syscalls run with IF=0 (the `int 0x80` gate), so a plain spinlock held
+by a descheduled kernel thread would make the syscall spin forever on a single
+vCPU while the timer interrupt stays pending (NeoDOS #917). Preemption is
+disabled instead of interrupts so a holder on another CPU can still receive
+timers/IPIs and make progress (the IRQ-disabling variant regressed 2-vCPU
+network progress). The locks are statically initialized; there is no runtime
+`lazy_static` initialization state in the network hot path.
 
 `ob_wait` on a socket blocks on `SocketAccept` (listener), `SocketConnect`
 (handshake in progress), `SocketRead` (data/EOF) or, with `wait_type = 2`,

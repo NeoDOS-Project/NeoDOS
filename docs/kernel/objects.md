@@ -236,6 +236,7 @@ Supports the following info classes:
 | 41 | LocalDateTime | `SysDateTime` (7 bytes) with the RTC UTC time converted to local using the configured timezone — `\Global\Info\DateTime` (#357) |
 | 42 | ProcessShutdownState | 1 byte: `0` = normal execution, `1` = graceful shutdown requested. Any valid handle; answers for the *calling* process. Set by the Service Manager `stop_service()` and cleared on process exit — #358 |
 | 32 | PowerState | PowerSystemState u32 (Active/ShuttingDown/Rebooting/Suspending/Hibernating/Off) — `\System\PowerManager`; returned as a little-endian `u32`. |
+| 54 | PowerPlanInfo | `ObPowerPlanInfo` (64 bytes: `active_index`, `plan_count`, `display_timeout_minutes`, `sleep_timeout_minutes`, `hibernate_enabled`, `cpu_policy`, `lid_action`, `power_button_action`, `name[32]`) — active plan snapshot on `\System\PowerManager` (#62). |
 | 48 | Random | Fill the buffer from `\Device\Random` (kernel ChaCha20 DRBG). Returns the byte count; at most 4096 bytes per call (#712/M8). |
 | 49 | RandomCaps | `SysRandomCaps` (4 bytes: `hw_rdrand`, `hw_rdseed`, `pool_ready`, pad) — `\Device\Random`. Consumers that need a CSPRNG (TLS) fail closed unless a hardware source is reported (#712/M8). |
 | 50 | FileSecurity | `ObFileSecurity` (88 bytes: security_id, owner/group length, flags, owner/group SID bytes) for files/directories. Additive ABI extension; `security_id=0` reports the default descriptor (SYSTEM/Administrators). |
@@ -466,6 +467,8 @@ Supports 45 set classes:
 | 37 | PowerShutdown | Initiate coordinated system shutdown |
 | 38 | PowerReboot | Initiate coordinated system reboot |
 | 39 | FsckRepair | Run fsck with repair flag (buf[0] != 0 = repair) |
+| 41 | PowerSetPlan | Switch the active power plan (u32 LE index; Balanced=0, Performance=1, PowerSaver=2); persisted in the Registry (#62) |
+| 42 | PowerSetPolicy | Set one policy of the active plan (`ObPowerPolicyUpdate`: `policy_id` + `value`, 8 bytes); persisted in the Registry (#62) |
 | 43 | KeyboardSetLayout | Set layout by name (string) — `\Device\Keyboard` |
 | 44 | KeyboardSetRepeatDelay | Set repeat delay in ms (u32 LE) — `\Device\Keyboard` |
 | 45 | KeyboardSetRepeatRate | Set repeat rate in cps (u32 LE) — `\Device\Keyboard` |

@@ -142,6 +142,22 @@ write another process's slot. Per-process page tables remain tracked separately
   with KVM and `-cpu Skylake-Client` with TCG, so the boot log shows
   `SMEP=true/true SMAP=true/true` instead of the old `false/false`.
 
+### Auditoría de ownership del buddy (#666)
+
+`BuddyAllocator::free_frames` valida antes de tocar las listas:
+
+- tamaño/orden: dirección alineada al bloque y dentro de `frame_limit`;
+- **doble free**: el bloque que contiene el frame ya está en alguna free list;
+- **free inválido**: el frame cae en una región reservada tras
+  `init_from_regions` (imagen del kernel, pila de arranque, ventana de usuario,
+  tablas de firmware, bitmap).
+
+Las violaciones se registran con `FREE_BAD` (`record_free_bad_at`) y el frame se
+**descarta** (nunca se marca libre), igual que hace el slab. Tests:
+`buddy_double_free_is_rejected`,
+`buddy_invalid_free_reserved_is_rejected` y
+`buddy_misaligned_and_out_of_range_frees_are_rejected`.
+
 ## Kernel Slab Allocator
 
 Source: `src/memory/slab.rs`. 9 power-of-2 size classes (`CACHE_SIZES = [8, 16, 32, 64, 128, 256, 512, 1024, 2048]`):

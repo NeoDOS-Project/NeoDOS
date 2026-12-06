@@ -10,7 +10,7 @@ pub fn register_btree_tests() {
         node.entries.push(BTreeEntry { key: b"hello".to_vec(), value: b"world".to_vec() });
         node.entries.push(BTreeEntry { key: b"test".to_vec(), value: b"123".to_vec() });
         let mut buf = [0u8; NODE_SIZE];
-        node.serialize(&mut buf);
+        node.serialize(&mut buf).unwrap();
         let loaded = BTreeNode::deserialize(&buf).unwrap();
         crate::test_eq!(loaded.entries[0].key.as_slice(), b"hello");
         crate::test_eq!(loaded.entries[0].value.as_slice(), b"world");
@@ -20,9 +20,33 @@ pub fn register_btree_tests() {
         let mut node = BTreeNode::new(NodeType::Leaf);
         node.entries.push(BTreeEntry { key: b"data".to_vec(), value: b"important".to_vec() });
         let mut buf = [0u8; NODE_SIZE];
-        node.serialize(&mut buf);
+        node.serialize(&mut buf).unwrap();
         buf[20] ^= 0xFF;
         crate::test_true!(BTreeNode::deserialize(&buf).is_none());
+    });
+
+    crate::test_case!("btree_serialize_rejects_overflow", {
+        // Entries that do not fit must fail *before* publishing `count`: the
+        // old code wrote the count and serialized a truncated node (#759).
+        let mut node = BTreeNode::new(NodeType::Leaf);
+        for _ in 0..64 {
+            node.entries.push(BTreeEntry {
+                key: alloc::vec![b'k'; 64],
+                value: alloc::vec![0u8; 64],
+            });
+        }
+        let mut buf = [0u8; NODE_SIZE];
+        crate::test_true!(node.serialize(&mut buf).is_err());
+        // Nothing was written: no header/count, no partial entries.
+        crate::test_true!(buf.iter().all(|b| *b == 0));
+
+        // A node on the exact boundary still serializes.
+        let mut fits = BTreeNode::new(NodeType::Leaf);
+        fits.entries.push(BTreeEntry {
+            key: alloc::vec![b'k'; 128],
+            value: alloc::vec![0u8; NODE_SIZE - HEADER_SIZE - 4 - 128],
+        });
+        crate::test_true!(fits.serialize(&mut buf).is_ok());
     });
 
     crate::test_case!("btree_insert_lookup", {

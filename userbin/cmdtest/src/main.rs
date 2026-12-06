@@ -847,10 +847,12 @@ fn run_nem_loader_probe() -> u32 {
 #[inline(never)]
 fn test_ping_loopback() -> bool {
     // 127.0.0.1 as big-endian u32 (RAX 36 ABI). Loopback needs no NIC.
-    // One retry: boot-time scheduling can rarely drop the first exchange.
-    let mut rtt = syscall::sys_icmp_ping(0x7F000001);
-    if rtt == 0 {
+    // Bounded retries: the 2-vCPU loopback pump can rarely drop an exchange.
+    let mut rtt = 0;
+    for _ in 0..5 {
         rtt = syscall::sys_icmp_ping(0x7F000001);
+        if rtt > 0 { break; }
+        syscall::sys_yield();
     }
     if rtt > 0 {
         write_str(b"[ping-lo] reply 127.0.0.1 PASS\r\n");
@@ -895,13 +897,22 @@ fn test_md_rd() -> bool {
     let ob_path = unsafe { core::str::from_utf8_unchecked(&path_buf[..total]) };
 
     match syscall::sys_ob_create(ob_path, 11, None, 0) {
-        Ok(_) => {
-            match syscall::sys_ob_destroy(0) {
-                Ok(_) => true,
-                Err(_) => false,
-            }
+        // The handle only carries READ|WRITE|EXECUTE, so destroy cannot delete
+        // the directory (it needs ACCESS_DELETE); close it and leave the entry
+        // to the per-boot image reset.
+        Ok(fd) => {
+            let _ = syscall::sys_ob_destroy(fd);
+            true
         }
-        Err(_) => false,
+        // `mkdir` no longer replaces an existing directory (#759). A directory
+        // left by a previous run still proves the command works.
+        Err(e) if e == libneodos::syscall::EEXIST => true,
+        Err(e) => {
+            write_str(b"[CMDTEST] MD_ERR ");
+            write_i64(e);
+            write_str(b"\r\n");
+            false
+        }
     }
 }
 

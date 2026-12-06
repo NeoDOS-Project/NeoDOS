@@ -83,6 +83,8 @@ pub enum SyscallError {
     NoDev = 14,   // No such device
     Busy  = 15,   // Resource busy
     Perm  = 16,   // Operation not permitted (admin required)
+    Timeout = 17, // A bounded wait expired before the object became ready
+    NameTooLong = 18, // Name exceeds the filesystem's NAME_MAX
 }
 ```
 
@@ -149,10 +151,17 @@ Alertable wait. If APC pending, dispatches and returns `APC_ALERTED` (1).
 
 #### 3 — `sys_sleep_ex`
 
-Alertable yield. Checks APCs before/after yield.
+Alertable sleep/yield.
 
-- **Args**: None.
-- **Returns**: `1` if APC delivered, `0` otherwise.
+- **Args**: `RBX`=duration_ms (0 = cooperative alertable yield, legacy
+  behaviour).
+- **Returns**: `1` if an APC was delivered, `0` otherwise. Expiry is not an
+  error.
+
+With a non-zero duration the thread blocks on `WaitReason::Sleep` with a finite
+deadline; the timer tick wakes it (`kwait::deadline_tick_try`), so there is no
+busy-wait. libneodos exposes it as `sys_sleep_ex()` (yield) and
+`sys_sleep_ms(ms)` (#283).
 
 #### 4 — `sys_set_exception_handler`
 
@@ -232,8 +241,17 @@ Closes an fd (file, pipe, device, event). For pipes, decrements refcount.
 
 Poll fds for ready I/O.
 
-- **Args**: `RBX`=pfds_ptr, `RCX`=nfds, `RDX`=timeout_ms.
-- **Returns**: Ready count, or error code.
+- **Args**: `RBX`=pfds_ptr, `RCX`=nfds, `RDX`=timeout_ms (`i64`; `<= 0` =
+  non-blocking, `> 0` = block up to that many ms).
+- **Returns**: Ready count, `0` when the timeout expires with nothing ready, or
+  an error code.
+
+When nothing is ready and `timeout_ms > 0` the thread blocks with a finite
+deadline instead of returning immediately. A single-fd poll uses the object's
+own wait reason (PipeRead, Keyboard, SocketRead/Connect/Accept/Write) so
+readiness wakes it early; a multi-fd poll uses `WaitReason::Sleep` and can only
+be woken by the timer. Either way the call returns `0` and the caller must
+re-evaluate readiness (the kernel does not rewrite `revents` after blocking).
 
 #### 25 — `sys_loadlib`
 
@@ -326,8 +344,11 @@ Wait on one or more Ob objects to become signaled.
   `type = 2` has no meaning for other objects and behaves like `0`.
 - **Supported**: Process (ChildExit), Pipe, Event, Timer, Thread, Semaphore,
   Socket (Connect/Accept/Read, and Write with type 2).
-- **Returns**: `0` on success (including timeout expiry — the caller must
-  re-check readiness), or an error code.
+- **Returns**: `0` when the object is signaled, `-ETIMEDOUT` (`-17`) when a
+  finite timeout expires first, or another error code. `0` is never a timeout:
+  callers that use a finite wait check for `ETIMEDOUT`.
+- **Timeout**: `R8 > 0` arms a KWait deadline serviced by the timer tick; the
+  blocked thread wakes with `-ETIMEDOUT`. `R8 = 0` waits indefinitely.
 
 #### 46 — `sys_ob_destroy`
 
@@ -472,17 +493,22 @@ Power management is handled entirely via the Object Manager — no dedicated sys
 | Path | Operation | Class |
 | ------ | ----------- | ------- |
 | `\System\PowerManager` | Query power system state | `ObInfoClass::PowerState = 32` (returns `PowerSystemState` as a LE `u32`) |
-| `\System\PowerManager` | Shutdown (power off) | `ObSetInfoClass::PowerShutdown = 37` |
-| `\System\PowerManager` | Reboot | `ObSetInfoClass::PowerReboot = 38` |
+| `\System\PowerManager` | Query active power plan | `ObInfoClass::PowerPlanInfo = 54` (returns `ObPowerPlanInfo`, 64 bytes) |
+| `\System\PowerManager` | Shutdown (power off) | `ObSetInfoClass::PowerShutdown = 37` (empty payload) |
+| `\System\PowerManager` | Reboot | `ObSetInfoClass::PowerReboot = 38` (empty payload) |
+| `\System\PowerManager` | Switch power plan | `ObSetInfoClass::PowerSetPlan = 41` (`u32` LE index) |
+| `\System\PowerManager` | Set plan policy | `ObSetInfoClass::PowerSetPolicy = 42` (`ObPowerPolicyUpdate`: `policy_id` + `value`, 8 bytes) |
 
-> Plan/suspend/hibernate classes (`PowerPlanInfo`, `PowerStatus`, `PowerSuspend`,
-> `PowerHibernate`, `PowerSetPlan`, `PowerSetPolicy`) are **not** present in the
-> current ABI. Query classes live in `ObInfoClass` (the `ObSetInfoClass` enum has
-> no `PowerState` variant).
+> Suspend/hibernate (`PowerSuspend`, `PowerHibernate`) remain future classes.
+> The plan classes are live and persisted under `SYSTEM\Power` in the Registry.
 
 **Usage:**
 
 ```c
 fd = sys_ob_open("\\System\\PowerManager", WRITE);
 sys_ob_set_info(fd, PowerShutdown, NULL, 0);  // or PowerReboot
+u32 plan = 1;                                  // Performance
+sys_ob_set_info(fd, PowerSetPlan, &plan, 4);
+struct { u32 policy_id, value; } p = { 0, 15 }; // display timeout
+sys_ob_set_info(fd, PowerSetPolicy, &p, 8);
 ```
