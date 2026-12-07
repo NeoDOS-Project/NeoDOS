@@ -146,6 +146,17 @@ later create is visible immediately.
 
 Source: `src/fs/vfs/mount.rs`. Creates ObObject entries for mounted filesystems
 and `\DosDevices\` symlinks for drive letters in the Object Manager namespace.
+The symlink is created on mount and removed on unmount, so `\DosDevices` is
+dynamic.
+
+`vfs_mount_filesystem_auto` assigns the first free letter from `C:` (or the
+letter previously persisted for that device when it is still free), so volume
+detection does not need a hard-coded letter. Assignments are persisted as
+`REG_SZ` values under
+`\Registry\Machine\Software\NeoDOS\Storage\DosDevices` (letter → device
+path) and removed on unmount. Boot mounts `C:`/`A:` before the Registry
+exists, so the boot sequence calls `persist_current_mounts()` right after
+`init_cm` and flushes the hives; auto-mounts persist immediately.
 
 ## IoStack
 

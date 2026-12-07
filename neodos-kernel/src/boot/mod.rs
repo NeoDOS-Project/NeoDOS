@@ -585,6 +585,11 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     cm::init::ensure_boot_defaults();
     // ============================================
     cm::init::ensure_language_default();
+    // #77: the filesystems were mounted before the Registry existed; persist
+    // their drive-letter assignments now (and flush so a reset keeps them).
+    if vfs::mount::persist_current_mounts() > 0 {
+        crate::cm::cm_flush_all_hives();
+    }
     // ============================================
     // PHASE 3.882: Service Manager (Sm) init
     // Loads configured services from Registry,
