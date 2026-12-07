@@ -329,6 +329,14 @@ auditing is enabled (`set_auditing(true)` / `auditing_enabled()`) and a
 logging hook only — it never changes the access decision, and an absent SACL is a
 no-op.
 
+VFS DACL and traversal denials are additionally reported to the Event Bus
+(#44): `audit_vfs_denied(token, access, path)` pushes a
+`EVENT_POLICY_VIOLATION` event (`SOURCE_KERNEL`, urgent) with the requested
+access mask in `data0`, an FNV-1a hash of the path in `data1` and the caller
+session in `device_id`. The event is best-effort and the denial is still
+returned as `EACCES` (`SyscallError::Acces`) whether or not the queue accepted
+it. Pushes are serialized because the Event Bus queues are SPSC.
+
 ## NXE binary signatures
 
 NXE images can carry an Ed25519 signature in `.note.neodos`

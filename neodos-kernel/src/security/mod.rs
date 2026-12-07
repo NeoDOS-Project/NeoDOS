@@ -81,6 +81,7 @@ pub fn init_security() {
 }
 
 pub fn register_security_tests() {    sam::register_sam_tests();
+    access::register_access_tests();
     profile::register_profile_tests();
     session::register_session_tests();
     use crate::test_case;

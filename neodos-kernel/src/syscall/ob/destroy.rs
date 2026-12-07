@@ -83,12 +83,25 @@ pub(crate) fn destroy_fs_path(
     if !name.starts_with(PREFIX) {
         return Err(SyscallError::Inval);
     }
-    if access & crate::security::acl::ACCESS_DELETE == 0 {
-        return Err(SyscallError::Perm);
-    }
     let vfs_path = &name[PREFIX.len()..];
     if vfs_path.is_empty() {
         return Err(SyscallError::Inval);
+    }
+    if access & crate::security::acl::ACCESS_DELETE == 0 {
+        crate::security::access::audit_vfs_denied(
+            &crate::security::current_token(),
+            crate::security::acl::ACCESS_DELETE,
+            vfs_path,
+        );
+        return Err(SyscallError::Acces);
+    }
+    // The handle mask is a snapshot from open time; re-check the live DACL so
+    // a descriptor changed after the open still applies (#44/#1016).
+    let token = crate::security::current_token();
+    match crate::syscall::revalidate_path(&token, vfs_path, crate::security::acl::ACCESS_DELETE) {
+        Some(true) => {}
+        Some(false) => return Err(SyscallError::Acces),
+        None => return Err(SyscallError::NoEnt),
     }
     let result = crate::globals::with_vfs(|vfs| match obj_type {
         crate::object::ObType::Directory => vfs.remove_dir(vfs_path),
@@ -145,7 +158,7 @@ pub fn register_destroy_tests() {
         let name = "\\Global\\FileSystem\\C:\\Temp\\DEST16A.TXT";
         crate::test_eq!(
             destroy_fs_path(crate::object::ObType::Filesystem, name, crate::security::acl::ACCESS_READ),
-            Err(crate::syscall::SyscallError::Perm)
+            Err(crate::syscall::SyscallError::Acces)
         );
         let exists = crate::globals::with_vfs(|vfs| vfs.resolve_path(path).is_ok());
         crate::test_true!(exists);

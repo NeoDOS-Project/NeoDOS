@@ -7,6 +7,10 @@ use crate::security::sid::Sid;
 use crate::log::LogSubsys;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+/// Serializes audit pushes: the Event Bus queues are SPSC, and access
+/// violations can be reported from any CPU.
+static AUDIT_PUSH_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
 /// Global audit switch. When enabled, `se_audit()` emits a record for every
 /// matching SYSTEM_AUDIT ACE in a descriptor's SACL. Disabled by default, so
 /// the common path pays only one atomic load.
@@ -146,6 +150,29 @@ pub fn se_audit(
     }
 }
 
+/// Emit an audit event when a VFS DACL/traversal check denies a request.
+///
+/// Uses the frozen `EVENT_POLICY_VIOLATION` type (no new ABI slot): `data0`
+/// is the requested access mask, `data1` an FNV-1a hash of the path (bounded
+/// payload, no allocation) and `device_id` the caller's session. The event is
+/// best-effort: a full queue never changes the access decision (#44).
+pub fn audit_vfs_denied(token: &Token, access: u32, path: &str) {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for b in path.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let _guard = AUDIT_PUSH_LOCK.lock();
+    let _ = crate::eventbus::push_event(
+        crate::eventbus::EVENT_POLICY_VIOLATION,
+        crate::eventbus::SOURCE_KERNEL,
+        token.session_id,
+        access as u64,
+        hash,
+        crate::eventbus::EVENT_FLAG_URGENT,
+    );
+}
+
 // ── Filesystem (VFS) descriptors ───────────────────────────────────
 
 /// Default descriptor for entries without a persisted `security_id`
@@ -256,4 +283,78 @@ pub fn vfs_access_check(token: &Token, descriptor: Option<&[u8]>, access: u32) -
             None => false,
         },
     }
+}
+
+pub fn register_access_tests() {
+    use crate::eventbus::{Event, EVENT_BUS, EVENT_POLICY_VIOLATION};
+    use crate::security::sid::sid_world;
+    use crate::security::token::Token;
+    use core::sync::atomic::{AtomicU32, AtomicU64};
+
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    static LAST_ACCESS: AtomicU64 = AtomicU64::new(0);
+    static LAST_HASH: AtomicU64 = AtomicU64::new(0);
+    static LAST_SESSION: AtomicU32 = AtomicU32::new(0);
+    static TARGET_HASH: AtomicU64 = AtomicU64::new(0);
+
+    fn capture(e: &Event) {
+        // Only count this test's event: other audit records may be queued.
+        if e.event_type == EVENT_POLICY_VIOLATION
+            && e.data1 == TARGET_HASH.load(Ordering::SeqCst)
+        {
+            SEEN.fetch_add(1, Ordering::SeqCst);
+            LAST_ACCESS.store(e.data0, Ordering::SeqCst);
+            LAST_HASH.store(e.data1, Ordering::SeqCst);
+            LAST_SESSION.store(e.device_id, Ordering::SeqCst);
+        }
+    }
+
+    fn fnv(path: &str) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for b in path.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    crate::test_case!("vfs_denied_emits_policy_event", {
+        let mut token = Token::new(sid_world(), false);
+        token.session_id = 7;
+        SEEN.store(0, Ordering::SeqCst);
+        TARGET_HASH.store(fnv("C:\\Secret.TXT"), Ordering::SeqCst);
+        // Drain any backlog so a full/queued boot event cannot make the push
+        // fail before the assertion.
+        let _ = EVENT_BUS.dispatch_pending();
+        crate::test_true!(
+            EVENT_BUS
+                .register_handler(EVENT_POLICY_VIOLATION, capture, "audit-test")
+                .is_ok()
+        );
+        audit_vfs_denied(&token, super::acl::ACCESS_WRITE, "C:\\Secret.TXT");
+        crate::test_true!(EVENT_BUS.dispatch_pending() >= 1);
+        crate::test_true!(EVENT_BUS.unregister_handler(capture));
+
+        crate::test_eq!(SEEN.load(Ordering::SeqCst), 1);
+        crate::test_eq!(LAST_ACCESS.load(Ordering::SeqCst), super::acl::ACCESS_WRITE as u64);
+        crate::test_eq!(LAST_HASH.load(Ordering::SeqCst), fnv("C:\\Secret.TXT"));
+        crate::test_eq!(LAST_SESSION.load(Ordering::SeqCst), 7);
+    });
+
+    crate::test_case!("vfs_denied_audit_does_not_change_decision", {
+        // Auditing is advisory: a denied check still returns false and an
+        // allowed one still returns true.
+        let admin = Token::new(sid_world(), true);
+        crate::test_true!(se_access_check_inner(
+            &admin,
+            Some(&default_vfs_descriptor()),
+            super::acl::ACCESS_WRITE,
+        ));
+        let user = Token::new(sid_world(), false);
+        let mut dacl = Acl::new();
+        dacl.insert_ace_canonical(Ace::allow(sid_world(), super::acl::ACCESS_READ));
+        let sd = SecurityDescriptor::new().with_dacl(dacl);
+        crate::test_true!(se_access_check_inner(&user, Some(&sd), super::acl::ACCESS_READ));
+        crate::test_false!(se_access_check_inner(&user, Some(&sd), super::acl::ACCESS_WRITE));
+    });
 }
