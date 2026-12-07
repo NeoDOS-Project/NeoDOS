@@ -66,10 +66,17 @@ pub fn file_read(
     while bytes_read < buf.len() && block < total_blocks {
         let lba = start_lba + block as u64 * 8;
         let data = cache.read_page(0, 0, block, lba, dev_tag, dev)?;
-        let to_copy = (BLOCK_SIZE - block_offset)
+        // Only the first block starts at `offset % BLOCK_SIZE`; every later
+        // block is copied from byte 0. Reusing `block_offset` skipped the
+        // first bytes of each subsequent block and returned shifted data on
+        // any unaligned multi-block read (#946).
+        let off_in_block = if block == start_block { block_offset } else { 0 };
+        let remaining = (entry.size - offset - bytes_read as u64) as usize;
+        let to_copy = (BLOCK_SIZE - off_in_block)
             .min(buf.len() - bytes_read)
-            .min((entry.size - offset - bytes_read as u64) as usize);
-        buf[bytes_read..bytes_read + to_copy].copy_from_slice(&data[block_offset..block_offset + to_copy]);
+            .min(remaining);
+        buf[bytes_read..bytes_read + to_copy]
+            .copy_from_slice(&data[off_in_block..off_in_block + to_copy]);
         bytes_read += to_copy;
         block += 1;
     }
