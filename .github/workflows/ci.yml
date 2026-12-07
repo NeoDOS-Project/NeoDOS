@@ -21,7 +21,7 @@ concurrency:
 env:
   # Keep in sync with neodos-kernel/rust-toolchain.toml. Pinned so a nightly
   # update cannot turn the build red on its own.
-  KERNEL_TOOLCHAIN: nightly-2026-07-14
+  KERNEL_TOOLCHAIN: nightly-2026-12-06
   # Pinned NeoDev commit (no releases / no crates.io package upstream).
   NEODEV_REV: b1aa8a5b18a40f051546a53159c6c4ccad7a8ddf
 
@@ -37,7 +37,7 @@ jobs:
       # the rust-toolchain file, so the build uses the pinned toolchain + target.
       # NOTE: the `env` context is not allowed in `jobs.<id>.env`, so this value
       # is written out and must be kept in sync with KERNEL_TOOLCHAIN above.
-      RUSTUP_TOOLCHAIN: nightly-2026-07-14
+      RUSTUP_TOOLCHAIN: nightly-2026-12-06
     steps:
       - uses: actions/checkout@v7
 
