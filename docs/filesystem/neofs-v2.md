@@ -208,6 +208,11 @@ archivo está intacto; si cae después del 7, los datos ya están en el
 dispositivo. `save_sb` propaga el error de escritura del sector 0 y de la tabla
 de snapshots (antes se descartaba). No hay journal ni replay.
 
+**Huecos y bloques liberados (#1042):** los extents nuevos se zero-fillan antes
+de sembrar el prefijo antiguo y los datos nuevos. Un `write` más allá del EOF
+deja ceros en el hueco y nunca expone el contenido previo de un bloque recién
+asignado por la freelist (que puede venir de un fichero borrado).
+
 **Barrera explícita:** `ObSetInfoClass::FlushFile = 63` sobre un handle de
 fichero con permiso de escritura vuelca los extents sucios del inodo (NT
 `FlushFileBuffers`). `neocurl` lo llama antes de cerrar la salida y
@@ -496,6 +501,8 @@ neodos-kernel/src/
 | `neofs_v2_inline_small_file` | Archivo <208 bytes → sin bloques de datos |
 | `neofs_v2_large_file_extents` | Archivo >4KB → múltiples extents, lectura correcta |
 | `neofs_v2_checksum_updated_for_large_file` | CRC32 recalculado también >64 KiB |
+| `neofs_v2_extent_hole_reads_as_zero` | Hueco en extents → ceros, nunca datos de bloques liberados |
+| `neofs_v2_extent_hole_offset_above_block` | Primer write por encima del bloque 0 → bloque previo a cero |
 | `neofs_v2_read_rejects_size_beyond_extents` | `size > extent_count*4096` → IOError |
 | `neofs_v2_rejects_names_longer_than_48_bytes` | >48 B → NameTooLong, sin truncar |
 | `neofs_v2_recreate_releases_extents` | Recrear trunca y libera extents (100 veces) |

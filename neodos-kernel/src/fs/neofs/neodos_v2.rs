@@ -1664,6 +1664,77 @@ pub fn register_neodos_v2_tests() {
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 
+    // #1042: a hole created by writing past the old EOF in the extent path
+    // must read as zeros, not as data left in a freed block.
+    crate::test_case!("neofs_v2_extent_hole_reads_as_zero", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        // Poison the free blocks (data starts at block 3) before the FS hands
+        // them out; a missing zero-fill would copy 0xAA into the hole.
+        let pattern = [0xAAu8; 512];
+        crate::globals::with_block_devices(|bdevs| {
+            if let Some(dev) = bdevs.get(dev_id) {
+                for lba in (3 * 8)..(16 * 8) {
+                    let _ = dev.write_blocks(lba, 1, &pattern);
+                }
+            }
+        });
+        crate::globals::with_page_cache(|pc| pc.invalidate_device(dev_id as u64));
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "H.BIN").unwrap();
+        let ino = fs.lookup(0, "H.BIN").unwrap().inode;
+
+        // Inline prefix, then a write at offset 100 forces the extent path.
+        crate::test_eq!(fs.write(ino, 0, b"AAAA").unwrap(), 4);
+        crate::test_eq!(fs.write(ino, 100, b"BB").unwrap(), 2);
+
+        let mut buf = [0xFFu8; 102];
+        let n = fs.read(ino, 0, &mut buf).unwrap();
+        crate::test_eq!(n, 102);
+        crate::test_eq!(&buf[..4], b"AAAA");
+        crate::test_eq!(&buf[100..102], b"BB");
+        crate::test_true!(buf[4..100].iter().all(|&b| b == 0));
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #1042: a new file whose first write starts above block 0 must leave the
+    // whole preceding block zeroed, not expose the freed block content.
+    crate::test_case!("neofs_v2_extent_hole_offset_above_block", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let pattern = [0xAAu8; 512];
+        crate::globals::with_block_devices(|bdevs| {
+            if let Some(dev) = bdevs.get(dev_id) {
+                for lba in (3 * 8)..(16 * 8) {
+                    let _ = dev.write_blocks(lba, 1, &pattern);
+                }
+            }
+        });
+        crate::globals::with_page_cache(|pc| pc.invalidate_device(dev_id as u64));
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "J.BIN").unwrap();
+        let ino = fs.lookup(0, "J.BIN").unwrap().inode;
+
+        crate::test_eq!(fs.write(ino, 4096, b"WXYZ").unwrap(), 4);
+
+        let mut buf = [0xFFu8; 4100];
+        let n = fs.read(ino, 0, &mut buf).unwrap();
+        crate::test_eq!(n, 4100);
+        crate::test_true!(buf[..4096].iter().all(|&b| b == 0));
+        crate::test_eq!(&buf[4096..], b"WXYZ");
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
     crate::test_case!("neofs_v2_inline_to_extents_preserves_content", {
         // Crossing INLINE_MAX switches to extents; the inline prefix and the
         // new bytes must both survive.
