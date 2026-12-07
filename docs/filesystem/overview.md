@@ -174,6 +174,11 @@ chain walk validates `2 <= cluster < 2 + data_clusters` and bounds the number of
 hops to the cluster count, so a corrupt or cyclic FAT chain returns `NotFound`
 instead of underflowing or spinning with the VFS lock held (#1003).
 
+FAT32 repairs write every FAT copy (`num_fats`) and update the FSInfo free
+count/next-free hint; `check` compares the mirrored FATs and reports a
+divergence (#1046). Repair is skipped when the walk was incomplete or the
+mirrors disagree, so an orphan-looking cluster is never freed on bad metadata.
+
 ## FSCK
 
 Source: `src/fs/fsck/`. Filesystem integrity checking is pluggable through the

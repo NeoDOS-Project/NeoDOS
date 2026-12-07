@@ -63,6 +63,11 @@ fn fat32_fsck(fs: &Fat32Driver, repair: bool) -> FsckStats {
     let mut stats = second.stats;
     stats.repaired = fixed;
     stats.total_nodes = stats.total_dirs + stats.total_files;
+
+    // #1046: reflect the post-repair free count in FSInfo and point the hint
+    // at the first cluster we just freed.
+    let next_free = first.orphans.iter().copied().min().unwrap_or(2);
+    fs.update_fsinfo(stats.free_blocks.min(u32::MAX as u64) as u32, next_free);
     stats
 }
 
@@ -112,6 +117,39 @@ fn analyze(fs: &Fat32Driver) -> Analysis {
     if root < 2 || root >= max_cluster {
         stats.errors += 1;
         return Analysis { stats, orphans, can_repair: false };
+    }
+
+    // Mirrored FATs must be identical. A divergence means one copy is stale
+    // or corrupt, so orphan classification (and repair) is not trustworthy
+    // (#1046).
+    if bs.num_fats > 1 {
+        'fats: for fat in 1..bs.num_fats {
+            for sec in 0..bs.sectors_per_fat {
+                let primary_lba = bs.reserved_sectors + sec;
+                let mirror_lba = bs.reserved_sectors + fat as u32 * bs.sectors_per_fat + sec;
+                let primary = match fs.read_sector(primary_lba) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        stats.errors += 1;
+                        can_repair = false;
+                        break 'fats;
+                    }
+                };
+                let mirror = match fs.read_sector(mirror_lba) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        stats.errors += 1;
+                        can_repair = false;
+                        break 'fats;
+                    }
+                };
+                if primary != mirror {
+                    stats.errors += 1;
+                    can_repair = false;
+                    break 'fats;
+                }
+            }
+        }
     }
 
     // The root directory itself counts as a directory.
@@ -353,6 +391,63 @@ fn set_fat(sector: &mut [u8; 512], cluster: u32, value: u32) {
     sector[off..off + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+/// Build a minimal FAT32 volume with configurable FAT mirroring and FSInfo,
+/// used by the #1046 tests.
+fn build_fat32_cfg(num_fats: u8, reserved: u16, fs_info: u16) -> alloc::vec::Vec<[u8; 512]> {
+    let mut sectors = alloc::vec![[0u8; 512]; 40];
+    let bs = &mut sectors[0];
+    bs[11..13].copy_from_slice(&512u16.to_le_bytes());
+    bs[13] = 1; // sectors/cluster
+    bs[14..16].copy_from_slice(&reserved.to_le_bytes());
+    bs[16] = num_fats;
+    bs[32..36].copy_from_slice(&40u32.to_le_bytes());
+    bs[36..40].copy_from_slice(&1u32.to_le_bytes());
+    bs[44..48].copy_from_slice(&2u32.to_le_bytes()); // root cluster
+    bs[48..50].copy_from_slice(&fs_info.to_le_bytes());
+    bs[71..82].copy_from_slice(b"TESTVOL    ");
+    bs[82..90].copy_from_slice(b"FAT32   ");
+    bs[510] = 0x55;
+    bs[511] = 0xAA;
+
+    let data_start = reserved as usize + num_fats as usize;
+    for fat in 0..num_fats as usize {
+        let fat_sec = &mut sectors[reserved as usize + fat];
+        set_fat(fat_sec, 0, 0x0FFF_FFF8);
+        set_fat(fat_sec, 1, 0x0FFF_FFFF);
+        set_fat(fat_sec, 2, 0x0FFF_FFFF); // root
+        set_fat(fat_sec, 3, 0x0FFF_FFFF); // HELLO.TXT
+    }
+
+    let root = &mut sectors[data_start];
+    root[0..11].copy_from_slice(b"HELLO   TXT");
+    root[11] = 0x20;
+    root[26..28].copy_from_slice(&3u16.to_le_bytes());
+    root[28..32].copy_from_slice(&100u32.to_le_bytes());
+
+    if fs_info != 0 && (fs_info as u32) < reserved as u32 {
+        let s = &mut sectors[fs_info as usize];
+        s[0..4].copy_from_slice(&0x4161_5252u32.to_le_bytes());
+        s[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes());
+        s[488..492].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        s[492..496].copy_from_slice(&2u32.to_le_bytes());
+        s[508..512].copy_from_slice(&0xAA55_0000u32.to_le_bytes());
+    }
+
+    sectors
+}
+
+fn set_fat_all(
+    sectors: &mut [[u8; 512]],
+    reserved: u16,
+    num_fats: u8,
+    cluster: u32,
+    value: u32,
+) {
+    for fat in 0..num_fats as usize {
+        set_fat(&mut sectors[reserved as usize + fat], cluster, value);
+    }
+}
+
 pub fn register_tests() {
     use crate::fs::fsck::FsckTrait;
     use crate::fs::vfs::FileSystem;
@@ -571,6 +666,51 @@ pub fn register_tests() {
         crate::test_eq!(repaired.repaired, 0);
         // The orphan-looking cluster must still be allocated.
         crate::test_eq!(fs.read_fat_entry(6).unwrap(), 0x0FFF_FFFF);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #1046: repair must update every FAT mirror and the FSInfo counters.
+    crate::test_case!("fat32_fsck_repair_mirrors_fats_and_fsinfo", {
+        let mut sectors = build_fat32_cfg(2, 2, 1);
+        // Orphan cluster 5 in both FAT copies.
+        set_fat_all(&mut sectors, 2, 2, 5, 0x0FFF_FFFF);
+
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        let fs = Fat32Driver::new(io).unwrap();
+
+        let repaired = fs.repair();
+        crate::test_eq!(repaired.repaired, 1);
+        crate::test_eq!(fs.read_fat_entry_from(0, 5).unwrap(), 0);
+        crate::test_eq!(fs.read_fat_entry_from(1, 5).unwrap(), 0);
+
+        // FSInfo: free count must match the repaired stats and the hint must
+        // point at the cluster we just released.
+        let fsinfo = fs.read_sector(1).unwrap();
+        let free_count = u32::from_le_bytes([fsinfo[488], fsinfo[489], fsinfo[490], fsinfo[491]]);
+        let next_free = u32::from_le_bytes([fsinfo[492], fsinfo[493], fsinfo[494], fsinfo[495]]);
+        crate::test_eq!(free_count as u64, repaired.free_blocks);
+        crate::test_eq!(next_free, 5);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #1046: divergent FAT copies are reported and block an unsafe repair.
+    crate::test_case!("fat32_fsck_detects_divergent_fats", {
+        let mut sectors = build_fat32_cfg(2, 1, 0);
+        // FAT#0 says cluster 5 is allocated, FAT#1 says free.
+        set_fat(&mut sectors[1], 5, 0x0FFF_FFFF);
+        set_fat(&mut sectors[2], 5, 0);
+
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        let fs = Fat32Driver::new(io).unwrap();
+
+        let checked = fs.check();
+        crate::test_true!(checked.errors >= 1);
+        let repaired = fs.repair();
+        crate::test_eq!(repaired.repaired, 0);
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
