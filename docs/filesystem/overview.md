@@ -169,6 +169,11 @@ GPT parsing identifies `PART_TYPE_ESP` and `PART_TYPE_NEODOS` GUIDs.
 Source: `src/fs/fat32.rs`. ESP partition mounted on `A:` for UEFI boot
 compatibility. Uses the same IoStack layer for block I/O. Supports long filenames.
 
+The VFS root inode (`0`) maps to `root_cluster` in `lookup`/`readdir`; every
+chain walk validates `2 <= cluster < 2 + data_clusters` and bounds the number of
+hops to the cluster count, so a corrupt or cyclic FAT chain returns `NotFound`
+instead of underflowing or spinning with the VFS lock held (#1003).
+
 ## FSCK
 
 Source: `src/fs/fsck/`. Filesystem integrity checking is pluggable through the

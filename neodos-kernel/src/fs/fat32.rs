@@ -96,6 +96,24 @@ impl Fat32Driver {
         self.io_stack.read_sector(lba as u64).map_err(|_| Fat32Error::NotFound)
     }
 
+    /// Number of addressable data clusters (cluster numbers start at 2).
+    fn data_clusters(&self) -> u32 {
+        let data_start = self.boot_sector.data_start();
+        let sectors = self.boot_sector.total_sectors_32.saturating_sub(data_start);
+        let spc = self.boot_sector.sectors_per_cluster as u32;
+        if spc == 0 { 0 } else { sectors / spc }
+    }
+
+    /// Data cluster numbers are `2..2+data_clusters()`.
+    fn is_valid_cluster(&self, cluster: u32) -> bool {
+        cluster >= 2 && (cluster - 2) < self.data_clusters()
+    }
+
+    /// Inode 0 is the VFS root; map it to the FAT32 `root_cluster`.
+    fn inode_to_cluster(&self, inode: u32) -> u32 {
+        if inode == 0 { self.boot_sector.root_cluster } else { inode }
+    }
+
     fn read_sectors(&self, lba: u32, count: u32, buf: &mut [u8]) -> Result<(), Fat32Error> {
         self.io_stack.read_sectors(lba as u64, count as u64, buf).map_err(|_| Fat32Error::NotFound)
     }
@@ -196,9 +214,20 @@ impl Fat32Driver {
     ) -> Result<DirEntry, Fat32Error> {
         let data_start = self.boot_sector.data_start();
         let sectors_per_cluster = self.boot_sector.sectors_per_cluster as u32;
-        let mut cluster = dir_cluster;
+        let mut cluster = self.inode_to_cluster(dir_cluster);
+        let max_clusters = self.data_clusters().max(1);
+        let mut visited = 0u32;
 
         loop {
+            if !self.is_valid_cluster(cluster) {
+                return Err(Fat32Error::NotFound);
+            }
+            visited += 1;
+            if visited > max_clusters {
+                // Corrupt/cyclic FAT chain: stop instead of spinning with the
+                // VFS lock held (#1003).
+                return Err(Fat32Error::NotFound);
+            }
             let lba = data_start + (cluster - 2) * sectors_per_cluster;
 
             for i in 0..sectors_per_cluster {
@@ -281,8 +310,17 @@ impl Fat32Driver {
         let data_start = self.boot_sector.data_start();
         let sectors_per_cluster = self.boot_sector.sectors_per_cluster as u32;
         let mut cluster = dir_entry.cluster;
+        let max_clusters = self.data_clusters().max(1);
+        let mut visited = 0u32;
 
         loop {
+            if !self.is_valid_cluster(cluster) {
+                return Err(Fat32Error::NotFound);
+            }
+            visited += 1;
+            if visited > max_clusters {
+                return Err(Fat32Error::NotFound);
+            }
             let lba = data_start + (cluster - 2) * sectors_per_cluster;
 
             for i in 0..sectors_per_cluster {
@@ -345,14 +383,28 @@ impl Fat32Driver {
         start_cluster: u32,
         buf: &mut [u8],
     ) -> Result<usize, Fat32Error> {
+        // Inode 0 is the root directory, not a readable file; empty files also
+        // carry cluster 0. Neither has file data to copy.
+        if start_cluster == 0 {
+            return Ok(0);
+        }
         let data_start = self.boot_sector.data_start();
         let sectors_per_cluster = self.boot_sector.sectors_per_cluster as u32;
         let mut cluster = start_cluster;
         let mut offset = 0;
+        let max_clusters = self.data_clusters().max(1);
+        let mut visited = 0u32;
         // Max sectors per AHCI command bounded by DMA_BUF_SIZE (4096 bytes = 8 sectors)
         const MAX_BATCH: u32 = 8;
 
         loop {
+            if !self.is_valid_cluster(cluster) {
+                return Err(Fat32Error::NotFound);
+            }
+            visited += 1;
+            if visited > max_clusters {
+                return Err(Fat32Error::NotFound);
+            }
             let lba = data_start + (cluster - 2) * sectors_per_cluster;
 
             let mut batch_offset = 0u32;
@@ -463,10 +515,19 @@ impl FileSystem for Fat32Driver {
     fn readdir(&mut self, dir_inode: u32, index: usize) -> Result<Option<VfsDirEntry>, VfsError> {
         let data_start = self.boot_sector.data_start();
         let sectors_per_cluster = self.boot_sector.sectors_per_cluster as u32;
-        let mut cluster = dir_inode;
+        let mut cluster = self.inode_to_cluster(dir_inode);
+        let max_clusters = self.data_clusters().max(1);
+        let mut visited = 0u32;
         let mut current_idx = 0;
 
         loop {
+            if !self.is_valid_cluster(cluster) {
+                return Err(VfsError::NotFound);
+            }
+            visited += 1;
+            if visited > max_clusters {
+                return Err(VfsError::NotFound);
+            }
             let lba = data_start + (cluster - 2) * sectors_per_cluster;
 
             for i in 0..sectors_per_cluster {
