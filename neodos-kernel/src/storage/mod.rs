@@ -436,6 +436,68 @@ pub fn format_partition(
     crate::fs::neodos_v2::mkfs_ne2(&io, num_blocks, label).map_err(|_| FormatError::Io)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionOpError {
+    Invalid,
+    NotFound,
+    NoSpace,
+    Busy,
+    Io,
+}
+
+fn partition_device_path(disk: u32, partition: u32) -> alloc::string::String {
+    alloc::format!("\\Device\\Harddisk{disk}\\Partition{partition}")
+}
+
+fn partition_mounted(disk: u32, partition: u32) -> bool {
+    let device = partition_device_path(disk, partition);
+    crate::fs::vfs::mount::with_mount_manager(|m| {
+        m.iter().any(|mp| mp.device_path == device)
+    })
+}
+
+/// Create a GPT partition (#499). Disk 0 is reserved for the running system.
+/// Returns the partition slot number.
+pub fn create_partition(
+    disk: u32,
+    type_code: u8,
+    size_sectors: u64,
+) -> Result<u32, PartitionOpError> {
+    if disk == 0 || size_sectors == 0 {
+        return Err(PartitionOpError::Busy);
+    }
+    let guid = crate::fs::vfs::gpt::type_guid_for_code(type_code).ok_or(PartitionOpError::Invalid)?;
+    crate::globals::with_block_devices(|devs| {
+        let dev = devs.get(disk as usize).ok_or(PartitionOpError::NotFound)?;
+        crate::fs::vfs::gpt::create_partition(dev, guid, size_sectors).map_err(|e| match e {
+            crate::fs::vfs::gpt::GptError::Invalid => PartitionOpError::Invalid,
+            crate::fs::vfs::gpt::GptError::NotFound => PartitionOpError::NotFound,
+            crate::fs::vfs::gpt::GptError::NoSpace => PartitionOpError::NoSpace,
+            crate::fs::vfs::gpt::GptError::Busy => PartitionOpError::Busy,
+            crate::fs::vfs::gpt::GptError::Io => PartitionOpError::Io,
+        })
+    })
+}
+
+/// Delete a GPT partition (#499). Refuses mounted partitions; ESP and the
+/// system disk's NeoDOS partition require `force`.
+pub fn delete_partition(disk: u32, partition: u32, force: bool) -> Result<(), PartitionOpError> {
+    if partition_mounted(disk, partition) {
+        return Err(PartitionOpError::Busy);
+    }
+    crate::globals::with_block_devices(|devs| {
+        let dev = devs.get(disk as usize).ok_or(PartitionOpError::NotFound)?;
+        crate::fs::vfs::gpt::delete_partition(dev, partition, force, disk == 0)
+            .map_err(|e| match e {
+                crate::fs::vfs::gpt::GptError::Invalid => PartitionOpError::Invalid,
+                crate::fs::vfs::gpt::GptError::NotFound => PartitionOpError::NotFound,
+                crate::fs::vfs::gpt::GptError::NoSpace => PartitionOpError::NoSpace,
+                crate::fs::vfs::gpt::GptError::Busy => PartitionOpError::Busy,
+                crate::fs::vfs::gpt::GptError::Io => PartitionOpError::Io,
+            })
+    })
+}
+
 /// Maximum entries a caller-sized buffer can receive.
 pub const MAX_PARTITIONS: usize = MAX_GPT_ENTRIES;
 

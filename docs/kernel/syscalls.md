@@ -434,6 +434,14 @@ destructive) takes `u32 disk`, `u32 partition`, `u8 fs` (0 = NeoFS v2,
 format returns `ENOSYS`, the boot disk (0) and mounted partitions return
 `BUSY`, and a bad index/label returns `ENOENT`/`EINVAL`.
 
+GPT partitioning (#499): `ObSetInfoClass::StoragePartition = 70` (admin/
+SYSTEM) takes `u8 op` (0 create, 1 delete), type (0 ESP, 1 NeoFS, 2 MSR,
+3 Recovery, 4 Basic), force, disk, partition and size in sectors. Create
+aligns to 1 MiB, allocates a unique GUID and rewrites primary + backup GPT,
+the protective MBR and both CRCs; delete zeroes the entry. ESP (and NeoDOS on
+disk 0) require `force`; mounted partitions return BUSY; full table or no
+space return ENOMEM.
+
 Storage read model (#493/#494): query `\Global\Info\Storage` (Key
 `native_id = 14`) with `ObInfoClass::StorageDisks = 58`,
 `StoragePartitions = 59` (input `u32 disk`, then overwritten with entries),

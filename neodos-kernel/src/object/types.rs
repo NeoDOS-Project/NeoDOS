@@ -329,6 +329,10 @@ pub enum ObSetInfoClass {
     /// `u32 disk`, `u32 partition`, `u8 fs` (0 NE2, 1 FAT32),
     /// `u8 label_len`, `label[32]`. Admin/SYSTEM only; destructive.
     StorageFormat = 69,
+    /// Create/delete a GPT partition (#499). Payload:
+    /// `u8 op` (0 create, 1 delete), `u8 type`, `u8 force`, `u8 pad`,
+    /// `u32 disk`, `u32 partition`, `u64 size_sectors`. Admin/SYSTEM only.
+    StoragePartition = 70,
 }
 
 // ═══════════════════════════════════════════════════════════════════════

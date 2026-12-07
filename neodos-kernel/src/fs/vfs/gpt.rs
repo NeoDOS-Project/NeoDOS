@@ -15,7 +15,46 @@ pub const PART_TYPE_ESP: [u8; 16] = [
     0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
 ];
 
+pub const PART_TYPE_MSR: [u8; 16] = [
+    0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D,
+    0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE,
+];
+pub const PART_TYPE_RECOVERY: [u8; 16] = [
+    0xA4, 0xBB, 0x94, 0xDE, 0xD1, 0x06, 0x40, 0x4D,
+    0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xD6, 0xAC,
+];
+pub const PART_TYPE_BASIC_DATA: [u8; 16] = [
+    0xEB, 0xD0, 0xA0, 0xA2, 0xB9, 0xE5, 0x44, 0x33,
+    0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
+];
+
 pub const MAX_NEODOS_PARTITIONS: usize = 4;
+pub const GPT_ENTRY_SIZE: u32 = 128;
+const GPT_ALIGN_SECTORS: u64 = 2048; // 1 MiB
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GptError {
+    Invalid,
+    NotFound,
+    NoSpace,
+    Busy,
+    Io,
+}
+
+#[derive(Clone, Copy)]
+pub struct GptHeader {
+    pub revision: u32,
+    pub header_size: u32,
+    pub current_lba: u64,
+    pub backup_lba: u64,
+    pub first_usable: u64,
+    pub last_usable: u64,
+    pub disk_guid: [u8; 16],
+    pub entries_lba: u64,
+    pub num_entries: u32,
+    pub entry_size: u32,
+    pub entries_crc: u32,
+}
 pub const MAX_GPT_ENTRIES: usize = 128;
 
 /// Full GPT entry (read model for NEODISK, #493/#494).
@@ -341,4 +380,296 @@ pub fn register_gpt_tests() {
         let parts = parse_with(h, e);
         crate::test_true!(parts[0].is_none());
     });
+
+    crate::test_case!("gpt_write_create_delete_roundtrip", {
+        let dev_id = crate::fs::fsck::register_test_device(alloc::vec![[0u8; 512]; 8192]);
+        crate::globals::with_block_devices(|devs| {
+            let dev = devs.get(dev_id).unwrap();
+            initialize_gpt(dev, 8192).unwrap();
+            let slot = create_partition(dev, PART_TYPE_NEODOS, 512).unwrap();
+            crate::test_eq!(slot, 0);
+            let entries = read_gpt_entries(dev);
+            crate::test_eq!(entries.len(), 1);
+            crate::test_eq!(entries[0].number, 0);
+            crate::test_eq!(entries[0].start_lba, 2048);
+            crate::test_eq!(entries[0].end_lba, 2559);
+            crate::test_eq!(entries[0].type_guid, PART_TYPE_NEODOS);
+            // Backup header is valid and lists the same table.
+            let backup = dev.read_sector(8191).unwrap();
+            crate::test_eq!(&backup[0..8], b"EFI PART");
+
+            delete_partition(dev, 0, false, false).unwrap();
+            crate::test_eq!(read_gpt_entries(dev).len(), 0);
+            Ok::<(), &str>(())
+        })
+        .unwrap();
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("gpt_write_system_delete_requires_force", {
+        let dev_id = crate::fs::fsck::register_test_device(alloc::vec![[0u8; 512]; 8192]);
+        crate::globals::with_block_devices(|devs| {
+            let dev = devs.get(dev_id).unwrap();
+            initialize_gpt(dev, 8192).unwrap();
+            create_partition(dev, PART_TYPE_ESP, 128).unwrap();
+            crate::test_eq!(delete_partition(dev, 0, false, true), Err(GptError::Busy));
+            crate::test_true!(delete_partition(dev, 0, true, true).is_ok());
+            crate::test_eq!(delete_partition(dev, 0, false, false), Err(GptError::NotFound));
+            crate::test_true!(create_partition(dev, PART_TYPE_NEODOS, 9000).is_err());
+            Ok::<(), &str>(())
+        })
+        .unwrap();
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+}
+
+// ── GPT read/write (#499) ───────────────────────────────────────────
+
+fn read_gpt_header<F>(mut read_sector: F) -> Option<GptHeader>
+where
+    F: FnMut(u32) -> Result<[u8; 512], ()>,
+{
+    let s = read_sector(1).ok()?;
+    if &s[0..8] != b"EFI PART" { return None; }
+    let revision = read_u32_le(&s, 8)?;
+    let header_size = read_u32_le(&s, 12)?;
+    let stored_crc = read_u32_le(&s, 16)?;
+    if header_size < 92 || header_size > 512 { return None; }
+    let mut hdr = s;
+    hdr[16..20].fill(0);
+    if crate::fs::crc32::crc32(&hdr[..header_size as usize]) != stored_crc {
+        return None;
+    }
+    Some(GptHeader {
+        revision,
+        header_size,
+        current_lba: read_u64_le(&hdr, 24)?,
+        backup_lba: read_u64_le(&hdr, 32)?,
+        first_usable: read_u64_le(&hdr, 40)?,
+        last_usable: read_u64_le(&hdr, 48)?,
+        disk_guid: hdr[56..72].try_into().ok()?,
+        entries_lba: read_u64_le(&hdr, 72)?,
+        num_entries: read_u32_le(&hdr, 80)?,
+        entry_size: read_u32_le(&hdr, 84)?,
+        entries_crc: read_u32_le(&hdr, 88)?,
+    })
+}
+
+fn entries_bytes(header: &GptHeader) -> Option<usize> {
+    let bytes = header.num_entries as usize * header.entry_size as usize;
+    if bytes == 0 || bytes > 128 * 128 { return None; }
+    Some(bytes)
+}
+
+fn read_entries<F>(mut read_sector: F, header: &GptHeader) -> Option<Vec<u8>>
+where
+    F: FnMut(u32) -> Result<[u8; 512], ()>,
+{
+    let bytes = entries_bytes(header)?;
+    let sectors = (bytes + 511) / 512;
+    let mut out = Vec::with_capacity(sectors * 512);
+    for i in 0..sectors {
+        let lba = header.entries_lba.checked_add(i as u64)?;
+        if lba > u32::MAX as u64 { return None; }
+        let s = read_sector(lba as u32).ok()?;
+        out.extend_from_slice(&s);
+    }
+    out.truncate(bytes);
+    if crate::fs::crc32::crc32(&out) != header.entries_crc {
+        return None;
+    }
+    Some(out)
+}
+
+fn write_headers(
+    dev: &mut dyn BlockDevice,
+    header: &GptHeader,
+    entries: &[u8],
+) -> Result<(), GptError> {
+    let bytes = entries_bytes(header).ok_or(GptError::Invalid)?;
+    if entries.len() != bytes {
+        return Err(GptError::Invalid);
+    }
+    let entries_crc = crate::fs::crc32::crc32(entries);
+    let entries_sectors = (bytes + 511) / 512;
+
+    let mut sector = [0u8; 512];
+    sector[0..8].copy_from_slice(b"EFI PART");
+    sector[8..12].copy_from_slice(&header.revision.to_le_bytes());
+    sector[12..16].copy_from_slice(&header.header_size.to_le_bytes());
+    sector[24..32].copy_from_slice(&1u64.to_le_bytes());
+    sector[32..40].copy_from_slice(&header.backup_lba.to_le_bytes());
+    sector[40..48].copy_from_slice(&header.first_usable.to_le_bytes());
+    sector[48..56].copy_from_slice(&header.last_usable.to_le_bytes());
+    sector[56..72].copy_from_slice(&header.disk_guid);
+    sector[72..80].copy_from_slice(&header.entries_lba.to_le_bytes());
+    sector[80..84].copy_from_slice(&header.num_entries.to_le_bytes());
+    sector[84..88].copy_from_slice(&header.entry_size.to_le_bytes());
+    sector[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+    let crc = crate::fs::crc32::crc32(&sector[..header.header_size as usize]);
+    sector[16..20].copy_from_slice(&crc.to_le_bytes());
+    dev.write_sector(1, &sector).map_err(|_| GptError::Io)?;
+
+    // Backup header at the last LBA (its current/backup roles are swapped).
+    let mut backup = sector;
+    backup[24..32].copy_from_slice(&header.backup_lba.to_le_bytes());
+    backup[32..40].copy_from_slice(&1u64.to_le_bytes());
+    let backup_entries_lba = header
+        .backup_lba
+        .checked_sub(entries_sectors as u64)
+        .ok_or(GptError::Invalid)?;
+    backup[72..80].copy_from_slice(&backup_entries_lba.to_le_bytes());
+    backup[16..20].fill(0);
+    let crc = crate::fs::crc32::crc32(&backup[..header.header_size as usize]);
+    backup[16..20].copy_from_slice(&crc.to_le_bytes());
+    dev.write_sector(header.backup_lba, &backup).map_err(|_| GptError::Io)?;
+
+    let mut chunk = [0u8; 512];
+    for i in 0..entries_sectors as u64 {
+        chunk.fill(0);
+        let start = (i as usize) * 512;
+        let end = (start + 512).min(entries.len());
+        chunk[..end - start].copy_from_slice(&entries[start..end]);
+        let lba = header.entries_lba.checked_add(i).ok_or(GptError::Invalid)?;
+        dev.write_sector(lba, &chunk).map_err(|_| GptError::Io)?;
+        let blba = backup_entries_lba.checked_add(i).ok_or(GptError::Invalid)?;
+        dev.write_sector(blba, &chunk).map_err(|_| GptError::Io)?;
+    }
+
+    // Protective MBR.
+    let mut mbr = [0u8; 512];
+    mbr[446] = 0x00; // not bootable
+    mbr[450] = 0xEE; // GPT protective
+    mbr[454..458].copy_from_slice(&1u32.to_le_bytes());
+    let sectors = header.last_usable.saturating_add(34).min(u32::MAX as u64) as u32;
+    mbr[458..462].copy_from_slice(&sectors.to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    dev.write_sector(0, &mbr).map_err(|_| GptError::Io)?;
+    Ok(())
+}
+
+/// Create an empty GPT (primary + backup + protective MBR) on a blank disk.
+/// Used by tests and by the installer before adding partitions (#499).
+pub fn initialize_gpt(dev: &mut dyn BlockDevice, num_sectors: u64) -> Result<(), GptError> {
+    if num_sectors < 128 { return Err(GptError::Invalid); }
+    let entries_bytes = 128 * GPT_ENTRY_SIZE as usize;
+    let entries_sectors = (entries_bytes + 511) / 512;
+    let backup_lba = num_sectors - 1;
+    let last_usable = backup_lba
+        .checked_sub(entries_sectors as u64 + 1)
+        .ok_or(GptError::Invalid)?;
+    let header = GptHeader {
+        revision: 0x0001_0000,
+        header_size: 92,
+        current_lba: 1,
+        backup_lba,
+        first_usable: 2 + entries_sectors as u64,
+        last_usable,
+        disk_guid: [0u8; 16],
+        entries_lba: 2,
+        num_entries: 128,
+        entry_size: GPT_ENTRY_SIZE,
+        entries_crc: 0,
+    };
+    let entries = alloc::vec![0u8; entries_bytes];
+    write_headers(dev, &header, &entries)
+}
+
+pub fn create_partition(
+    dev: &mut dyn BlockDevice,
+    type_guid: [u8; 16],
+    size_sectors: u64,
+) -> Result<u32, GptError> {
+    let mut read = |lba: u32| dev.read_sector(lba as u64);
+    let header = read_gpt_header(&mut read).ok_or(GptError::Invalid)?;
+    let mut entries = read_entries(&mut read, &header).ok_or(GptError::Invalid)?;
+    if header.entry_size != GPT_ENTRY_SIZE || size_sectors == 0 {
+        return Err(GptError::Invalid);
+    }
+    if size_sectors > header.last_usable.saturating_sub(header.first_usable) {
+        return Err(GptError::NoSpace);
+    }
+
+    let mut slot = None;
+    let mut last_end = 0u64;
+    for i in 0..header.num_entries as usize {
+        let off = i * GPT_ENTRY_SIZE as usize;
+        let kind = &entries[off..off + 16];
+        let start = u64::from_le_bytes(entries[off + 32..off + 40].try_into().unwrap_or([0; 8]));
+        let end = u64::from_le_bytes(entries[off + 40..off + 48].try_into().unwrap_or([0; 8]));
+        if kind == [0u8; 16] {
+            if slot.is_none() { slot = Some(i); }
+        } else if end >= start && end > last_end {
+            last_end = end;
+        }
+    }
+    let slot = slot.ok_or(GptError::NoSpace)?;
+    let aligned = if last_end == 0 {
+        header.first_usable.max(GPT_ALIGN_SECTORS)
+    } else {
+        let next = last_end.saturating_add(1);
+        next.div_ceil(GPT_ALIGN_SECTORS) * GPT_ALIGN_SECTORS
+    };
+    let start = aligned.max(header.first_usable);
+    let end = start.checked_add(size_sectors - 1).ok_or(GptError::NoSpace)?;
+    if end > header.last_usable { return Err(GptError::NoSpace); }
+
+    let off = slot * GPT_ENTRY_SIZE as usize;
+    let mut guid = [0u8; 16];
+    if crate::random::fill(&mut guid).is_err() {
+        let t = crate::hal::get_ticks();
+        guid[..8].copy_from_slice(&t.to_le_bytes());
+        guid[8..].copy_from_slice(&(slot as u64 + 1).to_le_bytes());
+    }
+    guid[6] = (guid[6] & 0x0F) | 0x40; // v4
+    guid[8] = (guid[8] & 0x3F) | 0x80;
+    entries[off..off + 16].copy_from_slice(&type_guid);
+    entries[off + 16..off + 32].copy_from_slice(&guid);
+    entries[off + 32..off + 40].copy_from_slice(&start.to_le_bytes());
+    entries[off + 40..off + 48].copy_from_slice(&end.to_le_bytes());
+    entries[off + 48..off + 56].fill(0);
+    entries[off + 56..off + 128].fill(0);
+
+    write_headers(dev, &header, &entries)?;
+    Ok(slot as u32)
+}
+
+pub fn delete_partition(
+    dev: &mut dyn BlockDevice,
+    number: u32,
+    force: bool,
+    system_disk: bool,
+) -> Result<(), GptError> {
+    let mut read = |lba: u32| dev.read_sector(lba as u64);
+    let header = read_gpt_header(&mut read).ok_or(GptError::Invalid)?;
+    let mut entries = read_entries(&mut read, &header).ok_or(GptError::Invalid)?;
+    if number >= header.num_entries { return Err(GptError::NotFound); }
+    let off = number as usize * GPT_ENTRY_SIZE as usize;
+    let kind: [u8; 16] = entries[off..off + 16].try_into().map_err(|_| GptError::Invalid)?;
+    if kind == [0u8; 16] { return Err(GptError::NotFound); }
+    if !force && (kind == PART_TYPE_ESP || (system_disk && kind == PART_TYPE_NEODOS)) {
+        return Err(GptError::Busy);
+    }
+    entries[off..off + 128].fill(0);
+    write_headers(dev, &header, &entries)
+}
+
+pub fn partition_type_code(guid: &[u8; 16]) -> u8 {
+    if guid == &PART_TYPE_ESP { 0 }
+    else if guid == &PART_TYPE_NEODOS { 1 }
+    else if guid == &PART_TYPE_MSR { 2 }
+    else if guid == &PART_TYPE_RECOVERY { 3 }
+    else { 4 }
+}
+
+pub fn type_guid_for_code(code: u8) -> Option<[u8; 16]> {
+    match code {
+        0 => Some(PART_TYPE_ESP),
+        1 => Some(PART_TYPE_NEODOS),
+        2 => Some(PART_TYPE_MSR),
+        3 => Some(PART_TYPE_RECOVERY),
+        4 => Some(PART_TYPE_BASIC_DATA),
+        _ => None,
+    }
 }

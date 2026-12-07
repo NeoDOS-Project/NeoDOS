@@ -159,3 +159,32 @@ pub fn storage_format(disk: u32, partition: u32, fs: u8, label: &str) -> Result<
     };
     if r < 0 { Err(r) } else { Ok(()) }
 }
+
+/// Create a GPT partition (#499). `type`: 0 ESP, 1 NeoFS, 2 MSR,
+/// 3 Recovery, 4 Basic data. Returns the partition number.
+pub fn storage_create_partition(disk: u32, type_code: u8, size_sectors: u64) -> Result<u32, i64> {
+    let mut buf = [0u8; 20];
+    buf[0] = 0;
+    buf[1] = type_code;
+    buf[4..8].copy_from_slice(&disk.to_le_bytes());
+    buf[12..20].copy_from_slice(&size_sectors.to_le_bytes());
+    let r = unsafe {
+        ob_syscall_4!(43, 1u64, super::ObSetInfoClass::StoragePartition as u32 as u64,
+            buf.as_ptr() as u64, buf.len() as u64)
+    };
+    if r < 0 { Err(r) } else { Ok(r as u32) }
+}
+
+/// Delete a GPT partition (#499). ESP/system partitions need `force`.
+pub fn storage_delete_partition(disk: u32, partition: u32, force: bool) -> Result<(), i64> {
+    let mut buf = [0u8; 20];
+    buf[0] = 1;
+    buf[2] = force as u8;
+    buf[4..8].copy_from_slice(&disk.to_le_bytes());
+    buf[8..12].copy_from_slice(&partition.to_le_bytes());
+    let r = unsafe {
+        ob_syscall_4!(43, 1u64, super::ObSetInfoClass::StoragePartition as u32 as u64,
+            buf.as_ptr() as u64, buf.len() as u64)
+    };
+    if r < 0 { Err(r) } else { Ok(()) }
+}

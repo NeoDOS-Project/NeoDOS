@@ -23,6 +23,7 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::AsyncWrite as u32
         || info_class == ObSetInfoClass::StorageMount as u32
         || info_class == ObSetInfoClass::StorageFormat as u32
+        || info_class == ObSetInfoClass::StoragePartition as u32
 }
 
 /// Registry key (under the Software hive) that overrides the extension map.
@@ -659,6 +660,38 @@ pub(super) fn dispatch(
             match result {
                 Ok(id) => id,
                 Err(()) => err_to_u64(SyscallError::NoMem),
+            }
+        }
+        _ if info_class == ObSetInfoClass::StoragePartition as u32 => {
+            if !crate::syscall::is_current_admin() {
+                return err_to_u64(SyscallError::Perm);
+            }
+            if buf_size < 20 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let mut p = [0u8; 20];
+            if copy_from_user(&mut p, buf_ptr).is_err() {
+                return err_to_u64(SyscallError::Fault);
+            }
+            let op = p[0];
+            let type_code = p[1];
+            let force = p[2] & 1 != 0;
+            let disk = u32::from_le_bytes(p[4..8].try_into().unwrap_or([0; 4]));
+            let partition = u32::from_le_bytes(p[8..12].try_into().unwrap_or([0; 4]));
+            let size = u64::from_le_bytes(p[12..20].try_into().unwrap_or([0; 8]));
+            let result = match op {
+                0 => crate::storage::create_partition(disk, type_code, size)
+                    .map(|slot| slot as u64),
+                1 => crate::storage::delete_partition(disk, partition, force).map(|_| 0),
+                _ => return err_to_u64(SyscallError::Inval),
+            };
+            match result {
+                Ok(v) => v,
+                Err(crate::storage::PartitionOpError::Invalid) => err_to_u64(SyscallError::Inval),
+                Err(crate::storage::PartitionOpError::NotFound) => err_to_u64(SyscallError::NoEnt),
+                Err(crate::storage::PartitionOpError::NoSpace) => err_to_u64(SyscallError::NoMem),
+                Err(crate::storage::PartitionOpError::Busy) => err_to_u64(SyscallError::Busy),
+                Err(crate::storage::PartitionOpError::Io) => err_to_u64(SyscallError::Io),
             }
         }
         _ if info_class == ObSetInfoClass::StorageFormat as u32 => {
