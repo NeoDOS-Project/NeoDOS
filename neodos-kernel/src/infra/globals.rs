@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 use lazy_static::lazy_static;
 pub use crate::buffer::page_cache::PageCache;
@@ -16,6 +16,10 @@ pub static VFS: Mutex<crate::fs::vfs::Vfs> = Mutex::new(crate::fs::vfs::Vfs::new
 pub static NEED_CACHE_FLUSH: AtomicBool = AtomicBool::new(false);
 pub static LAST_FLUSH_TICK: AtomicU64 = AtomicU64::new(0);
 pub const FLUSH_INTERVAL_TICKS: u64 = 180;
+/// Write-back interval in timer ticks (#78); configurable via the Registry.
+pub static WRITEBACK_INTERVAL_TICKS: AtomicU64 = AtomicU64::new(FLUSH_INTERVAL_TICKS);
+/// Dirty-page ratio (1..=100) that triggers throttling (#78).
+pub static WRITEBACK_DIRTY_RATIO: AtomicU32 = AtomicU32::new(75);
 
 /// Partition base LBA for primary block device (set during boot from GPT scan).
 pub static PRIMARY_PARTITION_BASE: AtomicU64 = AtomicU64::new(0);
@@ -195,7 +199,7 @@ pub fn flush_cache_if_needed() {
                 bdev_lock.for_each_present(|i, dev| {
                     if flushed > 0 { return; }
                     // Flush only this device's dirty pages (per-device tag).
-                    flushed += pc_lock.flush_batch(i as u64, dev, 1);
+                    flushed += pc_lock.flush_oldest_batch(i as u64, dev, 1);
                 });
                 flushed
             })
@@ -213,4 +217,42 @@ pub fn flush_cache_if_needed() {
     }
     let current = crate::hal::get_ticks();
     LAST_FLUSH_TICK.store(current, Ordering::Relaxed);
+}
+
+/// Write back up to `budget` of the oldest dirty pages across all devices.
+/// Returns the number of pages flushed.
+pub fn flush_some_pages(budget: usize) -> usize {
+    let mut total = 0usize;
+    while total < budget {
+        let want = budget - total;
+        let flushed = with_page_cache(|pc| {
+            with_block_devices(|bdev| {
+                let mut n = 0usize;
+                bdev.for_each_present(|i, dev| {
+                    if n < want {
+                        n += pc.flush_oldest_batch(i as u64, dev, want - n);
+                    }
+                });
+                n
+            })
+        });
+        if flushed == 0 {
+            break;
+        }
+        total += flushed;
+    }
+    total
+}
+
+/// Force every dirty page out. Used before unmount and on shutdown/reboot
+/// even when the periodic flush flag is not armed (#78).
+pub fn flush_all_pages() {
+    let mut rounds = 0usize;
+    while with_page_cache(|pc| pc.dirty_count()) > 0 && rounds < 64 {
+        if flush_some_pages(32) == 0 {
+            break;
+        }
+        rounds += 1;
+    }
+    LAST_FLUSH_TICK.store(crate::hal::get_ticks(), Ordering::Relaxed);
 }

@@ -3,6 +3,7 @@ pub mod fat32;
 pub mod fsck;
 pub mod neofs;
 pub mod vfs;
+pub mod writeback;
 
 // Historical `crate::fs::<name>` paths preserved after grouping NeoFS under
 // `fs/neofs/`.

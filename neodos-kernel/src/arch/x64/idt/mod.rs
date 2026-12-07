@@ -838,7 +838,7 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
         {
             use core::sync::atomic::Ordering;
             let last_flush = crate::globals::LAST_FLUSH_TICK.load(Ordering::Relaxed);
-            if current_tick.saturating_sub(last_flush) >= crate::globals::FLUSH_INTERVAL_TICKS {
+            if current_tick.saturating_sub(last_flush) >= crate::globals::WRITEBACK_INTERVAL_TICKS.load(Ordering::Relaxed) {
                 crate::globals::NEED_CACHE_FLUSH.store(true, Ordering::Relaxed);
             }
         }
