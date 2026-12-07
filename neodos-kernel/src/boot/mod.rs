@@ -189,6 +189,9 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         if let Ok(dt_id) = object::ob_create_object(ObType::Key, "DateTime", 5, 0, None) {
             let _ = object::namespace::ob_insert_object("\\Global\\Info\\DateTime", dt_id);
         }
+        if let Ok(storage_id) = object::ob_create_object(ObType::Key, "Storage", 14, 0, None) {
+            let _ = object::namespace::ob_insert_object("\\Global\\Info\\Storage", storage_id);
+        }
         if let Ok(drv_id) = object::ob_create_object(ObType::Key, "Drives", 6, 0, None) {
             let _ = object::namespace::ob_insert_object("\\Global\\Info\\Drives", drv_id);
         }

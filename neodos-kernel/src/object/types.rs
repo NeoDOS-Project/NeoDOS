@@ -215,6 +215,14 @@ pub enum ObInfoClass {
     /// Async VFS completion (#82). Payload: `u64 request_id`. Writes
     /// `{id u64, status i32, bytes u32}` followed by read data.
     IoCompletion = 57,
+    /// Storage read model (#493/#494): disk entries.
+    StorageDisks = 58,
+    /// Storage partitions. Input: `u32 disk`; output: partition entries.
+    StoragePartitions = 59,
+    /// Mounted volumes (letter, fs type, label, total sectors).
+    StorageVolumes = 60,
+    /// Mount table projection (letter, fs type, device path).
+    StorageMounts = 61,
 }
 
 /// Info classes for sys_ob_set_info (RAX=43).
