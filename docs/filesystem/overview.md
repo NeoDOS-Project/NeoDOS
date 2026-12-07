@@ -142,6 +142,16 @@ configurable from 0 (disabled) to 256 with `set_lookup_cache_limit`, and
 `lookup_cache_stats()` exposes hits/misses. Misses are never cached, so a
 later create is visible immediately.
 
+`resolve_path` also keeps a full-path cache (#85): up to 64 inline entries
+(`drive`, path, final `VfsNode`), LRU-evicted and keyed by the exact path
+string. A namespace change (mount/unmount, create/mkdir/remove/rename,
+alias add/remove, snapshot restore/extract, FSCK repair) bumps a global
+generation; a write drops only entries whose inode changed (size). The limit
+is configurable 0..=64 (`set_path_cache_limit`), with `path_cache_stats()`.
+`NotFound` results are cached negatively (a create/mount bumps the generation
+and clears them), and `set_path_cache_ttl(ticks)` expires entries after N
+resolution ticks (0 disables TTL).
+
 ### Mount Manager
 
 Source: `src/fs/vfs/mount.rs`. Creates ObObject entries for mounted filesystems
