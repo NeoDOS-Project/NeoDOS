@@ -390,6 +390,8 @@ pub fn format_partition(
     partition: u32,
     label: &str,
     fs: FormatFs,
+    force: bool,
+    dry_run: bool,
 ) -> Result<(), FormatError> {
     if fs == FormatFs::Fat32 {
         return Err(FormatError::NotSupported);
@@ -399,7 +401,7 @@ pub fn format_partition(
     }
     // Disk 0 is the boot/system disk (C:/A: mounted from it); formatting any
     // partition there is rejected until #496 tracks system volumes explicitly.
-    if disk == 0 {
+    if disk == 0 && !force {
         return Err(FormatError::Busy);
     }
     let device = alloc::format!("\\Device\\Harddisk{disk}\\Partition{partition}");
@@ -428,6 +430,12 @@ pub fn format_partition(
         part.sector_count,
         part.type_guid,
     );
+    if !dry_run && crate::globals::with_block_devices(|devs| devs.refcount(disk as usize)) > 0 {
+        return Err(FormatError::Busy);
+    }
+    if dry_run {
+        return Ok(());
+    }
     let io = crate::fs::vfs::io::IoStack::with_partition(
         disk as usize,
         info,
@@ -462,14 +470,16 @@ pub fn create_partition(
     disk: u32,
     type_code: u8,
     size_sectors: u64,
+    force: bool,
+    dry_run: bool,
 ) -> Result<u32, PartitionOpError> {
-    if disk == 0 || size_sectors == 0 {
+    if (disk == 0 && !force) || size_sectors == 0 {
         return Err(PartitionOpError::Busy);
     }
     let guid = crate::fs::vfs::gpt::type_guid_for_code(type_code).ok_or(PartitionOpError::Invalid)?;
     crate::globals::with_block_devices(|devs| {
         let dev = devs.get(disk as usize).ok_or(PartitionOpError::NotFound)?;
-        crate::fs::vfs::gpt::create_partition(dev, guid, size_sectors).map_err(|e| match e {
+        crate::fs::vfs::gpt::create_partition(dev, guid, size_sectors, dry_run).map_err(|e| match e {
             crate::fs::vfs::gpt::GptError::Invalid => PartitionOpError::Invalid,
             crate::fs::vfs::gpt::GptError::NotFound => PartitionOpError::NotFound,
             crate::fs::vfs::gpt::GptError::NoSpace => PartitionOpError::NoSpace,
@@ -481,13 +491,21 @@ pub fn create_partition(
 
 /// Delete a GPT partition (#499). Refuses mounted partitions; ESP and the
 /// system disk's NeoDOS partition require `force`.
-pub fn delete_partition(disk: u32, partition: u32, force: bool) -> Result<(), PartitionOpError> {
+pub fn delete_partition(
+    disk: u32,
+    partition: u32,
+    force: bool,
+    dry_run: bool,
+) -> Result<(), PartitionOpError> {
     if partition_mounted(disk, partition) {
+        return Err(PartitionOpError::Busy);
+    }
+    if !dry_run && crate::globals::with_block_devices(|devs| devs.refcount(disk as usize)) > 0 {
         return Err(PartitionOpError::Busy);
     }
     crate::globals::with_block_devices(|devs| {
         let dev = devs.get(disk as usize).ok_or(PartitionOpError::NotFound)?;
-        crate::fs::vfs::gpt::delete_partition(dev, partition, force, disk == 0)
+        crate::fs::vfs::gpt::delete_partition(dev, partition, force, disk == 0, dry_run)
             .map_err(|e| match e {
                 crate::fs::vfs::gpt::GptError::Invalid => PartitionOpError::Invalid,
                 crate::fs::vfs::gpt::GptError::NotFound => PartitionOpError::NotFound,
@@ -690,7 +708,7 @@ pub fn register_tests() {
 
         let dev_id = crate::fs::fsck::register_test_device(sectors);
         crate::test_eq!(
-            crate::storage::format_partition(dev_id as u32, 0, "DATA", FormatFs::NeoFs2),
+            crate::storage::format_partition(dev_id as u32, 0, "DATA", FormatFs::NeoFs2, false, false),
             Ok(())
         );
         let probed = probe_partition(dev_id as u32, 8).unwrap();
@@ -710,23 +728,45 @@ pub fn register_tests() {
         crate::test_eq!(letter, 'F');
         // A mounted partition cannot be formatted.
         crate::test_eq!(
-            format_partition(dev_id as u32, 0, "OTHER", FormatFs::NeoFs2),
+            format_partition(dev_id as u32, 0, "OTHER", FormatFs::NeoFs2, false, false),
             Err(FormatError::Busy)
         );
         unmount_letter('F').unwrap();
 
         crate::test_eq!(
-            format_partition(dev_id as u32, 9, "X", FormatFs::NeoFs2),
+            format_partition(dev_id as u32, 9, "X", FormatFs::NeoFs2, false, false),
             Err(FormatError::NotFound)
         );
         crate::test_eq!(
-            format_partition(dev_id as u32, 0, "X", FormatFs::Fat32),
+            format_partition(dev_id as u32, 0, "X", FormatFs::Fat32, false, false),
             Err(FormatError::NotSupported)
         );
         crate::test_eq!(
-            format_partition(0, 0, "X", FormatFs::NeoFs2),
+            format_partition(0, 0, "X", FormatFs::NeoFs2, false, false),
             Err(FormatError::Busy)
         );
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("storage_destructive_force_and_dry_run", {
+        // Dry-run validates but must not touch the boot disk.
+        crate::test_eq!(
+            format_partition(0, 0, "X", FormatFs::NeoFs2, false, true),
+            Err(FormatError::Busy)
+        );
+        crate::test_eq!(
+            format_partition(0, 0, "X", FormatFs::NeoFs2, true, true),
+            Ok(())
+        );
+        crate::test_eq!(
+            create_partition(0, 1, 64, false, true),
+            Err(PartitionOpError::Busy)
+        );
+        // Force cannot bypass a mounted volume (covered by partition_mounted
+        // in the mount test); it only unlocks the system disk guard.
+        crate::test_eq!(
+            delete_partition(0, 0, false, true),
+            Err(PartitionOpError::Busy)
+        );
     });
 }

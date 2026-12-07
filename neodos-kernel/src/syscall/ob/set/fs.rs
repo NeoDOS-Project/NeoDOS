@@ -676,13 +676,14 @@ pub(super) fn dispatch(
             let op = p[0];
             let type_code = p[1];
             let force = p[2] & 1 != 0;
+            let dry_run = p[2] & 2 != 0;
             let disk = u32::from_le_bytes(p[4..8].try_into().unwrap_or([0; 4]));
             let partition = u32::from_le_bytes(p[8..12].try_into().unwrap_or([0; 4]));
             let size = u64::from_le_bytes(p[12..20].try_into().unwrap_or([0; 8]));
             let result = match op {
-                0 => crate::storage::create_partition(disk, type_code, size)
+                0 => crate::storage::create_partition(disk, type_code, size, force, dry_run)
                     .map(|slot| slot as u64),
-                1 => crate::storage::delete_partition(disk, partition, force).map(|_| 0),
+                1 => crate::storage::delete_partition(disk, partition, force, dry_run).map(|_| 0),
                 _ => return err_to_u64(SyscallError::Inval),
             };
             match result {
@@ -698,10 +699,10 @@ pub(super) fn dispatch(
             if !crate::syscall::is_current_admin() {
                 return err_to_u64(SyscallError::Perm);
             }
-            if buf_size < 42 {
+            if buf_size < 43 {
                 return err_to_u64(SyscallError::Inval);
             }
-            let mut p = [0u8; 42];
+            let mut p = [0u8; 43];
             if copy_from_user(&mut p, buf_ptr).is_err() {
                 return err_to_u64(SyscallError::Fault);
             }
@@ -717,7 +718,9 @@ pub(super) fn dispatch(
                 Ok(s) => s,
                 Err(_) => return err_to_u64(SyscallError::Inval),
             };
-            match crate::storage::format_partition(disk, partition, label, fs) {
+            let force = p[42] & 1 != 0;
+            let dry_run = p[42] & 2 != 0;
+            match crate::storage::format_partition(disk, partition, label, fs, force, dry_run) {
                 Ok(()) => 0,
                 Err(crate::storage::FormatError::Invalid) => err_to_u64(SyscallError::Inval),
                 Err(crate::storage::FormatError::NotFound) => err_to_u64(SyscallError::NoEnt),

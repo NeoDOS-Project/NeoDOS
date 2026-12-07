@@ -285,6 +285,19 @@ fn map_err(e: i64) -> u32 {
     }
 }
 
+fn has_switch(text: &str, name: &str) -> bool {
+    text.split_whitespace().any(|t| t.eq_ignore_ascii_case(name))
+}
+
+fn is_destructive(command: &str) -> bool {
+    let c = command.trim_start();
+    c.starts_with("format")
+        || c.starts_with("create partition")
+        || c.starts_with("delete partition")
+        || c.starts_with("create volume")
+        || c.starts_with("delete volume")
+}
+
 fn parse_letter(t: &str) -> Option<u8> {
     let b = t.trim_end_matches(':').as_bytes();
     if b.len() == 1 && b[0].is_ascii_alphabetic() {
@@ -363,24 +376,28 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
             let mut disk = 0u32;
             let mut type_code = 1u8;
             let mut size_mb = 0u64;
+            let mut force = false;
+            let mut dry = false;
             while let Some(t) = toks.next() {
                 if let Some(v) = t.strip_prefix("/DISK:").or_else(|| t.strip_prefix("/disk:")) {
                     disk = v.parse().unwrap_or(0);
                 } else if let Some(v) = t.strip_prefix("/TYPE:").or_else(|| t.strip_prefix("/type:")) {
-                    type_code = match v.to_ascii_lowercase().as_str() {
-                        "esp" => 0,
-                        "neofs" | "neodos" => 1,
-                        "msr" => 2,
-                        "recovery" => 3,
-                        "basic" | "data" => 4,
-                        _ => return EXIT_USAGE,
-                    };
+                    type_code = if v.eq_ignore_ascii_case("esp") { 0 }
+                        else if v.eq_ignore_ascii_case("neofs") || v.eq_ignore_ascii_case("neodos") { 1 }
+                        else if v.eq_ignore_ascii_case("msr") { 2 }
+                        else if v.eq_ignore_ascii_case("recovery") { 3 }
+                        else if v.eq_ignore_ascii_case("basic") || v.eq_ignore_ascii_case("data") { 4 }
+                        else { return EXIT_USAGE; };
                 } else if let Some(v) = t.strip_prefix("/SIZE:").or_else(|| t.strip_prefix("/size:")) {
                     size_mb = v.parse().unwrap_or(0);
+                } else if t.eq_ignore_ascii_case("/FORCE") || t.eq_ignore_ascii_case("--force") {
+                    force = true;
+                } else if t.eq_ignore_ascii_case("/DRYRUN") || t.eq_ignore_ascii_case("--dry-run") {
+                    dry = true;
                 }
             }
             if size_mb == 0 { return EXIT_USAGE; }
-            match syscall::storage_create_partition(disk, type_code, size_mb * 2048) {
+            match syscall::storage_create_partition(disk, type_code, size_mb * 2048, force, dry) {
                 Ok(slot) => {
                     write_str(b"Created partition "); write_u64(slot as u64); write_str(b":\r\n");
                     EXIT_OK
@@ -393,17 +410,20 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
             let mut disk = 0u32;
             let mut part = None;
             let mut force = false;
+            let mut dry = false;
             while let Some(t) = toks.next() {
                 if let Some(v) = t.strip_prefix("/DISK:").or_else(|| t.strip_prefix("/disk:")) {
                     disk = v.parse().unwrap_or(0);
                 } else if t.eq_ignore_ascii_case("/FORCE") || t.eq_ignore_ascii_case("--force") {
                     force = true;
+                } else if t.eq_ignore_ascii_case("/DRYRUN") || t.eq_ignore_ascii_case("--dry-run") {
+                    dry = true;
                 } else if let Ok(v) = t.parse::<u32>() {
                     part = Some(v);
                 }
             }
             let Some(part) = part else { return EXIT_USAGE; };
-            match syscall::storage_delete_partition(disk, part, force) {
+            match syscall::storage_delete_partition(disk, part, force, dry) {
                 Ok(()) => { write_str(b"Deleted.\r\n"); EXIT_OK }
                 Err(e) if e == syscall::EBUSY && !force => {
                     write_str(b"neodisk: system partition; add /FORCE\r\n");
@@ -419,7 +439,8 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
             let mut fs = 0u8;
             let mut label = [0u8; 32];
             let mut label_len = 0usize;
-            let mut yes = false;
+            let mut force = false;
+            let mut dry = false;
             while let Some(t) = toks.next() {
                 if let Some(v) = t.strip_prefix("/FS:").or_else(|| t.strip_prefix("/fs:")) {
                     fs = if v.eq_ignore_ascii_case("fat32") { 1 } else { 0 };
@@ -427,16 +448,14 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
                     let b = v.as_bytes();
                     label_len = b.len().min(32);
                     label[..label_len].copy_from_slice(&b[..label_len]);
-                } else if t.eq_ignore_ascii_case("/YES") || t.eq_ignore_ascii_case("--yes") {
-                    yes = true;
+                } else if t.eq_ignore_ascii_case("/FORCE") || t.eq_ignore_ascii_case("--force") {
+                    force = true;
+                } else if t.eq_ignore_ascii_case("/DRYRUN") || t.eq_ignore_ascii_case("--dry-run") {
+                    dry = true;
                 }
             }
-            if !yes {
-                write_str(b"neodisk: destructive operation; add /YES to confirm\r\n");
-                return EXIT_DESTRUCTIVE;
-            }
             let label = core::str::from_utf8(&label[..label_len]).unwrap_or("");
-            match syscall::storage_format(disk, part, fs, label) {
+            match syscall::storage_format(disk, part, fs, label, force, dry) {
                 Ok(()) => { write_str(b"Formatted.\r\n"); EXIT_OK }
                 Err(e) => {
                     if e == syscall::ENOSYS {
@@ -512,6 +531,21 @@ pub extern "C" fn _start() -> ! {
             if cmd.eq_ignore_ascii_case("exit") || cmd.eq_ignore_ascii_case("quit") {
                 syscall::sys_exit(EXIT_OK);
             }
+            let dry_run = has_switch(cmd, "/DRYRUN") || has_switch(cmd, "--dry-run");
+            let confirmed = has_switch(cmd, "/YES") || has_switch(cmd, "--yes");
+            if is_destructive(cmd) && !dry_run && !confirmed {
+                write_str(b"Type YES to confirm: ");
+                let mut answer_buf = [0u8; 16];
+                let m = match syscall::sys_read(0, &mut answer_buf) {
+                    Ok(m) => m,
+                    Err(_) => syscall::sys_exit(EXIT_IO),
+                };
+                let answer = core::str::from_utf8(&answer_buf[..m]).unwrap_or("").trim();
+                if answer != "YES" {
+                    write_str(b"\r\nRejected (confirmation must be exactly YES).\r\n");
+                    continue;
+                }
+            }
             let code = dispatch(cmd, json, &mut selected);
             if code != EXIT_OK { write_str(b"\r\n"); }
         }
@@ -520,6 +554,12 @@ pub extern "C" fn _start() -> ! {
     if command.eq_ignore_ascii_case("help") || command == "/?" {
         help();
         syscall::sys_exit(EXIT_OK);
+    }
+    let dry_run = lowered_has("/DRYRUN") || lowered_has("--dry-run");
+    let confirmed = lowered_has("/YES") || lowered_has("--yes");
+    if is_destructive(command) && !dry_run && !confirmed {
+        write_str(b"neodisk: destructive operation requires /YES (or /DRYRUN)\r\n");
+        syscall::sys_exit(EXIT_DESTRUCTIVE);
     }
     syscall::sys_exit(dispatch(command, json, &mut None))
 }

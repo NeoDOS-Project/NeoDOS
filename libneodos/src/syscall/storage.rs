@@ -142,17 +142,25 @@ pub fn storage_assign(from: u8, to: u8) -> Result<(), i64> {
 
 /// Format a partition (#498). `fs`: 0 = NeoFS v2, 1 = FAT32 (unsupported).
 /// Destructive: callers must confirm (`/YES`) before invoking.
-pub fn storage_format(disk: u32, partition: u32, fs: u8, label: &str) -> Result<(), i64> {
+pub fn storage_format(
+    disk: u32,
+    partition: u32,
+    fs: u8,
+    label: &str,
+    force: bool,
+    dry_run: bool,
+) -> Result<(), i64> {
     let label = label.as_bytes();
     if label.len() > 32 {
         return Err(EINVAL);
     }
-    let mut buf = [0u8; 42];
+    let mut buf = [0u8; 43];
     buf[0..4].copy_from_slice(&disk.to_le_bytes());
     buf[4..8].copy_from_slice(&partition.to_le_bytes());
     buf[8] = fs;
     buf[9] = label.len() as u8;
     buf[10..10 + label.len()].copy_from_slice(label);
+    buf[42] = (force as u8) | ((dry_run as u8) << 1);
     let r = unsafe {
         ob_syscall_4!(43, 1u64, super::ObSetInfoClass::StorageFormat as u32 as u64,
             buf.as_ptr() as u64, buf.len() as u64)
@@ -162,10 +170,17 @@ pub fn storage_format(disk: u32, partition: u32, fs: u8, label: &str) -> Result<
 
 /// Create a GPT partition (#499). `type`: 0 ESP, 1 NeoFS, 2 MSR,
 /// 3 Recovery, 4 Basic data. Returns the partition number.
-pub fn storage_create_partition(disk: u32, type_code: u8, size_sectors: u64) -> Result<u32, i64> {
+pub fn storage_create_partition(
+    disk: u32,
+    type_code: u8,
+    size_sectors: u64,
+    force: bool,
+    dry_run: bool,
+) -> Result<u32, i64> {
     let mut buf = [0u8; 20];
     buf[0] = 0;
     buf[1] = type_code;
+    buf[2] = (force as u8) | ((dry_run as u8) << 1);
     buf[4..8].copy_from_slice(&disk.to_le_bytes());
     buf[12..20].copy_from_slice(&size_sectors.to_le_bytes());
     let r = unsafe {
@@ -176,10 +191,15 @@ pub fn storage_create_partition(disk: u32, type_code: u8, size_sectors: u64) -> 
 }
 
 /// Delete a GPT partition (#499). ESP/system partitions need `force`.
-pub fn storage_delete_partition(disk: u32, partition: u32, force: bool) -> Result<(), i64> {
+pub fn storage_delete_partition(
+    disk: u32,
+    partition: u32,
+    force: bool,
+    dry_run: bool,
+) -> Result<(), i64> {
     let mut buf = [0u8; 20];
     buf[0] = 1;
-    buf[2] = force as u8;
+    buf[2] = (force as u8) | ((dry_run as u8) << 1);
     buf[4..8].copy_from_slice(&disk.to_le_bytes());
     buf[8..12].copy_from_slice(&partition.to_le_bytes());
     let r = unsafe {

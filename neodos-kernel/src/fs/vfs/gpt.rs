@@ -386,7 +386,7 @@ pub fn register_gpt_tests() {
         crate::globals::with_block_devices(|devs| {
             let dev = devs.get(dev_id).unwrap();
             initialize_gpt(dev, 8192).unwrap();
-            let slot = create_partition(dev, PART_TYPE_NEODOS, 512).unwrap();
+            let slot = create_partition(dev, PART_TYPE_NEODOS, 512, false).unwrap();
             crate::test_eq!(slot, 0);
             let entries = read_gpt_entries(dev);
             crate::test_eq!(entries.len(), 1);
@@ -398,7 +398,7 @@ pub fn register_gpt_tests() {
             let backup = dev.read_sector(8191).unwrap();
             crate::test_eq!(&backup[0..8], b"EFI PART");
 
-            delete_partition(dev, 0, false, false).unwrap();
+            delete_partition(dev, 0, false, false, false).unwrap();
             crate::test_eq!(read_gpt_entries(dev).len(), 0);
             Ok::<(), &str>(())
         })
@@ -411,11 +411,30 @@ pub fn register_gpt_tests() {
         crate::globals::with_block_devices(|devs| {
             let dev = devs.get(dev_id).unwrap();
             initialize_gpt(dev, 8192).unwrap();
-            create_partition(dev, PART_TYPE_ESP, 128).unwrap();
-            crate::test_eq!(delete_partition(dev, 0, false, true), Err(GptError::Busy));
-            crate::test_true!(delete_partition(dev, 0, true, true).is_ok());
-            crate::test_eq!(delete_partition(dev, 0, false, false), Err(GptError::NotFound));
-            crate::test_true!(create_partition(dev, PART_TYPE_NEODOS, 9000).is_err());
+            create_partition(dev, PART_TYPE_ESP, 128, false).unwrap();
+            crate::test_eq!(delete_partition(dev, 0, false, true, false), Err(GptError::Busy));
+            crate::test_true!(delete_partition(dev, 0, true, true, false).is_ok());
+            crate::test_eq!(delete_partition(dev, 0, false, false, false), Err(GptError::NotFound));
+            crate::test_true!(create_partition(dev, PART_TYPE_NEODOS, 9000, false).is_err());
+            Ok::<(), &str>(())
+        })
+        .unwrap();
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("gpt_write_dry_run_does_not_modify", {
+        let dev_id = crate::fs::fsck::register_test_device(alloc::vec![[0u8; 512]; 8192]);
+        crate::globals::with_block_devices(|devs| {
+            let dev = devs.get(dev_id).unwrap();
+            initialize_gpt(dev, 8192).unwrap();
+            crate::test_eq!(create_partition(dev, PART_TYPE_NEODOS, 64, true), Ok(0));
+            crate::test_eq!(read_gpt_entries(dev).len(), 0);
+            crate::test_eq!(create_partition(dev, PART_TYPE_NEODOS, 64, false), Ok(0));
+            crate::test_eq!(read_gpt_entries(dev).len(), 1);
+            crate::test_true!(delete_partition(dev, 0, false, false, true).is_ok());
+            crate::test_eq!(read_gpt_entries(dev).len(), 1);
+            crate::test_true!(delete_partition(dev, 0, false, false, false).is_ok());
+            crate::test_eq!(read_gpt_entries(dev).len(), 0);
             Ok::<(), &str>(())
         })
         .unwrap();
@@ -580,6 +599,7 @@ pub fn create_partition(
     dev: &mut dyn BlockDevice,
     type_guid: [u8; 16],
     size_sectors: u64,
+    dry_run: bool,
 ) -> Result<u32, GptError> {
     let mut read = |lba: u32| dev.read_sector(lba as u64);
     let header = read_gpt_header(&mut read).ok_or(GptError::Invalid)?;
@@ -631,7 +651,9 @@ pub fn create_partition(
     entries[off + 48..off + 56].fill(0);
     entries[off + 56..off + 128].fill(0);
 
-    write_headers(dev, &header, &entries)?;
+    if !dry_run {
+        write_headers(dev, &header, &entries)?;
+    }
     Ok(slot as u32)
 }
 
@@ -640,6 +662,7 @@ pub fn delete_partition(
     number: u32,
     force: bool,
     system_disk: bool,
+    dry_run: bool,
 ) -> Result<(), GptError> {
     let mut read = |lba: u32| dev.read_sector(lba as u64);
     let header = read_gpt_header(&mut read).ok_or(GptError::Invalid)?;
@@ -652,7 +675,11 @@ pub fn delete_partition(
         return Err(GptError::Busy);
     }
     entries[off..off + 128].fill(0);
-    write_headers(dev, &header, &entries)
+    if dry_run {
+        Ok(())
+    } else {
+        write_headers(dev, &header, &entries)
+    }
 }
 
 pub fn partition_type_code(guid: &[u8; 16]) -> u8 {
