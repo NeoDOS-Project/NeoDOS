@@ -1591,6 +1591,31 @@ fn run_file_probe() -> u32 {
         }
     }
     write_str(b"[FILE] PASS multiblock\r\n");
+
+    // #80: extended attributes through the Ob API.
+    if syscall::ob_set_xattr(create_fd, "user.probe", b"v").is_err() {
+        write_str(b"[FILE] FAIL xattr-set\r\n");
+        return 1;
+    }
+    let mut xbuf = [0u8; 8];
+    if syscall::ob_get_xattr(create_fd, "user.probe", &mut xbuf).ok() != Some(1)
+        || xbuf[0] != b'v'
+    {
+        write_str(b"[FILE] FAIL xattr-get\r\n");
+        return 1;
+    }
+    let mut xlist = [0u8; 64];
+    if syscall::ob_list_xattr(create_fd, &mut xlist).is_err() {
+        write_str(b"[FILE] FAIL xattr-list\r\n");
+        return 1;
+    }
+    if syscall::ob_remove_xattr(create_fd, "user.probe").is_err()
+        || syscall::ob_get_xattr(create_fd, "user.probe", &mut xbuf).is_ok()
+    {
+        write_str(b"[FILE] FAIL xattr-remove\r\n");
+        return 1;
+    }
+    write_str(b"[FILE] PASS xattr\r\n");
     drop(file);
 
     // #1017: a read-only system file opens via the fallback and rejects writes.

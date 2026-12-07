@@ -90,6 +90,24 @@ pub trait FileSystem: Send {
     fn set_security_bytes(&mut self, _inode: u32, _bytes: &[u8]) -> Result<(), VfsError> {
         Err(VfsError::NotImplemented)
     }
+
+    /// Extended attributes (#80). Names are namespaced (`user.`, `system.`,
+    /// `security.`, `trusted.`). Implementations may return `NotImplemented`.
+    fn get_xattr(&mut self, _inode: u32, _name: &str, _buf: &mut [u8]) -> Result<usize, VfsError> {
+        Err(VfsError::NotImplemented)
+    }
+
+    fn list_xattr(&mut self, _inode: u32, _buf: &mut [u8]) -> Result<usize, VfsError> {
+        Err(VfsError::NotImplemented)
+    }
+
+    fn set_xattr(&mut self, _inode: u32, _name: &str, _value: &[u8]) -> Result<(), VfsError> {
+        Err(VfsError::NotImplemented)
+    }
+
+    fn remove_xattr(&mut self, _inode: u32, _name: &str) -> Result<(), VfsError> {
+        Err(VfsError::NotImplemented)
+    }
     fn remove_file(&mut self, _dir_inode: u32, _name: &str) -> Result<(), VfsError> {
         Err(VfsError::NotImplemented)
     }
@@ -860,6 +878,42 @@ impl Vfs {
             .get_mut(drive_idx)
             .and_then(|d| d.as_mut())
             .and_then(|fs| fs.security_bytes(inode))
+    }
+
+    pub fn get_xattr(&mut self, drive_idx: usize, inode: u32, name: &str, buf: &mut [u8]) -> Result<usize, VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
+        self.drives
+            .get_mut(drive_idx)
+            .and_then(|d| d.as_mut())
+            .ok_or(VfsError::NotFound)?
+            .get_xattr(inode, name, buf)
+    }
+
+    pub fn list_xattr(&mut self, drive_idx: usize, inode: u32, buf: &mut [u8]) -> Result<usize, VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
+        self.drives
+            .get_mut(drive_idx)
+            .and_then(|d| d.as_mut())
+            .ok_or(VfsError::NotFound)?
+            .list_xattr(inode, buf)
+    }
+
+    pub fn set_xattr(&mut self, drive_idx: usize, inode: u32, name: &str, value: &[u8]) -> Result<(), VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
+        self.drives
+            .get_mut(drive_idx)
+            .and_then(|d| d.as_mut())
+            .ok_or(VfsError::NotFound)?
+            .set_xattr(inode, name, value)
+    }
+
+    pub fn remove_xattr(&mut self, drive_idx: usize, inode: u32, name: &str) -> Result<(), VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
+        self.drives
+            .get_mut(drive_idx)
+            .and_then(|d| d.as_mut())
+            .ok_or(VfsError::NotFound)?
+            .remove_xattr(inode, name)
     }
 
     pub fn set_security_bytes(

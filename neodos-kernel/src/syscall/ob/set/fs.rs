@@ -18,6 +18,7 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::FsckRepair as u32
         || info_class == ObSetInfoClass::FlushFile as u32
         || info_class == ObSetInfoClass::DosDeviceMap as u32
+        || info_class == ObSetInfoClass::Xattr as u32
 }
 
 /// Registry key (under the Software hive) that overrides the extension map.
@@ -592,6 +593,64 @@ pub(super) fn dispatch(
                 vfs.invalidate_path_cache();
             });
             0
+        }
+        _ if info_class == ObSetInfoClass::Xattr as u32 => {
+            match entry.obj_type() {
+                Some(crate::object::ObType::Filesystem)
+                | Some(crate::object::ObType::Directory) => {}
+                _ => return err_to_u64(SyscallError::Inval),
+            }
+            if entry.access & crate::security::acl::ACCESS_WRITE == 0 {
+                return err_to_u64(SyscallError::Acces);
+            }
+            if let Some(obj) = crate::object::ob_lookup(entry.object_id) {
+                if let Some(path) = obj.name_str().strip_prefix("\\Global\\FileSystem\\") {
+                    if revalidate_path(&crate::security::current_token(), path,
+                        crate::security::acl::ACCESS_WRITE) == Some(false) {
+                        return err_to_u64(SyscallError::Acces);
+                    }
+                }
+            }
+            if buf_size < 3 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let hdr_len = buf_size.min(2 + 64);
+            let mut hdr = [0u8; 66];
+            if copy_from_user(&mut hdr[..hdr_len], buf_ptr).is_err() {
+                return err_to_u64(SyscallError::Fault);
+            }
+            let op = hdr[0];
+            let name_len = hdr[1] as usize;
+            if name_len == 0 || name_len > 64 || 2 + name_len > hdr_len {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let name = match core::str::from_utf8(&hdr[2..2 + name_len]) {
+                Ok(s) => s,
+                Err(_) => return err_to_u64(SyscallError::Inval),
+            };
+            if (name.starts_with("security.") || name.starts_with("trusted."))
+                && !crate::syscall::is_current_admin()
+            {
+                return err_to_u64(SyscallError::Perm);
+            }
+            let value_len = buf_size - 2 - name_len;
+            let mut value = alloc::vec![0u8; value_len];
+            if value_len > 0
+                && copy_from_user(&mut value, buf_ptr + (2 + name_len) as u64).is_err()
+            {
+                return err_to_u64(SyscallError::Fault);
+            }
+            let drive = entry.drive().unwrap_or(0);
+            let inode = entry.native_id().unwrap_or(0) as u32;
+            let result = match op {
+                0 => crate::globals::with_vfs(|vfs| vfs.set_xattr(drive as usize, inode, name, &value)),
+                1 => crate::globals::with_vfs(|vfs| vfs.remove_xattr(drive as usize, inode, name)),
+                _ => return err_to_u64(SyscallError::Inval),
+            };
+            match result {
+                Ok(()) => 0,
+                Err(e) => err_to_u64(vfs_err_to_syscall(e)),
+            }
         }
         _ if info_class == ObSetInfoClass::DosDeviceMap as u32 => {
             // System-wide namespace change: admin/SYSTEM only.

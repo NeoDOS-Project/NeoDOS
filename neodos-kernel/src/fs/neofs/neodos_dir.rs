@@ -24,6 +24,8 @@ pub struct DirEntryV2 {
     pub extent_count: u32,
     /// Opaque id into the filesystem security table (`0` = default descriptor).
     pub security_id: u32,
+    /// Block holding this file's xattr blob (`0` = no extended attributes).
+    pub xattr_lba: u32,
 }
 
 pub use crate::fs::vfs::{MODE_DIR, MODE_FILE};
@@ -47,6 +49,7 @@ impl DirEntryV2 {
             extent_lba: 0,
             extent_count: 0,
             security_id: 0,
+            xattr_lba: 0,
         }
     }
 
@@ -63,6 +66,7 @@ impl DirEntryV2 {
             extent_lba: 0,
             extent_count: 0,
             security_id: 0,
+            xattr_lba: 0,
         }
     }
 
@@ -94,8 +98,9 @@ impl DirEntryV2 {
         buf[off..off + 4].copy_from_slice(&self.inline_len.to_le_bytes()); off += 4; // 99
         buf[off..off + 8].copy_from_slice(&self.extent_lba.to_le_bytes()); off += 8; // 107
         buf[off..off + 4].copy_from_slice(&self.extent_count.to_le_bytes()); // 111
-        // security_id lives in the previously unused padding.
+        // security_id and xattr_lba live in the previously unused padding.
         buf[112..116].copy_from_slice(&self.security_id.to_le_bytes());
+        buf[116..120].copy_from_slice(&self.xattr_lba.to_le_bytes());
         // padding to 128
         Ok(())
     }
@@ -119,6 +124,9 @@ impl DirEntryV2 {
         let security_id = u32::from_le_bytes([
             buf[112], buf[113], buf[114], buf[115],
         ]);
+        let xattr_lba = u32::from_le_bytes([
+            buf[116], buf[117], buf[118], buf[119],
+        ]);
         DirEntryV2 {
             name,
             mode,
@@ -131,6 +139,7 @@ impl DirEntryV2 {
             extent_lba,
             extent_count,
             security_id,
+            xattr_lba,
         }
     }
 

@@ -4,7 +4,7 @@
 
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use crate::vfs::io::IoStack;
 use crate::fs::vfs::{FileSystem, VfsNode, DirEntry, VfsError, MODE_DIR, MODE_FILE};
 use crate::fs::btree::{BTree, BTreeNode, BTreeIO, NodeType, NODE_SIZE};
@@ -792,6 +792,203 @@ impl NeoDosFsV2 {
 
     /// Invalidate every cached inode for `(parent, name, is_dir)` after a
     /// delete, so an old handle cannot resurrect the entry (#756).
+    // ── Extended attributes (#80) ─────────────────────────────────
+
+    fn xattr_valid_name(name: &str) -> bool {
+        if name.is_empty() || name.len() > 64 || name.bytes().any(|b| b == 0) {
+            return false;
+        }
+        ["user.", "system.", "security.", "trusted."]
+            .iter()
+            .any(|p| name.starts_with(p))
+    }
+
+    fn xattr_decode(buf: &[u8; NODE_SIZE]) -> Result<Vec<(String, Vec<u8>)>, VfsError> {
+        let count = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+        let mut out = Vec::with_capacity(count);
+        let mut off = 2usize;
+        for _ in 0..count {
+            if off >= NODE_SIZE { return Err(VfsError::IOError); }
+            let nl = buf[off] as usize;
+            off += 1;
+            if nl == 0 || nl > 64 || off + nl + 2 > NODE_SIZE {
+                return Err(VfsError::IOError);
+            }
+            let name = core::str::from_utf8(&buf[off..off + nl])
+                .map_err(|_| VfsError::IOError)?
+                .to_string();
+            off += nl;
+            let vl = u16::from_le_bytes([buf[off], buf[off + 1]]) as usize;
+            off += 2;
+            if vl > 1024 || off + vl > NODE_SIZE {
+                return Err(VfsError::IOError);
+            }
+            out.push((name, buf[off..off + vl].to_vec()));
+            off += vl;
+        }
+        Ok(out)
+    }
+
+    fn xattr_encode(attrs: &[(String, Vec<u8>)]) -> Option<[u8; NODE_SIZE]> {
+        if attrs.len() > u16::MAX as usize { return None; }
+        let mut buf = [0u8; NODE_SIZE];
+        buf[0..2].copy_from_slice(&(attrs.len() as u16).to_le_bytes());
+        let mut off = 2usize;
+        for (name, value) in attrs {
+            let n = name.as_bytes();
+            if n.len() > 64 || value.len() > 1024 || off + 1 + n.len() + 2 + value.len() > NODE_SIZE {
+                return None;
+            }
+            buf[off] = n.len() as u8;
+            off += 1;
+            buf[off..off + n.len()].copy_from_slice(n);
+            off += n.len();
+            buf[off..off + 2].copy_from_slice(&(value.len() as u16).to_le_bytes());
+            off += 2;
+            buf[off..off + value.len()].copy_from_slice(value);
+            off += value.len();
+        }
+        Some(buf)
+    }
+
+    fn read_xattrs(&self, lba: u32) -> Result<Vec<(String, Vec<u8>)>, VfsError> {
+        if lba == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf = [0u8; NODE_SIZE];
+        if !self.read_block_raw(lba as u64, &mut buf) {
+            return Err(VfsError::IOError);
+        }
+        Self::xattr_decode(&buf)
+    }
+
+    /// Publish a new xattr block pointer in the inode's directory entry.
+    fn publish_xattr_lba(&mut self, inode: u32, new_lba: u32) -> Result<(), VfsError> {
+        let (mut entry, parent) = self
+            .inode_cache
+            .get(inode as usize)
+            .and_then(|x| x.as_ref())
+            .map(|c| (c.entry.clone(), c.parent))
+            .ok_or(VfsError::NotFound)?;
+        let parent = parent.ok_or(VfsError::NotImplemented)?; // root has no entry
+        let current_dir_root = self.live_dir_root(parent).ok_or(VfsError::IOError)?;
+        let name = core::str::from_utf8(&entry.name)
+            .map_err(|_| VfsError::InvalidPath)?
+            .to_string();
+        entry = dir_lookup(self, current_dir_root, &name).unwrap_or(entry);
+        entry.xattr_lba = new_lba;
+        let mut tmp = [0u8; DIRENTRY_SIZE];
+        entry.serialize(&mut tmp).map_err(|_| VfsError::IOError)?;
+        let mut garbage = Vec::new();
+        let new_root = BTree::insert_tracked(self, current_dir_root, entry.name.as_slice(), &tmp, &mut garbage)
+            .ok_or_else(|| self.cow_error())?;
+        if !self.propagate_dir_root(parent, new_root) {
+            return Err(VfsError::IOError);
+        }
+        for lba in garbage { self.cow_garbage.push((lba, 1)); }
+        if let Some(c) = self.inode_cache.get_mut(inode as usize).and_then(|x| x.as_mut()) {
+            c.entry.xattr_lba = new_lba;
+            if !c.entry.is_dir() { c.root = new_root; }
+        }
+        self.save_sb().map_err(|_| VfsError::IOError)
+    }
+
+    fn xattr_write_block(&mut self, attrs: &[(String, Vec<u8>)]) -> Result<u32, VfsError> {
+        let buf = Self::xattr_encode(attrs).ok_or(VfsError::NoSpace)?;
+        let lba = self.freelist.alloc_blocks(1).ok_or(VfsError::NoSpace)?;
+        if !self.write_block_raw(lba, &buf) {
+            self.cow_garbage.push((lba, 1));
+            return Err(VfsError::IOError);
+        }
+        Ok(lba as u32)
+    }
+
+    pub fn get_xattr(&mut self, inode: u32, name: &str, buf: &mut [u8]) -> Result<usize, VfsError> {
+        if !Self::xattr_valid_name(name) {
+            return Err(VfsError::InvalidPath);
+        }
+        let entry = self.live_entry(inode).ok_or(VfsError::NotFound)?;
+        let attrs = self.read_xattrs(entry.xattr_lba)?;
+        let value = attrs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v)
+            .ok_or(VfsError::NotFound)?;
+        if buf.len() < value.len() {
+            return Err(VfsError::NoSpace);
+        }
+        buf[..value.len()].copy_from_slice(value);
+        Ok(value.len())
+    }
+
+    pub fn list_xattr(&mut self, inode: u32, buf: &mut [u8]) -> Result<usize, VfsError> {
+        let entry = self.live_entry(inode).ok_or(VfsError::NotFound)?;
+        let attrs = self.read_xattrs(entry.xattr_lba)?;
+        let mut out = 0usize;
+        for (name, _) in &attrs {
+            if out + name.len() + 1 > buf.len() {
+                return Err(VfsError::NoSpace);
+            }
+            buf[out..out + name.len()].copy_from_slice(name.as_bytes());
+            out += name.len();
+            buf[out] = 0;
+            out += 1;
+        }
+        Ok(out)
+    }
+
+    pub fn set_xattr(&mut self, inode: u32, name: &str, value: &[u8]) -> Result<(), VfsError> {
+        if !Self::xattr_valid_name(name) {
+            return Err(VfsError::InvalidPath);
+        }
+        if value.len() > 1024 {
+            return Err(VfsError::NoSpace);
+        }
+        let entry = self.live_entry(inode).ok_or(VfsError::NotFound)?;
+        let mut attrs = self.read_xattrs(entry.xattr_lba)?;
+        let old_lba = entry.xattr_lba;
+        match attrs.iter_mut().find(|(n, _)| n == name) {
+            Some((_, v)) => *v = value.to_vec(),
+            None => attrs.push((name.to_string(), value.to_vec())),
+        }
+        let new_lba = self.xattr_write_block(&attrs)?;
+        if let Err(e) = self.publish_xattr_lba(inode, new_lba) {
+            self.cow_garbage.push((new_lba as u64, 1));
+            return Err(e);
+        }
+        if old_lba != 0 {
+            self.cow_garbage.push((old_lba as u64, 1));
+        }
+        Ok(())
+    }
+
+    pub fn remove_xattr(&mut self, inode: u32, name: &str) -> Result<(), VfsError> {
+        if !Self::xattr_valid_name(name) {
+            return Err(VfsError::InvalidPath);
+        }
+        let entry = self.live_entry(inode).ok_or(VfsError::NotFound)?;
+        let mut attrs = self.read_xattrs(entry.xattr_lba)?;
+        let before = attrs.len();
+        attrs.retain(|(n, _)| n != name);
+        if attrs.len() == before {
+            return Err(VfsError::NotFound);
+        }
+        let old_lba = entry.xattr_lba;
+        let new_lba = if attrs.is_empty() {
+            0
+        } else {
+            self.xattr_write_block(&attrs)?
+        };
+        if let Err(e) = self.publish_xattr_lba(inode, new_lba) {
+            if new_lba != 0 { self.cow_garbage.push((new_lba as u64, 1)); }
+            return Err(e);
+        }
+        if old_lba != 0 {
+            self.cow_garbage.push((old_lba as u64, 1));
+        }
+        Ok(())
+    }
+
     fn invalidate_cached_child(&mut self, parent: u32, name: &[u8], is_dir: bool) {
         let mut freed = Vec::new();
         for (idx, slot) in self.inode_cache.iter().enumerate() {
@@ -1293,6 +1490,22 @@ impl FileSystem for NeoDosFsV2 {
 
     fn set_security_bytes(&mut self, inode: u32, bytes: &[u8]) -> Result<(), VfsError> {
         NeoDosFsV2::set_security_bytes(self, inode, bytes)
+    }
+
+    fn get_xattr(&mut self, inode: u32, name: &str, buf: &mut [u8]) -> Result<usize, VfsError> {
+        NeoDosFsV2::get_xattr(self, inode, name, buf)
+    }
+
+    fn list_xattr(&mut self, inode: u32, buf: &mut [u8]) -> Result<usize, VfsError> {
+        NeoDosFsV2::list_xattr(self, inode, buf)
+    }
+
+    fn set_xattr(&mut self, inode: u32, name: &str, value: &[u8]) -> Result<(), VfsError> {
+        NeoDosFsV2::set_xattr(self, inode, name, value)
+    }
+
+    fn remove_xattr(&mut self, inode: u32, name: &str) -> Result<(), VfsError> {
+        NeoDosFsV2::remove_xattr(self, inode, name)
     }
 
     fn remove_file(&mut self, dir_inode: u32, name: &str) -> Result<(), VfsError> {
@@ -3493,6 +3706,84 @@ pub fn register_neodos_v2_tests() {
             crate::fs::fsck::ne2::fsck_ne2(&fs.io_stack, false, false).errors,
             0
         );
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_xattr_set_get_list_remove", {
+        let (dev_id, io) = mkfs_test_volume();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        let ino = fs.create(0, "X.TXT").unwrap().inode;
+
+        fs.set_xattr(ino, "user.a", b"one").unwrap();
+        fs.set_xattr(ino, "user.b", b"two").unwrap();
+        let mut buf = [0u8; 16];
+        crate::test_eq!(fs.get_xattr(ino, "user.a", &mut buf).unwrap(), 3);
+        crate::test_eq!(&buf[..3], b"one");
+
+        let mut list = [0u8; 64];
+        let n = fs.list_xattr(ino, &mut list).unwrap();
+        crate::test_true!(&list[..n].windows(6).any(|w| w == b"user.a"));
+        crate::test_true!(&list[..n].windows(6).any(|w| w == b"user.b"));
+
+        fs.set_xattr(ino, "user.a", b"three").unwrap();
+        crate::test_eq!(fs.get_xattr(ino, "user.a", &mut buf).unwrap(), 5);
+        crate::test_eq!(&buf[..5], b"three");
+
+        fs.remove_xattr(ino, "user.b").unwrap();
+        crate::test_eq!(fs.get_xattr(ino, "user.b", &mut buf), Err(VfsError::NotFound));
+        let n = fs.list_xattr(ino, &mut list).unwrap();
+        crate::test_eq!(&list[..n], b"user.a\0");
+        fs.remove_xattr(ino, "user.a").unwrap();
+        crate::test_eq!(fs.list_xattr(ino, &mut list).unwrap(), 0);
+
+        crate::test_eq!(
+            crate::fs::fsck::ne2::fsck_ne2(&fs.io_stack, false, false).errors,
+            0
+        );
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_xattr_persists_across_remount", {
+        let (dev_id, io) = mkfs_test_volume();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        let ino = fs.create(0, "P.TXT").unwrap().inode;
+        fs.set_xattr(ino, "user.persist", b"value42").unwrap();
+        drop(fs);
+
+        let mut fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
+        let ino = fs2.lookup(0, "P.TXT").unwrap().inode;
+        let mut buf = [0u8; 16];
+        crate::test_eq!(fs2.get_xattr(ino, "user.persist", &mut buf).unwrap(), 7);
+        crate::test_eq!(&buf[..7], b"value42");
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_xattr_namespace_and_limits", {
+        let (dev_id, io) = mkfs_test_volume();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        let ino = fs.create(0, "L.TXT").unwrap().inode;
+
+        crate::test_eq!(
+            fs.set_xattr(ino, "bad.name", b"x"),
+            Err(VfsError::InvalidPath)
+        );
+        crate::test_eq!(
+            fs.set_xattr(ino, "user.large", &[0xAAu8; 1025]),
+            Err(VfsError::NoSpace)
+        );
+        let mut buf = [0u8; 4];
+        crate::test_eq!(
+            fs.get_xattr(ino, "user.missing", &mut buf),
+            Err(VfsError::NotFound)
+        );
+        fs.set_xattr(ino, "user.value", b"long-value").unwrap();
+        crate::test_eq!(
+            fs.get_xattr(ino, "user.value", &mut buf),
+            Err(VfsError::NoSpace)
+        );
+        crate::test_eq!(fs.list_xattr(ino, &mut [0u8; 2]), Err(VfsError::NoSpace));
+
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 }

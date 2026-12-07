@@ -468,6 +468,52 @@ impl FileSystem for OverlayFs {
         self.upper.set_security_bytes(target, bytes)
     }
 
+    fn get_xattr(&mut self, inode: u32, name: &str, buf: &mut [u8]) -> Result<usize, VfsError> {
+        if let Some(i) = self.entry_index(inode) {
+            if let Some(upper) = self.entries[i].upper_inode {
+                return self.upper.get_xattr(upper, name, buf);
+            }
+        }
+        let (layer, native) = decode(inode);
+        match layer {
+            Layer::Upper => self.upper.get_xattr(native, name, buf),
+            Layer::Lower => self.lower.get_xattr(native, name, buf),
+        }
+    }
+
+    fn list_xattr(&mut self, inode: u32, buf: &mut [u8]) -> Result<usize, VfsError> {
+        if let Some(i) = self.entry_index(inode) {
+            if let Some(upper) = self.entries[i].upper_inode {
+                return self.upper.list_xattr(upper, buf);
+            }
+        }
+        let (layer, native) = decode(inode);
+        match layer {
+            Layer::Upper => self.upper.list_xattr(native, buf),
+            Layer::Lower => self.lower.list_xattr(native, buf),
+        }
+    }
+
+    fn set_xattr(&mut self, inode: u32, name: &str, value: &[u8]) -> Result<(), VfsError> {
+        let (layer, native) = decode(inode);
+        let target = if layer == Layer::Lower {
+            self.copy_up(inode)?
+        } else {
+            native
+        };
+        self.upper.set_xattr(target, name, value)
+    }
+
+    fn remove_xattr(&mut self, inode: u32, name: &str) -> Result<(), VfsError> {
+        let (layer, native) = decode(inode);
+        let target = if layer == Layer::Lower {
+            self.copy_up(inode)?
+        } else {
+            native
+        };
+        self.upper.remove_xattr(target, name)
+    }
+
     fn flush(&mut self, inode: u32) -> Result<(), VfsError> {
         if let Some(i) = self.entry_index(inode) {
             if let Some(upper) = self.entries[i].upper_inode {
