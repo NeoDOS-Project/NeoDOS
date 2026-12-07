@@ -394,4 +394,37 @@ pub fn register_tests() {
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
+
+    // #965: a short caller buffer must receive only the bytes that fit; the
+    // FAT32 read path must not ask the block driver for more sectors.
+    crate::test_case!("fat32_read_partial_buffer_no_overcopy", {
+        let mut sectors = build_fat32_image();
+        // Two sectors per cluster; file cluster 3 -> 4.
+        sectors[0][13] = 2;
+        set_fat(&mut sectors[1], 3, 4);
+        set_fat(&mut sectors[1], 4, 0x0FFF_FFFF);
+        // data_start = reserved(1) + FAT(1) = 2; cluster 3 starts at LBA 4.
+        sectors[4][..8].copy_from_slice(b"ABCDEFGH");
+        sectors[5][0] = b'Z';
+
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        let fs = Fat32Driver::new(io).unwrap();
+
+        // One byte: the old path requested 2 sectors into a 1-byte slice.
+        let mut one = [0u8; 1];
+        let n = fs.read_file(b"HELLO.TXT", &mut one).unwrap();
+        crate::test_eq!(n, 1);
+        crate::test_eq!(one[0], b'A');
+
+        // One full sector plus one byte: exercise the partial-tail bounce.
+        let mut tail = [0u8; 513];
+        let n = fs.read_file(b"HELLO.TXT", &mut tail).unwrap();
+        crate::test_eq!(n, 513);
+        crate::test_eq!(tail[0], b'A');
+        crate::test_eq!(tail[511], 0);
+        crate::test_eq!(tail[512], b'Z');
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
 }

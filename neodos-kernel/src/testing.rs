@@ -318,6 +318,8 @@ pub fn register_tests() {
     crate::net::register_net_tests();
     // A5.2: VirtIO Block driver tests
     crate::drivers::virtio_blk::register_tests();
+    // AHCI DMA length guard (#965)
+    crate::drivers::hw::ahci::register_tests();
     // B2.1 Z6: Registry hive database (Cm) tests
     crate::cm::register_cm_tests();
     crate::cm::timezone::register_timezone_tests();

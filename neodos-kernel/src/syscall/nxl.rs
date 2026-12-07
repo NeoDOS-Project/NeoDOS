@@ -2,6 +2,7 @@ use crate::arch::x64::paging;
 use crate::log::LogSubsys;
 use crate::globals;
 use crate::fs::vfs::{VfsNode, MODE_DIR, MODE_FILE};
+use crate::memory::address_space::SegmentInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 use lazy_static::lazy_static;
@@ -462,22 +463,57 @@ fn nxl_export_table_offset(data: &[u8]) -> Option<u64> {
 }
 
 /// Register every defined symbol exported by a PIE NXL under `load_offset`.
-fn register_nxl_symbols(data: &[u8], load_offset: u64) {
+///
+/// #964: an export whose runtime address falls outside the image segments is
+/// rejected for the whole file before any symbol is published, so a malformed
+/// `.dynsym` cannot leak an out-of-image function pointer into the registry.
+fn register_nxl_symbols(
+    data: &[u8],
+    load_offset: u64,
+    segments: &[SegmentInfo],
+) -> Result<(), &'static str> {
     use core::mem::size_of;
 
     let (_, dynsym_off, dynsym_size, dynsym_ent) =
-        match find_section(data, b".dynsym") { Some(s) => s, None => return };
+        match find_section(data, b".dynsym") { Some(s) => s, None => return Ok(()) };
     let (_, dynstr_off, dynstr_size, _) =
-        match find_section(data, b".dynstr") { Some(s) => s, None => return };
+        match find_section(data, b".dynstr") { Some(s) => s, None => return Ok(()) };
     if dynsym_ent < size_of::<Elf64Sym>() {
-        return;
+        return Ok(());
     }
     let strtab = match data.get(dynstr_off..dynstr_off.saturating_add(dynstr_size)) {
         Some(s) => s,
-        None => return,
+        None => return Ok(()),
     };
     let count = dynsym_size / dynsym_ent;
 
+    // First pass: validate every candidate export. Absolute/common symbols
+    // (SHN_ABS/SHN_COMMON and above) are not image addresses and are skipped.
+    for i in 1..count {
+        let off = dynsym_off + i * dynsym_ent;
+        if off + size_of::<Elf64Sym>() > data.len() {
+            break;
+        }
+        let sym: &Elf64Sym = unsafe { &*(data.as_ptr().add(off) as *const Elf64Sym) };
+        if sym.st_shndx == 0 || sym.st_shndx >= 0xFF00 {
+            continue;
+        }
+        let addr = load_offset
+            .checked_add(sym.st_value)
+            .ok_or("NXL export address overflow")?;
+        // Zero-sized markers such as `__nxl_end` legitimately sit one past
+        // the last byte of a segment; sized symbols must fit entirely.
+        let inside = if sym.st_size == 0 {
+            nxl_image_contains(segments, addr, 0)
+        } else {
+            nxl_image_contains(segments, addr, sym.st_size)
+        };
+        if !inside {
+            return Err("NXL export outside the image");
+        }
+    }
+
+    // Second pass: publish only after the whole table validated.
     let mut reg = NXL_SYMBOLS.lock();
     for i in 1..count {
         let off = dynsym_off + i * dynsym_ent;
@@ -485,8 +521,8 @@ fn register_nxl_symbols(data: &[u8], load_offset: u64) {
             break;
         }
         let sym: &Elf64Sym = unsafe { &*(data.as_ptr().add(off) as *const Elf64Sym) };
-        if sym.st_shndx == 0 {
-            continue; // SHN_UNDEF
+        if sym.st_shndx == 0 || sym.st_shndx >= 0xFF00 {
+            continue;
         }
         let name = match strtab_name(strtab, sym.st_name as usize) {
             Some(n) => n,
@@ -499,6 +535,7 @@ fn register_nxl_symbols(data: &[u8], load_offset: u64) {
             reg.push((name.to_vec(), addr));
         }
     }
+    Ok(())
 }
 
 /// Look up an exported NXL symbol by name.
@@ -511,21 +548,38 @@ fn nxl_lookup_symbol_bytes(name: &[u8]) -> Option<u64> {
     reg.iter().find(|(n, _)| n.as_slice() == name).map(|(_, a)| *a)
 }
 
-/// Resolve `R_X86_64_64/GLOB_DAT/JUMP_SLOT` imports of a PIE NXL against the
-/// registry of already-loaded NXEs, patching the target slots in place.
-fn resolve_nxl_imports(data: &[u8], load_offset: u64) {
+/// True when `[addr, addr + len)` fits inside one loaded image segment.
+fn nxl_image_contains(segments: &[SegmentInfo], addr: u64, len: u64) -> bool {
+    let Some(end) = addr.checked_add(len) else { return false };
+    segments.iter().any(|seg| {
+        let seg_end = seg.vaddr.saturating_add(seg.memsz);
+        addr >= seg.vaddr && end <= seg_end
+    })
+}
+
+/// Walk every resolved import relocation, calling `emit(name, slot, value)`.
+/// Shared by the validation and write passes so both see the same table.
+fn walk_nxl_imports<F>(
+    data: &[u8],
+    load_offset: u64,
+    log_unresolved: bool,
+    mut emit: F,
+) -> Result<(), &'static str>
+where
+    F: FnMut(&[u8], u64, u64) -> Result<(), &'static str>,
+{
     use core::mem::size_of;
 
     let (_, dynstr_off, dynstr_size, _) =
-        match find_section(data, b".dynstr") { Some(s) => s, None => return };
+        match find_section(data, b".dynstr") { Some(s) => s, None => return Ok(()) };
     let (_, dynsym_off, dynsym_size, dynsym_ent) =
-        match find_section(data, b".dynsym") { Some(s) => s, None => return };
+        match find_section(data, b".dynsym") { Some(s) => s, None => return Ok(()) };
     if dynsym_ent < size_of::<Elf64Sym>() {
-        return;
+        return Ok(());
     }
     let strtab = match data.get(dynstr_off..dynstr_off.saturating_add(dynstr_size)) {
         Some(s) => s,
-        None => return,
+        None => return Ok(()),
     };
     let sym_count = dynsym_size / dynsym_ent;
 
@@ -565,19 +619,53 @@ fn resolve_nxl_imports(data: &[u8], load_offset: u64) {
                 Some(target) => {
                     // S + A for R_X86_64_64; A is normally 0 for GLOB_DAT/JUMP_SLOT.
                     let value = target.wrapping_add(rela.r_addend as u64);
-                    let slot = load_offset.wrapping_add(rela.r_offset);
-                    // GOT slots are in the USER_ACCESSIBLE NXL image (#639).
-                    crate::hal::safe::with_user_access(|| unsafe {
-                        core::ptr::write_volatile(slot as *mut u64, value)
-                    });
-                    kdebug!(LogSubsys::Nxl, "resolved NXL import {:?} -> 0x{:x}", name, value);
+                    let slot = load_offset
+                        .checked_add(rela.r_offset)
+                        .ok_or("NXL import offset overflow")?;
+                    emit(name, slot, value)?;
                 }
                 None => {
-                    kwarn!(LogSubsys::Nxl, "unresolved NXL import {:?}", name);
+                    if log_unresolved {
+                        kwarn!(LogSubsys::Nxl, "unresolved NXL import {:?}", name);
+                    }
                 }
             }
         }
     }
+    Ok(())
+}
+
+/// Resolve `R_X86_64_64/GLOB_DAT/JUMP_SLOT` imports of a PIE NXL against the
+/// registry of already-loaded NXEs, patching the target slots in place.
+///
+/// #964: every destination is validated against the loaded segments before
+/// anything is written; an out-of-image or misaligned slot rejects the load
+/// instead of becoming an arbitrary Ring-0 write.
+fn resolve_nxl_imports(
+    data: &[u8],
+    load_offset: u64,
+    segments: &[SegmentInfo],
+) -> Result<(), &'static str> {
+    // Pass 1: validate without writing.
+    walk_nxl_imports(data, load_offset, false, |_name, slot, _value| {
+        if slot & 7 != 0 || !nxl_image_contains(segments, slot, 8) {
+            return Err("NXL import target outside the image");
+        }
+        Ok(())
+    })?;
+
+    // Pass 2: apply. Re-check defensively even though pass 1 validated.
+    walk_nxl_imports(data, load_offset, true, |name, slot, value| {
+        if slot & 7 != 0 || !nxl_image_contains(segments, slot, 8) {
+            return Err("NXL import target outside the image");
+        }
+        // GOT slots are in the USER_ACCESSIBLE NXL image (#639).
+        crate::hal::safe::with_user_access(|| unsafe {
+            core::ptr::write_volatile(slot as *mut u64, value)
+        });
+        kdebug!(LogSubsys::Nxl, "resolved NXL import {:?} -> 0x{:x}", name, value);
+        Ok(())
+    })
 }
 
 /// Load a position-independent (PIE/ET_DYN) NXL into any free slot.
@@ -636,8 +724,23 @@ fn nxl_load_pie(data: &[u8], image_size: usize, path: &str) -> Option<u64> {
     // permissions. GOT/RELRO segments are writable at load time and must be
     // patched before `mark_segment_user_accessible` applies PF_W (otherwise a
     // read-only GOT page faults on the write).
-    register_nxl_symbols(data, load_offset);
-    resolve_nxl_imports(data, load_offset);
+    if let Err(e) = register_nxl_symbols(data, load_offset, &result.segments) {
+        kerror!(LogSubsys::Nxl, "PIE '{}' export validation failed: {}", path, e);
+        let mut registry = NXL_REGISTRY.lock();
+        registry[slot_idx].loaded = false;
+        return None;
+    }
+    if let Err(e) = resolve_nxl_imports(data, load_offset, &result.segments) {
+        kerror!(LogSubsys::Nxl, "PIE '{}' import validation failed: {}", path, e);
+        // Withdraw the exports published by this image before freeing the slot.
+        {
+            let mut reg = NXL_SYMBOLS.lock();
+            reg.retain(|(_, addr)| !nxl_image_contains(&result.segments, *addr, 1));
+        }
+        let mut registry = NXL_REGISTRY.lock();
+        registry[slot_idx].loaded = false;
+        return None;
+    }
 
     for seg in &result.segments {
         mark_segment_user_accessible(seg.vaddr, seg.memsz, seg.flags);
@@ -806,6 +909,18 @@ fn mark_segment_user_accessible(vaddr: u64, memsz: u64, p_flags: u32) {
 ///
 /// Sections: null, `.dynsym`, `.dynstr`, `.rela.dyn`, `.shstrtab`.
 fn build_synthetic_import_elf(sym_name: &[u8]) -> alloc::vec::Vec<u8> {
+    build_synthetic_import_elf_at(sym_name, 0, 0, 0)
+}
+
+/// Same as [`build_synthetic_import_elf`] but lets the test choose the
+/// relocation offset and the symbol's section/value (to build defined exports
+/// and out-of-image targets).
+fn build_synthetic_import_elf_at(
+    sym_name: &[u8],
+    r_offset: u64,
+    st_shndx: u16,
+    st_value: u64,
+) -> alloc::vec::Vec<u8> {
     fn put16(b: &mut [u8], o: usize, v: u16) { b[o..o + 2].copy_from_slice(&v.to_le_bytes()); }
     fn put32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
     fn put64(b: &mut [u8], o: usize, v: u64) { b[o..o + 8].copy_from_slice(&v.to_le_bytes()); }
@@ -850,14 +965,15 @@ fn build_synthetic_import_elf(sym_name: &[u8]) -> alloc::vec::Vec<u8> {
     // .dynstr
     b[DYNSTR_OFF..DYNSTR_OFF + dynstr.len()].copy_from_slice(&dynstr);
 
-    // .dynsym[1]: undefined global "sym_name"
+    // .dynsym[1]: "sym_name" (undefined by default; callers can define it)
     let e1 = dynsym_off + 24;
     put32(&mut b, e1, 1);        // st_name -> dynstr offset 1
     b[e1 + 4] = 0x10;            // st_info = GLOBAL NOTYPE
-    put16(&mut b, e1 + 6, 0);    // st_shndx = SHN_UNDEF
+    put16(&mut b, e1 + 6, st_shndx);
+    put64(&mut b, e1 + 8, st_value);
 
-    // .rela.dyn[0]: GLOB_DAT on symbol 1, at r_offset 0
-    put64(&mut b, rela_off, 0);                 // r_offset
+    // .rela.dyn[0]: GLOB_DAT on symbol 1, at `r_offset`
+    put64(&mut b, rela_off, r_offset);          // r_offset
     put64(&mut b, rela_off + 8, (1u64 << 32) | 6); // r_info = sym 1, type 6
     put64(&mut b, rela_off + 16, 0);            // r_addend
 
@@ -961,21 +1077,63 @@ pub fn register_nxl_tests() {
 
     // B2: import resolution writes the registry address into the target slot.
     test_case!("nxl_resolve_import_glob_dat", {
+        use crate::memory::address_space::SegmentInfo;
         NXL_SYMBOLS.lock().push((b"fake_target".to_vec(), 0x1234_5678_9ABC_DEF0));
         let blob = build_synthetic_import_elf(b"fake_target");
         let mut slot: u64 = 0;
-        let load_offset = &mut slot as *mut u64 as u64;
-        resolve_nxl_imports(&blob, load_offset);
+        let base = &mut slot as *mut u64 as u64;
+        let segs = [SegmentInfo { vaddr: base, memsz: 8, flags: 6 }];
+        test_true!(resolve_nxl_imports(&blob, base, &segs).is_ok());
         test_eq!(slot, 0x1234_5678_9ABC_DEF0);
     });
 
     // B2: an unresolved import leaves the slot untouched (and only warns).
     test_case!("nxl_resolve_import_unresolved", {
+        use crate::memory::address_space::SegmentInfo;
         let blob = build_synthetic_import_elf(b"missing_symbol_xyz");
         let mut slot: u64 = 0xAAAA_AAAA_AAAA_AAAA;
-        let load_offset = &mut slot as *mut u64 as u64;
-        resolve_nxl_imports(&blob, load_offset);
+        let base = &mut slot as *mut u64 as u64;
+        let segs = [SegmentInfo { vaddr: base, memsz: 8, flags: 6 }];
+        test_true!(resolve_nxl_imports(&blob, base, &segs).is_ok());
         test_eq!(slot, 0xAAAA_AAAA_AAAA_AAAA);
+    });
+
+    // #964: an import whose r_offset lands outside the image must be rejected
+    // before the write, leaving the target variable untouched.
+    test_case!("nxl_resolve_import_rejects_out_of_image", {
+        use crate::memory::address_space::SegmentInfo;
+        NXL_SYMBOLS.lock().push((b"fake_oob".to_vec(), 0x1234));
+        let blob = build_synthetic_import_elf_at(b"fake_oob", 0x1000, 0, 0);
+        let mut slot: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+        let base = &mut slot as *mut u64 as u64;
+        let segs = [SegmentInfo { vaddr: base, memsz: 8, flags: 6 }];
+        test_true!(resolve_nxl_imports(&blob, base, &segs).is_err());
+        test_eq!(slot, 0xAAAA_AAAA_AAAA_AAAA);
+    });
+
+    // #964: a misaligned r_offset is rejected too (write_volatile<u64> needs
+    // an aligned destination).
+    test_case!("nxl_resolve_import_rejects_misaligned_target", {
+        use crate::memory::address_space::SegmentInfo;
+        NXL_SYMBOLS.lock().push((b"fake_unaligned".to_vec(), 0x1234));
+        let blob = build_synthetic_import_elf_at(b"fake_unaligned", 1, 0, 0);
+        let mut slot: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+        let base = &mut slot as *mut u64 as u64;
+        let segs = [SegmentInfo { vaddr: base, memsz: 16, flags: 6 }];
+        test_true!(resolve_nxl_imports(&blob, base, &segs).is_err());
+        test_eq!(slot, 0xAAAA_AAAA_AAAA_AAAA);
+    });
+
+    // #964: an export whose address falls outside the image is rejected for
+    // the whole table and never reaches NXL_SYMBOLS.
+    test_case!("nxl_register_export_rejects_out_of_image", {
+        use crate::memory::address_space::SegmentInfo;
+        let blob = build_synthetic_import_elf_at(b"evil_export_964", 0, 1, 0x1000);
+        let mut slot: u64 = 0;
+        let base = &mut slot as *mut u64 as u64;
+        let segs = [SegmentInfo { vaddr: base, memsz: 8, flags: 6 }];
+        test_true!(register_nxl_symbols(&blob, base, &segs).is_err());
+        test_eq!(nxl_lookup_symbol("evil_export_964"), None);
     });
 
     // B2 end-to-end: load a real PIE NXL that imports `math_add` from

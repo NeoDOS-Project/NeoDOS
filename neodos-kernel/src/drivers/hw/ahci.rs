@@ -17,6 +17,20 @@ const MAX_CMD_SLOTS: usize = 32;
 const MAX_PRD_ENTRIES: usize = 8;
 const DMA_BUF_SIZE: usize = 4096;
 
+/// Validate a DMA transfer against the caller buffer and the per-port bounce
+/// buffer. Rejects empty transfers and any count whose byte length does not
+/// fit both (#965).
+fn validated_xfer_len(count: u8, buf_len: usize) -> Result<usize, ()> {
+    if count == 0 {
+        return Err(());
+    }
+    let len = (count as usize) * 512;
+    if len > DMA_BUF_SIZE || buf_len < len {
+        return Err(());
+    }
+    Ok(len)
+}
+
 const HBA_GHC: u64 = 0x04;
 const HBA_PI: u64 = 0x0C;
 
@@ -498,7 +512,9 @@ impl BootAhci {
         kinfo!(LogSubsys::Ahci, "Port reclaimed successfully (BootAhci buffers restored)");
     }
 
-    fn dma_xfer(&mut self, lba: u64, count: u8, buf: *const u8, is_write: bool) -> Result<(), ()> {
+    fn dma_xfer(&mut self, lba: u64, count: u8, buf: *const u8, buf_len: usize, is_write: bool) -> Result<(), ()> {
+        // #965: never copy more than the caller's slice or the bounce buffer.
+        let xfer_len = validated_xfer_len(count, buf_len)?;
         let port = self.port;
         let abar = self.abar;
         let abs_lba = self.base_lba.wrapping_add(lba);
@@ -540,7 +556,7 @@ impl BootAhci {
                 ct_inner.cfis[13] = 0;
 
                 if is_write {
-                    core::ptr::copy_nonoverlapping(buf, dbuf, (count as usize) * 512);
+                    core::ptr::copy_nonoverlapping(buf, dbuf, xfer_len);
                 }
 
                 let nprd = 1;
@@ -549,7 +565,7 @@ impl BootAhci {
                 }
                 ct_inner.prdt[0].data_base = dbuf_phys;
                 ct_inner.prdt[0].data_base_hi = 0;
-                ct_inner.prdt[0].count = ((count as u32) * 512 - 1) | (1 << 31);
+                ct_inner.prdt[0].count = (xfer_len as u32 - 1) | (1 << 31);
 
                 let cl = &mut *self.cmd_list.add(port);
                 cl.0[slot as usize] = CmdHeader {
@@ -614,7 +630,7 @@ impl BootAhci {
                 if !is_write {
                     unsafe {
                         let dbuf = self.dma_buf.add(DMA_BUF_SIZE * port);
-                        core::ptr::copy_nonoverlapping(dbuf, buf as *mut u8, (count as usize) * 512);
+                        core::ptr::copy_nonoverlapping(dbuf, buf as *mut u8, xfer_len);
                     }
                 }
                 return Ok(());
@@ -822,6 +838,12 @@ impl BootAhci {
                 Some(p) => p,
                 None => continue,
             };
+            // #965: never queue a command that would overrun the IRP buffer
+            // or the per-tag NCQ DMA buffer.
+            if validated_xfer_len(params.count, params.buf_len).is_err() {
+                kerror!(LogSubsys::Ahci, "NCQ batch: invalid length count={} len={}", params.count, params.buf_len);
+                continue;
+            }
             let tag = match self.tag_map.alloc_tag() {
                 Some(t) => t,
                 None => continue,
@@ -863,6 +885,10 @@ impl BlockDevice for BootAhci {
             IrpOp::Read => {
                 // Use NCQ if supported (single command via NCQ slot 0)
                 if self.ncq_supported {
+                    if validated_xfer_len(params.count, params.buf_len).is_err() {
+                        irp::irp_complete_result(irp_id, Err(()));
+                        return Ok(());
+                    }
                     let tag = self.tag_map.alloc_tag().unwrap_or(0);
                     self.tag_map.assign(tag, irp_id);
                     let cmds = [(params.lba, params.count, params.buf, false)];
@@ -895,11 +921,11 @@ impl BlockDevice for BootAhci {
     }
 
     fn read_blocks(&mut self, lba: u64, count: u8, buf: &mut [u8]) -> Result<(), ()> {
-        self.dma_xfer(lba, count, buf.as_ptr(), false)
+        self.dma_xfer(lba, count, buf.as_ptr(), buf.len(), false)
     }
 
     fn write_blocks(&mut self, lba: u64, count: u8, buf: &[u8]) -> Result<(), ()> {
-        self.dma_xfer(lba, count, buf.as_ptr(), true)
+        self.dma_xfer(lba, count, buf.as_ptr(), buf.len(), true)
     }
 
     fn num_sectors(&self) -> Option<u64> {
@@ -932,4 +958,24 @@ impl BlockDevice for BootAhci {
         }
         irp::irp_get_status(irp_id)
     }
+}
+
+/// #965: the AHCI transfer length must fit both the caller slice and the
+/// per-port bounce buffer; zero-sector commands are rejected too.
+pub fn register_tests() {
+    use crate::{test_case, test_eq, test_true};
+
+    test_case!("ahci_xfer_len_rejects_invalid_buffers", {
+        // Zero sectors cannot be encoded (PRDT count would underflow).
+        test_true!(validated_xfer_len(0, 512).is_err());
+        // A 1-byte caller slice must never receive 8 sectors.
+        test_true!(validated_xfer_len(8, 1).is_err());
+        test_true!(validated_xfer_len(1, 511).is_err());
+        // Exactly one/full bounce buffer is valid.
+        test_true!(validated_xfer_len(1, 512).is_ok());
+        test_true!(validated_xfer_len(8, 4096).is_ok());
+        // More than the 4 KiB bounce buffer is rejected.
+        test_true!(validated_xfer_len(9, 4608).is_err());
+        test_eq!(validated_xfer_len(2, 1024).unwrap(), 1024);
+    });
 }
