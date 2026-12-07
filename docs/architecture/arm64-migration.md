@@ -79,7 +79,7 @@ Definición de hecho para Tier 2:
 | Drivers NEM | 10, con `build_nem.py` |
 | Syscalls asignadas | 37; `MAX_VALID = 99`; tabla de 256 |
 | ABI | v8; `INT 0x80`; RAX/RBX/RCX/RDX/R8/R9 |
-| Toolchain | `nightly-2026-07-14`; targets aarch64 disponibles |
+| Toolchain | `nightly-2026-12-06`; targets aarch64 disponibles |
 | CI | Solo kernel x86; sin bootloader/userbin/NXL/drivers |
 
 El árbol de trabajo puede contener cambios locales ajenos a esta auditoría. El
@@ -509,7 +509,7 @@ KVM no acelera aarch64 en un host x86. Usar TCG. Serial en PL011
 | ABI v8 "congelada" | Enmienda documentada: mismos números, distinto transporte |
 | Modelo de memoria débil | Auditoría de barreras en Fase 3 |
 | CI lento por 70+ builds | `CARGO_TARGET_DIR` compartido y caché |
-| Toolchain nightly cambia | Pin `nightly-2026-07-14` + targets |
+| Toolchain nightly cambia | Pin `nightly-2026-12-06` + targets |
 | Bootloader carga en dirección fija | Verificar `AllocateAddress` en AAVMF; fallback actual no sirve |
 
 ---
