@@ -1,0 +1,70 @@
+# Storage Management API (NEODISK #493)
+
+## Model
+
+```text
+Disk N (\Device\Harddisk<N>)
+  └── GPT
+       ├── Partition M (number, type GUID, unique GUID, LBA range, name, attrs)
+       │     └── Volume (fs_type, label, size, used/free, read-only, flags)
+       │           └── Mount (drive letter or path) → \DosDevices\<L>:
+       └── ...
+```
+
+| Object | Session identity | Stable identity |
+| ------ | ---------------- | --------------- |
+| Disk | `BLOCK_DEVICES` index | `device_name` |
+| Partition | disk + entry number | GPT **unique GUID** |
+| Volume | partition + FS probe | FS label/UUID |
+| Mount | drive letter/path | volume + mount point |
+
+Numeric indices are session-scoped and may change after rescan/reboot. Scripts
+must accept stable identities (GUID/name/letter) as well as indices.
+
+## Layers
+
+```text
+userbin/neodisk (Ring 3, #495)
+      │ libneodos::syscall::storage
+      ▼
+Ob query/set info (no new syscalls; classes on \Global\Info\...)
+      ▼
+src/storage/ (Storage Management API)
+      ├── read model: DiskInfo / PartitionInfo (#494)
+      ├── PartitionManager: GPT enumerate/edit (#499)
+      ├── VolumeManager: partition + FS identity (#494)
+      ├── FormatService: mkfs NE2 (#498)
+      └── MountService: mount/unmount/assign (#497)
+```
+
+## Implemented slice (first step of #493)
+
+`src/storage/mod.rs` exposes the allocation-free read model:
+
+- `DiskInfo { index, sector_size, num_sectors, name }` from
+  `globals::BLOCK_DEVICES`.
+- `PartitionInfo { disk, number, base_lba, sector_count, type_guid,
+  unique_guid, attributes, name }` from a new GPT enumerator.
+- `list_disks(&mut [DiskInfo])` and `list_partitions(disk, &mut
+  [PartitionInfo])`.
+
+`fs::vfs::gpt::read_gpt_entries` parses **all** GPT entries (up to 128), not
+only NeoDOS/ESP and without the old 4-entry cap: it returns the type and unique
+GUIDs, attributes, UTF-16 name and LBA range. The fixed-size
+`parse_gpt_filter` paths (boot partition discovery) keep their existing
+contract.
+
+Tests: disks enumeration, six-entry GPT (more than the old cap), unique GUID /
+attributes / name decoding, small output buffer truncation, disk without GPT
+and an out-of-range disk index.
+
+## Pending
+
+- **#494**: Ob info classes + `#[repr(C)]` ABI structs for disks/partitions/
+  volumes/mounts, and the `--json` schema (#495).
+- **#497**: mount/unmount/assign/remove API.
+- **#498**: runtime mkfs NE2/FAT32.
+- **#499**: GPT create/delete.
+- **#500**: destructive/integration tests.
+
+`rescan` stays blocked on the Device Tree/Resource Manager (#410).

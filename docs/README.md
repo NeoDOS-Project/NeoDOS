@@ -8,6 +8,7 @@
 |----------|-------------|
 | [Overview](architecture/overview.md) | System architecture, boot flow, GPT layout, subsystem map |
 | [Source of Truth](architecture/source-of-truth.md) | Enforceable invariants, MUST/MUST NOT rules |
+| [Storage Management](architecture/storage-management.md) | NEODISK model and Storage Management API (#493) |
 | [Vision](architecture/vision.md) | Long-term strategy v0.40 → v1.0 |
 | [Repository Architecture](architecture/repository.md) | Multi-repo proposal, dependency analysis |
 | [AHCI Stability](architecture/ahci-stability.md) | AHCI stability improvements, multi-sector read batching |

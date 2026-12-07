@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use alloc::vec::Vec;
 use crate::drivers::block::BlockDevice;
 
 const GPT_SIGNATURE: [u8; 8] = *b"EFI PART";
@@ -15,6 +16,20 @@ pub const PART_TYPE_ESP: [u8; 16] = [
 ];
 
 pub const MAX_NEODOS_PARTITIONS: usize = 4;
+pub const MAX_GPT_ENTRIES: usize = 128;
+
+/// Full GPT entry (read model for NEODISK, #493/#494).
+#[derive(Clone, Copy)]
+pub struct GptEntry {
+    pub number: u32,
+    pub start_lba: u64,
+    pub end_lba: u64,
+    pub type_guid: [u8; 16],
+    pub unique_guid: [u8; 16],
+    pub attributes: u64,
+    /// Raw UTF-16LE partition name (72 bytes).
+    pub name: [u8; 72],
+}
 
 #[derive(Clone, Copy)]
 pub struct GptPartition {
@@ -126,6 +141,67 @@ where
     }
 
     result
+}
+
+/// Enumerate every non-empty GPT entry (not just NeoDOS/ESP, no 4-entry cap).
+pub(crate) fn parse_gpt_entries<F>(mut read_sector: F) -> Vec<GptEntry>
+where
+    F: FnMut(u32) -> Result<[u8; 512], ()>,
+{
+    let mut out = Vec::new();
+    let header = match read_sector(1) {
+        Ok(h) => h,
+        Err(_) => return out,
+    };
+    if &header[0..8] != b"EFI PART" {
+        return out;
+    }
+    let Some(part_entry_lba) = read_u64_le(&header, 72) else { return out; };
+    let Some(num_entries) = read_u32_le(&header, 80) else { return out; };
+    let num_entries = num_entries.min(MAX_GPT_ENTRIES as u32);
+    let Some(entry_size) = read_u32_le(&header, 84).and_then(valid_entry_size) else { return out; };
+
+    for i in 0..num_entries {
+        let sector_idx = i as u64 * entry_size / 512;
+        let offset_in_sector = (i as u64 * entry_size % 512) as usize;
+        let Some(lba) = part_entry_lba.checked_add(sector_idx) else { continue; };
+        if lba > u32::MAX as u64 { continue; }
+        let Ok(sector) = read_sector(lba as u32) else { continue; };
+        if offset_in_sector + 56 > 512 { continue; }
+        let type_guid: [u8; 16] = match sector[offset_in_sector..offset_in_sector + 16].try_into() {
+            Ok(g) => g,
+            Err(_) => continue,
+        };
+        if type_guid == [0u8; 16] {
+            continue;
+        }
+        let Some(start_lba) = read_u64_le(&sector, offset_in_sector + 32) else { continue; };
+        let Some(end_lba) = read_u64_le(&sector, offset_in_sector + 40) else { continue; };
+        if end_lba < start_lba {
+            continue;
+        }
+        let Some(attributes) = read_u64_le(&sector, offset_in_sector + 48) else { continue; };
+        let unique_guid: [u8; 16] = match sector[offset_in_sector + 16..offset_in_sector + 32].try_into() {
+            Ok(g) => g,
+            Err(_) => continue,
+        };
+        let mut name = [0u8; 72];
+        name.copy_from_slice(&sector[offset_in_sector + 56..offset_in_sector + 128]);
+        out.push(GptEntry {
+            number: i,
+            start_lba,
+            end_lba,
+            type_guid,
+            unique_guid,
+            attributes,
+            name,
+        });
+    }
+    out
+}
+
+pub fn read_gpt_entries(dev: &mut dyn BlockDevice) -> Vec<GptEntry> {
+    parse_gpt_entries(|lba| read_sector_from_dev(dev, lba))
 }
 
 pub fn find_all_neodos_partitions(dev: &mut dyn BlockDevice) -> [Option<GptPartition>; MAX_NEODOS_PARTITIONS] {

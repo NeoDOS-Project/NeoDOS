@@ -32,6 +32,7 @@ pub mod scheduler;
 mod drivers;
 mod buffer;
 mod fs;
+mod storage;
 // VFS now lives under `fs/vfs`; keep the historical `crate::vfs` path.
 pub use fs::vfs;
 mod input;
