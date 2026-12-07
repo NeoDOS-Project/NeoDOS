@@ -87,7 +87,10 @@ pub fn list_partitions(disk: u32, out: &mut [PartitionInfo]) -> usize {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct VolumeInfo {
+    /// Mounted letter, or 0 for an unmounted volume.
     pub letter: u8,
+    pub disk: u32,
+    pub partition: u32,
     pub fs_type: [u8; 8],
     pub label_len: u8,
     pub label: [u8; 31],
@@ -103,8 +106,73 @@ pub struct MountInfo {
     pub device: [u8; 63],
 }
 
-/// Mounted volumes (letter, fs type, label, total sectors). Unmounted
-/// partitions are not probed yet (#494).
+/// Filesystem identity read directly from a partition's first sector.
+#[derive(Clone, Copy)]
+pub struct ProbedVolume {
+    pub fs_type: [u8; 8],
+    pub label_len: u8,
+    pub label: [u8; 31],
+    pub total_sectors: u64,
+}
+
+fn copy_name(dst: &mut [u8], src: &[u8]) -> u8 {
+    let len = src.len().min(dst.len());
+    dst[..len].copy_from_slice(&src[..len]);
+    len as u8
+}
+
+/// Probe NE2 / FAT32 without mounting. Returns `None` for unknown/blank
+/// partitions. Read only the first 512-byte sector (superblock / boot sector).
+pub fn probe_partition(disk: u32, start_lba: u64) -> Option<ProbedVolume> {
+    crate::globals::with_block_devices(|devs| {
+        let dev = devs.get(disk as usize)?;
+        let sector = dev.read_sector(start_lba).ok()?;
+
+        // NE2 superblock (packed layout, see SuperblockNE2).
+        let magic = u32::from_le_bytes(sector[0..4].try_into().ok()?);
+        if magic == 0x0032_454E {
+            let num_blocks = u64::from_le_bytes(sector[32..40].try_into().ok()?);
+            let label_len = (sector[56] as usize).min(32).min(31);
+            let mut label = [0u8; 31];
+            label[..label_len].copy_from_slice(&sector[57..57 + label_len]);
+            let mut fs_type = [0u8; 8];
+            copy_name(&mut fs_type, b"NE2");
+            return Some(ProbedVolume {
+                fs_type,
+                label_len: label_len as u8,
+                label,
+                total_sectors: num_blocks.saturating_mul(8),
+            });
+        }
+
+        // FAT32 boot sector.
+        if sector[510] == 0x55 && sector[511] == 0xAA && &sector[82..90] == b"FAT32   " {
+            let total = u32::from_le_bytes(sector[32..36].try_into().ok()?) as u64;
+            let mut label = [0u8; 31];
+            let raw_label = &sector[71..82];
+            let end = raw_label.iter().rposition(|b| *b != b' ').map(|i| i + 1).unwrap_or(0);
+            let label_len = copy_name(&mut label, &raw_label[..end]);
+            let mut fs_type = [0u8; 8];
+            copy_name(&mut fs_type, b"FAT32");
+            return Some(ProbedVolume {
+                fs_type,
+                label_len,
+                label,
+                total_sectors: total,
+            });
+        }
+        None
+    })
+}
+
+fn volume_matches(out: &[VolumeInfo], fs_type: &[u8; 8], label: &[u8], total: u64) -> bool {
+    out.iter().any(|v| {
+        let len = v.label_len as usize;
+        &v.fs_type == fs_type && &v.label[..len] == label && v.total_sectors == total
+    })
+}
+
+/// Mounted volumes first, then unmounted GPT partitions probed for NE2/FAT32.
 pub fn list_volumes(out: &mut [VolumeInfo]) -> usize {
     let mut n = 0usize;
     crate::globals::with_vfs(|vfs| {
@@ -122,6 +190,8 @@ pub fn list_volumes(out: &mut [VolumeInfo]) -> usize {
                 let fs_len = fs_name.len().min(8);
                 let mut info = VolumeInfo {
                     letter: (b'A' + idx as u8),
+                    disk: u32::MAX,
+                    partition: u32::MAX,
                     fs_type: [0u8; 8],
                     label_len: label_len as u8,
                     label: [0u8; 31],
@@ -134,6 +204,46 @@ pub fn list_volumes(out: &mut [VolumeInfo]) -> usize {
             }
         });
     });
+
+    // Unmounted partitions: probe their filesystem identity. Skip a probe
+    // that duplicates an already-mounted volume (same FS + label + size).
+    let mut disk = 0u32;
+    loop {
+        let mut parts = alloc::vec![PartitionInfo {
+            disk: 0, number: 0, base_lba: 0, sector_count: 0,
+            type_guid: [0; 16], unique_guid: [0; 16], attributes: 0, name: [0; 72],
+        }; 16];
+        let count = list_partitions(disk, &mut parts);
+        if count == 0 && disk > 16 {
+            // No more devices (bounded probe: indexes are small).
+            if crate::globals::with_block_devices(|d| d.get(disk as usize).is_none()) {
+                break;
+            }
+        }
+        for p in parts[..count].iter() {
+            if n >= out.len() { break; }
+            if let Some(probed) = probe_partition(disk, p.base_lba) {
+                let label_len = probed.label_len as usize;
+                if volume_matches(&out[..n], &probed.fs_type, &probed.label[..label_len], probed.total_sectors) {
+                    continue;
+                }
+                out[n] = VolumeInfo {
+                    letter: 0,
+                    disk,
+                    partition: p.number,
+                    fs_type: probed.fs_type,
+                    label_len: probed.label_len,
+                    label: probed.label,
+                    total_sectors: probed.total_sectors,
+                };
+                n += 1;
+            }
+        }
+        disk += 1;
+        if disk > 32 { break; }
+        let present = crate::globals::with_block_devices(|d| d.get(disk as usize).is_some());
+        if !present { break; }
+    }
     n
 }
 
@@ -236,8 +346,9 @@ pub fn register_tests() {
 
     crate::test_case!("storage_lists_mounted_volumes_and_mounts", {
         let mut volumes = [VolumeInfo {
-            letter: 0, fs_type: [0; 8], label_len: 0, label: [0; 31], total_sectors: 0,
-        }; 4];
+            letter: 0, disk: 0, partition: 0, fs_type: [0; 8], label_len: 0,
+            label: [0; 31], total_sectors: 0,
+        }; 8];
         let n = list_volumes(&mut volumes);
         crate::test_true!(n >= 1);
         crate::test_true!(volumes[..n].iter().any(|v| v.letter == b'C'));
@@ -250,5 +361,51 @@ pub fn register_tests() {
         let c = mounts[..n].iter().find(|m| m.letter == b'C').unwrap();
         crate::test_true!(c.device_len > 0);
         crate::test_eq!(&c.fs_type[..2], b"NE");
+    });
+
+    crate::test_case!("storage_probes_unmounted_volumes", {
+        // GPT with two partitions: NE2 at LBA 8 and FAT32 at LBA 64.
+        let mut sectors = alloc::vec![[0u8; 512]; 128];
+        sectors[1][0..8].copy_from_slice(b"EFI PART");
+        sectors[1][72..80].copy_from_slice(&2u64.to_le_bytes());
+        sectors[1][80..84].copy_from_slice(&2u32.to_le_bytes());
+        sectors[1][84..88].copy_from_slice(&128u32.to_le_bytes());
+        for (i, start) in [8u64, 64u64].iter().enumerate() {
+            let off = i * 128;
+            let e = &mut sectors[2];
+            e[off..off + 16].copy_from_slice(&crate::fs::vfs::gpt::PART_TYPE_NEODOS);
+            e[off + 32..off + 40].copy_from_slice(&start.to_le_bytes());
+            e[off + 40..off + 48].copy_from_slice(&(start + 7).to_le_bytes());
+        }
+        // NE2 superblock at LBA 8.
+        sectors[8][0..4].copy_from_slice(&0x0032_454Eu32.to_le_bytes());
+        sectors[8][32..40].copy_from_slice(&100u64.to_le_bytes());
+        sectors[8][56] = 5;
+        sectors[8][57..62].copy_from_slice(b"UNMNT");
+        // FAT32 boot sector at LBA 64.
+        sectors[64][32..36].copy_from_slice(&2000u32.to_le_bytes());
+        sectors[64][71..82].copy_from_slice(b"FATVOL     ");
+        sectors[64][82..90].copy_from_slice(b"FAT32   ");
+        sectors[64][510] = 0x55;
+        sectors[64][511] = 0xAA;
+
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let mut volumes = [VolumeInfo {
+            letter: 0, disk: 0, partition: 0, fs_type: [0; 8], label_len: 0,
+            label: [0; 31], total_sectors: 0,
+        }; 32];
+        let n = list_volumes(&mut volumes);
+        let ne2 = volumes[..n].iter().find(|v| v.disk == dev_id as u32 && v.partition == 0).unwrap();
+        crate::test_eq!(&ne2.fs_type[..3], b"NE2");
+        crate::test_eq!(&ne2.label[..ne2.label_len as usize], b"UNMNT");
+        crate::test_eq!(ne2.total_sectors, 800);
+        crate::test_eq!(ne2.letter, 0);
+
+        let fat = volumes[..n].iter().find(|v| v.disk == dev_id as u32 && v.partition == 1).unwrap();
+        crate::test_eq!(&fat.fs_type[..5], b"FAT32");
+        crate::test_eq!(&fat.label[..fat.label_len as usize], b"FATVOL");
+        crate::test_eq!(fat.total_sectors, 2000);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 }

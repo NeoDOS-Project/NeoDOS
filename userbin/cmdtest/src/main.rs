@@ -1781,8 +1781,8 @@ fn run_storage_probe() -> u32 {
     }
 
     let mut vols = [StorageVolume {
-        version: 0, size: 0, letter: 0, _pad0: [0; 3], fs_type: [0; 8],
-        label_len: 0, label: [0; 31], total_sectors: 0, _pad1: [0; 4],
+        version: 0, size: 0, disk: 0, partition: 0, letter: 0, _pad0: [0; 3],
+        fs_type: [0; 8], label_len: 0, label: [0; 31], total_sectors: 0, _pad1: [0; 4],
     }; 8];
     if syscall::storage_list_volumes(fd, &mut vols).unwrap_or(0) < 1 {
         let _ = syscall::sys_close(fd);

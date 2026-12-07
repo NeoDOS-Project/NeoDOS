@@ -60,8 +60,12 @@ The Ob/ABI surface is also in place: `\Global\Info\Storage` (Key
 with `{version, size}` (`#[repr(C)]`, mirrored by
 `libneodos::syscall::storage`), and the kernel truncates to the caller buffer
 instead of failing. Mounted volumes/mounts come from `Vfs.drives` +
-`MountManager`; unmounted partitions are not probed yet. The Ring 3
-`STORAGETEST` probe opens the object and lists all four collections.
+`MountManager`. Unmounted GPT partitions are probed read-only from their first
+sector: NE2 (`NE2\0` magic, block count/label from the packed superblock) and
+FAT32 (`0x55AA` + `FAT32` boot-sector string, total sectors/label). They appear in
+`StorageVolumes` with `letter = 0`, `disk`/`partition`, and are skipped when a
+mounted volume with the same fs type + label + size is already listed. The
+Ring 3 `STORAGETEST` probe opens the object and lists all four collections.
 
 Tests: disks enumeration, six-entry GPT (more than the old cap), unique GUID /
 attributes / name decoding, small output buffer truncation, disk without GPT,
@@ -69,8 +73,7 @@ an out-of-range disk index, and mounted volume/mount projection (C:).
 
 ## Pending
 
-- **#494**: unmounted volume probing (FS superblock), `neodisk` CLI and the
-  stable `--json` schema (#495).
+- **#494**: `neodisk` CLI and the stable `--json` schema (#495).
 - **#497**: mount/unmount/assign/remove API.
 - **#498**: runtime mkfs NE2/FAT32.
 - **#499**: GPT create/delete.
