@@ -172,10 +172,45 @@ struct Mount {
     mounted_drive: usize,
 }
 
+/// Fixed capacity of the lookup cache. Entries are inline (no heap) because
+/// resolution runs under the VFS spinlock.
+const LOOKUP_CACHE_CAPACITY: usize = 256;
+
+#[derive(Clone, Copy)]
+struct LookupEntry {
+    drive: u8,
+    parent: u32,
+    name_len: u8,
+    name: [u8; NAME_MAX],
+    node: VfsNode,
+    generation: u32,
+    tick: u32,
+    valid: bool,
+}
+
+const EMPTY_LOOKUP: LookupEntry = LookupEntry {
+    drive: 0,
+    parent: 0,
+    name_len: 0,
+    name: [0; NAME_MAX],
+    node: VfsNode { inode: 0, mode: 0, size: 0 },
+    generation: 0,
+    tick: 0,
+    valid: false,
+};
+
 pub struct Vfs {
     pub drives: [Option<Box<dyn FileSystem>>; 26],
     mounts: [Option<Mount>; MAX_SUBDIR_MOUNTS],
     mount_count: usize,
+    /// `(drive,parent,name) -> node` cache (#84). Per-drive generations make
+    /// invalidation O(1) after a structural change.
+    lookup: [LookupEntry; LOOKUP_CACHE_CAPACITY],
+    generations: [u32; 26],
+    lookup_clock: u32,
+    lookup_limit: usize,
+    lookup_hits: u64,
+    lookup_misses: u64,
 }
 
 impl Vfs {
@@ -195,7 +230,165 @@ impl Vfs {
             drives: [NONE_DRIVE; 26],
             mounts: [NONE_MOUNT; MAX_SUBDIR_MOUNTS],
             mount_count: 0,
+            lookup: [EMPTY_LOOKUP; LOOKUP_CACHE_CAPACITY],
+            generations: [0; 26],
+            lookup_clock: 0,
+            lookup_limit: LOOKUP_CACHE_CAPACITY,
+            lookup_hits: 0,
+            lookup_misses: 0,
         }
+    }
+
+    // ── Lookup cache (#84) ─────────────────────────────────────────
+
+    fn next_lookup_tick(&mut self) -> u32 {
+        self.lookup_clock = self.lookup_clock.wrapping_add(1);
+        self.lookup_clock
+    }
+
+    /// Maximum number of cache entries (0 disables the cache).
+    pub fn lookup_cache_limit(&self) -> usize {
+        self.lookup_limit
+    }
+
+    /// Resize the cache. Any change drops all entries so a smaller limit can
+    /// never leave stale hits behind.
+    pub fn set_lookup_cache_limit(&mut self, max: usize) {
+        let max = max.min(LOOKUP_CACHE_CAPACITY);
+        if max != self.lookup_limit {
+            self.lookup_limit = max;
+            self.invalidate_all_lookup();
+        }
+    }
+
+    /// `(hits, misses)` since boot (or the last reset).
+    pub fn lookup_cache_stats(&self) -> (u64, u64) {
+        (self.lookup_hits, self.lookup_misses)
+    }
+
+    pub fn reset_lookup_cache_stats(&mut self) {
+        self.lookup_hits = 0;
+        self.lookup_misses = 0;
+    }
+
+    /// Drop every cached lookup for one drive (mount/unmount, rename, ...).
+    pub fn invalidate_lookup_drive(&mut self, drive_idx: usize) {
+        if let Some(gen) = self.generations.get_mut(drive_idx) {
+            *gen = gen.wrapping_add(1);
+        }
+    }
+
+    fn invalidate_all_lookup(&mut self) {
+        for gen in &mut self.generations {
+            *gen = gen.wrapping_add(1);
+        }
+    }
+
+    /// Drop entries for one inode (a write changes its cached size).
+    fn invalidate_lookup_inode(&mut self, drive_idx: usize, inode: u32) {
+        let gen = match self.generations.get(drive_idx) {
+            Some(g) => *g,
+            None => return,
+        };
+        for e in self.lookup.iter_mut().take(self.lookup_limit) {
+            if e.valid && e.generation == gen && e.drive as usize == drive_idx && e.node.inode == inode {
+                e.valid = false;
+            }
+        }
+    }
+
+    fn lookup_entry_matches(
+        e: &LookupEntry,
+        drive_idx: usize,
+        parent: u32,
+        name: &[u8],
+        gen: u32,
+    ) -> bool {
+        e.valid
+            && e.generation == gen
+            && e.drive as usize == drive_idx
+            && e.parent == parent
+            && e.name_len as usize == name.len()
+            && &e.name[..name.len()] == name
+    }
+
+    fn lookup_cache_get(&mut self, drive_idx: usize, parent: u32, name: &str) -> Option<VfsNode> {
+        if self.lookup_limit == 0 {
+            return None;
+        }
+        let bytes = name.as_bytes();
+        if bytes.len() > NAME_MAX {
+            return None;
+        }
+        let gen = match self.generations.get(drive_idx) {
+            Some(g) => *g,
+            None => return None,
+        };
+        let mut hit = None;
+        for (i, e) in self.lookup.iter().take(self.lookup_limit).enumerate() {
+            if Self::lookup_entry_matches(e, drive_idx, parent, bytes, gen) {
+                hit = Some((i, e.node));
+                break;
+            }
+        }
+        match hit {
+            Some((i, node)) => {
+                self.lookup_hits += 1;
+                let tick = self.next_lookup_tick();
+                self.lookup[i].tick = tick;
+                Some(node)
+            }
+            None => {
+                self.lookup_misses += 1;
+                None
+            }
+        }
+    }
+
+    fn lookup_cache_put(&mut self, drive_idx: usize, parent: u32, name: &str, node: VfsNode) {
+        if self.lookup_limit == 0 {
+            return;
+        }
+        let bytes = name.as_bytes();
+        if bytes.len() > NAME_MAX {
+            return;
+        }
+        let gen = match self.generations.get(drive_idx) {
+            Some(g) => *g,
+            None => return,
+        };
+        let mut existing = None;
+        let mut invalid = None;
+        let mut lru_idx = 0usize;
+        let mut lru_tick = u32::MAX;
+        for (i, e) in self.lookup.iter().take(self.lookup_limit).enumerate() {
+            if !e.valid || e.generation != gen {
+                if invalid.is_none() { invalid = Some(i); }
+                continue;
+            }
+            if Self::lookup_entry_matches(e, drive_idx, parent, bytes, gen) {
+                existing = Some(i);
+                break;
+            }
+            if e.tick < lru_tick {
+                lru_tick = e.tick;
+                lru_idx = i;
+            }
+        }
+        let idx = existing.or(invalid).unwrap_or(lru_idx);
+        let mut name_buf = [0u8; NAME_MAX];
+        name_buf[..bytes.len()].copy_from_slice(bytes);
+        let tick = self.next_lookup_tick();
+        self.lookup[idx] = LookupEntry {
+            drive: drive_idx as u8,
+            parent,
+            name_len: bytes.len() as u8,
+            name: name_buf,
+            node,
+            generation: gen,
+            tick,
+            valid: true,
+        };
     }
 
     pub fn drive_index(letter: char) -> Option<usize> {
@@ -210,12 +403,14 @@ impl Vfs {
     pub fn mount(&mut self, letter: char, fs: Box<dyn FileSystem>) -> Result<(), VfsError> {
         let idx = Self::drive_index(letter).ok_or(VfsError::InvalidPath)?;
         self.drives[idx] = Some(fs);
+        self.invalidate_lookup_drive(idx);
         Ok(())
     }
 
     pub fn unmount(&mut self, letter: char) -> Result<(), VfsError> {
         let idx = Self::drive_index(letter).ok_or(VfsError::InvalidPath)?;
         self.drives[idx] = None;
+        self.invalidate_lookup_drive(idx);
         let mut kept = 0;
         for i in 0..self.mount_count {
             if let Some(ref m) = self.mounts[i] {
@@ -266,9 +461,14 @@ impl Vfs {
                 _ => {}
             }
 
-            let node = {
-                let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
-                fs.lookup(inode, comp)?
+            let node = match self.lookup_cache_get(drive_idx, inode, comp) {
+                Some(node) => node,
+                None => {
+                    let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
+                    let node = fs.lookup(inode, comp)?;
+                    self.lookup_cache_put(drive_idx, inode, comp, node);
+                    node
+                }
             };
             last = Some(node);
             inode = node.inode;
@@ -376,12 +576,14 @@ impl Vfs {
     }
 
     pub fn write(&mut self, drive_idx: usize, inode: u32, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
-        let fs = self
+        let result = self
             .drives
             .get_mut(drive_idx)
             .and_then(|d| d.as_mut())
-            .ok_or(VfsError::NotFound)?;
-        fs.write(inode, offset, buf)
+            .ok_or(VfsError::NotFound)?
+            .write(inode, offset, buf);
+        if result.is_ok() { self.invalidate_lookup_inode(drive_idx, inode); }
+        result
     }
 
     /// Commit a file's dirty data to the device (NT `FlushFileBuffers`).
@@ -454,6 +656,7 @@ impl Vfs {
             mounted_drive: mounted_idx,
         });
         self.mount_count += 1;
+        self.invalidate_all_lookup();
         Ok(())
     }
 
@@ -473,6 +676,7 @@ impl Vfs {
                         self.mounts[j - 1] = self.mounts[j];
                     }
                     self.mount_count -= 1;
+                    self.invalidate_all_lookup();
                     return Ok(());
                 }
             }
@@ -507,8 +711,12 @@ impl Vfs {
 
         let (drive_idx, parent_inode, _) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
 
-        let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
-        fs.mkdir(parent_inode, leaf)
+        let result = self.drives[drive_idx]
+            .as_mut()
+            .ok_or(VfsError::NotFound)?
+            .mkdir(parent_inode, leaf);
+        if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
+        result
     }
 
     pub fn create(&mut self, path: &str) -> Result<VfsNode, VfsError> {
@@ -522,8 +730,12 @@ impl Vfs {
 
         let (drive_idx, parent_inode, _) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
 
-        let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
-        fs.create(parent_inode, leaf)
+        let result = self.drives[drive_idx]
+            .as_mut()
+            .ok_or(VfsError::NotFound)?
+            .create(parent_inode, leaf);
+        if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
+        result
     }
 
     pub fn remove_file(&mut self, path: &str) -> Result<(), VfsError> {
@@ -536,8 +748,12 @@ impl Vfs {
 
         let (drive_idx, parent_inode, _) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
 
-        let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
-        fs.remove_file(parent_inode, leaf)
+        let result = self.drives[drive_idx]
+            .as_mut()
+            .ok_or(VfsError::NotFound)?
+            .remove_file(parent_inode, leaf);
+        if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
+        result
     }
 
     pub fn remove_dir(&mut self, path: &str) -> Result<(), VfsError> {
@@ -550,8 +766,12 @@ impl Vfs {
 
         let (drive_idx, parent_inode, _) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
 
-        let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
-        fs.remove_dir(parent_inode, leaf)
+        let result = self.drives[drive_idx]
+            .as_mut()
+            .ok_or(VfsError::NotFound)?
+            .remove_dir(parent_inode, leaf);
+        if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
+        result
     }
 
     pub fn rename(&mut self, path: &str, new_name: &str) -> Result<(), VfsError> {
@@ -570,8 +790,12 @@ impl Vfs {
 
         let (drive_idx, parent_inode, _) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
 
-        let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
-        fs.rename(parent_inode, leaf, new_leaf)
+        let result = self.drives[drive_idx]
+            .as_mut()
+            .ok_or(VfsError::NotFound)?
+            .rename(parent_inode, leaf, new_leaf);
+        if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
+        result
     }
 
     pub fn snapshot_create(&mut self, drive_idx: usize) -> Result<u64, VfsError> {
@@ -580,8 +804,9 @@ impl Vfs {
     }
 
     pub fn snapshot_restore(&mut self, drive_idx: usize, id: u64) -> Result<(), VfsError> {
-        let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
-        fs.snapshot_restore(id)
+        let result = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?.snapshot_restore(id);
+        if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
+        result
     }
 
     pub fn snapshot_list(&mut self, drive_idx: usize, buf: &mut [u8]) -> Result<usize, VfsError> {
@@ -595,12 +820,119 @@ impl Vfs {
     }
 
     pub fn snapshot_extract(&mut self, drive_idx: usize, id: u64, src: &str, dst: &str) -> Result<u64, VfsError> {
-        let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
-        fs.snapshot_extract(id, src, dst)
+        let result = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?.snapshot_extract(id, src, dst);
+        if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
+        result
     }
 
     pub fn snapshot_purge(&mut self, drive_idx: usize) -> Result<(), VfsError> {
         let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
         fs.snapshot_purge()
     }
+}
+
+// ── Lookup cache tests (#84) ───────────────────────────────────────
+
+pub fn register_lookup_cache_tests() {
+    use crate::fs::neodos_v2::{mkfs_ne2, NeoDosFsV2};
+    use crate::fs::vfs::io::IoStack;
+
+    fn test_volume(label: &str) -> (Vfs, usize) {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, label).unwrap();
+        let fs = NeoDosFsV2::new(io).unwrap();
+        let mut vfs = Vfs::new();
+        vfs.mount('C', Box::new(fs)).unwrap();
+        (vfs, dev_id)
+    }
+
+    crate::test_case!("vfs_lookup_cache_hits_and_write_invalidation", {
+        let (mut vfs, dev_id) = test_volume("CACHE");
+        vfs.create("C:\\A.TXT").unwrap();
+        vfs.reset_lookup_cache_stats();
+
+        let (_, first) = vfs.resolve_path("C:\\A.TXT").unwrap();
+        let (hits_first, misses_first) = vfs.lookup_cache_stats();
+        let (_, second) = vfs.resolve_path("C:\\A.TXT").unwrap();
+        let (hits_second, misses_second) = vfs.lookup_cache_stats();
+        crate::test_true!(hits_second > hits_first);
+        crate::test_eq!(misses_second, misses_first);
+        crate::test_eq!(second.inode, first.inode);
+        crate::test_eq!(second.size, 0);
+
+        // A write changes the cached size; the inode's entries are dropped.
+        let data = [0xAAu8; 5000];
+        crate::test_eq!(vfs.write(2, first.inode, 0, &data).unwrap(), 5000);
+        let (_, grown) = vfs.resolve_path("C:\\A.TXT").unwrap();
+        crate::test_eq!(grown.size, 5000);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("vfs_lookup_cache_invalidated_on_rename_and_remove", {
+        let (mut vfs, dev_id) = test_volume("CACHE2");
+        vfs.create("C:\\A.TXT").unwrap();
+        crate::test_true!(vfs.resolve_path("C:\\A.TXT").is_ok());
+
+        vfs.rename("C:\\A.TXT", "B.TXT").unwrap();
+        crate::test_true!(vfs.resolve_path("C:\\A.TXT").is_err());
+        crate::test_true!(vfs.resolve_path("C:\\B.TXT").is_ok());
+
+        vfs.remove_file("C:\\B.TXT").unwrap();
+        crate::test_true!(vfs.resolve_path("C:\\B.TXT").is_err());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("vfs_lookup_cache_invalidated_on_mount", {
+        let (mut vfs, dev1) = test_volume("CACHE3");
+        vfs.create("C:\\X.TXT").unwrap();
+        crate::test_true!(vfs.resolve_path("C:\\X.TXT").is_ok());
+
+        // Unmount and mount a different, empty volume on the same letter.
+        vfs.unmount('C').unwrap();
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev2 = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev2);
+        mkfs_ne2(&io, 256, "CACHE4").unwrap();
+        let fs = NeoDosFsV2::new(io).unwrap();
+        vfs.mount('C', Box::new(fs)).unwrap();
+
+        // A stale hit would return the old inode and wrongly find X.TXT.
+        crate::test_true!(vfs.resolve_path("C:\\X.TXT").is_err());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev1);
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev2);
+    });
+
+    crate::test_case!("vfs_lookup_cache_limit_and_lru_eviction", {
+        let (mut vfs, dev_id) = test_volume("CACHE5");
+        vfs.create("C:\\A.TXT").unwrap();
+        vfs.create("C:\\B.TXT").unwrap();
+
+        // Disabled cache: resolutions bypass it and never hit.
+        vfs.set_lookup_cache_limit(0);
+        crate::test_eq!(vfs.lookup_cache_limit(), 0);
+        vfs.reset_lookup_cache_stats();
+        let _ = vfs.resolve_path("C:\\A.TXT").unwrap();
+        let _ = vfs.resolve_path("C:\\A.TXT").unwrap();
+        let (h0, _) = vfs.lookup_cache_stats();
+        crate::test_eq!(h0, 0);
+
+        // Limit 1: resolving B evicts A (LRU), so A misses again.
+        vfs.set_lookup_cache_limit(1);
+        crate::test_eq!(vfs.lookup_cache_limit(), 1);
+        vfs.reset_lookup_cache_stats();
+        let _ = vfs.resolve_path("C:\\A.TXT").unwrap();
+        let _ = vfs.resolve_path("C:\\B.TXT").unwrap();
+        let before = vfs.lookup_cache_stats().0;
+        let _ = vfs.resolve_path("C:\\A.TXT").unwrap();
+        // A was the only entry and B evicted it; the next A is a miss.
+        crate::test_eq!(vfs.lookup_cache_stats().0, before);
+        crate::test_true!(vfs.lookup_cache_stats().1 >= 3);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
 }
