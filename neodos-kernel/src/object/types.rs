@@ -325,6 +325,10 @@ pub enum ObSetInfoClass {
     /// `u8 op` (0 mount, 1 unmount, 2 assign), `u8 letter`, `u8 target`,
     /// `u32 disk`, `u32 partition`. Admin/SYSTEM only.
     StorageMount = 68,
+    /// Format a GPT partition (#498). Payload:
+    /// `u32 disk`, `u32 partition`, `u8 fs` (0 NE2, 1 FAT32),
+    /// `u8 label_len`, `label[32]`. Admin/SYSTEM only; destructive.
+    StorageFormat = 69,
 }
 
 // ═══════════════════════════════════════════════════════════════════════

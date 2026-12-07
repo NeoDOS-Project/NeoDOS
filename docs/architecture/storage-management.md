@@ -95,8 +95,14 @@ moves the `Box<dyn FileSystem>` with `Vfs::move_mount` while updating the
 MountManager entry and symlink. `neodisk` exposes
 `mount volume D P [/LETTER:X]`, `unmount/remove X:` and `assign X: Y:`.
 
-Formatting, GPT edits and `rescan` remain in #498/#499; `rescan` also
-depends on #410.
+Formatting (#498): `ObSetInfoClass::StorageFormat = 69` formats a GPT
+partition as NE2 via the hardened `mkfs_ne2` (superblock + CRC32, empty root
+B-tree, free list), with label/ranges validated; mounted partitions and the
+boot disk return BUSY, and FAT32 runtime format is explicitly unsupported
+(ENOSYS). `neodisk format volume D P /FS:ne2 /LABEL:X /YES` requires `/YES`
+(destructive exit 9) and is verified with `fsck` + a mount in tests.
+
+GPT edits (#499) and `rescan` remain; `rescan` also depends on #410.
 
 ## Pending
 

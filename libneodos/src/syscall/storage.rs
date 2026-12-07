@@ -139,3 +139,23 @@ pub fn storage_unmount(letter: u8) -> Result<(), i64> {
 pub fn storage_assign(from: u8, to: u8) -> Result<(), i64> {
     mount_op(2, from.to_ascii_uppercase(), to.to_ascii_uppercase(), 0, 0).map(|_| ())
 }
+
+/// Format a partition (#498). `fs`: 0 = NeoFS v2, 1 = FAT32 (unsupported).
+/// Destructive: callers must confirm (`/YES`) before invoking.
+pub fn storage_format(disk: u32, partition: u32, fs: u8, label: &str) -> Result<(), i64> {
+    let label = label.as_bytes();
+    if label.len() > 32 {
+        return Err(EINVAL);
+    }
+    let mut buf = [0u8; 42];
+    buf[0..4].copy_from_slice(&disk.to_le_bytes());
+    buf[4..8].copy_from_slice(&partition.to_le_bytes());
+    buf[8] = fs;
+    buf[9] = label.len() as u8;
+    buf[10..10 + label.len()].copy_from_slice(label);
+    let r = unsafe {
+        ob_syscall_4!(43, 1u64, super::ObSetInfoClass::StorageFormat as u32 as u64,
+            buf.as_ptr() as u64, buf.len() as u64)
+    };
+    if r < 0 { Err(r) } else { Ok(()) }
+}

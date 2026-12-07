@@ -365,6 +365,77 @@ pub fn assign_letter(from: char, to: char) -> Result<(), MountError> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatError {
+    Invalid,
+    NotFound,
+    Busy,
+    NotSupported,
+    Io,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatFs {
+    NeoFs2,
+    Fat32,
+}
+
+/// Format GPT partition `partition` of `disk` as NE2 (#498).
+///
+/// Destructive: refuses the boot disk (0, system volumes) and any partition
+/// currently mounted through the Storage API. FAT32 formatting is not
+/// implemented at runtime and returns `NotSupported`.
+pub fn format_partition(
+    disk: u32,
+    partition: u32,
+    label: &str,
+    fs: FormatFs,
+) -> Result<(), FormatError> {
+    if fs == FormatFs::Fat32 {
+        return Err(FormatError::NotSupported);
+    }
+    if label.len() > 32 || label.as_bytes().iter().any(|b| *b == 0) {
+        return Err(FormatError::Invalid);
+    }
+    // Disk 0 is the boot/system disk (C:/A: mounted from it); formatting any
+    // partition there is rejected until #496 tracks system volumes explicitly.
+    if disk == 0 {
+        return Err(FormatError::Busy);
+    }
+    let device = alloc::format!("\\Device\\Harddisk{disk}\\Partition{partition}");
+    if crate::fs::vfs::mount::with_mount_manager(|m| {
+        m.iter().any(|mp| mp.device_path == device)
+    }) {
+        return Err(FormatError::Busy);
+    }
+
+    let mut parts = alloc::vec![PartitionInfo {
+        disk: 0, number: 0, base_lba: 0, sector_count: 0,
+        type_guid: [0; 16], unique_guid: [0; 16], attributes: 0, name: [0; 72],
+    }; 16];
+    let count = list_partitions(disk, &mut parts);
+    let part = parts[..count]
+        .iter()
+        .find(|p| p.number == partition)
+        .copied()
+        .ok_or(FormatError::NotFound)?;
+    let num_blocks = part.sector_count / 8;
+    if num_blocks < 4 {
+        return Err(FormatError::Invalid);
+    }
+    let info = crate::fs::vfs::partition::PartitionInfo::new(
+        part.base_lba,
+        part.sector_count,
+        part.type_guid,
+    );
+    let io = crate::fs::vfs::io::IoStack::with_partition(
+        disk as usize,
+        info,
+        crate::fs::vfs::io::PageCacheLevel::L1,
+    );
+    crate::fs::neodos_v2::mkfs_ne2(&io, num_blocks, label).map_err(|_| FormatError::Io)
+}
+
 /// Maximum entries a caller-sized buffer can receive.
 pub const MAX_PARTITIONS: usize = MAX_GPT_ENTRIES;
 
@@ -542,6 +613,58 @@ pub fn register_tests() {
 
         crate::test_eq!(unmount_letter('E'), Err(MountError::NotFound));
         crate::test_eq!(mount_partition(dev_id as u32, 9, Some('D')), Err(MountError::NotFound));
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("storage_formats_ne2_partition", {
+        let mut sectors = alloc::vec![[0u8; 512]; 1024];
+        sectors[1][0..8].copy_from_slice(b"EFI PART");
+        sectors[1][72..80].copy_from_slice(&2u64.to_le_bytes());
+        sectors[1][80..84].copy_from_slice(&1u32.to_le_bytes());
+        sectors[1][84..88].copy_from_slice(&128u32.to_le_bytes());
+        sectors[2][0..16].copy_from_slice(&crate::fs::vfs::gpt::PART_TYPE_NEODOS);
+        sectors[2][32..40].copy_from_slice(&8u64.to_le_bytes());
+        sectors[2][40..48].copy_from_slice(&263u64.to_le_bytes());
+
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        crate::test_eq!(
+            crate::storage::format_partition(dev_id as u32, 0, "DATA", FormatFs::NeoFs2),
+            Ok(())
+        );
+        let probed = probe_partition(dev_id as u32, 8).unwrap();
+        crate::test_eq!(&probed.fs_type[..3], b"NE2");
+        crate::test_eq!(&probed.label[..probed.label_len as usize], b"DATA");
+        crate::test_eq!(probed.total_sectors, 256);
+
+        let info = crate::fs::vfs::partition::PartitionInfo::new(
+            8, 256, crate::fs::vfs::gpt::PART_TYPE_NEODOS,
+        );
+        let io = crate::fs::vfs::io::IoStack::with_partition(
+            dev_id, info, crate::fs::vfs::io::PageCacheLevel::L1,
+        );
+        crate::test_eq!(crate::fs::fsck::ne2::fsck_ne2(&io, false, false).errors, 0);
+
+        let letter = mount_partition(dev_id as u32, 0, Some('F')).unwrap();
+        crate::test_eq!(letter, 'F');
+        // A mounted partition cannot be formatted.
+        crate::test_eq!(
+            format_partition(dev_id as u32, 0, "OTHER", FormatFs::NeoFs2),
+            Err(FormatError::Busy)
+        );
+        unmount_letter('F').unwrap();
+
+        crate::test_eq!(
+            format_partition(dev_id as u32, 9, "X", FormatFs::NeoFs2),
+            Err(FormatError::NotFound)
+        );
+        crate::test_eq!(
+            format_partition(dev_id as u32, 0, "X", FormatFs::Fat32),
+            Err(FormatError::NotSupported)
+        );
+        crate::test_eq!(
+            format_partition(0, 0, "X", FormatFs::NeoFs2),
+            Err(FormatError::Busy)
+        );
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 }
