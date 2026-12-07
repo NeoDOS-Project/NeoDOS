@@ -269,7 +269,9 @@ fn help() {
     write_str(b"  neodisk /JSON list volume\r\n");
     write_str(b"  neodisk mount volume 0 1 [/LETTER:D]\r\n");
     write_str(b"  neodisk unmount D: | assign D: E: | remove E:\r\n");
-    write_str(b"  neodisk format volume 0 1 /FS:ne2 /LABEL:DATA /YES\r\n\r\n");
+    write_str(b"  neodisk format volume 0 1 /FS:ne2 /LABEL:DATA /YES\r\n");
+    write_str(b"  neodisk create partition /DISK:0 /TYPE:neofs /SIZE:64\r\n");
+    write_str(b"  neodisk delete partition /DISK:0 1 [/FORCE]\r\n\r\n");
 }
 
 fn map_err(e: i64) -> u32 {
@@ -352,6 +354,60 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
             match syscall::storage_mount_partition(disk, part, letter) {
                 Ok(l) => {
                     write_str(b"Mounted as "); write_str(&[l]); write_str(b":\r\n"); EXIT_OK
+                }
+                Err(e) => map_err(e),
+            }
+        }
+        "create" => {
+            if toks.next() != Some("partition") { return EXIT_USAGE; }
+            let mut disk = 0u32;
+            let mut type_code = 1u8;
+            let mut size_mb = 0u64;
+            while let Some(t) = toks.next() {
+                if let Some(v) = t.strip_prefix("/DISK:").or_else(|| t.strip_prefix("/disk:")) {
+                    disk = v.parse().unwrap_or(0);
+                } else if let Some(v) = t.strip_prefix("/TYPE:").or_else(|| t.strip_prefix("/type:")) {
+                    type_code = match v.to_ascii_lowercase().as_str() {
+                        "esp" => 0,
+                        "neofs" | "neodos" => 1,
+                        "msr" => 2,
+                        "recovery" => 3,
+                        "basic" | "data" => 4,
+                        _ => return EXIT_USAGE,
+                    };
+                } else if let Some(v) = t.strip_prefix("/SIZE:").or_else(|| t.strip_prefix("/size:")) {
+                    size_mb = v.parse().unwrap_or(0);
+                }
+            }
+            if size_mb == 0 { return EXIT_USAGE; }
+            match syscall::storage_create_partition(disk, type_code, size_mb * 2048) {
+                Ok(slot) => {
+                    write_str(b"Created partition "); write_u64(slot as u64); write_str(b":\r\n");
+                    EXIT_OK
+                }
+                Err(e) => map_err(e),
+            }
+        }
+        "delete" => {
+            if toks.next() != Some("partition") { return EXIT_USAGE; }
+            let mut disk = 0u32;
+            let mut part = None;
+            let mut force = false;
+            while let Some(t) = toks.next() {
+                if let Some(v) = t.strip_prefix("/DISK:").or_else(|| t.strip_prefix("/disk:")) {
+                    disk = v.parse().unwrap_or(0);
+                } else if t.eq_ignore_ascii_case("/FORCE") || t.eq_ignore_ascii_case("--force") {
+                    force = true;
+                } else if let Ok(v) = t.parse::<u32>() {
+                    part = Some(v);
+                }
+            }
+            let Some(part) = part else { return EXIT_USAGE; };
+            match syscall::storage_delete_partition(disk, part, force) {
+                Ok(()) => { write_str(b"Deleted.\r\n"); EXIT_OK }
+                Err(e) if e == syscall::EBUSY && !force => {
+                    write_str(b"neodisk: system partition; add /FORCE\r\n");
+                    EXIT_DESTRUCTIVE
                 }
                 Err(e) => map_err(e),
             }

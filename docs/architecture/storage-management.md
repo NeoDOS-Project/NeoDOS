@@ -102,7 +102,15 @@ boot disk return BUSY, and FAT32 runtime format is explicitly unsupported
 (ENOSYS). `neodisk format volume D P /FS:ne2 /LABEL:X /YES` requires `/YES`
 (destructive exit 9) and is verified with `fsck` + a mount in tests.
 
-GPT edits (#499) and `rescan` remain; `rescan` also depends on #410.
+GPT editing (#499): `StoragePartition = 70` creates (aligned 1 MiB, unique
+GUID) or deletes entries, rewriting primary + backup headers/tables, the
+protective MBR and both CRC32s. ESP and the system disk's NeoDOS partition
+require `force`; mounted partitions are BUSY. `neodisk create partition
+/DISK:n /TYPE:esp|neofs|msr|recovery|basic /SIZE:MB` and `delete partition
+/DISK:n N [/FORCE]` are available.
+
+Destructive integration tests (#500) and `rescan` remain; `rescan` also
+depends on #410.
 
 ## Pending
 
