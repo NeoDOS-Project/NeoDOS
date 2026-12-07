@@ -99,6 +99,30 @@ where
     res
 }
 
+/// Run `f` against one drive without holding the global VFS lock (#83 phase 1).
+///
+/// The `Arc<DriveHandle>` is cloned under a short `VFS` critical section and
+/// the filesystem is then locked independently. This is the building block for
+/// the phased lookup/read paths; callers must still revalidate the namespace
+/// generation when the result depends on the drive table (phase 2).
+pub fn with_drive<F, R>(drive: char, f: F) -> Result<R, crate::fs::vfs::VfsError>
+where
+    F: FnOnce(&mut dyn crate::fs::vfs::FileSystem) -> R,
+{
+    let idx = crate::fs::vfs::Vfs::drive_index(drive)
+        .ok_or(crate::fs::vfs::VfsError::InvalidPath)?;
+    let handle = with_vfs(|vfs| {
+        let idx = vfs
+            .physical_drive(idx)
+            .ok_or(crate::fs::vfs::VfsError::NotFound)?;
+        vfs.drive_handle(idx)
+            .cloned()
+            .ok_or(crate::fs::vfs::VfsError::NotFound)
+    })?;
+    let mut guard = handle.lock();
+    Ok(f(&mut *guard))
+}
+
 /// Non-blocking, best-effort VFS access for IRQ / terminal paths
 /// (INV-3, Rule 3.5.1). Returns `Err(())` immediately when the lock is held
 /// elsewhere, instead of spinning forever on the interrupted CPU.

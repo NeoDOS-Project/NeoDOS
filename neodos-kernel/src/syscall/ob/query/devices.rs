@@ -166,7 +166,7 @@ pub(super) fn dispatch(
                         let letter = (b'A' + i as u8) as char;
                         let label = vfs.volume_label(letter).unwrap_or_default();
                         let (fs_type_str, total_sectors) = {
-                            let fs = vfs.drives[i].as_ref().unwrap();
+                            let fs = vfs.drive_handle(i).unwrap().lock();
                             (fs.fs_type(), fs.total_sectors())
                         };
                         let mut fs_type_bytes = [0u8; 16];

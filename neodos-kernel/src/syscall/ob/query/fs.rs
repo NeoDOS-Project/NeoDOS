@@ -262,7 +262,7 @@ pub(super) fn dispatch(
                     Some(idx) => idx,
                     None => return result,
                 };
-                if let Some(fs) = vfs.drives[drive_idx].as_mut() {
+                if let Some(mut fs) = vfs.drive_guard(drive_idx) {
                     let _ = fs.fsck(false, deep, &mut result);
                 }
                 result
