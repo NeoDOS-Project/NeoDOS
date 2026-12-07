@@ -309,6 +309,9 @@ security table:
   path, and traversal splits both `\` and `/` (plus `.`/`..`), so
   `C:/Secret/f.txt` checks the same parents as `C:\Secret\f.txt`
   (#1001/#971).
+- `is_runtime_immutable` normalizes separators, `.`/`..` and a trailing
+  separator before comparing, so every equivalent spelling of the trust bundle
+  is rejected for write/delete/rename, not just the canonical one (#985).
 - Descriptor codec: `security/acl.rs` (`NDSD` v1), bounded to 1 KiB and 32 ACEs.
 - Only NT DACLs are used; there are no UNIX owner/group/mode bits.
 

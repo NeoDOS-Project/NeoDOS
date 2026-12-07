@@ -511,6 +511,10 @@ pub fn register_object_tests() {
         let admin = Token::new_admin();
         for path in [
             "\\Global\\FileSystem\\C:\\NeoDOS\\System\\config\\roots.der",
+            // #985: equivalent spellings must hit the same immutable check.
+            "\\Global\\FileSystem\\C:\\NeoDOS\\System\\config\\..\\config\\roots.der",
+            "\\Global\\FileSystem\\C:/NeoDOS/System/config/../config/roots.der",
+            "\\Global\\FileSystem\\C:\\NeoDOS\\System\\config\\.\\roots.der\\",
         ] {
             for token in [&user, &admin] {
                 let id = ob_open_path(path, token, ACCESS_READ)
