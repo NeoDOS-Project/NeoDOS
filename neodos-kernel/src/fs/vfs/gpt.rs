@@ -32,6 +32,20 @@ pub(crate) fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(arr))
 }
 
+/// Validate the GPT partition-entry size from the header.
+///
+/// UEFI requires a power-of-two entry size that divides a 512-byte sector.
+/// Anything else (0, 129, 513, 1024, ...) would make `512 / entry_size` zero
+/// or leave a partial entry, so the whole table is rejected (#988).
+fn valid_entry_size(size: u32) -> Option<u64> {
+    let size = size as u64;
+    if (128..=512).contains(&size) && 512 % size == 0 {
+        Some(size)
+    } else {
+        None
+    }
+}
+
 pub fn find_neodos_partition(dev: &mut dyn BlockDevice) -> Option<GptPartition> {
     let mut partitions = find_all_neodos_partitions(dev);
     partitions[0].take()
@@ -67,8 +81,8 @@ where
         Some(n) => n.min(128),
         None => return result,
     };
-    let entry_size = match read_u32_le(&gpt_header, 84) {
-        Some(s) => s.max(128) as u64,
+    let entry_size = match read_u32_le(&gpt_header, 84).and_then(valid_entry_size) {
+        Some(s) => s,
         None => return result,
     };
 
@@ -81,7 +95,10 @@ where
         }
         let sector_idx = i as u64 / entries_per_sector;
         let offset_in_sector = (i as u64 % entries_per_sector) * entry_size;
-        let lba = part_entry_lba + sector_idx;
+        let lba = match part_entry_lba.checked_add(sector_idx) {
+            Some(lba) if lba <= u32::MAX as u64 => lba,
+            _ => return result,
+        };
 
         let sector = match read_sector(lba as u32) {
             Ok(s) => s,
@@ -98,6 +115,11 @@ where
                 Some(v) => v,
                 None => return result,
             };
+            // An inverted range is corrupt; skip it instead of letting
+            // `end_lba - start_lba` underflow later (#988).
+            if end_lba < start_lba {
+                continue;
+            }
             result[found] = Some(GptPartition { start_lba, end_lba });
             found += 1;
         }
@@ -138,8 +160,8 @@ where
         Some(n) => n.min(128),
         None => return result,
     };
-    let entry_size = match read_u32_le(&gpt_header, 84) {
-        Some(s) => s.max(128) as u64,
+    let entry_size = match read_u32_le(&gpt_header, 84).and_then(valid_entry_size) {
+        Some(s) => s,
         None => return result,
     };
 
@@ -152,7 +174,10 @@ where
         }
         let sector_idx = i as u64 / entries_per_sector;
         let offset_in_sector = (i as u64 % entries_per_sector) * entry_size;
-        let lba = part_entry_lba + sector_idx;
+        let lba = match part_entry_lba.checked_add(sector_idx) {
+            Some(lba) if lba <= u32::MAX as u64 => lba,
+            _ => return result,
+        };
 
         let sector = match read_sector(lba as u32) {
             Ok(s) => s,
@@ -169,10 +194,75 @@ where
                 Some(v) => v,
                 None => return result,
             };
+            // An inverted range is corrupt; skip it instead of letting
+            // `end_lba - start_lba` underflow later (#988).
+            if end_lba < start_lba {
+                continue;
+            }
             result[found] = Some(GptPartition { start_lba, end_lba });
             found += 1;
         }
     }
 
     result
+}
+
+// ── Tests ──────────────────────────────────────────────────────────
+
+fn gpt_sector(entry_size: u32, start_lba: u64, end_lba: u64, part_type: &[u8; 16]) -> ([u8; 512], [u8; 512]) {
+    let mut header = [0u8; 512];
+    header[0..8].copy_from_slice(b"EFI PART");
+    header[72..80].copy_from_slice(&2u64.to_le_bytes()); // partition entries LBA
+    header[80..84].copy_from_slice(&1u32.to_le_bytes()); // one entry
+    header[84..88].copy_from_slice(&entry_size.to_le_bytes());
+
+    let mut entry = [0u8; 512];
+    entry[0..16].copy_from_slice(part_type);
+    entry[32..40].copy_from_slice(&start_lba.to_le_bytes());
+    entry[40..48].copy_from_slice(&end_lba.to_le_bytes());
+    (header, entry)
+}
+
+fn parse_with(header: [u8; 512], entry: [u8; 512]) -> [Option<GptPartition>; MAX_NEODOS_PARTITIONS] {
+    parse_gpt_filter(
+        |lba| match lba {
+            1 => Ok(header),
+            2 => Ok(entry),
+            _ => Err(()),
+        },
+        &PART_TYPE_NEODOS,
+    )
+}
+
+pub fn register_gpt_tests() {
+    crate::test_case!("gpt_valid_table_still_parses", {
+        let (h, e) = gpt_sector(128, 2048, 4096, &PART_TYPE_NEODOS);
+        let parts = parse_with(h, e);
+        let p = parts[0].unwrap();
+        crate::test_eq!(p.start_lba, 2048);
+        crate::test_eq!(p.end_lba, 4096);
+    });
+
+    crate::test_case!("gpt_rejects_bad_entry_size", {
+        // 0, 129, 513 and 1024 all used to reach `512 / entry_size == 0`
+        // (panic) or an inconsistent offset (#988).
+        for size in [0u32, 129, 513, 1024] {
+            let (h, e) = gpt_sector(size, 2048, 4096, &PART_TYPE_NEODOS);
+            let parts = parse_with(h, e);
+            crate::test_true!(parts[0].is_none());
+        }
+    });
+
+    crate::test_case!("gpt_rejects_inverted_range", {
+        let (h, e) = gpt_sector(128, 4096, 2048, &PART_TYPE_NEODOS);
+        let parts = parse_with(h, e);
+        crate::test_true!(parts[0].is_none());
+    });
+
+    crate::test_case!("gpt_entry_lba_overflow_rejected", {
+        let (mut h, e) = gpt_sector(128, 2048, 4096, &PART_TYPE_NEODOS);
+        h[72..80].copy_from_slice(&u64::MAX.to_le_bytes());
+        let parts = parse_with(h, e);
+        crate::test_true!(parts[0].is_none());
+    });
 }

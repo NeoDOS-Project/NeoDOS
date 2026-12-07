@@ -251,6 +251,8 @@ pub fn register_tests() {
     crate::drivers::pci::register_tests();
     crate::drivers::register_registry_tests();
     crate::fs::btree::register_btree_tests();
+    crate::fs::vfs::gpt::register_gpt_tests();
+    crate::fs::vfs::partition::register_partition_tests();
     crate::fs::freelist::register_freelist_tests();
     crate::fs::snapshot::register_snapshot_tests();
     crate::fs::neodos_dir::register_dir_tests();
