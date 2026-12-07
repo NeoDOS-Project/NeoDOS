@@ -109,6 +109,18 @@ require `force`; mounted partitions are BUSY. `neodisk create partition
 /DISK:n /TYPE:esp|neofs|msr|recovery|basic /SIZE:MB` and `delete partition
 /DISK:n N [/FORCE]` are available.
 
+### Destructive-operation safety (#496)
+
+`format`, `create partition` and `delete partition` are destructive. In
+one-shot mode they require `/YES` (or `--yes`); without it `neodisk` exits 9
+before calling the kernel, so nothing is written. `neodisk` with no arguments
+prompts `Type YES to confirm:` and accepts only the exact word `YES`.
+`/DRYRUN` (or `--dry-run`) validates the operation without writing (the kernel
+skips `write_headers`/`mkfs`), and `/FORCE` bypasses the system-disk/ESP guard
+(admin gate still applies). Mounted partitions and block devices with a
+non-zero refcount are always BUSY; force never bypasses that. Destructive
+diagnostics use exit 9 (confirmation required) and 10 (busy).
+
 Destructive integration tests (#500) and `rescan` remain; `rescan` also
 depends on #410.
 
