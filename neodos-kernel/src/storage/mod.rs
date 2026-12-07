@@ -769,4 +769,126 @@ pub fn register_tests() {
             Err(PartitionOpError::Busy)
         );
     });
+
+    crate::test_case!("storage_scratch_disk_end_to_end", {
+        // #500: discovery edges + crear -> formatear -> montar -> listar ->
+        // desmontar -> borrar on one scratch RAM disk (never the boot disk).
+        let dev_id = crate::fs::fsck::register_test_device(
+            alloc::vec![[0u8; 512]; 16384],
+        );
+        let disk = dev_id as u32;
+        let mut parts = [PartitionInfo {
+            disk: 0, number: 0, base_lba: 0, sector_count: 0,
+            type_guid: [0; 16], unique_guid: [0; 16], attributes: 0, name: [0; 72],
+        }; 8];
+        // Blank disk and a missing device.
+        crate::test_eq!(list_partitions(disk, &mut parts), 0);
+        crate::test_eq!(list_partitions(999, &mut parts), 0);
+
+        crate::globals::with_block_devices(|devs| {
+            let dev = devs.get(dev_id).unwrap();
+            crate::fs::vfs::gpt::initialize_gpt(dev, 16384).unwrap();
+            // More entries than MAX_NEODOS_PARTITIONS (4).
+            for _ in 0..6 {
+                crate::fs::vfs::gpt::create_partition(
+                    dev,
+                    crate::fs::vfs::gpt::PART_TYPE_NEODOS,
+                    1024,
+                    false,
+                )
+                .unwrap();
+            }
+        });
+        let mut many = [PartitionInfo {
+            disk: 0, number: 0, base_lba: 0, sector_count: 0,
+            type_guid: [0; 16], unique_guid: [0; 16], attributes: 0, name: [0; 72],
+        }; 8];
+        crate::test_eq!(list_partitions(disk, &mut many), 6);
+        for (i, p) in many[..6].iter().enumerate() {
+            crate::test_eq!(p.number, i as u32);
+            crate::test_eq!(p.base_lba % 2048, 0);
+        }
+        // The caller buffer bounds the result.
+        crate::test_eq!(list_partitions(disk, &mut many[..3]), 3);
+        crate::globals::with_block_devices(|devs| {
+            let dev = devs.get(dev_id).unwrap();
+            for i in 0..6 {
+                crate::fs::vfs::gpt::delete_partition(dev, i, true, false, false).unwrap();
+            }
+        });
+        crate::test_eq!(list_partitions(disk, &mut parts), 0);
+
+        // Negative cases.
+        crate::test_eq!(
+            create_partition(999, 1, 64, true, false),
+            Err(PartitionOpError::NotFound)
+        );
+        crate::test_eq!(
+            create_partition(disk, 9, 64, true, false),
+            Err(PartitionOpError::Invalid)
+        );
+        crate::test_eq!(
+            delete_partition(disk, 99, true, false),
+            Err(PartitionOpError::NotFound)
+        );
+
+        // End-to-end lifecycle on a fresh GPT entry.
+        crate::test_eq!(create_partition(disk, 1, 4096, true, false), Ok(0));
+        crate::test_eq!(list_partitions(disk, &mut parts), 1);
+        crate::test_eq!(parts[0].number, 0);
+        crate::test_eq!(parts[0].base_lba, 2048);
+
+        crate::test_eq!(
+            format_partition(disk, 0, "E2E", FormatFs::NeoFs2, true, false),
+            Ok(())
+        );
+        let probed = probe_partition(disk, parts[0].base_lba).unwrap();
+        crate::test_eq!(&probed.fs_type[..3], b"NE2");
+        crate::test_eq!(&probed.label[..probed.label_len as usize], b"E2E");
+
+        let mut vols = [VolumeInfo {
+            letter: 0, disk: 0, partition: 0, fs_type: [0; 8],
+            label_len: 0, label: [0; 31], total_sectors: 0,
+        }; 8];
+        let n = list_volumes(&mut vols);
+        crate::test_true!(vols[..n].iter().any(|v| {
+            v.letter == 0
+                && v.disk == disk
+                && v.partition == 0
+                && &v.fs_type[..3] == b"NE2"
+                && &v.label[..v.label_len as usize] == b"E2E"
+        }));
+
+        let letter = mount_partition(disk, 0, Some('G')).unwrap();
+        crate::test_eq!(letter, 'G');
+        let mut mounts = [MountInfo {
+            letter: 0, fs_type: [0; 8], device_len: 0, device: [0; 63],
+        }; 8];
+        let n = list_mounts(&mut mounts);
+        crate::test_true!(mounts[..n].iter().any(|m| {
+            m.letter == b'G'
+                && &m.fs_type[..8] == b"NEODOSFS"
+                && core::str::from_utf8(&m.device[..m.device_len as usize])
+                    .map(|d| d.ends_with("Partition0"))
+                    .unwrap_or(false)
+        }));
+        let mut vols = [VolumeInfo {
+            letter: 0, disk: 0, partition: 0, fs_type: [0; 8],
+            label_len: 0, label: [0; 31], total_sectors: 0,
+        }; 8];
+        let n = list_volumes(&mut vols);
+        crate::test_true!(vols[..n].iter().any(|v| {
+            v.letter == b'G' && &v.fs_type[..3] == b"NE2"
+        }));
+
+        crate::test_eq!(unmount_letter('G'), Ok(()));
+        crate::test_eq!(delete_partition(disk, 0, true, false), Ok(()));
+        crate::test_eq!(list_partitions(disk, &mut parts), 0);
+        crate::test_eq!(
+            format_partition(disk, 0, "E2E", FormatFs::NeoFs2, true, false),
+            Err(FormatError::NotFound)
+        );
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
 }

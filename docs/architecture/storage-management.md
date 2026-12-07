@@ -121,8 +121,20 @@ skips `write_headers`/`mkfs`), and `/FORCE` bypasses the system-disk/ESP guard
 non-zero refcount are always BUSY; force never bypasses that. Destructive
 diagnostics use exit 9 (confirmation required) and 10 (busy).
 
-Destructive integration tests (#500) and `rescan` remain; `rescan` also
-depends on #410.
+### Integration harness (#500)
+
+The kernel suite runs a scratch RAM-disk end-to-end scenario without touching
+the boot disk: blank disk and missing device, an empty GPT, six partitions
+(more than `MAX_NEODOS_PARTITIONS`), bounded output buffers, alignment and
+numbering, then `create -> format NE2 -> probe/list -> mount -> list mounts and
+volumes -> unmount -> delete`. It also checks `NOT_FOUND` for a missing
+partition/device and `INVALID` for an unknown partition type. The Storage
+read-model entries are versioned (`version`/`size`, like `ProcessSnapshot`):
+`libneodos` asserts the wire sizes at compile time and rejects entries whose
+header does not match, and `neodisk /CONTRACTTEST` covers the destructive gate
+and every documented exit-code mapping without opening a device.
+
+`rescan` remains and depends on #410.
 
 ## Pending
 
