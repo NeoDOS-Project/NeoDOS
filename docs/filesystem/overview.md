@@ -124,11 +124,23 @@ implementations for read-only or simple filesystems.
 pub struct Vfs {
     pub drives: [Option<Box<dyn FileSystem>>; 26],  // O(1) A:-Z:
     pub mounts: [Option<Mount>; MAX_SUBDIR_MOUNTS],   // MAX_SUBDIR_MOUNTS = 8
+    lookup: [LookupEntry; 256],                       // (#84) inline cache
+    generations: [u32; 26],                           // per-drive invalidation
 }
 ```
 
 Path resolution via `walk_components()`: parses drive letter (`C:\path` -> C, \path),
 then walks each component with `.` and `..` resolution, traversing mount points.
+
+Component lookups go through an inline lookup cache (#84): key
+`(drive, parent inode, name)` → `VfsNode`, LRU eviction by tick, capacity 256
+with no heap allocation (resolution runs under the VFS lock). Invalidation is
+per drive via a generation counter bumped on mount/unmount, create, mkdir,
+remove and rename; a write drops only the entries for that inode (its size
+changed); `mount_at_path`/`unmount_path` drop everything. The limit is
+configurable from 0 (disabled) to 256 with `set_lookup_cache_limit`, and
+`lookup_cache_stats()` exposes hits/misses. Misses are never cached, so a
+later create is visible immediately.
 
 ### Mount Manager
 
