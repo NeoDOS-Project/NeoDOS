@@ -167,7 +167,7 @@ pub fn dir_lookup(io: &impl BTreeIO, dir_root_lba: u64, name: &str) -> Option<Di
 pub fn dir_readdir(io: &impl BTreeIO, dir_root_lba: u64, index: usize) -> Option<DirEntryV2> {
     let mut i = 0usize;
     let mut result: Option<DirEntryV2> = None;
-    BTree::walk(io, dir_root_lba, &mut |entry: &BTreeEntry| {
+    let _ = BTree::walk(io, dir_root_lba, &mut |entry: &BTreeEntry| {
         if i == index {
             result = Some(DirEntryV2::from_btree_entry(entry));
         }
@@ -179,7 +179,7 @@ pub fn dir_readdir(io: &impl BTreeIO, dir_root_lba: u64, index: usize) -> Option
 /// Contar entradas de un directorio.
 pub fn dir_count(io: &impl BTreeIO, dir_root_lba: u64) -> usize {
     let mut count = 0usize;
-    BTree::walk(io, dir_root_lba, &mut |_| { count += 1; });
+    let _ = BTree::walk(io, dir_root_lba, &mut |_| { count += 1; });
     count
 }
 

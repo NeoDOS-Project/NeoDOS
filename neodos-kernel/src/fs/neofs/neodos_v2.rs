@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use alloc::string::String;
 use crate::vfs::io::IoStack;
@@ -413,17 +414,33 @@ impl NeoDosFsV2 {
             // bloque que el árbol referencia, el siguiente `alloc` lo
             // reasignaría y rompería un fichero. Reconstruir es barato y deja
             // el volumen en un estado seguro (#753).
-            if let Some(b) = fs.first_inconsistent_free_block() {
-                kwarn!(
-                    crate::log::LogSubsys::Fs,
-                    "ne2: bloque {} vivo y marcado libre; reconstruyendo la free list",
-                    b
-                );
-                loaded = false;
+            match fs.first_inconsistent_free_block() {
+                Ok(Some(b)) => {
+                    kwarn!(
+                        crate::log::LogSubsys::Fs,
+                        "ne2: bloque {} vivo y marcado libre; reconstruyendo la free list",
+                        b
+                    );
+                    loaded = false;
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    kerror!(
+                        crate::log::LogSubsys::Fs,
+                        "ne2: volumen corrupto (ciclo/profundidad); se rechaza el montaje"
+                    );
+                    return Err(());
+                }
             }
         }
         if !loaded {
-            fs.recover_freelist();
+            if fs.recover_freelist().is_err() {
+                kerror!(
+                    crate::log::LogSubsys::Fs,
+                    "ne2: volumen corrupto; free list no reconstruible, se rechaza el montaje"
+                );
+                return Err(());
+            }
         }
 
         Ok(fs)
@@ -595,13 +612,18 @@ impl NeoDosFsV2 {
 
     /// Todos los bloques alcanzables desde las raíces vivas (directorios,
     /// extents de datos y árboles de snapshots), ordenados y sin duplicados.
-    fn live_blocks(&self) -> Vec<u64> {
+    ///
+    /// Devuelve `None` si el volumen está corrupto (ciclo en el B-tree,
+    /// profundidad anómala o más raíces de directorio que bloques): en ese
+    /// caso el llamante no debe reconstruir la free list, porque los bloques
+    /// no visitados se marcarían libres y se reutilizarían (#986/#987).
+    fn live_blocks(&self) -> Option<Vec<u64>> {
         let mut used: Vec<u64> = alloc::vec![0, 1];
         let mut pending: Vec<u64> = Vec::new();
         // Un árbol corrupto puede encadenar directorios en ciclo (`.`/`..` o
         // una entrada que apunta a su propia raíz): sin este conjunto el
         // recorrido no termina.
-        let mut visited: Vec<u64> = Vec::new();
+        let mut visited: BTreeSet<u64> = BTreeSet::new();
         if self.sb.root_btree_lba != 0 {
             pending.push(self.sb.root_btree_lba);
         }
@@ -612,14 +634,21 @@ impl NeoDosFsV2 {
             }
         }
         while let Some(dir_root) = pending.pop() {
-            if dir_root == 0 || visited.contains(&dir_root) {
+            if dir_root == 0 || !visited.insert(dir_root) {
                 continue;
             }
-            if visited.len() >= 65536 {
-                break;
+            // Cada raíz de directorio ocupa un bloque del volumen; más raíces
+            // distintas que bloques solo puede venir de una imagen corrupta.
+            if visited.len() as u64 > self.sb.num_blocks {
+                kerror!(
+                    crate::log::LogSubsys::Fs,
+                    "ne2: más raíces de directorio que bloques; free list no reconstruible"
+                );
+                return None;
             }
-            visited.push(dir_root);
-            self.collect_directory_blocks(dir_root, &mut used, &mut pending);
+            if !self.collect_directory_blocks(dir_root, &mut used, &mut pending) {
+                return None;
+            }
         }
         // El nodo de la tabla de snapshots también está en uso.
         if self.sb.snapshot_table_lba != 0 {
@@ -631,22 +660,31 @@ impl NeoDosFsV2 {
         // `freelist_lba = 0`) y la primera asignación del siguiente montaje
         // reutiliza sus bloques: los perfiles pierden su DACL.
         let security_root = self.sb.security_lba();
-        if security_root != 0 {
-            BTree::walk_lbas(self, security_root, &mut |lba| used.push(lba));
+        if security_root != 0
+            && BTree::walk_lbas(self, security_root, &mut |lba| used.push(lba)).is_err()
+        {
+            kerror!(
+                crate::log::LogSubsys::Fs,
+                "ne2: árbol de seguridad corrupto; free list no reconstruible"
+            );
+            return None;
         }
         used.sort_unstable();
         used.dedup();
-        used
+        Some(used)
     }
 
     /// Primer bloque que el árbol referencia y la free list da por libre.
-    fn first_inconsistent_free_block(&self) -> Option<u64> {
-        for lba in self.live_blocks() {
+    ///
+    /// `Ok(None)` means the trees are consistent; `Err(())` means the volume
+    /// itself is corrupt (cycle/overflow) and must not be mounted (#986).
+    fn first_inconsistent_free_block(&self) -> Result<Option<u64>, ()> {
+        for lba in self.live_blocks().ok_or(())? {
             if lba >= 2 && self.freelist.contains(lba) {
-                return Some(lba);
+                return Ok(Some(lba));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Reconstruir la free list como complemento de los bloques vivos.
@@ -655,19 +693,26 @@ impl NeoDosFsV2 {
     /// extents de datos, los bloques 0/1, el nodo de la tabla de snapshots y
     /// los árboles de los snapshots. Necesario porque la free list no se
     /// persiste en cada guardado (lazy).
-    fn recover_freelist(&mut self) {
+    fn recover_freelist(&mut self) -> Result<(), ()> {
         let total = self.sb.num_blocks;
-        let used = self.live_blocks();
+        let used = self.live_blocks().ok_or(())?;
         self.freelist = FreeList::from_used(&used, total);
         self.freelist_chain.clear();
         // Reconstruida: no hace falta persistirla (se reconstruirá al montar).
         self.freelist.dirty = false;
+        Ok(())
     }
 
     /// Marcar los bloques usados por el B-tree de `dir_root` y encolar los
     /// subdirectorios encontrados para su propio recorrido.
-    fn collect_directory_blocks(&self, dir_root: u64, used: &mut Vec<u64>, pending: &mut Vec<u64>) {
-        BTree::walk_lbas(self, dir_root, &mut |lba| used.push(lba));
+    fn collect_directory_blocks(&self, dir_root: u64, used: &mut Vec<u64>, pending: &mut Vec<u64>) -> bool {
+        if BTree::walk_lbas(self, dir_root, &mut |lba| used.push(lba)).is_err() {
+            kerror!(
+                crate::log::LogSubsys::Fs,
+                "ne2: B-tree de directorio corrupto (ciclo/profundidad)"
+            );
+            return false;
+        }
         BTree::walk(self, dir_root, &mut |entry| {
             let e = DirEntryV2::from_btree_entry(entry);
             if e.extent_lba != 0 && e.extent_count > 0 {
@@ -679,7 +724,7 @@ impl NeoDosFsV2 {
             if e.is_dir() && e.extent_lba != 0 && e.extent_lba != dir_root {
                 pending.push(e.extent_lba);
             }
-        });
+        }).is_ok()
     }
 
     fn alloc_inum(&mut self) -> u32 {
@@ -1337,7 +1382,7 @@ impl FileSystem for NeoDosFsV2 {
         // #970: blocks reachable from the snapshot root may have been queued
         // as COW garbage by writes made after the snapshot. They become live
         // again with the restore; never free them on purge/reclaim.
-        let live = self.live_blocks();
+        let live = self.live_blocks().ok_or(VfsError::IOError)?;
         self.cow_garbage.retain(|(lba, len)| {
             !(*lba..lba.saturating_add(*len as u64))
                 .any(|block| live.binary_search(&block).is_ok())
@@ -3093,6 +3138,88 @@ pub fn register_neodos_v2_tests() {
         crate::test_eq!(fs.freelist.total_free(), after_first);
         crate::test_true!(fs.lookup(0, "R.BIN").is_ok());
 
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_mount_rejects_btree_cycle", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "CYCLE").unwrap();
+
+        // Root internal node at block 1 whose only child is block 1 itself.
+        let mut node = BTreeNode::new(NodeType::Internal);
+        node.entries.push(crate::fs::btree::BTreeEntry {
+            key: Vec::new(),
+            value: 1u64.to_le_bytes().to_vec(),
+        });
+        let mut buf = [0u8; NODE_SIZE];
+        node.serialize(&mut buf).unwrap();
+        for i in 0..8usize {
+            let mut sec = [0u8; 512];
+            sec.copy_from_slice(&buf[i * 512..(i + 1) * 512]);
+            io.write_sector(8 + i as u64, &sec).unwrap();
+        }
+        // Drop the persisted free list so the mount has to walk the tree.
+        let mut sb_sec = io.read_sector(0).unwrap();
+        sb_sec[88..96].copy_from_slice(&0u64.to_le_bytes()); // freelist_lba
+        // Rewrite the superblock with a fresh CRC.
+        let mut sb: SuperblockNE2 = unsafe { core::ptr::read_unaligned(sb_sec.as_ptr() as *const _) };
+        let crc = superblock_crc(&sb).to_le_bytes();
+        sb.reserved[..4].copy_from_slice(&crc);
+        let raw = unsafe { core::slice::from_raw_parts(&sb as *const _ as *const u8, 512) };
+        let mut sector = [0u8; 512];
+        sector.copy_from_slice(raw);
+        io.write_sector(0, &sector).unwrap();
+        invalidate_cache(&io, 0, 24);
+
+        crate::test_true!(NeoDosFsV2::new(io).is_err());
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_mount_rejects_more_roots_than_blocks", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "ROOTS").unwrap();
+
+        // Root leaf with 8 directory entries pointing at fake roots. With a
+        // volume of 4 blocks the traversal sees more distinct roots than
+        // blocks and must refuse to rebuild the free list (#987).
+        let mut root = BTreeNode::new(NodeType::Leaf);
+        for i in 0..8u64 {
+            let name = alloc::format!("D{}", i);
+            let mut entry = DirEntryV2::new_dir(&name);
+            entry.extent_lba = 100 + i;
+            entry.extent_count = 1;
+            let mut ebuf = [0u8; DIRENTRY_SIZE];
+            entry.serialize(&mut ebuf).unwrap();
+            root.entries.push(crate::fs::btree::BTreeEntry {
+                key: name.into_bytes(),
+                value: ebuf.to_vec(),
+            });
+        }
+        let mut buf = [0u8; NODE_SIZE];
+        root.serialize(&mut buf).unwrap();
+        for i in 0..8usize {
+            let mut sec = [0u8; 512];
+            sec.copy_from_slice(&buf[i * 512..(i + 1) * 512]);
+            io.write_sector(8 + i as u64, &sec).unwrap();
+        }
+
+        let mut sb_sec = io.read_sector(0).unwrap();
+        let mut sb: SuperblockNE2 = unsafe { core::ptr::read_unaligned(sb_sec.as_ptr() as *const _) };
+        sb.num_blocks = 4;
+        sb.freelist_lba = 0;
+        let crc = superblock_crc(&sb).to_le_bytes();
+        sb.reserved[..4].copy_from_slice(&crc);
+        sb_sec = [0u8; 512];
+        let raw = unsafe { core::slice::from_raw_parts(&sb as *const _ as *const u8, 512) };
+        sb_sec.copy_from_slice(raw);
+        io.write_sector(0, &sb_sec).unwrap();
+        invalidate_cache(&io, 0, 24);
+
+        crate::test_true!(NeoDosFsV2::new(io).is_err());
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 }

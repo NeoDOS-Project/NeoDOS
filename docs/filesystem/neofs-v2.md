@@ -147,6 +147,18 @@ partición) y que `root_btree_lba`, `freelist_lba`, `snapshot_table_lba` y la
 raíz de seguridad caigan en `[1, num_blocks)`. Un superbloque corrupto falla el
 mount en vez de montar en RW y liberar bloques vivos.
 
+Recorrer el B-tree es seguro frente a imágenes manipuladas (#986): `walk` y
+`walk_lbas` mantienen un conjunto de nodos visitados y una cota de profundidad,
+de modo que un nodo que se apunta a sí mismo o un ciclo A→B→A termina con
+`WalkError::Cycle`/`TooDeep` en vez de desbordar la pila. `lookup` también está
+acotado. `live_blocks` propaga ese error y el mount lo trata como corrupción:
+rechaza montar en vez de reconstruir la free list con bloques no visitados.
+
+La reconstrucción no tiene un tope fijo de raíces (#987): el límite es la
+geometría del volumen. Si aparecen más raíces de directorio distintas que
+`num_blocks`, el volumen es inconsistente y el mount falla; nunca se corta el
+recorrido en silencio para luego marcar como libres los directorios restantes.
+
 Asignación **best-fit**: se elige la región libre más pequeña que quepa y se
 divide si es mayor de lo pedido. `free()` fusiona con las regiones adyacentes
 izquierda/derecha.

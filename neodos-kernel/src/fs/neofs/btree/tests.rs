@@ -77,7 +77,7 @@ pub fn register_btree_tests() {
             r = BTree::insert(&mut io, r, k.as_slice(), k.as_slice()).unwrap();
         }
         let mut walked = Vec::new();
-        BTree::walk(&io, r, &mut |e| walked.push(e.key.clone()));
+        let _ = BTree::walk(&io, r, &mut |e| walked.push(e.key.clone()));
         let walked_str: Vec<&str> = walked.iter().map(|k| core::str::from_utf8(k).unwrap()).collect();
         crate::test_eq!(walked_str, ["a", "b", "c", "d", "e", "f"]);
     });
@@ -113,7 +113,7 @@ pub fn register_btree_tests() {
         // Walk should visit all entries in order
         let mut count = 0;
         let mut prev_key: Option<Vec<u8>> = None;
-        BTree::walk(&io, r, &mut |e| {
+        let _ = BTree::walk(&io, r, &mut |e| {
             if let Some(ref p) = prev_key {
                 if e.key.as_slice() <= p.as_slice() {
                     // Force test failure via panic
@@ -238,7 +238,7 @@ pub fn register_btree_tests() {
         }
         // Walk count
         let mut count = 0;
-        BTree::walk(&io, r, &mut |_| count += 1);
+        let _ = BTree::walk(&io, r, &mut |_| count += 1);
         crate::test_eq!(count, n);
     });
 
@@ -359,7 +359,7 @@ pub fn register_btree_tests() {
         crate::test_eq!(BTree::lookup(&io, r, last_k.as_bytes()), Some(last_v.as_bytes().to_vec()));
         // Walk should have exactly 1 entry
         let mut count = 0;
-        BTree::walk(&io, r, &mut |_| count += 1);
+        let _ = BTree::walk(&io, r, &mut |_| count += 1);
         crate::test_eq!(count, 1);
     });
 
@@ -386,7 +386,7 @@ pub fn register_btree_tests() {
             crate::test_eq!(BTree::lookup(&io, r, k.as_bytes()), Some(value.clone()));
         }
         let mut count = 0;
-        BTree::walk(&io, r, &mut |_| count += 1);
+        let _ = BTree::walk(&io, r, &mut |_| count += 1);
         crate::test_eq!(count, 60);
 
         // Borrar 40 (fuerza merges/borrows) y comprobar las 20 restantes.
@@ -396,11 +396,84 @@ pub fn register_btree_tests() {
             r = nr.unwrap_or(0);
         }
         let mut count = 0;
-        BTree::walk(&io, r, &mut |_| count += 1);
+        let _ = BTree::walk(&io, r, &mut |_| count += 1);
         crate::test_eq!(count, 20);
         for i in 40..60u32 {
             let k = format!("f{:04}", i);
             crate::test_true!(BTree::lookup(&io, r, k.as_bytes()).is_some());
         }
+    });
+
+    // ── Ciclos y profundidad (#986) ───────────────────────────────
+
+    /// Store a node at a fixed LBA, bypassing the allocator.
+    fn put_node(io: &mut MemBTreeIO, lba: u64, node: &BTreeNode) {
+        let mut buf = [0u8; NODE_SIZE];
+        node.serialize(&mut buf).unwrap();
+        io.nodes.push((lba, buf));
+    }
+
+    fn internal_pointing_to(lba: u64, child: u64) -> BTreeNode {
+        let mut node = BTreeNode::new(NodeType::Internal);
+        node.entries.push(BTreeEntry {
+            key: Vec::new(),
+            value: child.to_le_bytes().to_vec(),
+        });
+        node
+    }
+
+    crate::test_case!("btree_walk_lbas_cycle_terminates", {
+        let mut io = MemBTreeIO::new();
+        put_node(&mut io, 5, &internal_pointing_to(5, 5));
+        let mut seen = Vec::new();
+        let r = BTree::walk_lbas(&io, 5, &mut |lba| seen.push(lba));
+        crate::test_eq!(r, Err(WalkError::Cycle));
+        crate::test_eq!(seen, [5]);
+    });
+
+    crate::test_case!("btree_walk_cycle_terminates", {
+        let mut io = MemBTreeIO::new();
+        put_node(&mut io, 5, &internal_pointing_to(5, 5));
+        let r = BTree::walk(&io, 5, &mut |_| {});
+        crate::test_eq!(r, Err(WalkError::Cycle));
+    });
+
+    crate::test_case!("btree_walk_indirect_cycle_terminates", {
+        // A→B→A
+        let mut io = MemBTreeIO::new();
+        put_node(&mut io, 5, &internal_pointing_to(5, 6));
+        put_node(&mut io, 6, &internal_pointing_to(6, 5));
+        let r = BTree::walk_lbas(&io, 5, &mut |_| {});
+        crate::test_eq!(r, Err(WalkError::Cycle));
+    });
+
+    crate::test_case!("btree_walk_deep_tree_terminates", {
+        // 70 internal nodes in a chain: depth exceeds WALK_MAX_DEPTH (64).
+        let mut io = MemBTreeIO::new();
+        for lba in 1..=70u64 {
+            put_node(&mut io, lba, &internal_pointing_to(lba, lba + 1));
+        }
+        put_node(&mut io, 71, &BTreeNode::new(NodeType::Leaf));
+        let r = BTree::walk_lbas(&io, 1, &mut |_| {});
+        crate::test_eq!(r, Err(WalkError::TooDeep));
+    });
+
+    crate::test_case!("btree_walk_valid_tree_not_regressed", {
+        let mut io = MemBTreeIO::new();
+        let mut r = 0;
+        for i in 0..60u32 {
+            let k = format!("v{:04}", i);
+            r = BTree::insert(&mut io, r, k.as_bytes(), k.as_bytes()).unwrap();
+        }
+        crate::test_eq!(BTree::walk_lbas(&io, r, &mut |_| {}), Ok(()));
+        let mut count = 0;
+        crate::test_eq!(BTree::walk(&io, r, &mut |_| count += 1), Ok(()));
+        crate::test_eq!(count, 60);
+    });
+
+    crate::test_case!("btree_lookup_cycle_terminates", {
+        let mut io = MemBTreeIO::new();
+        put_node(&mut io, 5, &internal_pointing_to(5, 5));
+        crate::test_eq!(BTree::lookup(&io, 5, b"any"), None);
     });
 }

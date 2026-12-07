@@ -167,6 +167,11 @@ pub struct PartitionInfo {
 GPT parsing identifies `PART_TYPE_ESP` and `PART_TYPE_NEODOS` GUIDs.
 `find_all_esp_partitions()` discovers the ESP partition(s) on a device.
 
+The parser rejects corrupt tables instead of panicking (#988): the entry size
+must be 128-512 bytes and divide a sector, partition-entry LBAs are
+overflow-checked, and an entry whose `end_lba` precedes its `start_lba` is
+skipped (the sector count uses `checked_sub`).
+
 ## FAT32
 
 Source: `src/fs/fat32.rs`. ESP partition mounted on `A:` for UEFI boot
