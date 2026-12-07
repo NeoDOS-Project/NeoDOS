@@ -182,6 +182,12 @@ chain walk validates `2 <= cluster < 2 + data_clusters` and bounds the number of
 hops to the cluster count, so a corrupt or cyclic FAT chain returns `NotFound`
 instead of underflowing or spinning with the VFS lock held (#1003).
 
+`lookup`/`readdir` cache the directory-entry metadata (mode and size) for the
+inode, since a FAT32 inode is just its start cluster. `stat` answers with that
+real size instead of 0, and `read`/`read_file` clamp to it so the padding of the
+last cluster is never returned (#974). An empty file still shares inode `0`
+with the root directory (tracked in #1067).
+
 FAT32 repairs write every FAT copy (`num_fats`) and update the FSInfo free
 count/next-free hint; `check` compares the mirrored FATs and reports a
 divergence (#1046). Repair is skipped when the walk was incomplete or the

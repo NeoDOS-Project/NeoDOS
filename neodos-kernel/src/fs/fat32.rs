@@ -67,9 +67,18 @@ pub struct DirEntry {
     pub size: u32,
 }
 
+/// Direct-mapped inode metadata cache: `(inode, mode, size)`.
+///
+/// FAT32 inodes are the entry's start cluster and carry no size of their own;
+/// `stat` used to answer 0 for every file (#974). `lookup`/`readdir` fill this
+/// cache (FAT32 is read-only in this driver, so the metadata is immutable) and
+/// `stat`/`read` consult it. Inode 0 is the root directory and is never cached.
+const META_CACHE_LEN: usize = 512;
+
 pub struct Fat32Driver {
     pub boot_sector: BootSector,
     io_stack: IoStack,
+    meta_cache: [Option<(u32, u16, u32)>; META_CACHE_LEN],
 }
 
 impl Fat32Driver {
@@ -87,11 +96,31 @@ impl Fat32Driver {
                 kdebug!(LogSubsys::Fat32, "  Clusters: {} sectors, FAT: {} sectors",
                     bs.sectors_per_cluster, bs.sectors_per_fat);
                 kdebug!(LogSubsys::Fat32, "  Root cluster: {}", bs.root_cluster);
-                return Ok(Fat32Driver { boot_sector: bs, io_stack });
+                return Ok(Fat32Driver {
+                    boot_sector: bs,
+                    io_stack,
+                    meta_cache: [None; META_CACHE_LEN],
+                });
             }
         }
 
         Err(Fat32Error::NotFat32)
+    }
+
+    fn cache_meta(&mut self, inode: u32, mode: u16, size: u32) {
+        if inode == 0 {
+            return;
+        }
+        self.meta_cache[inode as usize % META_CACHE_LEN] = Some((inode, mode, size));
+    }
+
+    fn cached_meta(&self, inode: u32) -> Option<(u16, u32)> {
+        if inode == 0 {
+            return None;
+        }
+        self.meta_cache[inode as usize % META_CACHE_LEN]
+            .filter(|e| e.0 == inode)
+            .map(|e| (e.1, e.2))
     }
 
     pub(crate) fn read_sector(&self, lba: u32) -> Result<[u8; 512], Fat32Error> {
@@ -500,7 +529,8 @@ impl Fat32Driver {
         if entry.is_directory {
             return Err(Fat32Error::IsDirectory);
         }
-        self.read_file_by_cluster(entry.cluster, buf)
+        let n = self.read_file_by_cluster(entry.cluster, buf)?;
+        Ok(n.min(entry.size as usize))
     }
 
     pub fn read_file_by_path(&self, path: &str, buf: &mut [u8]) -> Result<usize, Fat32Error> {
@@ -508,7 +538,8 @@ impl Fat32Driver {
         if entry.is_directory {
             return Err(Fat32Error::IsDirectory);
         }
-        self.read_file_by_cluster(entry.cluster, buf)
+        let n = self.read_file_by_cluster(entry.cluster, buf)?;
+        Ok(n.min(entry.size as usize))
     }
 }
 
@@ -530,8 +561,12 @@ impl FileSystem for Fat32Driver {
         crate::serial_println!("[FAT32_READ] alloc {} bytes", buf.len() + offset as usize);
         let mut temp_buf = alloc::vec![0u8; buf.len() + offset as usize];
         crate::serial_println!("[FAT32_READ] alloc OK, read_file_by_cluster inode={}", inode);
-        let read = self.read_file_by_cluster(inode, &mut temp_buf)?;
-
+        let mut read = self.read_file_by_cluster(inode, &mut temp_buf)?;
+        // The cluster chain is rounded up to whole clusters; never report or
+        // copy the padding beyond the directory entry's size (#974).
+        if let Some((_, size)) = self.cached_meta(inode) {
+            read = read.min(size as usize);
+        }
 
         if offset as usize >= read {
             return Ok(0);
@@ -551,10 +586,12 @@ impl FileSystem for Fat32Driver {
     fn lookup(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {
         let name_11 = Self::name_to_11byte(name.as_bytes());
         let entry = self.find_entry_in_directory(dir_inode, &name_11)?;
+        let mode = if entry.is_directory { MODE_DIR } else { MODE_FILE };
+        self.cache_meta(entry.cluster, mode, entry.size);
 
         Ok(VfsNode {
             inode: entry.cluster,
-            mode: if entry.is_directory { MODE_DIR } else { MODE_FILE },
+            mode,
             size: entry.size,
         })
     }
@@ -607,11 +644,13 @@ impl FileSystem for Fat32Driver {
                             }
                         }
 
+                        let mode = if entry.is_directory { MODE_DIR } else { MODE_FILE };
+                        self.cache_meta(entry.cluster, mode, entry.size);
                         return Ok(Some(VfsDirEntry {
                             name,
                             node: VfsNode {
                                 inode: entry.cluster,
-                                mode: if entry.is_directory { MODE_DIR } else { MODE_FILE },
+                                mode,
                                 size: entry.size,
                             }
                         }));
@@ -646,10 +685,14 @@ impl FileSystem for Fat32Driver {
                 size: 0,
             });
         }
+        // Metadata comes from the directory entry cached by `lookup`/`readdir`.
+        // Without it we cannot know the size; report an empty file rather than
+        // a fabricated one, but every VFS path resolves through those calls.
+        let (mode, size) = self.cached_meta(inode).unwrap_or((MODE_FILE, 0));
         Ok(VfsNode {
             inode,
-            mode: MODE_FILE,
-            size: 0,
+            mode,
+            size,
         })
     }
 

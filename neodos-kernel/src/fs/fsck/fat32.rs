@@ -386,6 +386,63 @@ fn build_fat32_image() -> alloc::vec::Vec<[u8; 512]> {
     sectors
 }
 
+/// FAT32 image with files of 0, 1, 512 and 4097 bytes (#974).
+///
+/// Layout: 1 reserved sector, 1 FAT, 1 sector/cluster; root at cluster 2,
+/// data clusters 3 (ONE), 4 (MID) and 5..=13 (BIG).
+fn build_fat32_sizes_image() -> alloc::vec::Vec<[u8; 512]> {
+    let mut sectors = alloc::vec![[0u8; 512]; 40];
+    let bs = &mut sectors[0];
+    bs[11..13].copy_from_slice(&512u16.to_le_bytes());
+    bs[13] = 1; // sectors/cluster
+    bs[14..16].copy_from_slice(&1u16.to_le_bytes()); // reserved
+    bs[16] = 1; // num FATs
+    bs[32..36].copy_from_slice(&40u32.to_le_bytes());
+    bs[36..40].copy_from_slice(&1u32.to_le_bytes()); // sectors/FAT
+    bs[44..48].copy_from_slice(&2u32.to_le_bytes()); // root cluster
+    bs[71..82].copy_from_slice(b"TESTVOL    ");
+    bs[82..90].copy_from_slice(b"FAT32   ");
+    bs[510] = 0x55;
+    bs[511] = 0xAA;
+
+    set_fat(&mut sectors[1], 0, 0x0FFF_FFF8);
+    set_fat(&mut sectors[1], 1, 0x0FFF_FFFF);
+    set_fat(&mut sectors[1], 2, 0x0FFF_FFFF); // root
+    set_fat(&mut sectors[1], 3, 0x0FFF_FFFF); // ONE
+    set_fat(&mut sectors[1], 4, 0x0FFF_FFFF); // MID
+    for cluster in 5..13 {
+        set_fat(&mut sectors[1], cluster, cluster + 1);
+    }
+    set_fat(&mut sectors[1], 13, 0x0FFF_FFFF); // BIG tail
+
+    let files: [(&[u8; 11], u32, u32); 4] = [
+        (b"EMPTY   TXT", 0, 0),
+        (b"ONE     TXT", 3, 1),
+        (b"MID     TXT", 4, 512),
+        (b"BIG     TXT", 5, 4097),
+    ];
+    for (i, (name, cluster, size)) in files.iter().enumerate() {
+        let off = i * 32;
+        let root = &mut sectors[2];
+        root[off..off + 11].copy_from_slice(*name);
+        root[off + 11] = 0x20; // archive
+        root[off + 26..off + 28].copy_from_slice(&(*cluster as u16).to_le_bytes());
+        root[off + 28..off + 32].copy_from_slice(&size.to_le_bytes());
+    }
+
+    // Data: ONE at LBA 3, MID at LBA 4, BIG in LBAs 5..=13.
+    sectors[3][0] = b'A';
+    for i in 0..512 {
+        sectors[4][i] = (i & 0xFF) as u8;
+    }
+    for (k, lba) in (5..14).enumerate() {
+        for j in 0..512 {
+            sectors[lba][j] = ((k * 512 + j) & 0xFF) as u8;
+        }
+    }
+    sectors
+}
+
 fn set_fat(sector: &mut [u8; 512], cluster: u32, value: u32) {
     let off = cluster as usize * 4;
     sector[off..off + 4].copy_from_slice(&value.to_le_bytes());
@@ -536,6 +593,9 @@ pub fn register_tests() {
         // data_start = reserved(1) + FAT(1) = 2; cluster 3 starts at LBA 4.
         sectors[4][..8].copy_from_slice(b"ABCDEFGH");
         sectors[5][0] = b'Z';
+        // The file is 513 bytes so the 513-byte read is not clamped by the
+        // entry size (#974) and still exercises the partial-tail bounce.
+        sectors[2][28..32].copy_from_slice(&513u32.to_le_bytes());
 
         let dev_id = crate::fs::fsck::register_test_device(sectors);
         let io = IoStack::new(dev_id);
@@ -711,6 +771,75 @@ pub fn register_tests() {
         crate::test_true!(checked.errors >= 1);
         let repaired = fs.repair();
         crate::test_eq!(repaired.repaired, 0);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #974: `stat` must return the directory-entry size, not 0.
+    crate::test_case!("fat32_stat_matches_lookup_resolve_and_readdir", {
+        use crate::fs::vfs::Vfs;
+
+        let dev_id = crate::fs::fsck::register_test_device(build_fat32_sizes_image());
+        let io = IoStack::new(dev_id);
+        let mut fs = Fat32Driver::new(io).unwrap();
+
+        for (name, size) in [
+            ("EMPTY.TXT", 0u32),
+            ("ONE.TXT", 1),
+            ("MID.TXT", 512),
+            ("BIG.TXT", 4097),
+        ] {
+            let node = fs.lookup(0, name).unwrap();
+            crate::test_eq!(node.size, size);
+            crate::test_eq!(fs.stat(node.inode).unwrap().size, size);
+        }
+        for i in 0..4 {
+            let entry = fs.readdir(0, i).unwrap().unwrap();
+            crate::test_eq!(fs.stat(entry.node.inode).unwrap().size, entry.node.size);
+        }
+
+        let mut vfs = Vfs::new();
+        vfs.mount('A', alloc::boxed::Box::new(fs)).unwrap();
+        let (drive, node) = vfs.resolve_path("A:\\BIG.TXT").unwrap();
+        crate::test_eq!(node.size, 4097);
+        let mut buf = [0u8; 8192];
+        let n = vfs.read(drive, node.inode, 0, &mut buf).unwrap();
+        crate::test_eq!(n, 4097);
+        crate::test_eq!(buf[4096], 0);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #974: reads must stop at the entry size instead of returning the
+    // padding of the last cluster.
+    crate::test_case!("fat32_read_never_returns_padding", {
+        let dev_id = crate::fs::fsck::register_test_device(build_fat32_sizes_image());
+        let io = IoStack::new(dev_id);
+        let mut fs = Fat32Driver::new(io).unwrap();
+
+        let big = fs.lookup(0, "BIG.TXT").unwrap().inode;
+        let mut full = alloc::vec![0u8; 8192];
+        crate::test_eq!(fs.read(big, 0, &mut full).unwrap(), 4097);
+        for i in 0..4097 {
+            crate::test_eq!(full[i], (i & 0xFF) as u8);
+        }
+
+        let mut tail = alloc::vec![0u8; 200];
+        crate::test_eq!(fs.read(big, 4000, &mut tail).unwrap(), 97);
+        for i in 0..97 {
+            crate::test_eq!(tail[i], ((4000 + i) & 0xFF) as u8);
+        }
+        crate::test_eq!(fs.read(big, 4097, &mut tail).unwrap(), 0);
+
+        let mid = fs.lookup(0, "MID.TXT").unwrap().inode;
+        let mut midbuf = alloc::vec![0u8; 1024];
+        crate::test_eq!(fs.read(mid, 0, &mut midbuf).unwrap(), 512);
+
+        // Driver-level helper uses the same clamp.
+        let mut one = alloc::vec![0u8; 16];
+        crate::test_eq!(fs.read_file(b"ONE.TXT", &mut one).unwrap(), 1);
+        let mut empty = alloc::vec![0u8; 16];
+        crate::test_eq!(fs.read_file(b"EMPTY.TXT", &mut empty).unwrap(), 0);
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
