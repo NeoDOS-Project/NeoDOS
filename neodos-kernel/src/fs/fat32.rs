@@ -361,12 +361,24 @@ impl Fat32Driver {
                     return Ok(offset);
                 }
                 let remaining = sectors_per_cluster - batch_offset;
-                let batch = remaining.min(MAX_BATCH);
-                let bytes = (batch as usize) * 512;
-                let copy_end = bytes.min(buf.len() - offset);
-                self.read_sectors(lba + batch_offset, batch, &mut buf[offset..offset + copy_end])?;
-                offset += copy_end;
-                batch_offset += batch;
+                let available = buf.len() - offset;
+                // #965: only request sectors that fit in the caller's slice.
+                let full_sectors = (available / 512) as u32;
+                let batch = remaining.min(MAX_BATCH).min(full_sectors);
+                if batch == 0 {
+                    // Partial tail: bounce one sector and copy only what fits.
+                    let mut bounce = [0u8; 512];
+                    self.read_sectors(lba + batch_offset, 1, &mut bounce)?;
+                    let n = available.min(512);
+                    buf[offset..offset + n].copy_from_slice(&bounce[..n]);
+                    offset += n;
+                    batch_offset += 1;
+                } else {
+                    let bytes = (batch as usize) * 512;
+                    self.read_sectors(lba + batch_offset, batch, &mut buf[offset..offset + bytes])?;
+                    offset += bytes;
+                    batch_offset += batch;
+                }
             }
 
             let next = self.read_fat_entry(cluster)?;
