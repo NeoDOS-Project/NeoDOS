@@ -150,7 +150,7 @@ write another process's slot. Per-process page tables remain tracked separately
 - **doble free**: el bloque que contiene el frame ya está en alguna free list;
 - **free inválido**: el frame cae en una región reservada tras
   `init_from_regions` (imagen del kernel, pila de arranque, ventana de usuario,
-  tablas de firmware, bitmap).
+  heaps de proceso, ventana mmap, tablas de firmware, bitmap).
 
 Las violaciones se registran con `FREE_BAD` (`record_free_bad_at`) y el frame se
 **descarta** (nunca se marca libre), igual que hace el slab. Tests:
@@ -265,6 +265,12 @@ sys_exit -> heap_free_range(heap_base, heap_base + PROCESS_HEAP_SIZE)
 
 Region: `0x20000000..0x22000000` (32 MB), initially split into 4 KB page table
 entries by `init_mmap_demand_paging()`.
+
+The window is identity-mapped with `USER_ACCESSIBLE|WRITABLE`, so `memory::init()`
+marks the whole range as used in the buddy bitmap (like the user and process-heap
+windows, #939). Kernel page tables, slab objects and stacks therefore never land
+on frames that Ring 3 can rewrite. Tests: `memory_mmap_window_reserved` and
+`memory_mmap_split_tables_outside_window`.
 
 ```rust
 pub struct MmapRegion {

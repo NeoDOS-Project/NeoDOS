@@ -170,6 +170,17 @@ const USER_WINDOW: (u64, u64) = (0x0040_0000, 0x0240_0000);
 /// frames from the rest of RAM.
 const PROCESS_HEAP_WINDOW: (u64, u64) = (0x1000_0000, 0x1000_0000 + 16 * 0x20_0000);
 
+/// Anonymous `mmap` virtual range (mirror of
+/// `arch::x64::paging::MMAP_BASE` + `MMAP_TOTAL_SIZE`).
+///
+/// `init_mmap_demand_paging` splits these 2 MiB pages and marks the leaves
+/// USER_ACCESSIBLE|WRITABLE; a kernel page table or slab placed in one of
+/// those physical frames would be writable from Ring 3 (#939).
+const MMAP_WINDOW: (u64, u64) = (
+    crate::arch::x64::paging::MMAP_BASE,
+    crate::arch::x64::paging::MMAP_BASE + crate::arch::x64::paging::MMAP_TOTAL_SIZE,
+);
+
 #[inline]
 fn overlaps_window(start: u64, size: u64) -> bool {
     start < USER_WINDOW.1 && start + size > USER_WINDOW.0
@@ -443,6 +454,10 @@ pub fn init(boot_info: &crate::BootInfo) {
         PROCESS_HEAP_WINDOW.0,
         PROCESS_HEAP_WINDOW.1 - PROCESS_HEAP_WINDOW.0,
     );
+    // #939: the mmap window is identity-mapped USER_ACCESSIBLE|WRITABLE by
+    // `init_mmap_demand_paging`; its frames must never back kernel page
+    // tables, slab objects or stacks (writable from Ring 3 otherwise).
+    buddy::mark_used_region(MMAP_WINDOW.0, MMAP_WINDOW.1 - MMAP_WINDOW.0);
 
     // Firmware page tables and read-only (W^X) RAM are still live: keep them
     // out of the buddy allocator until the kernel installs its own tables.
@@ -709,6 +724,70 @@ pub fn register_stress_tests() {
                 }
             }
         }
+    });
+
+    // Regression for #939: the mmap window is identity-mapped with
+    // USER_ACCESSIBLE|WRITABLE, so the buddy must never hand its frames to
+    // the kernel. The reservation only matters when RAM extends past the
+    // window (it starts at 512 MiB).
+    test_case!("memory_mmap_window_reserved", {
+        let base = crate::arch::x64::paging::MMAP_BASE;
+        let limit = base + crate::arch::x64::paging::MMAP_TOTAL_SIZE;
+        // Every 4 KiB frame in the window must be reserved.
+        for p in (base..limit).step_by(PAGE_SIZE as usize) {
+            test_true!(!buddy::is_free_frame(p));
+        }
+
+        let mut frames = Vec::new();
+        for _ in 0..128 {
+            match allocate_frame() {
+                Some(p) => {
+                    test_true!(p < base || p >= limit);
+                    frames.push(p);
+                }
+                None => break,
+            }
+        }
+        for p in frames {
+            free_frame(p);
+        }
+
+        let block = alloc_frames(2).expect("alloc_frames failed");
+        test_true!(block + 4 * PAGE_SIZE <= base || block >= limit);
+        free_frames(block, 2);
+    });
+
+    // The 4 KiB split of the mmap window must allocate its page-table frames
+    // outside the window too; otherwise Ring 3 could rewrite them (#939).
+    // Also verifies that demand-page allocation still works.
+    test_case!("memory_mmap_split_tables_outside_window", {
+        let base = crate::arch::x64::paging::MMAP_BASE;
+        let limit = base + crate::arch::x64::paging::MMAP_TOTAL_SIZE;
+        let outside = |p: u64| !(p < limit && p + PAGE_SIZE > base);
+
+        unsafe {
+            let (_leaf, granularity) = walk_leaf(base).expect("mmap base not mapped");
+            test_eq!(granularity, PAGE_SIZE);
+        }
+
+        let cr3 = crate::hal::read_cr3() & !0xFFF;
+        let pml4e = unsafe { *((cr3 + 8 * ((base >> 39) & 0x1FF)) as *const u64) };
+        test_true!(pml4e & PTE_PRESENT != 0);
+        let pdpt = pml4e & PTE_ADDR_MASK;
+        test_true!(outside(pdpt));
+        let pdpte = unsafe { *((pdpt + 8 * ((base >> 30) & 0x1FF)) as *const u64) };
+        test_true!(pdpte & PTE_PRESENT != 0 && pdpte & PTE_HUGE == 0);
+        let pd = pdpte & PTE_ADDR_MASK;
+        test_true!(outside(pd));
+        let pde = unsafe { *((pd + 8 * ((base >> 21) & 0x1FF)) as *const u64) };
+        test_true!(pde & PTE_PRESENT != 0 && pde & PTE_HUGE == 0);
+        let pt = pde & PTE_ADDR_MASK;
+        test_true!(outside(pt));
+
+        let phys = crate::arch::x64::paging::mmap_alloc_page(base, true)
+            .expect("mmap_alloc_page failed");
+        test_true!(phys < base || phys >= limit);
+        crate::arch::x64::paging::mmap_free_page(base);
     });
 
     test_case!("buddy_alloc_free_sanity", {
