@@ -246,6 +246,11 @@ Used for DPC dispatch, event bus delivery, background I/O completion callbacks.
 | `EVENT_KBD_MODIFIER` | 30 | Modifier state change (new mods byte in data0) |
 | `EVENT_KBD_REPEAT` | 31 | Key repeat event |
 | `EVENT_RTC_WRITE` | 32 | RTC write request (kernel → rtc.nem) |
+| `EVENT_FILE_CREATED` | 34 | File/dir created (data0 = path hash) |
+| `EVENT_FILE_MODIFIED` | 35 | File written (data0 = path hash) |
+| `EVENT_FILE_DELETED` | 36 | File/dir deleted (data0 = path hash) |
+| `EVENT_FILE_RENAMED` | 37 | Renamed (data0 = new hash, data1 = old hash) |
+| `EVENT_DIR_CHANGED` | 38 | Directory contents changed (data0 = dir hash) |
 | `USER` | 0x1000+ | User-defined event types |
 
 ### Event Sources

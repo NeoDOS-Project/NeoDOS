@@ -2,6 +2,7 @@ pub mod crc32;
 pub mod fat32;
 pub mod fsck;
 pub mod neofs;
+pub mod notify;
 pub mod overlay;
 pub mod vfs;
 pub mod writeback;

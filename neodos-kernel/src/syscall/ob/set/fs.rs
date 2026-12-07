@@ -278,6 +278,13 @@ pub(super) fn dispatch(
                             ep.handle_table[fd as usize].offset += bytes_written as u64;
                         }
                     });
+                    if bytes_written > 0 {
+                        if let Some(obj) = crate::object::ob_lookup(entry.object_id) {
+                            if let Some(p) = obj.name_str().strip_prefix("\\Global\\FileSystem\\") {
+                                crate::fs::notify::modified(p);
+                            }
+                        }
+                    }
                     bytes_written as u64
                 }
                 Err(_) => err_to_u64(SyscallError::Io),
@@ -454,6 +461,9 @@ pub(super) fn dispatch(
                 (drive_letter - b'A') as usize
             };
             let inode = node.inode;
+            if existed {
+                crate::fs::notify::modified(&path_str);
+            }
             let descriptor = new_file_descriptor(
                 &path_str,
                 existed,

@@ -1080,6 +1080,8 @@ impl Vfs {
         if result.is_ok() {
             self.invalidate_lookup_drive(drive_idx);
             self.invalidate_path_cache();
+            crate::fs::notify::created(path);
+            crate::fs::notify::dir_changed(path);
         }
         result
     }
@@ -1102,6 +1104,7 @@ impl Vfs {
         if result.is_ok() {
             self.invalidate_lookup_drive(drive_idx);
             self.invalidate_path_cache();
+            crate::fs::notify::created(path);
         }
         result
     }
@@ -1123,6 +1126,7 @@ impl Vfs {
         if result.is_ok() {
             self.invalidate_lookup_drive(drive_idx);
             self.invalidate_path_cache();
+            crate::fs::notify::deleted(path);
         }
         result
     }
@@ -1144,6 +1148,7 @@ impl Vfs {
         if result.is_ok() {
             self.invalidate_lookup_drive(drive_idx);
             self.invalidate_path_cache();
+            crate::fs::notify::deleted(path);
         }
         result
     }
@@ -1171,6 +1176,9 @@ impl Vfs {
         if result.is_ok() {
             self.invalidate_lookup_drive(drive_idx);
             self.invalidate_path_cache();
+            let parent_len = path.rfind(['\\', '/']).map(|i| i + 1).unwrap_or(0);
+            let new_path = alloc::format!("{}{}", &path[..parent_len], new_leaf);
+            crate::fs::notify::renamed(path, &new_path);
         }
         result
     }
