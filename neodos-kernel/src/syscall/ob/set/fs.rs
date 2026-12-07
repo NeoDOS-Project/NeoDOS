@@ -600,7 +600,7 @@ pub(super) fn dispatch(
                     Some(idx) => idx,
                     None => return,
                 };
-                if let Some(fs) = vfs.drives[drive_idx].as_mut() {
+                if let Some(mut fs) = vfs.drive_guard(drive_idx) {
                     let _ = fs.fsck(repair, deep, &mut result);
                 }
                 // Repair may have changed the namespace; drop cached metadata.

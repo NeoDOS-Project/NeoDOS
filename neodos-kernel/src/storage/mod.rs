@@ -182,7 +182,7 @@ pub fn list_volumes(out: &mut [VolumeInfo]) -> usize {
                 let Some(idx) = crate::fs::vfs::Vfs::drive_index(
                     m.name.chars().next().unwrap_or('?')
                 ) else { continue; };
-                let Some(fs) = vfs.drives[idx].as_mut() else { continue; };
+                let Some(fs) = vfs.drive_guard(idx) else { continue; };
                 let label = fs.volume_label().unwrap_or_default();
                 let label_bytes = label.as_bytes();
                 let label_len = label_bytes.len().min(31);
@@ -861,6 +861,16 @@ pub fn register_tests() {
 
         let letter = mount_partition(disk, 0, Some('G')).unwrap();
         crate::test_eq!(letter, 'G');
+        // #83 phase 1: the drive can be used through its own lock without the
+        // global VFS lock.
+        crate::test_eq!(
+            crate::globals::with_drive('G', |fs| fs.fs_type()).unwrap(),
+            "NE2"
+        );
+        crate::test_eq!(
+            crate::globals::with_drive('G', |fs| fs.total_sectors()).unwrap(),
+            4096
+        );
         let mut mounts = [MountInfo {
             letter: 0, fs_type: [0; 8], device_len: 0, device: [0; 63],
         }; 8];

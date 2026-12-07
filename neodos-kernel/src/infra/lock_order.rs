@@ -4,7 +4,8 @@
 //! order:
 //!
 //! ```text
-//! VFS  ->  MOUNT_MANAGER  ->  PAGE_CACHE  ->  BLOCK_DEVICES
+//! VFS  ->  DRIVE  ->  MOUNT_MANAGER  ->  INODE  ->  PAGE_CACHE
+//!      ->  BLOCK_DEVICES
 //! ```
 //!
 //! `MOUNT_MANAGER` protects the `MountManager` (drive mount points + their Ob
@@ -38,22 +39,28 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// SCHEDULER -> USER_MEMORY_LOCK
 ///           -> ZOMBIE_QUEUE / KSTACK_QUARANTINE            (siblings)
 ///           -> OB_TABLE -> OB_NAMESPACE
-///           -> VFS -> MOUNT_MANAGER -> PAGE_CACHE -> BLOCK_DEVICES
+///           -> VFS -> DRIVE -> MOUNT_MANAGER -> INODE -> PAGE_CACHE
+///           -> BLOCK_DEVICES
 /// ```
 ///
 /// `ZOMBIE_QUEUE`, `KSTACK_QUARANTINE` and `OB_TABLE` are never nested with
 /// each other: the reaper drops the zombie lock before `recycle_terminated`
 /// takes the Ob locks, and drains the kstack quarantine before locking the
 /// queue. Their relative rank is therefore only a tie-breaker.
-pub const SCHEDULER: u8 = 10;
-pub const USER_MEMORY_LOCK: u8 = 9;
-pub const ZOMBIE_QUEUE: u8 = 8;
-pub const KSTACK_QUARANTINE: u8 = 7;
-pub const OB_TABLE: u8 = 6;
-pub const OB_NAMESPACE: u8 = 5;
-pub const VFS: u8 = 4;
+pub const SCHEDULER: u8 = 12;
+pub const USER_MEMORY_LOCK: u8 = 11;
+pub const ZOMBIE_QUEUE: u8 = 10;
+pub const KSTACK_QUARANTINE: u8 = 9;
+pub const OB_TABLE: u8 = 8;
+pub const OB_NAMESPACE: u8 = 7;
+pub const VFS: u8 = 6;
+/// One mounted filesystem (#83 phase 1). Acquired under `VFS` when a caller
+/// already holds the namespace, or standalone through `with_drive`.
+pub const DRIVE: u8 = 5;
 /// The `MountManager` (drive mount points). Acquired under `VFS`.
-pub const MOUNT_MANAGER: u8 = 3;
+pub const MOUNT_MANAGER: u8 = 4;
+/// Per-inode read/write lock (phase 3 of #83).
+pub const INODE: u8 = 3;
 pub const PAGE_CACHE: u8 = 2;
 pub const BLOCK_DEVICES: u8 = 1;
 
@@ -123,7 +130,9 @@ pub fn register_tests() {
         VIOLATIONS.store(0, Ordering::Relaxed);
         {
             let _v = Guard::new(VFS);
+            let _d = Guard::new(DRIVE);
             let _m = Guard::new(MOUNT_MANAGER);
+            let _i = Guard::new(INODE);
             let _p = Guard::new(PAGE_CACHE);
             let _b = Guard::new(BLOCK_DEVICES);
         }
@@ -209,6 +218,24 @@ pub fn register_tests() {
         {
             let _s = Guard::new(SCHEDULER);
             let _o = Guard::new(OB_TABLE);
+        }
+        test_eq!(violations(), 0);
+    });
+
+    test_case!("lock_order_detects_inode_then_drive", {
+        // #83 phase 1: DRIVE ranks above INODE; taking INODE first is an
+        // inversion, while VFS -> DRIVE -> INODE stays clean.
+        VIOLATIONS.store(0, Ordering::Relaxed);
+        {
+            let _i = Guard::new(INODE);
+            let _d = Guard::new(DRIVE);
+        }
+        test_true!(violations() >= 1);
+        VIOLATIONS.store(0, Ordering::Relaxed);
+        {
+            let _v = Guard::new(VFS);
+            let _d = Guard::new(DRIVE);
+            let _i = Guard::new(INODE);
         }
         test_eq!(violations(), 0);
     });

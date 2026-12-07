@@ -1,6 +1,7 @@
 # VFS per-drive locking (#83) — v0.52 design
 
-**Status:** proposed, not implemented.
+**Status:** phase 1 implemented (`DriveHandle` + `with_drive`); lookup and
+read/write migration pending.
 **Issue:** #83.
 **Companion:** [`vfs-lock-contention-83-report.md`](vfs-lock-contention-83-report.md)
 and [`vfs-lock-contention-83-baseline.md`](vfs-lock-contention-83-baseline.md).
@@ -133,7 +134,7 @@ drops.
 | Phase | Change | Tests |
 | ----- | ------ | ----- |
 | 0 | This design + lock-order rank `VFS_NAMESPACE`/`DRIVE` | markdownlint, lock-order unit test |
-| 1 | `DriveHandle`, `Arc` drive table, `with_drive`; `Vfs` still takes the namespace lock for compatibility | existing suite, new per-drive access test |
+| 1 | **Implemented:** `DriveHandle`, `Arc` drive table, `with_drive`; `Vfs` still takes the namespace lock for compatibility | existing suite, new per-drive access test |
 | 2 | Migrate lookup (`resolve_path`, `walk_components`) to the phased algorithm | path cache, negative cache, mount crossing, alias, unmount race |
 | 3 | Migrate read/write/stat/readdir/xattr and add per-inode locks | concurrent reads same file, mixed read/write, fsck |
 | 4 | Remove the global `VFS` mutex; keep `VFS_NAMESPACE` for metadata | 1/2/4 vCPU suite, lock-order counters, contention benchmark |

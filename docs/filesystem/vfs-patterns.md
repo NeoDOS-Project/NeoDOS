@@ -458,9 +458,12 @@ tag a caller for the #345 VFS owner/waiter diagnostics.
 
 ### Status of the global `VFS` lock (#83)
 
-The single `VFS` mutex is retained in v0.51 after review: the `FileSystem`
+The single `VFS` mutex is retained after the v0.51 review: the `FileSystem`
 trait is `&mut self` and `Vfs` owns the drive objects, so per-drive locking
 requires a `with_drive` API change plus compound-operation atomicity rules.
+Phase 1 is now implemented: each drive is an `Arc<DriveHandle>` with its own
+lock, `with_drive` clones the handle under a short `VFS` section and runs the
+operation without the global lock, and the lock order includes `DRIVE`/`INODE`.
 Moreover, every file operation still funnels through the single global
 `BLOCK_DEVICES` and one synchronous device, so removing the `VFS` lock alone
 would not increase throughput. The design and evidence are recorded in
