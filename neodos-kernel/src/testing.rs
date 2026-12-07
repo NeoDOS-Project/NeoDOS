@@ -308,6 +308,8 @@ pub fn register_tests() {
     crate::watchdog::register_watchdog_tests();
     // A3.4: SEH + Exception Dispatcher tests
     crate::exception::dispatcher::register_exception_tests();
+    // Exceptions/IST self-tests (#996, #998, #999, #1000)
+    crate::arch::x64::idt::selftest::register_tests();
     // v0.42: KWait Unified Wait Engine tests
     crate::kwait::register_kwait_tests();
     // v0.42: ABI Freeze verification tests

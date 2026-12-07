@@ -20,6 +20,7 @@ use crate::exception::{
 pub mod panic_classification;
 
 mod diag;
+pub mod selftest;
 
 pub use diag::timer::timer_diag_dump;
 pub use diag::netd::{netd_record_create, netd_record_select, frame_dump, netd_diag_dump, final_iretq_dump};
@@ -230,7 +231,13 @@ lazy_static! {
 
         idt.divide_error.set_handler_fn(divide_error_handler);
         idt.debug.set_handler_fn(debug_handler);
-        idt.non_maskable_interrupt.set_handler_fn(nmi_handler);
+        unsafe {
+            // #999: NMI and #MC must use their own IST stack so they still
+            // run when the interrupted RSP is unusable.
+            idt.non_maskable_interrupt
+                .set_handler_fn(nmi_handler)
+                .set_stack_index(crate::arch::x64::gdt::NMI_IST_INDEX);
+        }
         idt.breakpoint.set_handler_fn(breakpoint_handler);
         idt.overflow.set_handler_fn(overflow_handler);
         idt.bound_range_exceeded.set_handler_fn(bounds_handler);
@@ -250,7 +257,11 @@ lazy_static! {
         idt.page_fault.set_handler_fn(page_fault_handler);
         idt.x87_floating_point.set_handler_fn(x87_handler);
         idt.alignment_check.set_handler_fn(alignment_check_handler);
-        idt.machine_check.set_handler_fn(machine_check_handler);
+        unsafe {
+            idt.machine_check
+                .set_handler_fn(machine_check_handler)
+                .set_stack_index(crate::arch::x64::gdt::MACHINE_CHECK_IST_INDEX);
+        }
         idt.simd_floating_point.set_handler_fn(simd_handler);
         idt.virtualization.set_handler_fn(virtualization_handler);
 
@@ -307,7 +318,17 @@ macro_rules! panic_classified {
 
 /// Helper: check if the exception was from user mode (Ring 3).
 fn is_user_exception(frame: &InterruptStackFrame) -> bool {
-    frame.code_segment == 0x1B
+    (frame.code_segment & 3) == 3
+}
+
+/// #1000: decide whether a #GP must be dispatched as a *user* exception.
+///
+/// The only privilege indicator is the RPL in CS; the faulting RIP is not.
+/// A Ring-0 #GP whose RIP happens to fall inside the user address window is
+/// kernel corruption and must reach the kernel panic path, never terminate
+/// an arbitrary thread.
+pub(crate) fn gpf_dispatch_is_user(cs: u64, _rip: u64) -> bool {
+    (cs & 3) == 3
 }
 
 /// Helper: terminate the current user process (Ring 3 exception unhandled).
@@ -591,17 +612,20 @@ extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_co
     // determine if the fault is from a bad GS load.
     let gs: u16;
     unsafe { core::arch::asm!("mov {0:x}, gs", out(reg) gs, options(nomem, nostack)); }
-    kerror!(crate::log::LogSubsys::Exception,
-        "GPF: error={:#x} rip={:#x} cs={:#x} rflags={:#x} rsp={:#x} tick={} GS={:#x}",
+    // #998: raw (lock-free) diagnostic; the logger lock may be held by the
+    // interrupted context.
+    crate::raw_serial_println!(
+        "[GPF] error={:#x} rip={:#x} cs={:#x} rflags={:#x} rsp={:#x} tick={} GS={:#x}",
         error_code, rip,
         stack_frame.code_segment,
         stack_frame.cpu_flags, rsp,
         crate::hal::get_ticks(), gs,
     );
 
-    // Try user-mode dispatch first
+    // Try user-mode dispatch first. #1000: only the CS RPL decides; a Ring-0
+    // #GP with RIP inside the user window is kernel corruption (Rule 14.1.2).
     let in_user_window = (crate::arch::x64::paging::USER_BASE..crate::arch::x64::paging::USER_LIMIT).contains(&rip);
-    if is_user_exception(&stack_frame) || in_user_window {
+    if gpf_dispatch_is_user(stack_frame.code_segment, rip) {
         // For GPF, the fault_addr is typically RIP (null deref) or a selector
         let fault_addr = rip;
         let result = exception_dispatch(EXCEPTION_GPF, rip, rsp, error_code, true, fault_addr, error_code);
@@ -612,10 +636,15 @@ extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_co
             }
             DispatchResult::Panic => {} // fall through
         }
+    } else if in_user_window {
+        crate::raw_serial_println!(
+            "[FAULT] v=13 GPF Ring0 RIP inside user window rip=0x{:x} cs=0x{:x} \
+             err=0x{:x} — treating as kernel corruption (no user dispatch)",
+            rip, stack_frame.code_segment, error_code);
     }
 
     // Fase 3 P2-P6: dump diagnostico FRAME/TD/NETD/FINAL/GDT antes de panic para capturar first invalid
-    crate::serial_println!("[GPF_DIAG] tick={} tid={} rip=0x{:x} rsp=0x{:x} err=0x{:x}", crate::hal::get_ticks(), crate::scheduler::current_tid(), rip, rsp, error_code);
+    crate::raw_serial_println!("[GPF_DIAG] tick={} tid={} rip=0x{:x} rsp=0x{:x} err=0x{:x}", crate::hal::get_ticks(), crate::scheduler::current_tid(), rip, rsp, error_code);
     frame_dump();
     netd_diag_dump();
     final_iretq_dump();
@@ -726,11 +755,16 @@ extern "x86-interrupt" fn alignment_check_handler(stack_frame: InterruptStackFra
 }
 
 extern "x86-interrupt" fn machine_check_handler(stack_frame: InterruptStackFrame) -> ! {
-    crate::raw_serial_println!("[FAULT] v=18 MACHINE_CHECK rip=0x{:x} cpu={}",
-        stack_frame.instruction_pointer.as_u64(),
+    let rip = stack_frame.instruction_pointer.as_u64();
+    let rsp = stack_frame.stack_pointer.as_u64();
+    crate::raw_serial_println!("[FAULT] v=18 MACHINE_CHECK rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
+        rip, stack_frame.code_segment, rsp,
         unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+    // #999: MCG_STATUS / MCi_STATUS dump before the panic.  Runs on the #MC
+    // IST stack, so a corrupt interrupted RSP cannot prevent the report.
+    crate::crash::dump_machine_check(rip, rsp);
     panic_classified!(PanicClass::UnknownCpuException,
-        "Machine check: rip={:#x}", stack_frame.instruction_pointer.as_u64());
+        "Machine check: rip={:#x}", rip);
 }
 
 extern "x86-interrupt" fn simd_handler(stack_frame: InterruptStackFrame) {

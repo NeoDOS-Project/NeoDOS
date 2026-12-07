@@ -72,31 +72,31 @@ pub fn timer_diag_dump() {
     {
         return;
     }
-    unsafe { core::arch::asm!("cli"); }
-    crate::println!("[TIMER_DIAG] DUMP ENTERED");
-    use core::sync::atomic::Ordering;
-    let head = TD_HEAD.load(Ordering::Acquire);
-    let count = head.min(TD_RING_SIZE);
-    if count == 0 {
-        crate::println!("[TIMER_DIAG] No entries recorded (head={})", head);
-        unsafe { core::arch::asm!("sti"); }
-        return;
-    }
-    crate::println!("[TIMER_DIAG] === {} entries (head={}) ===", count, head);
-    let start = if head < TD_RING_SIZE { 0 } else { head % TD_RING_SIZE };
-    for i in 0..count {
-        let idx = (start + i) % TD_RING_SIZE;
-        let e = unsafe { *TD_RING.get_unchecked(idx) };
-        if e.tick == 0 && e.cur_rsp == 0 && e.returned_rsp == 0 { continue; }
-        let path_str = match e.path { 0 => "R3", 1 => "IDLE", 2 => "KERN", _ => "NOPRE" };
-        let phase_str = match e.phase { 0 => "ENTRY", 1 => "SCHED", 2 => "RET", _ => "IRETQ" };
-        crate::println!(
-            "[TD][{}] {} {} tick={} tid={} cs=0x{:x} rsp=0x{:x} f={:02x} nxt_tid={} nxt_rsp=0x{:x} ks=0x{:x} ret=0x{:x} frame=[rip=0x{:x} cs=0x{:x} rflags=0x{:x}]",
-            i, path_str, phase_str, e.tick, e.cur_tid, e.cur_cs, e.cur_rsp, e.flags,
-            e.next_tid, e.next_rsp, e.next_ks_top, e.returned_rsp,
-            e.frame_rip, e.frame_cs, e.frame_rflags);
-    }
-    unsafe { core::arch::asm!("sti"); }
+    // #998: preserve the caller's IF state and use the lock-free serial path.
+    crate::hal::without_interrupts(|| {
+        crate::raw_serial_println!("[TIMER_DIAG] DUMP ENTERED");
+        use core::sync::atomic::Ordering;
+        let head = TD_HEAD.load(Ordering::Acquire);
+        let count = head.min(TD_RING_SIZE);
+        if count == 0 {
+            crate::raw_serial_println!("[TIMER_DIAG] No entries recorded (head={})", head);
+            return;
+        }
+        crate::raw_serial_println!("[TIMER_DIAG] === {} entries (head={}) ===", count, head);
+        let start = if head < TD_RING_SIZE { 0 } else { head % TD_RING_SIZE };
+        for i in 0..count {
+            let idx = (start + i) % TD_RING_SIZE;
+            let e = unsafe { *TD_RING.get_unchecked(idx) };
+            if e.tick == 0 && e.cur_rsp == 0 && e.returned_rsp == 0 { continue; }
+            let path_str = match e.path { 0 => "R3", 1 => "IDLE", 2 => "KERN", _ => "NOPRE" };
+            let phase_str = match e.phase { 0 => "ENTRY", 1 => "SCHED", 2 => "RET", _ => "IRETQ" };
+            crate::raw_serial_println!(
+                "[TD][{}] {} {} tick={} tid={} cs=0x{:x} rsp=0x{:x} f={:02x} nxt_tid={} nxt_rsp=0x{:x} ks=0x{:x} ret=0x{:x} frame=[rip=0x{:x} cs=0x{:x} rflags=0x{:x}]",
+                i, path_str, phase_str, e.tick, e.cur_tid, e.cur_cs, e.cur_rsp, e.flags,
+                e.next_tid, e.next_rsp, e.next_ks_top, e.returned_rsp,
+                e.frame_rip, e.frame_cs, e.frame_rflags);
+        }
+    });
 }
 
 pub fn timer_diag_dump_secondary() {
@@ -106,32 +106,32 @@ pub fn timer_diag_dump_secondary() {
     {
         return;
     }
-    unsafe { core::arch::asm!("cli"); }
-    crate::println!("[TIMER_DIAG_SECONDARY] DUMP ENTERED");
-    use core::sync::atomic::Ordering;
-    let head = TD_HEAD.load(Ordering::Acquire);
-    let count = head.min(TD_RING_SIZE);
-    if count == 0 {
-        crate::println!("[TIMER_DIAG_SECONDARY] No entries (head={})", head);
-        unsafe { core::arch::asm!("sti"); }
-        return;
-    }
-    crate::println!("[TIMER_DIAG_SECONDARY] === {} entries (head={}) ===", count, head);
-    let start = if head < TD_RING_SIZE { 0 } else { head % TD_RING_SIZE };
-    let mut netd = 0;
-    for i in 0..count {
-        let idx = (start + i) % TD_RING_SIZE;
-        let e = unsafe { *TD_RING.get_unchecked(idx) };
-        if e.tick == 0 && e.cur_rsp == 0 && e.returned_rsp == 0 { continue; }
-        if e.next_tid == 2 || e.phase == 3 { netd += 1; }
-        let path_str = match e.path { 0 => "R3", 1 => "IDLE", 2 => "KERN", _ => "NOPRE" };
-        let phase_str = match e.phase { 0 => "ENTRY", 1 => "SCHED", 2 => "RET", _ => "IRETQ" };
-        crate::println!(
-            "[TD2][{}] {} {} tick={} tid={} cs=0x{:x} rsp=0x{:x} f={:02x} nxt_tid={} nxt_rsp=0x{:x} ks=0x{:x} ret=0x{:x} frame=[rip=0x{:x} cs=0x{:x} rflags=0x{:x}]",
-            i, path_str, phase_str, e.tick, e.cur_tid, e.cur_cs, e.cur_rsp, e.flags,
-            e.next_tid, e.next_rsp, e.next_ks_top, e.returned_rsp,
-            e.frame_rip, e.frame_cs, e.frame_rflags);
-    }
-    crate::println!("[TD2] netd/iretq relevant: {}", netd);
-    unsafe { core::arch::asm!("sti"); }
+    // #998: preserve the caller's IF state and use the lock-free serial path.
+    crate::hal::without_interrupts(|| {
+        crate::raw_serial_println!("[TIMER_DIAG_SECONDARY] DUMP ENTERED");
+        use core::sync::atomic::Ordering;
+        let head = TD_HEAD.load(Ordering::Acquire);
+        let count = head.min(TD_RING_SIZE);
+        if count == 0 {
+            crate::raw_serial_println!("[TIMER_DIAG_SECONDARY] No entries (head={})", head);
+            return;
+        }
+        crate::raw_serial_println!("[TIMER_DIAG_SECONDARY] === {} entries (head={}) ===", count, head);
+        let start = if head < TD_RING_SIZE { 0 } else { head % TD_RING_SIZE };
+        let mut netd = 0;
+        for i in 0..count {
+            let idx = (start + i) % TD_RING_SIZE;
+            let e = unsafe { *TD_RING.get_unchecked(idx) };
+            if e.tick == 0 && e.cur_rsp == 0 && e.returned_rsp == 0 { continue; }
+            if e.next_tid == 2 || e.phase == 3 { netd += 1; }
+            let path_str = match e.path { 0 => "R3", 1 => "IDLE", 2 => "KERN", _ => "NOPRE" };
+            let phase_str = match e.phase { 0 => "ENTRY", 1 => "SCHED", 2 => "RET", _ => "IRETQ" };
+            crate::raw_serial_println!(
+                "[TD2][{}] {} {} tick={} tid={} cs=0x{:x} rsp=0x{:x} f={:02x} nxt_tid={} nxt_rsp=0x{:x} ks=0x{:x} ret=0x{:x} frame=[rip=0x{:x} cs=0x{:x} rflags=0x{:x}]",
+                i, path_str, phase_str, e.tick, e.cur_tid, e.cur_cs, e.cur_rsp, e.flags,
+                e.next_tid, e.next_rsp, e.next_ks_top, e.returned_rsp,
+                e.frame_rip, e.frame_cs, e.frame_rflags);
+        }
+        crate::raw_serial_println!("[TD2] netd/iretq relevant: {}", netd);
+    });
 }
