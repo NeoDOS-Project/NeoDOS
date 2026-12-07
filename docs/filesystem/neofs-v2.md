@@ -286,7 +286,9 @@ DEL INFORME.TXT
 4. root_version++
 ```
 
-`DEL` siempre libera los bloques de datos inmediatamente. Es O(log n + extents).
+`DEL` solo borra ficheros: si la entrada es un directorio devuelve `NotAFile`
+y no toca el árbol, para no dejar huérfano todo su subárbol (#973). Libera los
+bloques de datos al publicar la raíz. Es O(log n + extents).
 
 Cuando se elimina la última entrada de un directorio, su B-tree queda vacío: la
 caché del inodo pasa a `root = 0` y la entrada del padre se republica con
@@ -305,8 +307,9 @@ acotado en vez de crecer ~120 B por iteración hasta agotar el heap (#1045).
 
 ```text
 RD VACIO
-1. Si el directorio tiene entradas (archivos o subdirs): "Directory not empty"
-2. Si está vacío: eliminar entrada del B-tree (COW), root_version++
+1. Si la entrada es un fichero: "Not a file" (no se borra)
+2. Si el directorio tiene entradas (archivos o subdirs): "Directory not empty"
+3. Si está vacío: eliminar entrada del B-tree (COW), root_version++
 
 RD /F PROYECTO  (force: borra aunque tenga contenido)
 1. Lookup del nodo directory de PROYECTO
@@ -321,8 +324,12 @@ RD /F PROYECTO  (force: borra aunque tenga contenido)
 ```text
 1. Validar el nombre nuevo: > NAME_MAX (48) bytes → NameTooLong
 2. Lookup del DirEntry en el directorio padre
-3. Modificar el nombre en el DirEntry
-4. Actualizar el B-tree (COW)
+3. Si el destino existe: debe ser del mismo tipo. Un fichero destino se
+   reemplaza y sus extents se encolan para reclamar; un directorio destino
+   solo se reemplaza si está vacío (`DirectoryNotEmpty` en caso contrario).
+   Un cambio de tipo devuelve `NotAFile` (#973).
+4. Modificar el nombre en el DirEntry y encolar la raíz sustituida
+5. Actualizar el B-tree (COW)
 5. root_version++
 ```
 

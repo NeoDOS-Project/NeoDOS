@@ -1297,12 +1297,20 @@ impl FileSystem for NeoDosFsV2 {
 
     fn remove_file(&mut self, dir_inode: u32, name: &str) -> Result<(), VfsError> {
         let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
+        let entry = dir_lookup(self, btree_root, name).ok_or(VfsError::NotFound)?;
+        // Delete a directory through remove_file used to drop its entry and
+        // orphan the whole subtree (#973).
+        if entry.is_dir() {
+            return Err(VfsError::NotAFile);
+        }
         // Los extents se enrutan por la basura COW: si hay snapshots que
         // los referencian, se retienen hasta PURGE (#569). Se encolan solo
         // después de publicar el borrado.
-        let removed_extent = dir_lookup(self, btree_root, name)
-            .filter(|e| e.extent_lba != 0 && e.extent_count > 0)
-            .map(|e| (e.extent_lba, e.extent_count));
+        let removed_extent = if entry.extent_lba != 0 && entry.extent_count > 0 {
+            Some((entry.extent_lba, entry.extent_count))
+        } else {
+            None
+        };
         let mut garbage = Vec::new();
         let nr = BTree::delete_tracked(self, btree_root, name.as_bytes(), &mut garbage).ok_or_else(|| self.cow_error())?;
         self.publish_dir_root(dir_inode, nr)?;
@@ -1314,17 +1322,18 @@ impl FileSystem for NeoDosFsV2 {
 
     fn remove_dir(&mut self, dir_inode: u32, name: &str) -> Result<(), VfsError> {
         let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
-        let mut removed_extent = None;
-        if let Some(e) = dir_lookup(self, btree_root, name) {
-            if e.is_dir() {
-                let count = dir_count(self, e.extent_lba);
-                if count > 0 { return Err(VfsError::NotAFile); }
-                // El directorio vacío conserva su hoja raíz: también se libera.
-                if e.extent_lba != 0 { removed_extent = Some((e.extent_lba, 1)); }
-            } else if e.extent_lba != 0 && e.extent_count > 0 {
-                removed_extent = Some((e.extent_lba, e.extent_count));
-            }
+        let e = dir_lookup(self, btree_root, name).ok_or(VfsError::NotFound)?;
+        // remove_dir used to delete files through the non-directory branch.
+        if !e.is_dir() {
+            return Err(VfsError::NotAFile);
         }
+        let count = dir_count(self, e.extent_lba);
+        if count > 0 {
+            return Err(VfsError::DirectoryNotEmpty);
+        }
+        // El directorio vacío conserva su hoja raíz: también se libera.
+        let mut removed_extent = None;
+        if e.extent_lba != 0 { removed_extent = Some((e.extent_lba, 1)); }
         let mut garbage = Vec::new();
         let nr = BTree::delete_tracked(self, btree_root, name.as_bytes(), &mut garbage).ok_or_else(|| self.cow_error())?;
         self.publish_dir_root(dir_inode, nr)?;
@@ -1340,10 +1349,37 @@ impl FileSystem for NeoDosFsV2 {
         if new.len() > NAME_MAX {
             return Err(VfsError::NameTooLong);
         }
+        if old == new {
+            return Ok(());
+        }
         let btree_root = self.live_dir_root(dir_inode).ok_or(VfsError::NotFound)?;
         let entry = dir_lookup(self, btree_root, old).ok_or(VfsError::NotFound)?;
         let entry_clone = entry.clone();
         let is_dir = entry_clone.is_dir();
+
+        // Replacing an existing destination must not leak its extents or
+        // orphan its subtree (#973). Type mismatches are rejected, and a
+        // directory destination must be empty (same rule as POSIX/NT).
+        let mut replaced_extent = None;
+        if let Some(target) = dir_lookup(self, btree_root, new) {
+            if target.is_dir() != is_dir {
+                return Err(VfsError::NotAFile);
+            }
+            if target.is_dir() {
+                if dir_count(self, target.extent_lba) > 0 {
+                    return Err(VfsError::DirectoryNotEmpty);
+                }
+                if target.extent_lba != 0 {
+                    replaced_extent = Some((target.extent_lba, 1));
+                }
+            } else if target.extent_lba != 0 && target.extent_count > 0 {
+                replaced_extent = Some((target.extent_lba, target.extent_count));
+            }
+            // Drop the stale cache slot for the replaced name before the
+            // source slot is renamed onto it.
+            self.invalidate_cached_child(dir_inode, new.as_bytes(), is_dir);
+        }
+
         let mut garbage = Vec::new();
         let ad = BTree::delete_tracked(self, btree_root, old.as_bytes(), &mut garbage).ok_or_else(|| self.cow_error())?;
         let ad = ad.unwrap_or(0);
@@ -1356,6 +1392,7 @@ impl FileSystem for NeoDosFsV2 {
         if !self.propagate_dir_root(dir_inode, nr) {
             return Err(VfsError::IOError);
         }
+        if let Some(extent) = replaced_extent { self.cow_garbage.push(extent); }
         for lba in garbage { self.cow_garbage.push((lba, 1)); }
         self.rename_cached_child(dir_inode, old.as_bytes(), new.as_bytes(), is_dir);
         self.save_sb().map_err(|_| VfsError::IOError)
@@ -1450,7 +1487,14 @@ impl FileSystem for NeoDosFsV2 {
             }
         }
         let (parent, name) = self.resolve_parent_inode(dst).ok_or(VfsError::NotFound)?;
-        if self.lookup(parent, &name).is_ok() { let _ = self.remove_file(parent, &name); }
+        if let Ok(node) = self.lookup(parent, &name) {
+            // #973: extracting over a directory used to delete it through
+            // remove_file. Refuse instead of destroying a subtree.
+            if node.mode & MODE_DIR != 0 {
+                return Err(VfsError::NotAFile);
+            }
+            self.remove_file(parent, &name)?;
+        }
         let node = self.create(parent, &name)?;
         if size > 0 { self.write(node.inode, 0, &data)?; }
         // #1043: carry the source DACL to the restored file. `security_id`
@@ -3307,6 +3351,148 @@ pub fn register_neodos_v2_tests() {
         crate::test_eq!(fs.read(ino, 5000, &mut buf).unwrap(), 0);
         crate::test_eq!(fs.read(ino, 9000, &mut buf).unwrap(), 0);
 
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    fn mkfs_test_volume() -> (usize, IoStack) {
+        let sectors = alloc::vec![[0u8; 512]; 4096];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 512, "TEST").unwrap();
+        (dev_id, io)
+    }
+
+    crate::test_case!("neofs_v2_remove_file_rejects_directory", {
+        let (dev_id, io) = mkfs_test_volume();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.mkdir(0, "D").unwrap();
+        let d = fs.lookup(0, "D").unwrap().inode;
+        fs.create(d, "X.TXT").unwrap();
+
+        crate::test_eq!(fs.remove_file(0, "D"), Err(VfsError::NotAFile));
+        // The directory and its child are intact.
+        crate::test_true!(fs.lookup(0, "D").is_ok());
+        let d = fs.lookup(0, "D").unwrap().inode;
+        crate::test_true!(fs.lookup(d, "X.TXT").is_ok());
+
+        crate::test_eq!(
+            crate::fs::fsck::ne2::fsck_ne2(&fs.io_stack, false, false).errors,
+            0
+        );
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_remove_dir_rejects_file_and_nonempty_dir", {
+        let (dev_id, io) = mkfs_test_volume();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "F.TXT").unwrap();
+        fs.mkdir(0, "D").unwrap();
+        let d = fs.lookup(0, "D").unwrap().inode;
+        fs.create(d, "Y.TXT").unwrap();
+
+        crate::test_eq!(fs.remove_dir(0, "F.TXT"), Err(VfsError::NotAFile));
+        crate::test_true!(fs.lookup(0, "F.TXT").is_ok());
+
+        crate::test_eq!(fs.remove_dir(0, "D"), Err(VfsError::DirectoryNotEmpty));
+        crate::test_true!(fs.lookup(0, "D").is_ok());
+        let d = fs.lookup(0, "D").unwrap().inode;
+        crate::test_true!(fs.lookup(d, "Y.TXT").is_ok());
+
+        crate::test_eq!(
+            crate::fs::fsck::ne2::fsck_ne2(&fs.io_stack, false, false).errors,
+            0
+        );
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_rename_over_file_reclaims_target_extents", {
+        let (dev_id, io) = mkfs_test_volume();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        let a = fs.create(0, "A.TXT").unwrap().inode;
+        fs.write(a, 0, b"source").unwrap();
+        let b = fs.create(0, "B.TXT").unwrap().inode;
+        let payload = alloc::vec![0x77u8; 5000];
+        fs.write(b, 0, &payload).unwrap();
+
+        let root = fs.sb.root_btree_lba;
+        let target = dir_lookup(&fs, root, "B.TXT").unwrap();
+        let target_extent = target.extent_lba;
+        let target_count = target.extent_count;
+
+        fs.rename(0, "A.TXT", "B.TXT").unwrap();
+
+        // The replaced file's data blocks are queued for reclamation, not
+        // leaked (#973).
+        // save_sb reclaims garbage when there are no snapshots; either the
+        // blocks are back in the free list or queued for PURGE.
+        crate::test_true!(fs.freelist.contains(target_extent)
+            || fs.cow_garbage.iter().any(|(lba, len)| {
+                *lba == target_extent && *len == target_count
+            }));
+        crate::test_true!(fs.lookup(0, "A.TXT").is_err());
+        let bn = fs.lookup(0, "B.TXT").unwrap().inode;
+        let mut buf = [0u8; 6];
+        crate::test_eq!(fs.read(bn, 0, &mut buf).unwrap(), 6);
+        crate::test_eq!(&buf, b"source");
+
+        crate::test_eq!(
+            crate::fs::fsck::ne2::fsck_ne2(&fs.io_stack, false, false).errors,
+            0
+        );
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_rename_dir_over_empty_dir", {
+        let (dev_id, io) = mkfs_test_volume();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.mkdir(0, "S").unwrap();
+        let s = fs.lookup(0, "S").unwrap().inode;
+        fs.create(s, "K.TXT").unwrap();
+        fs.mkdir(0, "T").unwrap();
+        fs.mkdir(0, "N").unwrap();
+        let n = fs.lookup(0, "N").unwrap().inode;
+        fs.create(n, "Y.TXT").unwrap();
+
+        // A non-empty destination is never replaced: both subtrees stay.
+        crate::test_eq!(fs.rename(0, "S", "N"), Err(VfsError::DirectoryNotEmpty));
+        crate::test_true!(fs.lookup(0, "S").is_ok());
+        crate::test_true!(fs.lookup(0, "N").is_ok());
+
+        // An empty destination is replaced and the source subtree moves.
+        fs.rename(0, "S", "T").unwrap();
+        crate::test_true!(fs.lookup(0, "S").is_err());
+        let t = fs.lookup(0, "T").unwrap().inode;
+        crate::test_true!(fs.lookup(t, "K.TXT").is_ok());
+
+        crate::test_eq!(
+            crate::fs::fsck::ne2::fsck_ne2(&fs.io_stack, false, false).errors,
+            0
+        );
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_snapshot_extract_rejects_directory_destination", {
+        let (dev_id, io) = mkfs_test_volume();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.mkdir(0, "D").unwrap();
+        let d = fs.lookup(0, "D").unwrap().inode;
+        fs.create(d, "X.TXT").unwrap();
+        let s = fs.create(0, "S.TXT").unwrap().inode;
+        fs.write(s, 0, b"payload").unwrap();
+        let id = fs.snapshot_create().unwrap();
+
+        crate::test_eq!(
+            fs.snapshot_extract(id, "\\S.TXT", "\\D"),
+            Err(VfsError::NotAFile)
+        );
+        crate::test_true!(fs.lookup(0, "D").is_ok());
+        let d = fs.lookup(0, "D").unwrap().inode;
+        crate::test_true!(fs.lookup(d, "X.TXT").is_ok());
+
+        crate::test_eq!(
+            crate::fs::fsck::ne2::fsck_ne2(&fs.io_stack, false, false).errors,
+            0
+        );
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 }
