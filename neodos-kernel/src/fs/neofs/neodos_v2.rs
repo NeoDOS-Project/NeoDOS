@@ -3238,4 +3238,75 @@ pub fn register_neodos_v2_tests() {
         crate::test_true!(roots_exceed_volume(65537, 65536));
         crate::test_true!(roots_exceed_volume(65537, 65535));
     });
+
+    crate::test_case!("neofs_v2_read_unaligned_multiblock", {
+        let sectors = alloc::vec![[0u8; 512]; 8192];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 1024, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+
+        // 3 blocks + 123 bytes with a position-dependent pattern.
+        let size = 3 * 4096 + 123;
+        let data: Vec<u8> = (0..size).map(|i| (i & 0xFF) as u8).collect();
+        let ino = fs.create(0, "R.TXT").unwrap().inode;
+        crate::test_eq!(fs.write(ino, 0, &data).unwrap(), size);
+
+        for (off, len) in [(1usize, 1usize), (511, 4096), (4095, 8192), (4097, 9000), (4090, 20)] {
+            let end = core::cmp::min(off + len, size);
+            let mut buf = alloc::vec![0u8; len];
+            let n = fs.read(ino, off as u64, &mut buf).unwrap();
+            crate::test_eq!(n, end - off);
+            crate::test_eq!(&buf[..n], &data[off..end]);
+        }
+
+        // EOF: a read that starts before the end returns only the tail.
+        let mut tail = [0u8; 64];
+        let n = fs.read(ino, (size - 10) as u64, &mut tail).unwrap();
+        crate::test_eq!(n, 10);
+        crate::test_eq!(&tail[..n], &data[size - 10..]);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_read_aligned_not_regressed", {
+        let sectors = alloc::vec![[0u8; 512]; 8192];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 1024, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+
+        let data: Vec<u8> = (0..9000).map(|i| (i & 0xFF) as u8).collect();
+        let ino = fs.create(0, "A.TXT").unwrap().inode;
+        fs.write(ino, 0, &data).unwrap();
+
+        let mut buf = alloc::vec![0u8; 9000];
+        crate::test_eq!(fs.read(ino, 0, &mut buf).unwrap(), 9000);
+        crate::test_eq!(buf, data);
+
+        let mut block = alloc::vec![0u8; 4096];
+        crate::test_eq!(fs.read(ino, 4096, &mut block).unwrap(), 4096);
+        crate::test_eq!(block, data[4096..8192]);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_read_zero_length_and_beyond_eof", {
+        let sectors = alloc::vec![[0u8; 512]; 8192];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 1024, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+
+        let data = alloc::vec![0x5Au8; 5000];
+        let ino = fs.create(0, "Z.TXT").unwrap().inode;
+        fs.write(ino, 0, &data).unwrap();
+
+        let mut buf = [0u8; 8];
+        crate::test_eq!(fs.read(ino, 0, &mut buf[..0]).unwrap(), 0);
+        crate::test_eq!(fs.read(ino, 5000, &mut buf).unwrap(), 0);
+        crate::test_eq!(fs.read(ino, 9000, &mut buf).unwrap(), 0);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
 }

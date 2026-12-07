@@ -1561,6 +1561,33 @@ fn run_file_probe() -> u32 {
         write_str(b"[FILE] FAIL readback\r\n");
         return 1;
     }
+
+    // #946: an unaligned multi-block read through FileSeek must return the
+    // real file bytes, not data shifted by the offset inside the first block.
+    let mut big = alloc::vec![0u8; 5000];
+    for (i, b) in big.iter_mut().enumerate() {
+        *b = (i & 0xFF) as u8;
+    }
+    if file.seek(0, 0).is_err() || file.write(&big).ok() != Some(big.len()) {
+        write_str(b"[FILE] FAIL multiblock-write\r\n");
+        return 1;
+    }
+    if file.seek(100, 0).is_err() {
+        write_str(b"[FILE] FAIL multiblock-seek\r\n");
+        return 1;
+    }
+    let mut got = alloc::vec![0u8; 4096];
+    if file.read(&mut got).ok() != Some(4096) {
+        write_str(b"[FILE] FAIL multiblock-read\r\n");
+        return 1;
+    }
+    for i in 0..got.len() {
+        if got[i] != ((i + 100) & 0xFF) as u8 {
+            write_str(b"[FILE] FAIL multiblock-data\r\n");
+            return 1;
+        }
+    }
+    write_str(b"[FILE] PASS multiblock\r\n");
     drop(file);
 
     // #1017: a read-only system file opens via the fallback and rejects writes.
