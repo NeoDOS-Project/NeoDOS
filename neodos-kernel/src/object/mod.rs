@@ -399,6 +399,108 @@ pub fn register_object_tests() {
         ob_close_object(id).unwrap();
     });
 
+    // #971: both separators must produce the same traversal checks.
+    test_case!("ob_open_path_slash_checks_directory_execute", {
+        use crate::security::acl::{
+            Ace, Acl, SecurityDescriptor, ACCESS_EXECUTE, ACCESS_READ,
+            serialize_security_descriptor,
+        };
+        use crate::security::sid::sid_world;
+        use crate::security::token::Token;
+
+        let dir = "C:\\Temp\\OB971";
+        let file = "C:\\Temp\\OB971\\F.TXT";
+        let setup = crate::globals::with_vfs(|vfs| {
+            let _ = vfs.mkdir("C:\\Temp");
+            let _ = vfs.mkdir(dir);
+            let _ = vfs.create(file);
+            let (dd, dn) = vfs.resolve_path(dir).ok()?;
+            let (fd, fnn) = vfs.resolve_path(file).ok()?;
+            Some((dd, dn, fd, fnn))
+        })
+        .expect("create OB971 fixture");
+
+        crate::globals::with_vfs(|vfs| {
+            let mut acl = Acl::new();
+            acl.add_ace(Ace::deny(sid_world(), ACCESS_EXECUTE));
+            let dir_sd = SecurityDescriptor::new().with_dacl(acl);
+            let dir_bytes = serialize_security_descriptor(&dir_sd).unwrap();
+            vfs.set_security_bytes(setup.0, setup.1.inode, &dir_bytes).unwrap();
+
+            let mut acl = Acl::new();
+            acl.add_ace(Ace::allow(sid_world(), ACCESS_READ));
+            let file_sd = SecurityDescriptor::new().with_dacl(acl);
+            let file_bytes = serialize_security_descriptor(&file_sd).unwrap();
+            vfs.set_security_bytes(setup.2, setup.3.inode, &file_bytes).unwrap();
+        });
+
+        let user = Token::new_user();
+        let backslash = "\\Global\\FileSystem\\C:\\Temp\\OB971\\F.TXT";
+        let slash = "\\Global\\FileSystem\\C:/Temp/OB971/F.TXT";
+        let mixed = "\\Global\\FileSystem\\C:\\Temp/OB971\\F.TXT";
+        let dots = "\\Global\\FileSystem\\C:\\Temp\\.\\OB971\\.\\F.TXT";
+        let dots_slash = "\\Global\\FileSystem\\C:/Temp/./OB971/./F.TXT";
+        for path in [backslash, slash, mixed, dots, dots_slash] {
+            crate::test_eq!(ob_open_path(path, &user, ACCESS_READ), Err(ObError::AccessDenied));
+        }
+
+        crate::globals::with_vfs(|vfs| {
+            let _ = vfs.remove_file(file);
+            let _ = vfs.remove_dir(dir);
+        });
+    });
+
+    // #1001: a stale FS namespace object without a descriptor must not grant
+    // access before the VFS DACL is evaluated.
+    test_case!("ob_open_path_ignores_fs_namespace_entry", {
+        use crate::security::acl::{
+            Ace, Acl, SecurityDescriptor, ACCESS_READ, serialize_security_descriptor,
+        };
+        use crate::security::sid::sid_world;
+        use crate::security::token::Token;
+
+        let dir = "C:\\Temp\\OB1001";
+        let file = "C:\\Temp\\OB1001\\F.TXT";
+        let setup = crate::globals::with_vfs(|vfs| {
+            let _ = vfs.mkdir("C:\\Temp");
+            let _ = vfs.mkdir(dir);
+            let _ = vfs.create(file);
+            let (fd, fnn) = vfs.resolve_path(file).ok()?;
+            Some((fd, fnn))
+        })
+        .expect("create OB1001 fixture");
+
+        crate::globals::with_vfs(|vfs| {
+            let mut acl = Acl::new();
+            acl.add_ace(Ace::deny(sid_world(), ACCESS_READ));
+            let sd = SecurityDescriptor::new().with_dacl(acl);
+            let bytes = serialize_security_descriptor(&sd).unwrap();
+            vfs.set_security_bytes(setup.0, setup.1.inode, &bytes).unwrap();
+        });
+
+        let ns_name = "\\Global\\FileSystem\\C:\\Temp\\OB1001\\F.TXT";
+        let stale = ob_create_object(
+            ObType::Filesystem,
+            ns_name,
+            setup.1.inode as u64,
+            setup.0 as u32,
+            None,
+        )
+        .unwrap();
+        let _ = namespace::ob_create_directory_tree(ns_name);
+        namespace::ob_insert_object(ns_name, stale).unwrap();
+
+        let user = Token::new_user();
+        crate::test_eq!(ob_open_path(ns_name, &user, ACCESS_READ), Err(ObError::AccessDenied));
+
+        let _ = namespace::ob_remove_object(ns_name);
+        let _ = ob_destroy_object(stale);
+        crate::globals::with_vfs(|vfs| {
+            let _ = vfs.remove_file(file);
+            let _ = vfs.remove_dir(dir);
+        });
+    });
+
     test_case!("ob_open_path_trust_bundle_is_runtime_immutable", {
         // #786: roots.der ships with the image; neither users nor admins may
         // open it for writing or deleting at runtime.

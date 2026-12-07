@@ -374,10 +374,9 @@ pub(super) fn dispatch(
                 Ok(id) => id,
                 Err(_) => return err_to_u64(SyscallError::NoMem),
             };
-            {
-                let _ = crate::object::namespace::ob_create_directory_tree(&ob_name);
-            }
-            let _ = crate::object::namespace::ob_insert_object(&ob_name, ob_id);
+            // #1001: do not publish FS objects in the Ob namespace. A namespace
+            // entry without a SecurityDescriptor made `ob_open_path` grant any
+            // access before the VFS DACL/traversal checks. Opens resolve by VFS.
             let entry = crate::handle::HandleEntry::ob_object(ob_id, u32::MAX);
             let fd = crate::hal::without_interrupts(|| {
                 let s = scheduler::current_scheduler();

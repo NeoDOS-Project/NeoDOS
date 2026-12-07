@@ -108,6 +108,26 @@ pub(super) fn dispatch(
             {
                 return err_to_u64(SyscallError::Perm);
             }
+            // #1001: the handle mask is not enough; revalidate the live VFS
+            // path (DACL + traversal) before reading, as write/delete do.
+            if entry.has_ob_object() {
+                if let Some(obj) = crate::object::ob_lookup(entry.object_id) {
+                    if let Some(vfs_path) = obj.name_str().strip_prefix("\\Global\\FileSystem\\") {
+                        if !vfs_path.is_empty() {
+                            let token = crate::security::current_token();
+                            match crate::syscall::ob::set::fs::revalidate_path(
+                                &token,
+                                vfs_path,
+                                crate::security::acl::ACCESS_READ,
+                            ) {
+                                Some(true) => {}
+                                Some(false) => return err_to_u64(SyscallError::Perm),
+                                None => return err_to_u64(SyscallError::NoEnt),
+                            }
+                        }
+                    }
+                }
+            }
             let (drive_idx, inode_num, handle_offset) = crate::hal::without_interrupts(|| {
                 let s = scheduler::current_scheduler();
                 let mut lock = s.lock();

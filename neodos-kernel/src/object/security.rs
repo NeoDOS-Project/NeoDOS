@@ -48,8 +48,13 @@ pub fn ob_open_path(
     if crate::object::resource::is_resource_path(path_str) {
         return crate::object::resource::open_resource(path_str, token, desired_access);
     }
+    // #1001: \Global\FileSystem\ paths must always go through VFS so the
+    // file/directory DACL, traversal and runtime-immutability checks apply.
+    // A stale namespace entry created by an earlier open must not grant access.
+    let is_global_fs = path_str.starts_with("\\Global\\FileSystem\\");
     // First try a regular lookup (finds object entries).
-    if let Ok(kobj_id) = crate::object::namespace::ob_lookup_path(path_str) {
+    if !is_global_fs {
+        if let Ok(kobj_id) = crate::object::namespace::ob_lookup_path(path_str) {
         ktrace!(crate::log::LogSubsys::Object, "ob_open_path '{}': namespace id={}", path_str, kobj_id);
         if let Some(_obj) = ob_lookup(kobj_id) {
             let sd = OB_SECURITY.lock().get(&kobj_id).cloned();
@@ -64,13 +69,13 @@ pub fn ob_open_path(
         // File handles under \Global\FileSystem\ no longer create namespace entries.
         let _ = crate::object::namespace::ob_remove_object(path_str);
     }
+    }
 
     // If not found as an object entry, check if it's a namespace directory
     // that exists but has no object entry yet. If so, create a directory
     // object for it on the fly.
     // Skip this for \Global\FileSystem\ paths — they must go through VFS
     // resolution below which sets the correct drive index (flags).
-    let is_global_fs = path_str.starts_with("\\Global\\FileSystem\\");
     if !is_global_fs && crate::object::namespace::ob_is_directory(path_str) {
         let dir_id = ob_create_object(ObType::Directory, path_str, 0, 0, None)?;
         // Attempt atomic insert; if another thread created the same entry first,
@@ -107,7 +112,7 @@ pub fn ob_open_path(
                 let rest = &vfs_path[2..];
                 let mut prefix = alloc::string::String::from(&vfs_path[..2]);
                 let parts: alloc::vec::Vec<&str> = rest
-                    .split('\\')
+                    .split(['\\', '/'])
                     .filter(|p| !p.is_empty())
                     .collect();
                 for part in parts.iter().take(parts.len().saturating_sub(1)) {

@@ -303,6 +303,12 @@ security table:
 - The image trust bundle (`C:\NeoDOS\System\config\roots.der`) is
   runtime-immutable: `ObOpen` for write/delete and every mutation handler
   reject it by path, including for administrators (#786).
+- `\Global\FileSystem\` paths always resolve through the VFS before any
+  namespace lookup; FS handles are no longer published as namespace objects,
+  so a stale entry cannot skip the DACL. `ReadContent` revalidates the live
+  path, and traversal splits both `\` and `/` (plus `.`/`..`), so
+  `C:/Secret/f.txt` checks the same parents as `C:\Secret\f.txt`
+  (#1001/#971).
 - Descriptor codec: `security/acl.rs` (`NDSD` v1), bounded to 1 KiB and 32 ACEs.
 - Only NT DACLs are used; there are no UNIX owner/group/mode bits.
 
