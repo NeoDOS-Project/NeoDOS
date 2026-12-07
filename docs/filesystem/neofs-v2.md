@@ -224,7 +224,10 @@ asignado por la freelist (que puede venir de un fichero borrado).
 
 **Barrera explícita:** `ObSetInfoClass::FlushFile = 63` sobre un handle de
 fichero con permiso de escritura vuelca los extents sucios del inodo (NT
-`FlushFileBuffers`). `neocurl` lo llama antes de cerrar la salida y
+`FlushFileBuffers`) y después llama a `BlockDevice::flush` (FLUSH CACHE EXT en
+AHCI, Flush en NVMe, BLK_T_FLUSH en virtio). `save_sb` hace lo mismo tras
+publicar el superbloque, de modo que un commit con éxito sobrevive a un corte
+de alimentación (#975). `neocurl` lo llama antes de cerrar la salida y
 `cm_flush_key` sincroniza el hive tras escribirlo en sitio. Las páginas sucias
 restantes se vacían de forma acotada con `flush_cache_if_needed`, que se
 re-arma mientras quede trabajo.
@@ -531,6 +534,7 @@ neodos-kernel/src/
 | `neofs_v2_snapshot_restore_purge_preserves_live_tree` | RESTORE + PURGE no libera la raíz/extents restaurados |
 | `neofs_v2_inode_cache_reuses_deleted_slots` | Crear/borrar 1000 veces reutiliza el mismo inodo y no crece la caché |
 | `neofs_v2_snapshot_extract_preserves_dacl` | SNAPSHOT EXTRACT conserva la DACL del origen; un origen sin DACL no inventa una |
+| `neofs_v2_commit_flushes_device` | Cada commit y `FlushFile` emiten `BlockDevice::flush` |
 | `neofs_v2_corrupt_snapshot_table_refuses_mount` | Tabla corrupta → el montaje falla, no se sustituye por vacía |
 | `neofs_v2_freelist_alloc_free` | Alocar bloque → usado. Liberar → libre |
 | `neofs_v2_freelist_merge_adjacent` | Liberar bloques adyacentes → una región |

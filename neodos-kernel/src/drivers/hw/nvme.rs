@@ -750,6 +750,11 @@ impl NvmeDriver {
         self.io_cmd(IO_WRITE, lba, nlb, prp1).map_err(|_| ())
     }
 
+    /// NVMe Flush (opcode 0x00) for the namespace (#975).
+    pub fn flush(&mut self) -> Result<(), ()> {
+        self.io_cmd(0x00, 0, 0, 0).map_err(|_| ())
+    }
+
     pub fn set_base_lba(&mut self, lba: u32) { self.base_lba = lba as u64; }
     pub fn base_lba(&self) -> u32 { self.base_lba as u32 }
 
