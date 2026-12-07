@@ -321,6 +321,7 @@ fn set_fat(sector: &mut [u8; 512], cluster: u32, value: u32) {
 
 pub fn register_tests() {
     use crate::fs::fsck::FsckTrait;
+    use crate::fs::vfs::FileSystem;
 
     // Clean volume: one root dir + one file, everything reachable.
     crate::test_case!("fat32_fsck_clean", {
@@ -424,6 +425,90 @@ pub fn register_tests() {
         crate::test_eq!(tail[0], b'A');
         crate::test_eq!(tail[511], 0);
         crate::test_eq!(tail[512], b'Z');
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #1003: VFS inode 0 must map to the FAT32 root_cluster, not be used as a
+    // cluster number (0 - 2 underflow).
+    crate::test_case!("fat32_inode_zero_maps_to_root", {
+        let dev_id = crate::fs::fsck::register_test_device(build_fat32_image());
+        let io = IoStack::new(dev_id);
+        let mut fs = Fat32Driver::new(io).unwrap();
+
+        let node = fs.lookup(0, "HELLO.TXT").unwrap();
+        crate::test_eq!(node.inode, 3);
+        crate::test_eq!(node.size, 100);
+
+        let entry = fs.readdir(0, 0).unwrap().unwrap();
+        crate::test_eq!(entry.name.as_str(), "HELLO.TXT");
+        crate::test_eq!(entry.node.inode, 3);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #1003: a nested path must resolve from the root and an inner directory.
+    crate::test_case!("fat32_subdir_path_from_inode_zero", {
+        let mut sectors = build_fat32_image();
+        // Root entry SUBDIR -> cluster 4.
+        let root = &mut sectors[2];
+        root[32..43].copy_from_slice(b"SUBDIR     ");
+        root[32 + 11] = 0x10; // directory
+        root[32 + 26..32 + 28].copy_from_slice(&4u16.to_le_bytes());
+        set_fat(&mut sectors[1], 4, 0x0FFF_FFFF);
+        // Cluster 4 (LBA 4) holds INNER.TXT -> cluster 5.
+        sectors[4][0..11].copy_from_slice(b"INNER   TXT");
+        sectors[4][11] = 0x20;
+        sectors[4][26..28].copy_from_slice(&5u16.to_le_bytes());
+        sectors[4][28..32].copy_from_slice(&1u32.to_le_bytes());
+        set_fat(&mut sectors[1], 5, 0x0FFF_FFFF);
+        sectors[5][0] = b'X';
+
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        let mut fs = Fat32Driver::new(io).unwrap();
+
+        let sub = fs.lookup(0, "SUBDIR").unwrap();
+        crate::test_eq!(sub.inode, 4);
+        let inner = fs.lookup(sub.inode, "INNER.TXT").unwrap();
+        crate::test_eq!(inner.inode, 5);
+        crate::test_eq!(inner.size, 1);
+
+        let mut buf = [0u8; 1];
+        crate::test_eq!(fs.read(inner.inode, 0, &mut buf).unwrap(), 1);
+        crate::test_eq!(buf[0], b'X');
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #1003: out-of-range cluster numbers are rejected before any subtraction.
+    crate::test_case!("fat32_rejects_out_of_range_cluster", {
+        let dev_id = crate::fs::fsck::register_test_device(build_fat32_image());
+        let io = IoStack::new(dev_id);
+        let mut fs = Fat32Driver::new(io).unwrap();
+
+        crate::test_true!(fs.lookup(0xFFFF_FFFF, "HELLO.TXT").is_err());
+        crate::test_true!(fs.lookup(1, "HELLO.TXT").is_err());
+        let mut buf = [0u8; 1];
+        crate::test_true!(fs.read(0xFFFF_FFFF, 0, &mut buf).is_err());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #1003: a cyclic FAT chain must terminate with an error, not hang the
+    // kernel with the VFS lock held.
+    crate::test_case!("fat32_cyclic_chain_terminates", {
+        let mut sectors = build_fat32_image();
+        // No 0x00 terminator in the root sector, and FAT[root] -> root.
+        sectors[2] = [0xE5; 512];
+        set_fat(&mut sectors[1], 2, 2);
+
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        let mut fs = Fat32Driver::new(io).unwrap();
+
+        crate::test_true!(fs.lookup(0, "MISSING").is_err());
+        crate::test_true!(fs.readdir(0, 10_000).is_err());
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
