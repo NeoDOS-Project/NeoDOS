@@ -9,6 +9,114 @@ use lazy_static::lazy_static;
 
 const MAX_MOUNTS: usize = 16;
 
+/// Lowest drive letter handed out automatically (`C:` is the first volume).
+const FIRST_AUTO_LETTER: char = 'C';
+
+/// Registry location (Software hive) for persistent drive-letter assignments.
+const SOFTWARE_HIVE: &str = "\\Registry\\Machine\\Software";
+const DOSDEVICES_PERSIST_KEY: &str = "NeoDOS\\Storage\\DosDevices";
+
+fn dosdevices_persist_key() -> Option<u64> {
+    let mut key = crate::cm::cm_hive_root_native_id(SOFTWARE_HIVE)?;
+    for part in ["NeoDOS", "Storage", "DosDevices"] {
+        key = crate::cm::cm_open_key(key, part)
+            .or_else(|_| crate::cm::cm_create_key(key, part))
+            .ok()?;
+    }
+    Some(key)
+}
+
+/// Persist `letter -> device_path` under
+/// `\Registry\Machine\Software\NeoDOS\Storage\DosDevices` (REG_SZ).
+///
+/// Best-effort: mounting must succeed even when the Registry is not mounted
+/// yet (early boot), in which case the caller persists the current table
+/// later with [`persist_current_mounts`].
+pub fn persist_mount_assignment(letter: char, device_path: &str) -> bool {
+    let Some(key) = dosdevices_persist_key() else { return false; };
+    let name = alloc::format!("{}", letter.to_ascii_uppercase());
+    crate::cm::cm_set_value(
+        key,
+        &name,
+        crate::cm::hive::REG_SZ,
+        device_path.as_bytes(),
+    ).is_ok()
+}
+
+/// Remove the persisted assignment for `letter` (unmount).
+pub fn forget_mount_assignment(letter: char) -> bool {
+    let Some(key) = dosdevices_persist_key() else { return false; };
+    let name = alloc::format!("{}", letter.to_ascii_uppercase());
+    crate::cm::cm_delete_value(key, &name).is_ok()
+}
+
+/// Letter previously persisted for `device_path`, used by auto-assignment so
+/// a volume keeps its letter across boots when the Registry is available.
+pub fn persisted_letter_for_device(device_path: &str) -> Option<char> {
+    let key = dosdevices_persist_key()?;
+    for i in 0..62 {
+        let Ok(name) = crate::cm::cm_enum_value(key, i) else { break; };
+        let Ok(value) = crate::cm::cm_query_value(key, &name) else { continue; };
+        if value.as_str() != Some(device_path) { continue; }
+        let mut chars = name.chars();
+        let letter = chars.next()?;
+        if chars.next().is_none() && letter.is_ascii_alphabetic() {
+            return Some(letter.to_ascii_uppercase());
+        }
+    }
+    None
+}
+
+/// Write the current MountManager table to the Registry. Called once the Cm
+/// hives are mounted (early boot mounts happen before the Registry exists).
+pub fn persist_current_mounts() -> usize {
+    let entries: Vec<(char, String)> = with_mount_manager(|mgr| {
+        mgr.mounts
+            .iter()
+            .filter_map(|m| Some((m.name.chars().next()?, m.device_path.clone())))
+            .collect()
+    });
+    let mut written = 0;
+    for (letter, device) in entries {
+        if persist_mount_assignment(letter, &device) {
+            written += 1;
+        }
+    }
+    written
+}
+
+fn drive_letter_free(letter: char) -> bool {
+    crate::globals::with_vfs(|vfs| {
+        let Some(idx) = crate::fs::vfs::Vfs::drive_index(letter) else { return false; };
+        vfs.drives[idx].is_none()
+            && with_mount_manager(|mgr| mgr.find_by_letter(letter).is_none())
+    })
+}
+
+/// Mount a volume on the first free letter from `C:`, or on the letter the
+/// Registry persisted for that device when it is still free.
+pub fn vfs_mount_filesystem_auto(
+    device_path: &str,
+    fs: Box<dyn FileSystem>,
+    fs_type: FilesystemType,
+) -> Result<(char, usize), &'static str> {
+    let hint = persisted_letter_for_device(device_path);
+    let letter = if let Some(letter) = hint.filter(|l| drive_letter_free(*l)) {
+        letter
+    } else {
+        (FIRST_AUTO_LETTER..='Z')
+            .find(|l| drive_letter_free(*l))
+            .ok_or("no free drive letter")?
+    };
+    let id = vfs_mount_filesystem(device_path, letter, fs, fs_type)?;
+    if let Some(old) = hint {
+        if old != letter {
+            let _ = forget_mount_assignment(old);
+        }
+    }
+    Ok((letter, id))
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum FilesystemType {
     NeoDosFs,
@@ -170,7 +278,7 @@ pub fn vfs_mount_filesystem(
     // held, so a concurrent mount/unmount/lookup cannot observe a half-mounted
     // drive. `with_vfs` supplies the preempt-disable + lock-order discipline
     // that the previous raw `VFS.lock()` calls bypassed (#519).
-    crate::globals::with_vfs(|vfs| {
+    let result = crate::globals::with_vfs(|vfs| {
         // Step 1: Register in Vfs.drives[]
         if vfs.drives[idx].is_some() {
             return Err("drive already mounted");
@@ -190,7 +298,14 @@ pub fn vfs_mount_filesystem(
             let _ = vfs.unmount(letter_upper);
         }
         result
-    })
+    });
+    if result.is_ok() {
+        // Outside the VFS/MountManager locks: Cm may take its own locks.
+        if persist_mount_assignment(letter_upper, device_path) {
+            crate::cm::cm_flush_all_hives();
+        }
+    }
+    result
 }
 
 /// Unified unmount: removes from Vfs.drives[] AND cleans up MountManager.
@@ -198,7 +313,7 @@ pub fn vfs_unmount_filesystem(drive_letter: char) -> Result<(), &'static str> {
     let letter_upper = drive_letter.to_ascii_uppercase();
     let idx = crate::fs::vfs::Vfs::drive_index(letter_upper).ok_or("invalid drive")?;
 
-    crate::globals::with_vfs(|vfs| {
+    let result = crate::globals::with_vfs(|vfs| {
         // Step 1: Remove from Vfs.drives[]
         if vfs.drives[idx].is_none() {
             return Err("drive not mounted in VFS");
@@ -210,7 +325,13 @@ pub fn vfs_unmount_filesystem(drive_letter: char) -> Result<(), &'static str> {
             return Err("drive not found in MountManager");
         }
         Ok(())
-    })
+    });
+    if result.is_ok() {
+        if forget_mount_assignment(letter_upper) {
+            crate::cm::cm_flush_all_hives();
+        }
+    }
+    result
 }
 
 pub fn vfs_path_to_mount(path: &str) -> Option<(usize, MountPoint)> {
@@ -334,6 +455,99 @@ pub fn register_mount_tests() {
         // Second unmount should fail
         let r2 = mgr.unmount_by_letter('Y');
         crate::test_false!(r2);
+    });
+
+    // ── #77: dynamic \DosDevices / drive-letter assignment ─────────
+
+    crate::test_case!("vfs_dosdevices_persist_roundtrip", {
+        let device = "\\Device\\PersistProbe0";
+        let _ = forget_mount_assignment('Z');
+        crate::test_true!(persist_mount_assignment('Z', device));
+        crate::test_eq!(persisted_letter_for_device(device), Some('Z'));
+        crate::test_true!(forget_mount_assignment('Z'));
+        crate::test_eq!(persisted_letter_for_device(device), None);
+    });
+
+    crate::test_case!("vfs_mount_auto_assigns_and_persists", {
+        use crate::fs::neodos_v2::{mkfs_ne2, NeoDosFsV2};
+        use crate::fs::vfs::io::IoStack;
+        use crate::fs::vfs::Vfs;
+
+        let make_fs = |label: &str| -> (Box<dyn FileSystem>, usize) {
+            let sectors = alloc::vec![[0u8; 512]; 2048];
+            let dev_id = crate::fs::fsck::register_test_device(sectors);
+            let io = IoStack::new(dev_id);
+            mkfs_ne2(&io, 256, label).unwrap();
+            (Box::new(NeoDosFsV2::new(io).unwrap()), dev_id)
+        };
+
+        let (fs1, dev1) = make_fs("AUTO1");
+        let (fs2, dev2) = make_fs("AUTO2");
+        let dev_name1 = "\\Device\\AutoProbe1";
+        let dev_name2 = "\\Device\\AutoProbe2";
+        let _ = forget_mount_assignment(persisted_letter_for_device(dev_name1).unwrap_or('Y'));
+
+        let (first, _) = vfs_mount_filesystem_auto(dev_name1, fs1, FilesystemType::NeoDosFs).unwrap();
+        let (second, _) = vfs_mount_filesystem_auto(dev_name2, fs2, FilesystemType::NeoDosFs).unwrap();
+        crate::test_true!(first >= 'C' && first <= 'Z');
+        crate::test_true!(second >= 'C' && second <= 'Z');
+        crate::test_ne!(first, second);
+        crate::test_eq!(persisted_letter_for_device(dev_name1), Some(first));
+        crate::test_eq!(persisted_letter_for_device(dev_name2), Some(second));
+
+        for letter in [first, second] {
+            let idx = Vfs::drive_index(letter).unwrap();
+            crate::test_true!(crate::globals::with_vfs(|vfs| vfs.drives[idx].is_some()));
+            crate::test_true!(vfs_unmount_filesystem(letter).is_ok());
+        }
+        crate::test_eq!(persisted_letter_for_device(dev_name1), None);
+        crate::test_eq!(persisted_letter_for_device(dev_name2), None);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev1);
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev2);
+    });
+
+    crate::test_case!("vfs_mount_auto_reuses_persisted_letter", {
+        use crate::fs::neodos_v2::{mkfs_ne2, NeoDosFsV2};
+        use crate::fs::vfs::io::IoStack;
+        use crate::fs::vfs::Vfs;
+
+        // Pick the highest free letter so a lowest-free assignment would be
+        // observably different from the persisted hint.
+        let hint = crate::globals::with_vfs(|vfs| {
+            ('C'..='Z').rev().find(|c| {
+                Vfs::drive_index(*c)
+                    .map(|i| vfs.drives[i].is_none())
+                    .unwrap_or(false)
+            })
+        });
+        let Some(hint) = hint else { return Ok(()); };
+        let device = "\\Device\\AutoHintProbe";
+        crate::test_true!(persist_mount_assignment(hint, device));
+
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "AUTOHINT").unwrap();
+        let fs = Box::new(NeoDosFsV2::new(io).unwrap());
+        let (letter, _) = vfs_mount_filesystem_auto(device, fs, FilesystemType::NeoDosFs).unwrap();
+        crate::test_eq!(letter, hint);
+        crate::test_true!(vfs_unmount_filesystem(letter).is_ok());
+        let _ = forget_mount_assignment(hint);
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("vfs_boot_persisted_drive_letters", {
+        // The boot path mounts C:/A: before the Registry exists and syncs them
+        // right after `init_cm` (#77).
+        crate::test_eq!(
+            persisted_letter_for_device("\\Device\\NeoDosVolume0"),
+            Some('C')
+        );
+        crate::test_eq!(
+            persisted_letter_for_device("\\Device\\EspVolume0"),
+            Some('A')
+        );
     });
 
     crate::test_case!("vfs_mount_manager_consistent", {
