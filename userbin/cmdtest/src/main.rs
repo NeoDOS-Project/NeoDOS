@@ -136,6 +136,7 @@ const USERWIN_START: u64 = 0x023F_C000; // USER_LIMIT (0x2400000) - 16 KiB
 const PATHSLASH_ARG: &[u8] = b"PATHSLASH";
 const FILETEST_ARG: &[u8] = b"FILETEST";
 const SUBST_ARG: &[u8] = b"SUBSTTEST";
+const ASYNC_ARG: &[u8] = b"ASYNCTEST";
 
 /// Ring 3 probe for the trust store (#786): public read for everyone, writes
 /// only for administrators/SYSTEM, and a clean import/delete round-trip.
@@ -1689,6 +1690,64 @@ fn run_subst_probe() -> u32 {
     0
 }
 
+fn run_async_probe() -> u32 {
+    const PATH: &str = "C:\\Users\\NeoDOS\\AIO.TXT";
+    write_str(b"[AIO] start\r\n");
+    let fd = match syscall::ob_file_create(PATH) {
+        Ok(fd) => fd,
+        Err(_) => {
+            write_str(b"[AIO] FAIL create\r\n");
+            return 1;
+        }
+    };
+
+    let mut out = [0u8; 64];
+    let poll = |id: u64, out: &mut [u8; 64]| -> Option<(i32, usize)> {
+        for _ in 0..4000 {
+            match syscall::ob_io_completion(fd, id, out) {
+                Ok(r) => return Some(r),
+                Err(e) if e == syscall::EAGAIN => {
+                    syscall::sys_yield();
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    };
+
+    let id = match syscall::ob_async_write(fd, 0, b"aio", 1) {
+        Ok(id) => id,
+        Err(_) => {
+            let _ = syscall::ob_file_delete(fd);
+            write_str(b"[AIO] FAIL enqueue-write\r\n");
+            return 1;
+        }
+    };
+    if poll(id, &mut out) != Some((0, 3)) {
+        let _ = syscall::ob_file_delete(fd);
+        write_str(b"[AIO] FAIL write-completion\r\n");
+        return 1;
+    }
+
+    let id = match syscall::ob_async_read(fd, 0, 3, 0) {
+        Ok(id) => id,
+        Err(_) => {
+            let _ = syscall::ob_file_delete(fd);
+            write_str(b"[AIO] FAIL enqueue-read\r\n");
+            return 1;
+        }
+    };
+    if poll(id, &mut out) != Some((0, 3)) || &out[..3] != b"aio" {
+        let _ = syscall::ob_file_delete(fd);
+        write_str(b"[AIO] FAIL read-completion\r\n");
+        return 1;
+    }
+
+    let _ = syscall::ob_file_delete(fd);
+    write_str(b"[AIO] PASS async write/read/completion\r\n");
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
@@ -1720,6 +1779,9 @@ pub extern "C" fn _start() -> ! {
     }
     if libneodos::args::trim_ascii(&raw_args) == SUBST_ARG {
         syscall::sys_exit(run_subst_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == ASYNC_ARG {
+        syscall::sys_exit(run_async_probe());
     }
     if libneodos::args::trim_ascii(&raw_args) == TRUST_USER_ARG {
         syscall::sys_exit(run_trust_auth_probe(true));

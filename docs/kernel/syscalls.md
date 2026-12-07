@@ -418,6 +418,15 @@ updates VFS resolution (`X:\` resolves to the target volume), the
 (`\Registry\Machine\Software\NeoDOS\Storage\DosDevices`); aliases are
 restored at boot. Userland command: `subst X: C:` / `subst /D X:`.
 
+Async VFS (#82): `ObSetInfoClass::AsyncRead = 66` (`u8 priority`, `u64
+offset`, `u32 len`) and `AsyncWrite = 67` (`u8 priority`, `u64 offset`, `u32
+len`, payload) queue a request and return its id immediately. `ObInfoClass::
+IoCompletion = 57` takes `u64 request_id` and, when complete, writes `{id u64,
+status i32, bytes u32}` plus read data; `EAGAIN` means still in flight. One
+bounded table holds 16 outstanding requests (overlapped per descriptor) and a
+Ring-0 worker executes them highest priority first, publishing
+`EVENT_ASYNC_IO_COMPLETE`.
+
 Extended attributes (#80): `ObInfoClass::Xattr = 56` reads one attribute
 (payload `u8 op = 0`, name; returns the value) or lists names (`op = 1`,
 NUL-separated). `ObSetInfoClass::Xattr = 65` sets (`op = 0`) or removes

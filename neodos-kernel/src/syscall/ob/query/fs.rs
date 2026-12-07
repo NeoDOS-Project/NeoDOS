@@ -14,6 +14,7 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObInfoClass::FsckStatusDeep as u32
         || info_class == ObInfoClass::FileSecurity as u32
         || info_class == ObInfoClass::Xattr as u32
+        || info_class == ObInfoClass::IoCompletion as u32
 }
 
 /// Re-check the live VFS DACL of the object's path before answering a query.
@@ -275,6 +276,38 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Fault);
             }
             sz as u64
+        }
+        _ if info_class == ObInfoClass::IoCompletion as u32 => {
+            if buf_size < 16 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let mut id_buf = [0u8; 8];
+            if copy_from_user(&mut id_buf, buf_ptr).is_err() {
+                return err_to_u64(SyscallError::Fault);
+            }
+            let id = u64::from_le_bytes(id_buf);
+            match crate::fs::async_io::take_completion(id) {
+                Ok(done) => {
+                    let total = 16 + done.data.len();
+                    if total > buf_size {
+                        // Put it back so the caller can retry with a bigger
+                        // buffer: completions are one-shot.
+                        let _ = crate::fs::async_io::requeue_completion(done);
+                        return err_to_u64(SyscallError::NoMem);
+                    }
+                    let mut out = alloc::vec![0u8; total];
+                    out[0..8].copy_from_slice(&id.to_le_bytes());
+                    out[8..12].copy_from_slice(&done.status.to_le_bytes());
+                    out[12..16].copy_from_slice(&(done.bytes).to_le_bytes());
+                    out[16..].copy_from_slice(&done.data);
+                    if copy_to_user(buf_ptr, &out).is_err() {
+                        return err_to_u64(SyscallError::Fault);
+                    }
+                    total as u64
+                }
+                Err(crate::fs::async_io::AsyncError::Pending) => err_to_u64(SyscallError::Again),
+                Err(crate::fs::async_io::AsyncError::NotFound) => err_to_u64(SyscallError::NoEnt),
+            }
         }
         _ if info_class == ObInfoClass::Xattr as u32 => {
             match entry.obj_type() {

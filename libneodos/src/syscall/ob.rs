@@ -100,6 +100,8 @@ pub enum ObInfoClass {
     /// Extended attributes (#80). Payload: `u8 op` (0 = get, 1 = list),
     /// then the xattr name for `get`. Returns the value / NUL-separated names.
     Xattr = 56,
+    /// Async VFS completion (#82). Payload: `u64 request_id`.
+    IoCompletion = 57,
 }
 
 pub mod ob_type {
@@ -212,6 +214,11 @@ pub enum ObSetInfoClass {
     /// Set/remove an extended attribute (#80). Payload:
     /// `u8 op` (0 = set, 1 = remove), `u8 name_len`, name, value.
     Xattr = 65,
+    /// Queue an async read (#82): `u8 priority`, `u64 offset`, `u32 len`.
+    AsyncRead = 66,
+    /// Queue an async write (#82): `u8 priority`, `u64 offset`, `u32 len`,
+    /// then the payload.
+    AsyncWrite = 67,
 }
 
 /// Backward-compatible constants for `ObSetInfoClass`.

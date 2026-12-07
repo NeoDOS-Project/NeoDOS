@@ -76,6 +76,8 @@ pub const EVENT_FILE_MODIFIED: EventType = 35;
 pub const EVENT_FILE_DELETED: EventType = 36;
 pub const EVENT_FILE_RENAMED: EventType = 37;
 pub const EVENT_DIR_CHANGED: EventType = 38;
+/// Async VFS I/O completion (#82): data0 = request id, data1 = bytes.
+pub const EVENT_ASYNC_IO_COMPLETE: EventType = 39;
 pub const EVENT_USER: EventType = 0x2000;
 pub const EVENT_WILDCARD: EventType = 0xFFFFFFFF;
 

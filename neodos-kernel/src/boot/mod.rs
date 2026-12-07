@@ -704,6 +704,17 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         println!("[+] netpump kernel thread spawned (TID {})", tid);
     }
 
+    // #82: async VFS completion worker (after the boot test suite).
+    if let Some(tid) = crate::hal::without_interrupts(|| {
+        crate::scheduler::current_scheduler().lock().spawn_kthread_named(
+            unsafe { core::ptr::read(&raw const crate::fs::async_io::ASYNC_PTR) } as u64,
+            crate::scheduler::types::PRIORITY_NORMAL,
+            "asyncio",
+        )
+    }) {
+        println!("[+] async VFS worker spawned (TID {})", tid);
+    }
+
     // #78: periodic ordered write-back worker (after the boot test suite, so
     // it never races page-cache tests).
     if let Some(tid) = crate::hal::without_interrupts(|| {
