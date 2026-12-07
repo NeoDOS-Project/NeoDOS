@@ -41,6 +41,8 @@ pub struct StoragePartition {
 pub struct StorageVolume {
     pub version: u32,
     pub size: u32,
+    pub disk: u32,
+    pub partition: u32,
     pub letter: u8,
     pub _pad0: [u8; 3],
     pub fs_type: [u8; 8],

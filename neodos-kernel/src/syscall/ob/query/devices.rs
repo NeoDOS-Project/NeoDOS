@@ -49,6 +49,8 @@ struct StoragePartitionRaw {
 struct StorageVolumeRaw {
     version: u32,
     size: u32,
+    disk: u32,
+    partition: u32,
     letter: u8,
     _pad0: [u8; 3],
     fs_type: [u8; 8],
@@ -357,18 +359,20 @@ pub(super) fn dispatch(
             }
             if info_class == ObInfoClass::StorageVolumes as u32 {
                 let mut vols = [crate::storage::VolumeInfo {
-                    letter: 0, fs_type: [0; 8], label_len: 0, label: [0; 31], total_sectors: 0,
-                }; 26];
+                    letter: 0, disk: 0, partition: 0, fs_type: [0; 8],
+                    label_len: 0, label: [0; 31], total_sectors: 0,
+                }; 32];
                 let n = crate::storage::list_volumes(&mut vols);
                 let mut raw = alloc::vec![StorageVolumeRaw {
                     version: 1, size: core::mem::size_of::<StorageVolumeRaw>() as u32,
-                    letter: 0, _pad0: [0; 3], fs_type: [0; 8], label_len: 0,
-                    label: [0; 31], total_sectors: 0, _pad1: [0; 4],
+                    disk: 0, partition: 0, letter: 0, _pad0: [0; 3], fs_type: [0; 8],
+                    label_len: 0, label: [0; 31], total_sectors: 0, _pad1: [0; 4],
                 }; n];
                 for (i, v) in vols[..n].iter().enumerate() {
                     raw[i] = StorageVolumeRaw {
                         version: 1,
                         size: core::mem::size_of::<StorageVolumeRaw>() as u32,
+                        disk: v.disk, partition: v.partition,
                         letter: v.letter, _pad0: [0; 3], fs_type: v.fs_type,
                         label_len: v.label_len, label: v.label,
                         total_sectors: v.total_sectors, _pad1: [0; 4],
