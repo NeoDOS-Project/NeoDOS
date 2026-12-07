@@ -109,3 +109,33 @@ pub fn storage_str(buf: &[u8]) -> &str {
     let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
     core::str::from_utf8(&buf[..end]).unwrap_or("")
 }
+
+fn mount_op(op: u8, letter: u8, target: u8, disk: u32, partition: u32) -> Result<u64, i64> {
+    let mut buf = [0u8; 11];
+    buf[0] = op;
+    buf[1] = letter;
+    buf[2] = target;
+    buf[3..7].copy_from_slice(&disk.to_le_bytes());
+    buf[7..11].copy_from_slice(&partition.to_le_bytes());
+    let r = unsafe {
+        ob_syscall_4!(43, 1u64, super::ObSetInfoClass::StorageMount as u32 as u64,
+            buf.as_ptr() as u64, buf.len() as u64)
+    };
+    if r < 0 { Err(r) } else { Ok(r as u64) }
+}
+
+/// Mount partition `partition` of `disk`; `letter = 0` asks for auto-assign.
+/// Returns the assigned drive letter.
+pub fn storage_mount_partition(disk: u32, partition: u32, letter: u8) -> Result<u8, i64> {
+    mount_op(0, letter, 0, disk, partition).map(|v| v as u8)
+}
+
+/// Unmount drive `letter` (`b'D'`).
+pub fn storage_unmount(letter: u8) -> Result<(), i64> {
+    mount_op(1, letter.to_ascii_uppercase(), 0, 0, 0).map(|_| ())
+}
+
+/// Move a mount from `from` to `to`.
+pub fn storage_assign(from: u8, to: u8) -> Result<(), i64> {
+    mount_op(2, from.to_ascii_uppercase(), to.to_ascii_uppercase(), 0, 0).map(|_| ())
+}

@@ -264,7 +264,28 @@ fn help() {
     write_str(b"\r\nneodisk [list disk|partition|volume|mount] [/DISK:n] [/JSON]\r\n");
     write_str(b"  neodisk                       interactive session\r\n");
     write_str(b"  neodisk list partition /DISK:0\r\n");
-    write_str(b"  neodisk /JSON list volume\r\n\r\n");
+    write_str(b"  neodisk /JSON list volume\r\n");
+    write_str(b"  neodisk mount volume 0 1 [/LETTER:D]\r\n");
+    write_str(b"  neodisk unmount D: | assign D: E: | remove E:\r\n\r\n");
+}
+
+fn map_err(e: i64) -> u32 {
+    match e {
+        syscall::EPERM | syscall::EACCES => 6,
+        syscall::ENOENT => EXIT_NOT_FOUND,
+        syscall::EBUSY => 10,
+        syscall::EINVAL => EXIT_USAGE,
+        _ => EXIT_IO,
+    }
+}
+
+fn parse_letter(t: &str) -> Option<u8> {
+    let b = t.trim_end_matches(':').as_bytes();
+    if b.len() == 1 && b[0].is_ascii_alphabetic() {
+        Some(b[0].to_ascii_uppercase())
+    } else {
+        None
+    }
 }
 
 fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
@@ -312,6 +333,38 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
                     None => EXIT_USAGE,
                 },
                 _ => EXIT_USAGE,
+            }
+        }
+        "mount" => {
+            if toks.next() != Some("volume") { return EXIT_USAGE; }
+            let Some(disk) = toks.next().and_then(|v| v.parse::<u32>().ok()) else { return EXIT_USAGE; };
+            let Some(part) = toks.next().and_then(|v| v.parse::<u32>().ok()) else { return EXIT_USAGE; };
+            let mut letter = 0u8;
+            while let Some(t) = toks.next() {
+                if let Some(v) = t.strip_prefix("/LETTER:").or_else(|| t.strip_prefix("/letter:")) {
+                    letter = parse_letter(v).unwrap_or(0);
+                }
+            }
+            match syscall::storage_mount_partition(disk, part, letter) {
+                Ok(l) => {
+                    write_str(b"Mounted as "); write_str(&[l]); write_str(b":\r\n"); EXIT_OK
+                }
+                Err(e) => map_err(e),
+            }
+        }
+        "unmount" | "remove" => {
+            let Some(letter) = toks.next().and_then(parse_letter) else { return EXIT_USAGE; };
+            match syscall::storage_unmount(letter) {
+                Ok(()) => { write_str(b"Unmounted.\r\n"); EXIT_OK }
+                Err(e) => map_err(e),
+            }
+        }
+        "assign" => {
+            let Some(from) = toks.next().and_then(parse_letter) else { return EXIT_USAGE; };
+            let Some(to) = toks.next().and_then(parse_letter) else { return EXIT_USAGE; };
+            match syscall::storage_assign(from, to) {
+                Ok(()) => { write_str(b"Assigned.\r\n"); EXIT_OK }
+                Err(e) => map_err(e),
             }
         }
         "exit" | "quit" => EXIT_OK,

@@ -458,6 +458,72 @@ pub fn vfs_path_to_mount(path: &str) -> Option<(usize, MountPoint)> {
     })
 }
 
+/// Move a mounted filesystem to a different letter, updating both tables and
+/// the `\DosDevices` symlink without dropping the filesystem (#497).
+pub fn vfs_assign_filesystem(from: char, to: char) -> Result<(), &'static str> {
+    let from = from.to_ascii_uppercase();
+    let to = to.to_ascii_uppercase();
+    let from_idx = crate::fs::vfs::Vfs::drive_index(from).ok_or("invalid source")?;
+    let to_idx = crate::fs::vfs::Vfs::drive_index(to).ok_or("invalid target")?;
+    if from_idx == to_idx {
+        return Ok(());
+    }
+
+    let mut old: Option<MountPoint> = None;
+    let result = crate::globals::with_vfs(|vfs| {
+        // Validate the target before touching either table.
+        if vfs.drives[from_idx].is_none() {
+            return Err("source not mounted");
+        }
+        if vfs.drives[to_idx].is_some() || vfs.drive_alias(to).is_some() {
+            return Err("target in use");
+        }
+        if with_mount_manager(|mgr| mgr.find_by_letter(to).is_some()) {
+            return Err("target in MountManager");
+        }
+        if scheduler_drive_busy(from_idx) {
+            return Err("volume in use");
+        }
+        vfs.move_mount(from_idx, to_idx).map_err(|_| "Vfs::move_mount failed")?;
+
+        let res = with_mount_manager(|mgr| {
+            let Some(info) = mgr.find_by_letter(from).cloned() else {
+                return Err("source missing from MountManager");
+            };
+            old = Some(info.clone());
+            let device = info.device_path.clone();
+            let fs_type = info.fs_type;
+            if !mgr.unmount_by_letter(from) {
+                return Err("MountManager unmount failed");
+            }
+            match mgr.mount(&device, to, fs_type) {
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            }
+        });
+        if res.is_err() {
+            // Put the filesystem back where it was; the Ob side is rebuilt
+            // best-effort below.
+            let _ = vfs.move_mount(to_idx, from_idx);
+        }
+        res
+    });
+
+    if result.is_err() {
+        if let Some(info) = old {
+            let _ = with_mount_manager(|mgr| {
+                let _ = mgr.unmount_by_letter(to);
+                mgr.mount(&info.device_path, from, info.fs_type).map(|_| ())
+            });
+        }
+    }
+    result
+}
+
+fn scheduler_drive_busy(idx: usize) -> bool {
+    crate::scheduler::drive_has_open_handles(idx as u8)
+}
+
 /// Verify that `Vfs.drives[]` and `MountManager` agree on which drive letters
 /// are mounted. Returns the first inconsistent drive letter.
 ///

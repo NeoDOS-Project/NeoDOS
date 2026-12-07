@@ -21,6 +21,7 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::Xattr as u32
         || info_class == ObSetInfoClass::AsyncRead as u32
         || info_class == ObSetInfoClass::AsyncWrite as u32
+        || info_class == ObSetInfoClass::StorageMount as u32
 }
 
 /// Registry key (under the Software hive) that overrides the extension map.
@@ -657,6 +658,40 @@ pub(super) fn dispatch(
             match result {
                 Ok(id) => id,
                 Err(()) => err_to_u64(SyscallError::NoMem),
+            }
+        }
+        _ if info_class == ObSetInfoClass::StorageMount as u32 => {
+            if !crate::syscall::is_current_admin() {
+                return err_to_u64(SyscallError::Perm);
+            }
+            if buf_size < 11 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let mut p = [0u8; 11];
+            if copy_from_user(&mut p, buf_ptr).is_err() {
+                return err_to_u64(SyscallError::Fault);
+            }
+            let op = p[0];
+            let letter = p[1] as char;
+            let target = p[2] as char;
+            let disk = u32::from_le_bytes(p[3..7].try_into().unwrap_or([0; 4]));
+            let partition = u32::from_le_bytes(p[7..11].try_into().unwrap_or([0; 4]));
+            let result = match op {
+                0 => crate::storage::mount_partition(
+                    disk,
+                    partition,
+                    if letter == '\0' { None } else { Some(letter) },
+                ).map(|l| l as u64),
+                1 | 3 => crate::storage::unmount_letter(letter).map(|_| 0),
+                2 => crate::storage::assign_letter(letter, target).map(|_| 0),
+                _ => return err_to_u64(SyscallError::Inval),
+            };
+            match result {
+                Ok(v) => v,
+                Err(crate::storage::MountError::Invalid) => err_to_u64(SyscallError::Inval),
+                Err(crate::storage::MountError::NotFound) => err_to_u64(SyscallError::NoEnt),
+                Err(crate::storage::MountError::Busy) => err_to_u64(SyscallError::Busy),
+                Err(crate::storage::MountError::Io) => err_to_u64(SyscallError::Io),
             }
         }
         _ if info_class == ObSetInfoClass::Xattr as u32 => {

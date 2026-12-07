@@ -85,8 +85,18 @@ an out-of-range disk index, and mounted volume/mount projection (C:).
 - The binary contains no storage logic: all queries go through
   `libneodos::syscall::storage`.
 
-Mutating commands (`format`, `mount`, `create/delete partition`, `assign`,
-`rescan`) remain in #496-#499; `rescan` also depends on #410.
+Mounting (#497) is implemented: `ObSetInfoClass::StorageMount = 68`
+(`op` mount 0 / unmount 1 / assign 2, letter, target, disk, partition;
+admin/SYSTEM) uses `storage::mount_partition` to probe the partition FS and
+build the `IoStack` + `NeoDosFsV2`/`Fat32Driver`, then the unified
+`vfs_mount_filesystem` (MountPoint + `\DosDevices`). Unmount refuses a drive
+with open handles (`scheduler::drive_has_open_handles`, BUSY), and assign
+moves the `Box<dyn FileSystem>` with `Vfs::move_mount` while updating the
+MountManager entry and symlink. `neodisk` exposes
+`mount volume D P [/LETTER:X]`, `unmount/remove X:` and `assign X: Y:`.
+
+Formatting, GPT edits and `rescan` remain in #498/#499; `rescan` also
+depends on #410.
 
 ## Pending
 
