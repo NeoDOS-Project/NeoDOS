@@ -335,6 +335,10 @@ SNAPSHOT PURGE
 2. root_version++
 3. Los bloques que solo referenciaban snapshots viejos se recolectan
 
+RESTORE filtra de `cow_garbage` los bloques alcanzables desde la raíz
+restaurada, de modo que un PURGE posterior no libera la raíz ni los extents que
+el árbol restaurado sigue usando (#970).
+
 Nota: RESTORE no pierde los snapshots más recientes. El FS sigue
 escribiendo en el nuevo root_btree_lba. Los snapshots viejos siguen
 accesibles. Solo PURGE libera espacio definitivamente.
@@ -518,6 +522,7 @@ neodos-kernel/src/
 | `neofs_v2_snapshot_create_list` | Crear snapshots → listar → IDs correctos |
 | `neofs_v2_snapshot_restore` | Modificar, snapshot, modificar más, restaurar → datos del snapshot |
 | `neofs_v2_snapshot_table_is_cow` | Cada guardado va a un bloque nuevo; el anterior se libera tras publicar el superbloque |
+| `neofs_v2_snapshot_restore_purge_preserves_live_tree` | RESTORE + PURGE no libera la raíz/extents restaurados |
 | `neofs_v2_corrupt_snapshot_table_refuses_mount` | Tabla corrupta → el montaje falla, no se sustituye por vacía |
 | `neofs_v2_freelist_alloc_free` | Alocar bloque → usado. Liberar → libre |
 | `neofs_v2_freelist_merge_adjacent` | Liberar bloques adyacentes → una región |

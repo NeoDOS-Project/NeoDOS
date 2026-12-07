@@ -1301,6 +1301,14 @@ impl FileSystem for NeoDosFsV2 {
 
     fn snapshot_restore(&mut self, id: u64) -> Result<(), VfsError> {
         let root_lba = self.snapshot_table.restore(id).ok_or(VfsError::NotFound)?;
+        // #970: blocks reachable from the snapshot root may have been queued
+        // as COW garbage by writes made after the snapshot. They become live
+        // again with the restore; never free them on purge/reclaim.
+        let live = self.live_blocks();
+        self.cow_garbage.retain(|(lba, len)| {
+            !(*lba..lba.saturating_add(*len as u64))
+                .any(|block| live.binary_search(&block).is_ok())
+        });
         self.sb.root_btree_lba = root_lba;
         self.save_sb().map_err(|_| VfsError::IOError)
     }
@@ -2140,6 +2148,50 @@ pub fn register_neodos_v2_tests() {
         let mut n = 0usize;
         while fs2.readdir(0, n).unwrap().is_some() { n += 1; }
         crate::test_eq!(n, 60);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #970: restoring a snapshot can make queued COW garbage live again; a
+    // later purge must not free the restored root or its extents.
+    crate::test_case!("neofs_v2_snapshot_restore_purge_preserves_live_tree", {
+        let sectors = alloc::vec![[0u8; 512]; 4096];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 512, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "A.TXT").unwrap();
+        let ino = fs.lookup(0, "A.TXT").unwrap().inode;
+        let first = alloc::vec![0x11u8; 5000];
+        let second = alloc::vec![0x22u8; 5000];
+        crate::test_eq!(fs.write(ino, 0, &first).unwrap(), first.len());
+
+        let generation = fs.snapshot_create().unwrap();
+        // COW replaces the root and the data extent; both land in cow_garbage.
+        crate::test_eq!(fs.write(ino, 0, &second).unwrap(), second.len());
+
+        fs.snapshot_restore(generation).unwrap();
+        let restored_root = fs.sb.root_btree_lba;
+        fs.snapshot_purge().unwrap();
+
+        crate::test_true!(!fs.freelist.contains(restored_root));
+        let ino = fs.lookup(0, "A.TXT").unwrap().inode;
+        let mut buf = alloc::vec![0u8; first.len()];
+        crate::test_eq!(fs.read(ino, 0, &mut buf).unwrap(), first.len());
+        crate::test_true!(buf.iter().all(|&b| b == 0x11));
+
+        // Force new allocations and read the restored file again: reusing the
+        // freed root/extents would corrupt it.
+        fs.create(0, "B.TXT").unwrap();
+        let bino = fs.lookup(0, "B.TXT").unwrap().inode;
+        crate::test_eq!(fs.write(bino, 0, &second).unwrap(), second.len());
+        crate::test_eq!(fs.read(ino, 0, &mut buf).unwrap(), first.len());
+        crate::test_true!(buf.iter().all(|&b| b == 0x11));
+
+        use crate::fs::fsck::FsckTrait;
+        let stats = fs.check();
+        crate::test_eq!(stats.errors, 0);
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
