@@ -512,6 +512,92 @@ impl BootAhci {
         kinfo!(LogSubsys::Ahci, "Port reclaimed successfully (BootAhci buffers restored)");
     }
 
+    /// Issue ATA FLUSH CACHE EXT and wait for completion (#975).
+    fn flush_dev(&mut self) -> Result<(), ()> {
+        if self.is_atapi {
+            return Err(());
+        }
+        let port = self.port;
+        let abar = self.abar;
+        let slot = self.next_slot;
+        self.next_slot = (self.next_slot + 1) % 2;
+        let ci_mask = 1u32 << slot;
+
+        for attempt in 0..2 {
+            unsafe {
+                let ct = &mut *self.cmd_table.add(port);
+                let ct_inner = &mut ct.0;
+                ct_inner.cfis = [0; 64];
+                // H2D register FIS, command = FLUSH CACHE EXT (0xEA).
+                ct_inner.cfis[0] = 0x27;
+                ct_inner.cfis[1] = 0x80;
+                ct_inner.cfis[2] = 0xEA;
+                for entry in ct_inner.prdt.iter_mut() {
+                    *entry = EMPTY_PRD;
+                }
+                let cl = &mut *self.cmd_list.add(port);
+                cl.0[slot as usize] = CmdHeader {
+                    opts: 5 | (1 << 6),
+                    prdtl: 0,
+                    prdbc: 0,
+                    ctba: ct as *mut CmdTable as u32,
+                    ctba_hi: 0,
+                    reserved: [0; 4],
+                };
+            }
+            fence(Ordering::SeqCst);
+            let start = crate::hal::rdtsc();
+            port_write32(abar, port, PORT_CI, ci_mask);
+
+            let mut cleared = false;
+            let mut poll: u64 = 0;
+            for _ in 0..2_000_000 {
+                if port_read32(abar, port, PORT_CI) & ci_mask == 0 {
+                    cleared = true;
+                    break;
+                }
+                poll += 1;
+                if poll.is_multiple_of(10_000)
+                    && crate::hal::elapsed_ms(start, crate::hal::rdtsc()) > 5000
+                {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            let is = port_read32(abar, port, PORT_IS);
+            if is != 0 {
+                port_write32(abar, port, PORT_IS, is);
+            }
+            let _ = port_read32(abar, port, PORT_TFD);
+            let tfd = port_read32(abar, port, PORT_TFD);
+            let serr = port_read32(abar, port, PORT_SERR);
+            if cleared && (tfd & (TFD_BSY | TFD_DRQ | 1)) == 0 {
+                return Ok(());
+            }
+            kerror!(LogSubsys::Ahci,
+                "[AHCI_FLUSH] attempt={} tfd=0x{:02x} serr=0x{:08x}",
+                attempt, tfd, serr);
+            if serr != 0 {
+                port_write32(abar, port, PORT_SERR, serr);
+            }
+            // Reset the command engine before the single retry.
+            let cmd = port_read32(abar, port, PORT_CMD);
+            port_write32(abar, port, PORT_CMD, cmd & !(CMD_ST | CMD_FRE));
+            for _ in 0..10_000 {
+                if port_read32(abar, port, PORT_CMD) & (CMD_CR | CMD_FR) == 0 {
+                    break;
+                }
+            }
+            port_write32(abar, port, PORT_CMD, CMD_ST | CMD_FRE | CMD_POD | CMD_SUD);
+            for _ in 0..10_000 {
+                if port_read32(abar, port, PORT_CMD) & CMD_CR == 0 {
+                    break;
+                }
+            }
+        }
+        Err(())
+    }
+
     fn dma_xfer(&mut self, lba: u64, count: u8, buf: *const u8, buf_len: usize, is_write: bool) -> Result<(), ()> {
         // #965: never copy more than the caller's slice or the bounce buffer.
         let xfer_len = validated_xfer_len(count, buf_len)?;
@@ -926,6 +1012,10 @@ impl BlockDevice for BootAhci {
 
     fn write_blocks(&mut self, lba: u64, count: u8, buf: &[u8]) -> Result<(), ()> {
         self.dma_xfer(lba, count, buf.as_ptr(), buf.len(), true)
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        self.flush_dev()
     }
 
     fn num_sectors(&self) -> Option<u64> {

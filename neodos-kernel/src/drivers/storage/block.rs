@@ -325,6 +325,10 @@ impl BlockDevice for NvmeDriver {
         self.write_sectors(lba, count, buf)
     }
 
+    fn flush(&mut self) -> Result<(), ()> {
+        NvmeDriver::flush(self)
+    }
+
     fn set_base_lba(&mut self, lba: u64) {
         NvmeDriver::set_base_lba(self, lba as u32);
     }

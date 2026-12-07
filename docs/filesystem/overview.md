@@ -141,15 +141,18 @@ Source: `src/fs/vfs/io.rs`, `src/fs/vfs/partition.rs`. Unified block I/O abstrac
 
 ```rust
 pub struct IoStack {
-    pub device_id: u32,
+    pub device_id: usize,
     pub partition: Option<PartitionInfo>,
     pub cache_level: PageCacheLevel,
 }
 ```
 
-- `iostack_read_sectors()` -- reads from device, translating partition-relative
-  LBAs by adding `partition.base_lba`
-- `iostack_write_sectors()` -- same for writes
+- `read_sectors()`/`write_sectors()` -- translate partition-relative LBAs by
+  adding `partition.base_lba` and reject any range outside
+  `[0, sector_count)` (also against the device `num_sectors` when known),
+  zero-length transfers and buffers too small for the request (#1004).
+- `flush()` -- drains the device's volatile write cache
+  (`BlockDevice::flush`); used by the NeoFS commit/FlushFile path (#975).
 
 ### Partition Info
 

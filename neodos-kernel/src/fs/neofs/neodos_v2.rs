@@ -984,6 +984,9 @@ impl NeoDosFsV2 {
                 self.freelist.free(lba, 1);
             }
         }
+        // #975: publish only after the device cache is flushed; a successful
+        // commit must survive a power cut.
+        self.io_stack.flush().map_err(|_| ())?;
         Ok(())
     }
 }
@@ -1102,7 +1105,9 @@ impl FileSystem for NeoDosFsV2 {
             .or_else(|| self.inode_cache.get(inode as usize).and_then(|c| c.as_ref()).map(|c| c.entry.clone()))
             .ok_or(VfsError::NotFound)?;
         if entry.extent_lba == 0 || entry.extent_count == 0 {
-            return Ok(());
+            // Inline files have no extents to drain, but FlushFile must still
+            // reach the device cache (#975).
+            return self.io_stack.flush().map_err(|_| VfsError::IOError);
         }
         let start = self.io_stack.translate_lba(entry.extent_lba * 8);
         let end = start + entry.extent_count as u64 * 8;
@@ -1111,7 +1116,10 @@ impl FileSystem for NeoDosFsV2 {
             crate::globals::with_block_devices(|bdevs| {
                 let dev = bdevs.get(dev_id).ok_or(VfsError::IOError)?;
                 pc.flush_range(dev_id as u64, start, end, dev)
-                    .map_err(|_| VfsError::IOError)
+                    .map_err(|_| VfsError::IOError)?;
+                // #975: the page cache is on the medium only after the device's
+                // volatile write cache is flushed.
+                dev.flush().map_err(|_| VfsError::IOError)
             })
         })
     }
@@ -2176,6 +2184,30 @@ pub fn register_neodos_v2_tests() {
         }
         crate::test_true!(fs.inode_cache.len() <= baseline + 1);
         crate::test_eq!(fs.next_inode, next_before);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #975: every commit and FlushFile must reach the device cache.
+    crate::test_case!("neofs_v2_commit_flushes_device", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+
+        crate::fs::fsck::reset_test_flush_count();
+        fs.create(0, "A.TXT").unwrap();
+        let after_create = crate::fs::fsck::test_flush_count();
+        crate::test_true!(after_create > 0);
+
+        let ino = fs.lookup(0, "A.TXT").unwrap().inode;
+        fs.write(ino, 0, b"x").unwrap();
+        let after_write = crate::fs::fsck::test_flush_count();
+        crate::test_true!(after_write > after_create);
+
+        fs.flush(ino).unwrap();
+        crate::test_true!(crate::fs::fsck::test_flush_count() > after_write);
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });

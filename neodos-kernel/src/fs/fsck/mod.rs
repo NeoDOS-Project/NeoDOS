@@ -86,8 +86,26 @@ pub(crate) struct TestBlockDevice {
     pub fail_lba: Option<u64>,
 }
 
+/// Number of `flush()` calls on test devices, used to verify the durability
+/// path (#975).
+static TEST_FLUSH_COUNT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn test_flush_count() -> u32 {
+    TEST_FLUSH_COUNT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn reset_test_flush_count() {
+    TEST_FLUSH_COUNT.store(0, core::sync::atomic::Ordering::Relaxed);
+}
+
 impl crate::drivers::block::BlockDevice for TestBlockDevice {
     fn submit_irp(&mut self, _irp_id: crate::irp::IrpId) -> Result<(), ()> {
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        TEST_FLUSH_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
