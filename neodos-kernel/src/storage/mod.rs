@@ -84,6 +84,84 @@ pub fn list_partitions(disk: u32, out: &mut [PartitionInfo]) -> usize {
     n
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VolumeInfo {
+    pub letter: u8,
+    pub fs_type: [u8; 8],
+    pub label_len: u8,
+    pub label: [u8; 31],
+    pub total_sectors: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MountInfo {
+    pub letter: u8,
+    pub fs_type: [u8; 8],
+    pub device_len: u8,
+    pub device: [u8; 63],
+}
+
+/// Mounted volumes (letter, fs type, label, total sectors). Unmounted
+/// partitions are not probed yet (#494).
+pub fn list_volumes(out: &mut [VolumeInfo]) -> usize {
+    let mut n = 0usize;
+    crate::globals::with_vfs(|vfs| {
+        crate::fs::vfs::mount::with_mount_manager(|mgr| {
+            for m in mgr.iter() {
+                if n >= out.len() { break; }
+                let Some(idx) = crate::fs::vfs::Vfs::drive_index(
+                    m.name.chars().next().unwrap_or('?')
+                ) else { continue; };
+                let Some(fs) = vfs.drives[idx].as_mut() else { continue; };
+                let label = fs.volume_label().unwrap_or_default();
+                let label_bytes = label.as_bytes();
+                let label_len = label_bytes.len().min(31);
+                let fs_name = fs.fs_type().as_bytes();
+                let fs_len = fs_name.len().min(8);
+                let mut info = VolumeInfo {
+                    letter: (b'A' + idx as u8),
+                    fs_type: [0u8; 8],
+                    label_len: label_len as u8,
+                    label: [0u8; 31],
+                    total_sectors: fs.total_sectors(),
+                };
+                info.fs_type[..fs_len].copy_from_slice(&fs_name[..fs_len]);
+                info.label[..label_len].copy_from_slice(&label_bytes[..label_len]);
+                out[n] = info;
+                n += 1;
+            }
+        });
+    });
+    n
+}
+
+/// Mount table projection (`\DosDevices` + MountManager).
+pub fn list_mounts(out: &mut [MountInfo]) -> usize {
+    let mut n = 0usize;
+    crate::fs::vfs::mount::with_mount_manager(|mgr| {
+        for m in mgr.iter() {
+            if n >= out.len() { break; }
+            let device = m.device_path.as_bytes();
+            let device_len = device.len().min(63);
+            let fs_name = m.fs_type.to_str().as_bytes();
+            let fs_len = fs_name.len().min(8);
+            let mut info = MountInfo {
+                letter: m.name.chars().next().unwrap_or('?') as u8,
+                fs_type: [0u8; 8],
+                device_len: device_len as u8,
+                device: [0u8; 63],
+            };
+            info.fs_type[..fs_len].copy_from_slice(&fs_name[..fs_len]);
+            info.device[..device_len].copy_from_slice(&device[..device_len]);
+            out[n] = info;
+            n += 1;
+        }
+    });
+    n
+}
+
 /// Maximum entries a caller-sized buffer can receive.
 pub const MAX_PARTITIONS: usize = MAX_GPT_ENTRIES;
 
@@ -154,5 +232,23 @@ pub fn register_tests() {
         crate::test_eq!(list_partitions(dev_id as u32, &mut parts), 0);
         crate::test_eq!(list_partitions(0xFFFF_FFFF, &mut parts), 0);
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("storage_lists_mounted_volumes_and_mounts", {
+        let mut volumes = [VolumeInfo {
+            letter: 0, fs_type: [0; 8], label_len: 0, label: [0; 31], total_sectors: 0,
+        }; 4];
+        let n = list_volumes(&mut volumes);
+        crate::test_true!(n >= 1);
+        crate::test_true!(volumes[..n].iter().any(|v| v.letter == b'C'));
+
+        let mut mounts = [MountInfo {
+            letter: 0, fs_type: [0; 8], device_len: 0, device: [0; 63],
+        }; 4];
+        let n = list_mounts(&mut mounts);
+        crate::test_true!(n >= 1);
+        let c = mounts[..n].iter().find(|m| m.letter == b'C').unwrap();
+        crate::test_true!(c.device_len > 0);
+        crate::test_eq!(&c.fs_type[..2], b"NE");
     });
 }

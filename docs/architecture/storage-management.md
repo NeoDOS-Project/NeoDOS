@@ -54,14 +54,23 @@ GUIDs, attributes, UTF-16 name and LBA range. The fixed-size
 `parse_gpt_filter` paths (boot partition discovery) keep their existing
 contract.
 
+The Ob/ABI surface is also in place: `\Global\Info\Storage` (Key
+`native_id = 14`) answers `StorageDisks = 58`, `StoragePartitions = 59`,
+`StorageVolumes = 60` and `StorageMounts = 61`. Every emitted struct starts
+with `{version, size}` (`#[repr(C)]`, mirrored by
+`libneodos::syscall::storage`), and the kernel truncates to the caller buffer
+instead of failing. Mounted volumes/mounts come from `Vfs.drives` +
+`MountManager`; unmounted partitions are not probed yet. The Ring 3
+`STORAGETEST` probe opens the object and lists all four collections.
+
 Tests: disks enumeration, six-entry GPT (more than the old cap), unique GUID /
-attributes / name decoding, small output buffer truncation, disk without GPT
-and an out-of-range disk index.
+attributes / name decoding, small output buffer truncation, disk without GPT,
+an out-of-range disk index, and mounted volume/mount projection (C:).
 
 ## Pending
 
-- **#494**: Ob info classes + `#[repr(C)]` ABI structs for disks/partitions/
-  volumes/mounts, and the `--json` schema (#495).
+- **#494**: unmounted volume probing (FS superblock), `neodisk` CLI and the
+  stable `--json` schema (#495).
 - **#497**: mount/unmount/assign/remove API.
 - **#498**: runtime mkfs NE2/FAT32.
 - **#499**: GPT create/delete.

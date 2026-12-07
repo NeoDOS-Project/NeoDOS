@@ -137,6 +137,7 @@ const PATHSLASH_ARG: &[u8] = b"PATHSLASH";
 const FILETEST_ARG: &[u8] = b"FILETEST";
 const SUBST_ARG: &[u8] = b"SUBSTTEST";
 const ASYNC_ARG: &[u8] = b"ASYNCTEST";
+const STORAGE_ARG: &[u8] = b"STORAGETEST";
 
 /// Ring 3 probe for the trust store (#786): public read for everyone, writes
 /// only for administrators/SYSTEM, and a clean import/delete round-trip.
@@ -1748,6 +1749,62 @@ fn run_async_probe() -> u32 {
     0
 }
 
+fn run_storage_probe() -> u32 {
+    use syscall::{StorageDisk, StorageMount, StoragePartition, StorageVolume};
+    write_str(b"[STORAGE] start\r\n");
+    let fd = match syscall::sys_ob_open("\\Global\\Info\\Storage", syscall::ob_access::READ) {
+        Ok(fd) => fd,
+        Err(_) => {
+            write_str(b"[STORAGE] FAIL open\r\n");
+            return 1;
+        }
+    };
+
+    let mut disks = [StorageDisk {
+        version: 0, size: 0, index: 0, sector_size: 0, num_sectors: 0,
+        name_len: 0, name: [0; 31], _pad: [0; 7],
+    }; 4];
+    if syscall::storage_list_disks(fd, &mut disks).unwrap_or(0) < 1 {
+        let _ = syscall::sys_close(fd);
+        write_str(b"[STORAGE] FAIL disks\r\n");
+        return 1;
+    }
+
+    let mut parts = [StoragePartition {
+        version: 0, size: 0, disk: 0, number: 0, base_lba: 0, sector_count: 0,
+        type_guid: [0; 16], unique_guid: [0; 16], attributes: 0, name: [0; 72],
+    }; 8];
+    if syscall::storage_list_partitions(fd, 0, &mut parts).unwrap_or(0) < 1 {
+        let _ = syscall::sys_close(fd);
+        write_str(b"[STORAGE] FAIL partitions\r\n");
+        return 1;
+    }
+
+    let mut vols = [StorageVolume {
+        version: 0, size: 0, letter: 0, _pad0: [0; 3], fs_type: [0; 8],
+        label_len: 0, label: [0; 31], total_sectors: 0, _pad1: [0; 4],
+    }; 8];
+    if syscall::storage_list_volumes(fd, &mut vols).unwrap_or(0) < 1 {
+        let _ = syscall::sys_close(fd);
+        write_str(b"[STORAGE] FAIL volumes\r\n");
+        return 1;
+    }
+
+    let mut mounts = [StorageMount {
+        version: 0, size: 0, letter: 0, _pad0: [0; 3], fs_type: [0; 8],
+        device_len: 0, device: [0; 63], _pad1: [0; 4],
+    }; 8];
+    if syscall::storage_list_mounts(fd, &mut mounts).unwrap_or(0) < 1 {
+        let _ = syscall::sys_close(fd);
+        write_str(b"[STORAGE] FAIL mounts\r\n");
+        return 1;
+    }
+
+    let _ = syscall::sys_close(fd);
+    write_str(b"[STORAGE] PASS disks/partitions/volumes/mounts\r\n");
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
@@ -1782,6 +1839,9 @@ pub extern "C" fn _start() -> ! {
     }
     if libneodos::args::trim_ascii(&raw_args) == ASYNC_ARG {
         syscall::sys_exit(run_async_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == STORAGE_ARG {
+        syscall::sys_exit(run_storage_probe());
     }
     if libneodos::args::trim_ascii(&raw_args) == TRUST_USER_ARG {
         syscall::sys_exit(run_trust_auth_probe(true));

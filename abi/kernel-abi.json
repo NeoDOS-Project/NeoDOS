@@ -14,7 +14,7 @@
   "counts": {
     "syscalls": 37,
     "ob_types": 24,
-    "ob_info_classes": 58,
+    "ob_info_classes": 62,
     "ob_set_info_classes": 61
   },
   "syscalls": [
@@ -140,7 +140,11 @@
     { "value": 54, "name": "PowerPlanInfo" },
     { "value": 55, "name": "FsckStatusDeep" },
     { "value": 56, "name": "Xattr" },
-    { "value": 57, "name": "IoCompletion" }
+    { "value": 57, "name": "IoCompletion" },
+    { "value": 58, "name": "StorageDisks" },
+    { "value": 59, "name": "StoragePartitions" },
+    { "value": 60, "name": "StorageVolumes" },
+    { "value": 61, "name": "StorageMounts" }
   ],
   "ob_set_info_classes": [
     { "value": 0, "name": "ProcessPriority" },

@@ -1,7 +1,7 @@
 //! Ob query — CPU, memory, drives and drivers.
 
 use crate::object::types::ObInfoClass;
-use crate::syscall::{err_to_u64, SyscallError, copy_to_user};
+use crate::syscall::{err_to_u64, SyscallError, copy_from_user, copy_to_user};
 use crate::syscall::ob::types::{ObDeviceInfo, DriveInfoRaw, DriverInfoRaw};
 
 pub(super) fn handles(info_class: u32) -> bool {
@@ -10,6 +10,80 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObInfoClass::Drives as u32
         || info_class == ObInfoClass::Drivers as u32
         || info_class == ObInfoClass::Device as u32
+        || info_class == ObInfoClass::StorageDisks as u32
+        || info_class == ObInfoClass::StoragePartitions as u32
+        || info_class == ObInfoClass::StorageVolumes as u32
+        || info_class == ObInfoClass::StorageMounts as u32
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StorageDiskRaw {
+    version: u32,
+    size: u32,
+    index: u32,
+    sector_size: u32,
+    num_sectors: u64,
+    name_len: u8,
+    name: [u8; 31],
+    _pad: [u8; 7],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StoragePartitionRaw {
+    version: u32,
+    size: u32,
+    disk: u32,
+    number: u32,
+    base_lba: u64,
+    sector_count: u64,
+    type_guid: [u8; 16],
+    unique_guid: [u8; 16],
+    attributes: u64,
+    name: [u8; 72],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StorageVolumeRaw {
+    version: u32,
+    size: u32,
+    letter: u8,
+    _pad0: [u8; 3],
+    fs_type: [u8; 8],
+    label_len: u8,
+    label: [u8; 31],
+    total_sectors: u64,
+    _pad1: [u8; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StorageMountRaw {
+    version: u32,
+    size: u32,
+    letter: u8,
+    _pad0: [u8; 3],
+    fs_type: [u8; 8],
+    device_len: u8,
+    device: [u8; 63],
+    _pad1: [u8; 4],
+}
+
+fn write_storage_entries<T>(entries: &[T], buf_ptr: u64, buf_size: usize) -> u64 {
+    let entry_size = core::mem::size_of::<T>();
+    if entry_size == 0 { return 0; }
+    let max = buf_size / entry_size;
+    let count = entries.len().min(max);
+    if count == 0 { return 0; }
+    let bytes = unsafe {
+        core::slice::from_raw_parts(entries.as_ptr() as *const u8, count * entry_size)
+    };
+    if copy_to_user(buf_ptr, bytes).is_err() {
+        return err_to_u64(SyscallError::Fault);
+    }
+    (count * entry_size) as u64
 }
 
 /// Dispatch the `devices` info classes.
@@ -209,6 +283,117 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Fault);
             }
             sz as u64
+        }
+        _ if matches!(
+            info_class,
+            c if c == ObInfoClass::StorageDisks as u32
+                || c == ObInfoClass::StoragePartitions as u32
+                || c == ObInfoClass::StorageVolumes as u32
+                || c == ObInfoClass::StorageMounts as u32
+        ) => {
+            let obj = match crate::object::ob_lookup(entry.object_id) {
+                Some(o) => o,
+                None => return err_to_u64(SyscallError::BadF),
+            };
+            if obj.obj_type != crate::object::ObType::Key || obj.native_id != 14 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            if info_class == ObInfoClass::StorageDisks as u32 {
+                let mut disks = [crate::storage::DiskInfo {
+                    index: 0, sector_size: 0, num_sectors: 0, name_len: 0, name: [0; 31],
+                }; 16];
+                let n = crate::storage::list_disks(&mut disks);
+                let mut raw = alloc::vec![StorageDiskRaw {
+                    version: 1, size: core::mem::size_of::<StorageDiskRaw>() as u32,
+                    index: 0, sector_size: 0, num_sectors: 0, name_len: 0,
+                    name: [0; 31], _pad: [0; 7],
+                }; n];
+                for (i, d) in disks[..n].iter().enumerate() {
+                    raw[i] = StorageDiskRaw {
+                        version: 1,
+                        size: core::mem::size_of::<StorageDiskRaw>() as u32,
+                        index: d.index,
+                        sector_size: d.sector_size,
+                        num_sectors: d.num_sectors,
+                        name_len: d.name_len,
+                        name: d.name,
+                        _pad: [0; 7],
+                    };
+                }
+                return write_storage_entries(&raw, buf_ptr, buf_size);
+            }
+            if info_class == ObInfoClass::StoragePartitions as u32 {
+                if buf_size < 4 { return err_to_u64(SyscallError::Inval); }
+                let mut disk_buf = [0u8; 4];
+                if copy_from_user(&mut disk_buf, buf_ptr).is_err() {
+                    return err_to_u64(SyscallError::Fault);
+                }
+                let disk = u32::from_le_bytes(disk_buf);
+                let mut parts = alloc::vec![crate::storage::PartitionInfo {
+                    disk: 0, number: 0, base_lba: 0, sector_count: 0,
+                    type_guid: [0; 16], unique_guid: [0; 16], attributes: 0, name: [0; 72],
+                }; crate::storage::MAX_PARTITIONS];
+                let n = crate::storage::list_partitions(disk, &mut parts);
+                let mut raw = alloc::vec![StoragePartitionRaw {
+                    version: 1, size: core::mem::size_of::<StoragePartitionRaw>() as u32,
+                    disk: 0, number: 0, base_lba: 0, sector_count: 0,
+                    type_guid: [0; 16], unique_guid: [0; 16], attributes: 0, name: [0; 72],
+                }; n];
+                for (i, p) in parts[..n].iter().enumerate() {
+                    raw[i] = StoragePartitionRaw {
+                        version: 1,
+                        size: core::mem::size_of::<StoragePartitionRaw>() as u32,
+                        disk: p.disk,
+                        number: p.number,
+                        base_lba: p.base_lba,
+                        sector_count: p.sector_count,
+                        type_guid: p.type_guid,
+                        unique_guid: p.unique_guid,
+                        attributes: p.attributes,
+                        name: p.name,
+                    };
+                }
+                return write_storage_entries(&raw, buf_ptr, buf_size);
+            }
+            if info_class == ObInfoClass::StorageVolumes as u32 {
+                let mut vols = [crate::storage::VolumeInfo {
+                    letter: 0, fs_type: [0; 8], label_len: 0, label: [0; 31], total_sectors: 0,
+                }; 26];
+                let n = crate::storage::list_volumes(&mut vols);
+                let mut raw = alloc::vec![StorageVolumeRaw {
+                    version: 1, size: core::mem::size_of::<StorageVolumeRaw>() as u32,
+                    letter: 0, _pad0: [0; 3], fs_type: [0; 8], label_len: 0,
+                    label: [0; 31], total_sectors: 0, _pad1: [0; 4],
+                }; n];
+                for (i, v) in vols[..n].iter().enumerate() {
+                    raw[i] = StorageVolumeRaw {
+                        version: 1,
+                        size: core::mem::size_of::<StorageVolumeRaw>() as u32,
+                        letter: v.letter, _pad0: [0; 3], fs_type: v.fs_type,
+                        label_len: v.label_len, label: v.label,
+                        total_sectors: v.total_sectors, _pad1: [0; 4],
+                    };
+                }
+                return write_storage_entries(&raw, buf_ptr, buf_size);
+            }
+            let mut mounts = [crate::storage::MountInfo {
+                letter: 0, fs_type: [0; 8], device_len: 0, device: [0; 63],
+            }; 26];
+            let n = crate::storage::list_mounts(&mut mounts);
+            let mut raw = alloc::vec![StorageMountRaw {
+                version: 1, size: core::mem::size_of::<StorageMountRaw>() as u32,
+                letter: 0, _pad0: [0; 3], fs_type: [0; 8], device_len: 0,
+                device: [0; 63], _pad1: [0; 4],
+            }; n];
+            for (i, m) in mounts[..n].iter().enumerate() {
+                raw[i] = StorageMountRaw {
+                    version: 1,
+                    size: core::mem::size_of::<StorageMountRaw>() as u32,
+                    letter: m.letter, _pad0: [0; 3], fs_type: m.fs_type,
+                    device_len: m.device_len, device: m.device, _pad1: [0; 4],
+                };
+            }
+            write_storage_entries(&raw, buf_ptr, buf_size)
         }
         _ => err_to_u64(SyscallError::Inval),
     }

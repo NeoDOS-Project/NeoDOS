@@ -102,6 +102,10 @@ pub enum ObInfoClass {
     Xattr = 56,
     /// Async VFS completion (#82). Payload: `u64 request_id`.
     IoCompletion = 57,
+    StorageDisks = 58,
+    StoragePartitions = 59,
+    StorageVolumes = 60,
+    StorageMounts = 61,
 }
 
 pub mod ob_type {

@@ -427,6 +427,14 @@ bounded table holds 16 outstanding requests (overlapped per descriptor) and a
 Ring-0 worker executes them highest priority first, publishing
 `EVENT_ASYNC_IO_COMPLETE`.
 
+Storage read model (#493/#494): query `\Global\Info\Storage` (Key
+`native_id = 14`) with `ObInfoClass::StorageDisks = 58`,
+`StoragePartitions = 59` (input `u32 disk`, then overwritten with entries),
+`StorageVolumes = 60` and `StorageMounts = 61`. Every entry starts with
+`{version: u32, size: u32}`; the kernel fills as many entries as fit and
+returns bytes written. `libneodos::syscall::storage` exposes
+`storage_list_disks/partitions/volumes/mounts`.
+
 Extended attributes (#80): `ObInfoClass::Xattr = 56` reads one attribute
 (payload `u8 op = 0`, name; returns the value) or lists names (`op = 1`,
 NUL-separated). `ObSetInfoClass::Xattr = 65` sets (`op = 0`) or removes
