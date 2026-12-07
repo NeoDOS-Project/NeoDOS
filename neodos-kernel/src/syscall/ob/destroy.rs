@@ -33,13 +33,17 @@ pub fn handler_ob_destroy(regs: crate::syscall::Registers) -> u64 {
         return err_to_u64(SyscallError::BadF);
     }
 
-    if obj_type == crate::object::ObType::Directory && name.starts_with("\\Global\\FileSystem\\") {
-        if access & crate::security::acl::ACCESS_DELETE == 0 {
-            return err_to_u64(SyscallError::Perm);
-        }
-        let vfs_path = &name["\\Global\\FileSystem\\".len()..];
-        if !vfs_path.is_empty() {
-            let _ = crate::globals::with_vfs(|vfs| vfs.remove_dir(vfs_path));
+    if matches!(
+        obj_type,
+        crate::object::ObType::Directory | crate::object::ObType::Filesystem
+    ) && name.starts_with("\\Global\\FileSystem\\")
+    {
+        // #1016: delete the VFS file/directory and propagate the real error;
+        // the old code only handled directories, ignored remove_dir failures
+        // and returned success without deleting anything.
+        match destroy_fs_path(obj_type, &name, access) {
+            Ok(()) => {}
+            Err(err) => return err_to_u64(err),
         }
     } else if obj_type == crate::object::ObType::Driver {
         let driver_name = if name.ends_with('\0') {
@@ -66,6 +70,97 @@ pub fn handler_ob_destroy(regs: crate::syscall::Registers) -> u64 {
 
 // Snapshot/service op constants are defined in super::ob (mod.rs) to remain
 // alongside handler_ob_snapshot/handler_ob_service as in the original ob.rs.
+
+/// Delete the VFS node backing a `\Global\FileSystem\...` object.
+/// `Ok(())` on success; the caller still removes the namespace entry and
+/// closes the handle. Errors are propagated to the syscall (#1016).
+pub(crate) fn destroy_fs_path(
+    obj_type: crate::object::ObType,
+    name: &str,
+    access: u32,
+) -> Result<(), SyscallError> {
+    const PREFIX: &str = "\\Global\\FileSystem\\";
+    if !name.starts_with(PREFIX) {
+        return Err(SyscallError::Inval);
+    }
+    if access & crate::security::acl::ACCESS_DELETE == 0 {
+        return Err(SyscallError::Perm);
+    }
+    let vfs_path = &name[PREFIX.len()..];
+    if vfs_path.is_empty() {
+        return Err(SyscallError::Inval);
+    }
+    let result = crate::globals::with_vfs(|vfs| match obj_type {
+        crate::object::ObType::Directory => vfs.remove_dir(vfs_path),
+        crate::object::ObType::Filesystem => vfs.remove_file(vfs_path),
+        _ => Ok(()),
+    });
+    result.map_err(crate::syscall::vfs_err_to_syscall)
+}
+
+pub fn register_destroy_tests() {
+    use crate::security::acl::ACCESS_DELETE;
+
+    crate::test_case!("ob_destroy_file_removes_vfs_node", {
+        let path = "C:\\Temp\\DEST16.TXT";
+        crate::globals::with_vfs(|vfs| {
+            let _ = vfs.mkdir("C:\\Temp");
+            let _ = vfs.create(path);
+        });
+        let name = "\\Global\\FileSystem\\C:\\Temp\\DEST16.TXT";
+        crate::test_eq!(
+            destroy_fs_path(crate::object::ObType::Filesystem, name, ACCESS_DELETE),
+            Ok(())
+        );
+        let exists = crate::globals::with_vfs(|vfs| vfs.resolve_path(path).is_ok());
+        crate::test_false!(exists);
+    });
+
+    crate::test_case!("ob_destroy_nonempty_dir_returns_busy", {
+        let dir = "C:\\Temp\\DEST16D";
+        let inner = "C:\\Temp\\DEST16D\\F.TXT";
+        crate::globals::with_vfs(|vfs| {
+            let _ = vfs.mkdir("C:\\Temp");
+            let _ = vfs.mkdir(dir);
+            let _ = vfs.create(inner);
+        });
+        let name = "\\Global\\FileSystem\\C:\\Temp\\DEST16D";
+        crate::test_true!(
+            destroy_fs_path(crate::object::ObType::Directory, name, ACCESS_DELETE).is_err()
+        );
+        let exists = crate::globals::with_vfs(|vfs| vfs.resolve_path(dir).is_ok());
+        crate::test_true!(exists);
+        crate::globals::with_vfs(|vfs| {
+            let _ = vfs.remove_file(inner);
+            let _ = vfs.remove_dir(dir);
+        });
+    });
+
+    crate::test_case!("ob_destroy_requires_delete_access", {
+        let path = "C:\\Temp\\DEST16A.TXT";
+        crate::globals::with_vfs(|vfs| {
+            let _ = vfs.mkdir("C:\\Temp");
+            let _ = vfs.create(path);
+        });
+        let name = "\\Global\\FileSystem\\C:\\Temp\\DEST16A.TXT";
+        crate::test_eq!(
+            destroy_fs_path(crate::object::ObType::Filesystem, name, crate::security::acl::ACCESS_READ),
+            Err(crate::syscall::SyscallError::Perm)
+        );
+        let exists = crate::globals::with_vfs(|vfs| vfs.resolve_path(path).is_ok());
+        crate::test_true!(exists);
+        crate::globals::with_vfs(|vfs| {
+            let _ = vfs.remove_file(path);
+        });
+    });
+
+    crate::test_case!("ob_destroy_ignores_non_fs_paths", {
+        crate::test_eq!(
+            destroy_fs_path(crate::object::ObType::Filesystem, "\\Driver\\x", ACCESS_DELETE),
+            Err(crate::syscall::SyscallError::Inval)
+        );
+    });
+}
 
 /// Resolve drive index from a filesystem root handle.
 pub(crate) fn resolve_handle_drive(fd: u8) -> Result<usize, u64> {

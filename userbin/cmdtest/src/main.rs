@@ -134,6 +134,7 @@ const USERWIN_START: u64 = 0x023F_C000; // USER_LIMIT (0x2400000) - 16 KiB
 /// Ring 3 probe for #816: creating through `/` or a drive-relative path must
 /// still authorize the parent directory.
 const PATHSLASH_ARG: &[u8] = b"PATHSLASH";
+const FILETEST_ARG: &[u8] = b"FILETEST";
 
 /// Ring 3 probe for the trust store (#786): public read for everyone, writes
 /// only for administrators/SYSTEM, and a clean import/delete round-trip.
@@ -1515,6 +1516,72 @@ fn run_i18n_probe() -> u32 {
     0
 }
 
+fn run_file_probe() -> u32 {
+    use libneodos::fs::File;
+
+    write_str(b"[FILE] start\r\n");
+    let path = "C:\\Users\\NeoDOS\\FTEST.TXT";
+    // Create/truncate once and keep this handle for the final delete.
+    let create_fd = match libneodos::syscall::ob_file_create(path) {
+        Ok(fd) => fd,
+        Err(_) => {
+            write_str(b"[FILE] FAIL create\r\n");
+            return 1;
+        }
+    };
+    write_str(b"[FILE] created\r\n");
+
+    // #1017: File::open must be writable for a writable file.
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => {
+            write_str(b"[FILE] FAIL open-rw\r\n");
+            return 1;
+        }
+    };
+    write_str(b"[FILE] opened\r\n");
+    write_str(b"[FILE] writing\r\n");
+    let wrote = file.write(b"abc");
+    write_str(b"[FILE] wrote\r\n");
+    if wrote.ok() != Some(3) {
+        write_str(b"[FILE] FAIL write\r\n");
+        return 1;
+    }
+    write_str(b"[FILE] seeking\r\n");
+    let seeked = file.seek(0, 0);
+    write_str(b"[FILE] seeked\r\n");
+    if seeked.is_err() {
+        write_str(b"[FILE] FAIL seek\r\n");
+        return 1;
+    }
+    let mut buf = [0u8; 3];
+    let read = file.read(&mut buf);
+    write_str(b"[FILE] readed\r\n");
+    if read.ok() != Some(3) || &buf != b"abc" {
+        write_str(b"[FILE] FAIL readback\r\n");
+        return 1;
+    }
+    drop(file);
+
+    // #1017: a read-only system file opens via the fallback and rejects writes.
+    match File::open("C:\\NeoDOS\\System\\config\\SYSTEM.hiv") {
+        Ok(mut ro) => {
+            if ro.write(b"x").is_ok() {
+                write_str(b"[FILE] FAIL readonly-write\r\n");
+                return 1;
+            }
+        }
+        Err(_) => {
+            write_str(b"[FILE] FAIL readonly-open\r\n");
+            return 1;
+        }
+    }
+
+    let _ = libneodos::syscall::ob_file_delete(create_fd);
+    write_str(b"[FILE] PASS open/write/read/drop/readonly\r\n");
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
@@ -1540,6 +1607,9 @@ pub extern "C" fn _start() -> ! {
     }
     if libneodos::args::trim_ascii(&raw_args) == PATHSLASH_ARG {
         syscall::sys_exit(run_pathslash_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == FILETEST_ARG {
+        syscall::sys_exit(run_file_probe());
     }
     if libneodos::args::trim_ascii(&raw_args) == TRUST_USER_ARG {
         syscall::sys_exit(run_trust_auth_probe(true));

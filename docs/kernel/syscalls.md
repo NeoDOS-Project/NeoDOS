@@ -354,6 +354,12 @@ Wait on one or more Ob objects to become signaled.
 
 Destroy/delete an Ob object by fd (file, directory, namespace object).
 
+For `\Global\FileSystem\` handles the kernel deletes the VFS node:
+`remove_file` for a file and `remove_dir` for a directory, and the handle must
+carry `ACCESS_DELETE`. VFS errors (`ENOENT`, `EBUSY` for a non-empty
+directory, `EACCES`, ...) are propagated; a failed delete does not report
+success and does not close the handle (#1016).
+
 - **Args**: `RBX`=fd.
 - **Returns**: `0` on success, or error code.
 
