@@ -332,7 +332,9 @@ SNAPSHOT EXTRACT N <src> <dst>
 1. Resolver <src> en el árbol del snapshot N (root_btree_lba de N)
 2. Leer el fichero (inline o extents) — los bloques siguen vivos por COW
 3. Crear/escribir <dst> en el árbol actual
-4. No modifica el volumen: recuperación por fichero (estilo "Versiones anteriores")
+4. Copiar el DACL del origen (`security_id` + descriptor); si el origen tiene
+   DACL y no se puede leer, la extracción falla (#1043)
+5. No modifica el volumen: recuperación por fichero (estilo "Versiones anteriores")
 
 SNAPSHOT PURGE
 1. Vaciar snapshot table
@@ -528,6 +530,7 @@ neodos-kernel/src/
 | `neofs_v2_snapshot_table_is_cow` | Cada guardado va a un bloque nuevo; el anterior se libera tras publicar el superbloque |
 | `neofs_v2_snapshot_restore_purge_preserves_live_tree` | RESTORE + PURGE no libera la raíz/extents restaurados |
 | `neofs_v2_inode_cache_reuses_deleted_slots` | Crear/borrar 1000 veces reutiliza el mismo inodo y no crece la caché |
+| `neofs_v2_snapshot_extract_preserves_dacl` | SNAPSHOT EXTRACT conserva la DACL del origen; un origen sin DACL no inventa una |
 | `neofs_v2_corrupt_snapshot_table_refuses_mount` | Tabla corrupta → el montaje falla, no se sustituye por vacía |
 | `neofs_v2_freelist_alloc_free` | Alocar bloque → usado. Liberar → libre |
 | `neofs_v2_freelist_merge_adjacent` | Liberar bloques adyacentes → una región |

@@ -166,6 +166,12 @@ impl NeoDosFsV2 {
             .get(inode as usize)
             .and_then(|x| x.as_ref())
             .map(|c| c.entry.security_id)?;
+        self.security_bytes_by_id(id)
+    }
+
+    /// Serialized security descriptor by id (used by snapshot paths, whose
+    /// entries are not in `inode_cache`).
+    fn security_bytes_by_id(&mut self, id: u32) -> Option<Vec<u8>> {
         if id == 0 {
             return None;
         }
@@ -1386,6 +1392,16 @@ impl FileSystem for NeoDosFsV2 {
         if self.lookup(parent, &name).is_ok() { let _ = self.remove_file(parent, &name); }
         let node = self.create(parent, &name)?;
         if size > 0 { self.write(node.inode, 0, &data)?; }
+        // #1043: carry the source DACL to the restored file. `security_id`
+        // lives in the snapshot's DirEntry but the descriptor is shared with
+        // the live security table; a missing descriptor must fail the extract,
+        // never silently produce a public copy.
+        if entry.security_id != 0 {
+            let bytes = self
+                .security_bytes_by_id(entry.security_id)
+                .ok_or(VfsError::IOError)?;
+            self.set_security_bytes(node.inode, &bytes)?;
+        }
         self.save_sb().map_err(|_| VfsError::IOError)?;
         Ok(size)
     }
@@ -2324,6 +2340,43 @@ pub fn register_neodos_v2_tests() {
         crate::test_eq!(&buf[..r], b"hello v1");
         crate::test_true!(fs2.lookup(0, "B.TXT").is_err());
         crate::test_true!(fs2.lookup(0, "B_REC.TXT").is_ok());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #1043: the restored file must keep the source DACL, not fall back to
+    // security_id 0 (Everyone).
+    crate::test_case!("neofs_v2_snapshot_extract_preserves_dacl", {
+        use crate::security::acl::serialize_security_descriptor;
+        use crate::security::access::descriptor_for_token;
+        use crate::security::token::Token;
+
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "P.TXT").unwrap();
+        let p = fs.lookup(0, "P.TXT").unwrap().inode;
+        fs.write(p, 0, b"private").unwrap();
+        fs.create(0, "Q.TXT").unwrap();
+        let q = fs.lookup(0, "Q.TXT").unwrap().inode;
+        fs.write(q, 0, b"public").unwrap();
+
+        let sd = descriptor_for_token(&Token::new_admin());
+        let dacl = serialize_security_descriptor(&sd).unwrap();
+        fs.set_security_bytes(p, &dacl).unwrap();
+        let id = fs.snapshot_create().unwrap();
+
+        crate::test_eq!(fs.snapshot_extract(id, "\\P.TXT", "\\R.TXT").unwrap(), 7);
+        let r = fs.lookup(0, "R.TXT").unwrap().inode;
+        crate::test_eq!(fs.security_bytes(r).unwrap(), dacl);
+
+        // A source without a DACL stays without one (no synthetic default).
+        crate::test_eq!(fs.snapshot_extract(id, "\\Q.TXT", "\\S.TXT").unwrap(), 6);
+        let s = fs.lookup(0, "S.TXT").unwrap().inode;
+        crate::test_true!(fs.security_bytes(s).is_none());
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });

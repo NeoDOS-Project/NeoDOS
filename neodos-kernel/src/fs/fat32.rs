@@ -22,6 +22,7 @@ pub struct BootSector {
     pub root_cluster: u32,
     pub volume_label: [u8; 11],
     pub total_sectors_32: u32,
+    pub fs_info_sector: u16,
 }
 
 impl BootSector {
@@ -49,6 +50,7 @@ impl BootSector {
             root_cluster: u32::from_le_bytes([data[44], data[45], data[46], data[47]]),
             volume_label: data[71..82].try_into().ok()?,
             total_sectors_32: u32::from_le_bytes([data[32], data[33], data[34], data[35]]),
+            fs_info_sector: u16::from_le_bytes([data[48], data[49]]),
         })
     }
 
@@ -119,7 +121,16 @@ impl Fat32Driver {
     }
 
     pub(crate) fn read_fat_entry(&self, cluster: u32) -> Result<u32, Fat32Error> {
-        let fat_start = self.boot_sector.reserved_sectors;
+        self.read_fat_entry_from(0, cluster)
+    }
+
+    /// Read an entry from a specific FAT copy (`0..num_fats`).
+    pub(crate) fn read_fat_entry_from(&self, fat: u8, cluster: u32) -> Result<u32, Fat32Error> {
+        if fat >= self.boot_sector.num_fats {
+            return Err(Fat32Error::NotFound);
+        }
+        let fat_start = self.boot_sector.reserved_sectors
+            + fat as u32 * self.boot_sector.sectors_per_fat;
         let entry_offset = cluster * 4;
         let sector_idx = entry_offset / 512;
         let offset_in_sector = (entry_offset % 512) as usize;
@@ -136,26 +147,62 @@ impl Fat32Driver {
         Ok(val & 0x0FFFFFFF)
     }
 
-    /// Write a FAT entry, preserving the top 4 reserved bits (FAT32).
+    /// Write a FAT entry to every FAT copy, preserving each copy's top four
+    /// reserved bits (FAT32). Mirrored FATs must stay identical (#1046).
     pub(crate) fn write_fat_entry(&self, cluster: u32, value: u32) -> Result<(), Fat32Error> {
-        let fat_start = self.boot_sector.reserved_sectors;
         let entry_offset = cluster * 4;
         let sector_idx = entry_offset / 512;
         let offset_in_sector = (entry_offset % 512) as usize;
 
-        let mut sector = self.read_sector(fat_start + sector_idx)?;
-        let existing = u32::from_le_bytes([
-            sector[offset_in_sector],
-            sector[offset_in_sector + 1],
-            sector[offset_in_sector + 2],
-            sector[offset_in_sector + 3],
-        ]);
-        let merged = (existing & 0xF000_0000) | (value & 0x0FFF_FFFF);
-        sector[offset_in_sector..offset_in_sector + 4].copy_from_slice(&merged.to_le_bytes());
+        for fat in 0..self.boot_sector.num_fats {
+            let fat_start = self.boot_sector.reserved_sectors
+                + fat as u32 * self.boot_sector.sectors_per_fat;
+            let mut sector = self.read_sector(fat_start + sector_idx)?;
+            let existing = u32::from_le_bytes([
+                sector[offset_in_sector],
+                sector[offset_in_sector + 1],
+                sector[offset_in_sector + 2],
+                sector[offset_in_sector + 3],
+            ]);
+            let merged = (existing & 0xF000_0000) | (value & 0x0FFF_FFFF);
+            sector[offset_in_sector..offset_in_sector + 4].copy_from_slice(&merged.to_le_bytes());
+            self.io_stack
+                .write_sector((fat_start + sector_idx) as u64, &sector)
+                .map_err(|_| Fat32Error::NotFound)?;
+        }
+        Ok(())
+    }
 
-        self.io_stack
-            .write_sector((fat_start + sector_idx) as u64, &sector)
-            .map_err(|_| Fat32Error::NotFound)
+    /// Update the FAT32 FSInfo free-cluster count and next-free hint (#1046).
+    /// Silently does nothing when the volume has no valid FSInfo sector.
+    pub(crate) fn update_fsinfo(&self, free_count: u32, next_free: u32) {
+        const FSINFO_LEAD: u32 = 0x4161_5252;
+        const FSINFO_STRUCT: u32 = 0x6141_7272;
+        const FSINFO_TRAIL: u32 = 0xAA55_0000;
+        let sector_idx = self.boot_sector.fs_info_sector;
+        if sector_idx == 0 || sector_idx as u32 >= self.boot_sector.reserved_sectors {
+            return;
+        }
+        let mut write = |idx: u32| {
+            let mut sector = match self.read_sector(idx) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            if u32::from_le_bytes([sector[0], sector[1], sector[2], sector[3]]) != FSINFO_LEAD
+                || u32::from_le_bytes([sector[484], sector[485], sector[486], sector[487]]) != FSINFO_STRUCT
+                || u32::from_le_bytes([sector[508], sector[509], sector[510], sector[511]]) != FSINFO_TRAIL
+            {
+                return;
+            }
+            sector[488..492].copy_from_slice(&free_count.to_le_bytes());
+            sector[492..496].copy_from_slice(&next_free.to_le_bytes());
+            let _ = self.io_stack.write_sector(idx as u64, &sector);
+        };
+        write(sector_idx as u32);
+        // Standard backup FSInfo sector (7) when it is inside the reserved area.
+        if self.boot_sector.reserved_sectors > 7 && sector_idx != 7 {
+            write(7);
+        }
     }
 
     fn name_to_11byte(name: &[u8]) -> [u8; 11] {
