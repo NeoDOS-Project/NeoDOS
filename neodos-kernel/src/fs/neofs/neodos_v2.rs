@@ -159,6 +159,14 @@ impl BTreeIO for NeoDosFsV2 {
     }
 }
 
+/// Whether the set of directory roots cannot fit in the volume (#987).
+///
+/// Replaces the old silent `65536` cutoff: the real bound is the number of
+/// blocks, so a volume never treats its own live directories as free.
+fn roots_exceed_volume(roots: usize, num_blocks: u64) -> bool {
+    roots as u64 > num_blocks
+}
+
 impl NeoDosFsV2 {
     /// Serialized security descriptor for an inode, if it has one.
     pub fn security_bytes(&mut self, inode: u32) -> Option<Vec<u8>> {
@@ -639,7 +647,7 @@ impl NeoDosFsV2 {
             }
             // Cada raíz de directorio ocupa un bloque del volumen; más raíces
             // distintas que bloques solo puede venir de una imagen corrupta.
-            if visited.len() as u64 > self.sb.num_blocks {
+            if roots_exceed_volume(visited.len(), self.sb.num_blocks) {
                 kerror!(
                     crate::log::LogSubsys::Fs,
                     "ne2: más raíces de directorio que bloques; free list no reconstruible"
@@ -3221,5 +3229,13 @@ pub fn register_neodos_v2_tests() {
 
         crate::test_true!(NeoDosFsV2::new(io).is_err());
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("neofs_v2_root_bound_covers_65537", {
+        // #987: the old constant cap was 65536 roots. The geometric bound
+        // accepts exactly 65536 on a 65536-block volume and rejects 65537.
+        crate::test_false!(roots_exceed_volume(65536, 65536));
+        crate::test_true!(roots_exceed_volume(65537, 65536));
+        crate::test_true!(roots_exceed_volume(65537, 65535));
     });
 }
