@@ -465,7 +465,8 @@ Moreover, every file operation still funnels through the single global
 `BLOCK_DEVICES` and one synchronous device, so removing the `VFS` lock alone
 would not increase throughput. The design and evidence are recorded in
 `docs/investigation/vfs-lock-contention-83-report.md`; the per-drive split is
-the v0.52 follow-up.
+the v0.52 follow-up, with the ownership/API and phased migration recorded in
+[`vfs-per-drive-83-design.md`](../investigation/vfs-per-drive-83-design.md).
 
 ---
 
