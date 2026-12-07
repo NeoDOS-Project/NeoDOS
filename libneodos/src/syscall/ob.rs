@@ -202,6 +202,10 @@ pub enum ObSetInfoClass {
     SamSetUser = 62,
     /// Flush a file handle's dirty data to the device (NT `FlushFileBuffers`).
     FlushFile = 63,
+    /// Create/update or delete a subst drive alias (#77). Payload:
+    /// `u8 letter`, `u8 flags` (bit0 = delete), then the target drive as
+    /// ASCII (`C:` or `C`). Admin/SYSTEM only.
+    DosDeviceMap = 64,
 }
 
 /// Backward-compatible constants for `ObSetInfoClass`.

@@ -410,6 +410,14 @@ Built-in and seeded accounts (RID < 1002, plus `SYSTEM`) cannot be deleted or
 demoted. The plaintext password never leaves the handler: SAM stores a salted
 SHA-256 hash and the kernel copy is zeroed. `NET USER` is the userland command.
 
+Drive aliases: `ObSetInfoClass::DosDeviceMap = 64` creates or updates a
+subst-style mapping. Payload: `u8 letter`, `u8 flags` (bit 0 = delete), then the
+target drive as ASCII (`C:` or `C`); administrator/SYSTEM only. The kernel
+updates VFS resolution (`X:\` resolves to the target volume), the
+`\DosDevices\X:` symlink and the Registry
+(`\Registry\Machine\Software\NeoDOS\Storage\DosDevices`); aliases are
+restored at boot. Userland command: `subst X: C:` / `subst /D X:`.
+
 File durability: `ObSetInfoClass::FlushFile = 63` on a `Filesystem` handle with
 write access flushes the inode's dirty extent pages (NT `FlushFileBuffers`).
 NeoFS already commits data before publishing the root/superblock and `save_sb`

@@ -174,6 +174,7 @@ All 42 user-mode binaries, each a standalone `.NXE` ELF file in `userbin/<name>/
 | cpuinfo | system | CPU information display |
 | datetime | system | Date/time display and set |
 | hostname | system | Display or set the system hostname (Registry `ComputerName`, admin) |
+| subst | system | Map/remove a persisted drive alias (`subst X: C:`, `subst /D X:`, admin) |
 | ver | system | Version information |
 | echo | utility | Print text |
 | cls | utility | Clear screen |

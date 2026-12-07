@@ -79,3 +79,47 @@ pub fn ob_fsck_repair(drive_fd: u8, repair: bool) -> Result<(), i64> {
     ob_fsck_repair_ex(drive_fd, repair, false)
 }
 
+
+/// Map (or update) a subst-style drive alias `letter -> target` (#77).
+///
+/// `letter` and `target` are ASCII drive letters (`b'X'`, `b'C'`). The target
+/// must be a mounted drive. Admin/SYSTEM only; the kernel persists the alias
+/// in the Registry and updates `\\DosDevices`.
+pub fn ob_dos_device_map(letter: u8, target: &str) -> Result<(), i64> {
+    let target = target.as_bytes();
+    if target.len() > 60 {
+        return Err(EINVAL);
+    }
+    let mut buf = [0u8; 64];
+    buf[0] = letter;
+    buf[1] = 0;
+    buf[2..2 + target.len()].copy_from_slice(target);
+    let len = (2 + target.len()) as u64;
+    let r = unsafe {
+        ob_syscall_4!(
+            43,
+            1u64,
+            ObSetInfoClass::DosDeviceMap as u32 as u64,
+            buf.as_ptr() as u64,
+            len
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(()) }
+}
+
+/// Remove a subst-style drive alias (#77). Admin/SYSTEM only.
+pub fn ob_dos_device_delete(letter: u8) -> Result<(), i64> {
+    let mut buf = [0u8; 2];
+    buf[0] = letter;
+    buf[1] = 1;
+    let r = unsafe {
+        ob_syscall_4!(
+            43,
+            1u64,
+            ObSetInfoClass::DosDeviceMap as u32 as u64,
+            buf.as_ptr() as u64,
+            2u64
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(()) }
+}

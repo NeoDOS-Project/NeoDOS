@@ -17,6 +17,7 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::FileDelete as u32
         || info_class == ObSetInfoClass::FsckRepair as u32
         || info_class == ObSetInfoClass::FlushFile as u32
+        || info_class == ObSetInfoClass::DosDeviceMap as u32
 }
 
 /// Registry key (under the Software hive) that overrides the extension map.
@@ -588,6 +589,56 @@ pub(super) fn dispatch(
                 }
             });
             0
+        }
+        _ if info_class == ObSetInfoClass::DosDeviceMap as u32 => {
+            // System-wide namespace change: admin/SYSTEM only.
+            if !crate::syscall::is_current_admin() {
+                return err_to_u64(SyscallError::Perm);
+            }
+            if buf_size < 2 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let mut header = [0u8; 2];
+            if copy_from_user(&mut header, buf_ptr).is_err() {
+                return err_to_u64(SyscallError::Fault);
+            }
+            let letter = header[0] as char;
+            if !letter.is_ascii_alphabetic() {
+                return err_to_u64(SyscallError::Inval);
+            }
+            if header[1] & 0x01 != 0 {
+                return match crate::fs::vfs::mount::unmap_dos_device(letter) {
+                    Ok(()) => 0,
+                    Err(e) => err_to_u64(vfs_err_to_syscall(e)),
+                };
+            }
+
+            let mut target_buf = [0u8; 64];
+            let len = (buf_size - 2).min(target_buf.len());
+            if len == 0 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let Some(ptr) = buf_ptr.checked_add(2) else {
+                return err_to_u64(SyscallError::Inval);
+            };
+            if copy_from_user(&mut target_buf[..len], ptr).is_err() {
+                return err_to_u64(SyscallError::Fault);
+            }
+            let Ok(raw) = core::str::from_utf8(&target_buf[..len]) else {
+                return err_to_u64(SyscallError::Inval);
+            };
+            let target = raw.trim_end_matches(['\0', ':']);
+            let mut chars = target.chars();
+            let Some(target) = chars.next() else {
+                return err_to_u64(SyscallError::Inval);
+            };
+            if !target.is_ascii_alphabetic() || chars.next().is_some() {
+                return err_to_u64(SyscallError::Inval);
+            }
+            match crate::fs::vfs::mount::map_dos_device(letter, target) {
+                Ok(()) => 0,
+                Err(e) => err_to_u64(vfs_err_to_syscall(e)),
+            }
         }
         _ => err_to_u64(SyscallError::Inval),
     }

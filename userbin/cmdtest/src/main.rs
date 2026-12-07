@@ -135,6 +135,7 @@ const USERWIN_START: u64 = 0x023F_C000; // USER_LIMIT (0x2400000) - 16 KiB
 /// still authorize the parent directory.
 const PATHSLASH_ARG: &[u8] = b"PATHSLASH";
 const FILETEST_ARG: &[u8] = b"FILETEST";
+const SUBST_ARG: &[u8] = b"SUBSTTEST";
 
 /// Ring 3 probe for the trust store (#786): public read for everyone, writes
 /// only for administrators/SYSTEM, and a clean import/delete round-trip.
@@ -1611,6 +1612,58 @@ fn run_file_probe() -> u32 {
     0
 }
 
+fn run_subst_probe() -> u32 {
+    const PATH: &str = "X:\\Users\\NeoDOS\\SUBST.TXT";
+    write_str(b"[SUBST] start\r\n");
+    if syscall::ob_dos_device_map(b'X', "C:").is_err() {
+        write_str(b"[SUBST] FAIL map\r\n");
+        return 1;
+    }
+
+    let create_fd = match syscall::ob_file_create(PATH) {
+        Ok(fd) => fd,
+        Err(_) => {
+            let _ = syscall::ob_dos_device_delete(b'X');
+            write_str(b"[SUBST] FAIL create-through-alias\r\n");
+            return 1;
+        }
+    };
+    let mut ok = true;
+    match libneodos::fs::File::open(PATH) {
+        Ok(mut file) => {
+            if file.write(b"subst").ok() != Some(5) || file.seek(0, 0).is_err() {
+                ok = false;
+            }
+            let mut buf = [0u8; 5];
+            if ok && (file.read(&mut buf).ok() != Some(5) || &buf != b"subst") {
+                ok = false;
+            }
+        }
+        Err(_) => {
+            write_str(b"[SUBST] open failed\r\n");
+            ok = false;
+        }
+    }
+    let _ = syscall::ob_file_delete(create_fd);
+    if !ok {
+        let _ = syscall::ob_dos_device_delete(b'X');
+        write_str(b"[SUBST] FAIL io-through-alias\r\n");
+        return 1;
+    }
+
+    if syscall::ob_dos_device_delete(b'X').is_err() {
+        write_str(b"[SUBST] FAIL unmap\r\n");
+        return 1;
+    }
+    if syscall::ob_file_create(PATH).is_ok() {
+        write_str(b"[SUBST] FAIL alias-still-active\r\n");
+        return 1;
+    }
+
+    write_str(b"[SUBST] PASS map/write/read/unmap\r\n");
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
@@ -1639,6 +1692,9 @@ pub extern "C" fn _start() -> ! {
     }
     if libneodos::args::trim_ascii(&raw_args) == FILETEST_ARG {
         syscall::sys_exit(run_file_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == SUBST_ARG {
+        syscall::sys_exit(run_subst_probe());
     }
     if libneodos::args::trim_ascii(&raw_args) == TRUST_USER_ARG {
         syscall::sys_exit(run_trust_auth_probe(true));
