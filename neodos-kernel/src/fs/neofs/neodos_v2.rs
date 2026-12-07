@@ -291,6 +291,60 @@ impl NeoDosFsV2 {
         let sb = SuperblockNE2 { magic, version, root_btree_lba, root_version, root_timestamp,
             num_blocks, num_used, num_free, label_len, label, flags, freelist_lba, snapshot_table_lba, reserved };
 
+        // #1002: fail closed on a corrupt superblock instead of rebuilding the
+        // free list from an invalid root and handing live blocks to new files.
+        let stored_crc = u32::from_le_bytes([
+            sb.reserved[0], sb.reserved[1], sb.reserved[2], sb.reserved[3],
+        ]);
+        let expected_crc = superblock_crc(&sb);
+        if stored_crc != expected_crc {
+            kerror!(crate::log::LogSubsys::Fs,
+                "superblock CRC mismatch (stored 0x{:08x}, expected 0x{:08x})",
+                stored_crc, expected_crc);
+            return Err(());
+        }
+        let num_blocks = sb.num_blocks;
+        if num_blocks < 3 {
+            kerror!(crate::log::LogSubsys::Fs, "superblock num_blocks={} is too small", num_blocks);
+            return Err(());
+        }
+        let device_blocks = io_stack
+            .partition
+            .as_ref()
+            .map(|part| part.sector_count.div_ceil(8))
+            .or_else(|| {
+                crate::globals::with_block_devices(|bdevs| {
+                    bdevs.get(io_stack.device_id).and_then(|dev| dev.num_sectors()).map(|s| s.div_ceil(8))
+                })
+            });
+        if let Some(limit) = device_blocks {
+            if num_blocks > limit {
+                kerror!(crate::log::LogSubsys::Fs,
+                    "superblock num_blocks={} exceeds the volume ({} blocks)", num_blocks, limit);
+                return Err(());
+            }
+        }
+        let root_lba = sb.root_btree_lba;
+        if root_lba < 1 || root_lba >= num_blocks {
+            kerror!(crate::log::LogSubsys::Fs,
+                "superblock root_btree_lba={} is out of range", root_lba);
+            return Err(());
+        }
+        let freelist_lba = sb.freelist_lba;
+        let snapshot_lba = sb.snapshot_table_lba;
+        let security_lba = sb.security_lba();
+        for (name, lba) in [
+            ("freelist", freelist_lba),
+            ("snapshot_table", snapshot_lba),
+            ("security", security_lba),
+        ] {
+            if lba != 0 && (lba < 1 || lba >= num_blocks) {
+                kerror!(crate::log::LogSubsys::Fs,
+                    "superblock {} lba={} is out of range", name, lba);
+                return Err(());
+            }
+        }
+
         let mut inode_cache = Vec::new();
         let mut root_entry = DirEntryV2::new_dir("\\");
         root_entry.security_id = sb.root_security_id();
@@ -1464,6 +1518,48 @@ pub fn register_neodos_v2_tests() {
         crate::test_true!(fs3.freelist.is_valid(num_blocks));
         crate::test_true!(fs3.lookup(0, "A.TXT").is_ok());
         crate::test_true!(fs3.lookup(0, "B.TXT").is_ok());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #1002: a corrupt superblock must fail the mount instead of rebuilding
+    // the free list from an invalid root.
+    crate::test_case!("neofs_v2_mount_rejects_superblock_crc_mismatch", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut raw = read_superblock_raw(&IoStack::new(dev_id)).unwrap();
+        raw[16] ^= 0xFF; // root_version; magic stays valid, CRC does not.
+        crate::globals::with_block_devices(|bdevs| {
+            if let Some(dev) = bdevs.get(dev_id) {
+                let _ = dev.write_blocks(0, 1, &raw);
+            }
+        });
+        crate::test_true!(NeoDosFsV2::new(IoStack::new(dev_id)).is_err());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #1002: an out-of-range root must be rejected even when the CRC matches.
+    crate::test_case!("neofs_v2_mount_rejects_out_of_range_root", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut raw = read_superblock_raw(&IoStack::new(dev_id)).unwrap();
+        raw[8..16].copy_from_slice(&0xFFFF_FFFFu64.to_le_bytes()); // root_btree_lba
+        raw[SB_CHECKSUM_OFFSET..SB_CHECKSUM_OFFSET + 4].fill(0);
+        let crc = crc32(&raw);
+        raw[SB_CHECKSUM_OFFSET..SB_CHECKSUM_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
+        crate::globals::with_block_devices(|bdevs| {
+            if let Some(dev) = bdevs.get(dev_id) {
+                let _ = dev.write_blocks(0, 1, &raw);
+            }
+        });
+        crate::test_true!(NeoDosFsV2::new(IoStack::new(dev_id)).is_err());
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });

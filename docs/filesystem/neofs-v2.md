@@ -141,6 +141,12 @@ si es 0, se **reconstruye** recorriendo el B-tree del directorio actual **y los
 bloques 0/1, marcando como libres los bloques no alcanzables. La reconstrucción
 es por tanto snapshot-aware y no libera bloques referenciados por un snapshot.
 
+El mount valida el superbloque antes de reconstruir nada (#1002): CRC32 (con el
+campo de checksum a cero), geometría (`num_blocks` contra el tamaño de la
+partición) y que `root_btree_lba`, `freelist_lba`, `snapshot_table_lba` y la
+raíz de seguridad caigan en `[1, num_blocks)`. Un superbloque corrupto falla el
+mount en vez de montar en RW y liberar bloques vivos.
+
 Asignación **best-fit**: se elige la región libre más pequeña que quepa y se
 divide si es mayor de lo pedido. `free()` fusiona con las regiones adyacentes
 izquierda/derecha.
@@ -516,6 +522,8 @@ neodos-kernel/src/
 | `neofs_v2_freelist_alloc_free` | Alocar bloque → usado. Liberar → libre |
 | `neofs_v2_freelist_merge_adjacent` | Liberar bloques adyacentes → una región |
 | `neofs_v2_freelist_survives_remount` | Free list persistida → remontar → misma lista y archivos |
+| `neofs_v2_mount_rejects_superblock_crc_mismatch` | CRC del superbloque alterado → mount falla |
+| `neofs_v2_mount_rejects_out_of_range_root` | `root_btree_lba` fuera de rango → mount falla |
 | `neofs_v2_freelist_recovers_without_persisted_list` | `freelist_lba=0` → reconstrucción desde el B-tree al montar |
 | `neofs_v2_freelist_multi_node_chain` | >340 regiones → cadena de varios nodos tipo 3 |
 | `neofs_v2_fsck_clean` | FS sin errores → fsck no reporta nada |
