@@ -284,6 +284,17 @@ written to another device. Invalidations triggered by a raw device write are
 scoped to that device as well; dropping a dirty page there is intentional (the
 raw write is authoritative), counted in `CacheStats::dirty_discards`.
 
+Ordered write-back (#78): `flush_oldest_batch` writes dirty pages in
+dirty-LRU order. Above `dirty_limit` (a percentage of the 128 pages), new
+writes flush the oldest batch first and fail with `Err(())` if the device
+cannot drain them, instead of growing dirty state without bound. A Ring-0
+`writeback` kernel thread started after the boot test suite flushes a bounded
+batch every `WRITEBACK_INTERVAL_TICKS`; the timer/syscall-return path and
+`flush_all_pages()` (unmount, shutdown, reboot) use the same ordered flush.
+`DirtyRatio` and `IntervalTicks` are read from
+`\Registry\Machine\Software\NeoDOS\Storage\WriteBack` (defaults 75 and
+180 ticks).
+
 ## Registry & Mount Layering (NEODOS-07 / #637)
 
 Two structures are involved in mounting, and they are **different resources**,

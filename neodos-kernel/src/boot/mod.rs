@@ -592,6 +592,8 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     }
     // #77: restore subst aliases persisted by `subst`.
     let _ = vfs::mount::restore_drive_aliases();
+    // #78: write-back policy (dirty ratio / interval) from the Registry.
+    let _ = crate::fs::writeback::load_config();
     // ============================================
     // PHASE 3.882: Service Manager (Sm) init
     // Loads configured services from Registry,
@@ -700,6 +702,18 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         core::ptr::read(&raw const net::NETPUMP_PTR) as u64
     }) {
         println!("[+] netpump kernel thread spawned (TID {})", tid);
+    }
+
+    // #78: periodic ordered write-back worker (after the boot test suite, so
+    // it never races page-cache tests).
+    if let Some(tid) = crate::hal::without_interrupts(|| {
+        crate::scheduler::current_scheduler().lock().spawn_kthread_named(
+            unsafe { core::ptr::read(&raw const crate::fs::writeback::WRITEBACK_PTR) } as u64,
+            crate::scheduler::types::PRIORITY_NORMAL,
+            "writeback",
+        )
+    }) {
+        println!("[+] writeback kernel thread spawned (TID {})", tid);
     }
 
     // Fase 3.1: POST-netd dump inmediato + dump tras 500 ticks (captura primera selección real de netd)

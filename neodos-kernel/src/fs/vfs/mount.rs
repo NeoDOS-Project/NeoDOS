@@ -421,6 +421,8 @@ pub fn vfs_mount_filesystem(
 
 /// Unified unmount: removes from Vfs.drives[] AND cleans up MountManager.
 pub fn vfs_unmount_filesystem(drive_letter: char) -> Result<(), &'static str> {
+    // #78: ordered write-back before the drive disappears.
+    crate::globals::flush_all_pages();
     let letter_upper = drive_letter.to_ascii_uppercase();
     let idx = crate::fs::vfs::Vfs::drive_index(letter_upper).ok_or("invalid drive")?;
 
