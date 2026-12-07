@@ -17,6 +17,10 @@ pub const CAUSE_DOUBLE_FAULT: u32 = 1;
 pub const CAUSE_TRIPLE_FAULT: u32 = 2;
 pub const CAUSE_NMI: u32 = 3;
 pub const CAUSE_WATCHDOG: u32 = 4;
+/// #999: machine check exception.  The crash header carries MCG_STATUS in
+/// `param[2]`; the bank statuses are printed to the raw serial port before
+/// the dump is written.
+pub const CAUSE_MACHINE_CHECK: u32 = 5;
 
 static CRASH_DUMP_OCCURRED: AtomicBool = AtomicBool::new(false);
 
@@ -309,6 +313,7 @@ pub fn dump_header_to_serial(header: &CrashDumpHeader) {
         CAUSE_TRIPLE_FAULT => "TRIPLE_FAULT",
         CAUSE_NMI => "NMI",
         CAUSE_WATCHDOG => "WATCHDOG",
+        CAUSE_MACHINE_CHECK => "MACHINE_CHECK",
         _ => "UNKNOWN",
     };
     write_serial_fmt(format_args!(
@@ -417,6 +422,69 @@ pub fn dump_nmi(rip: u64, rsp: u64) {
     dump_crash(CAUSE_NMI, &param, rip, rsp);
 }
 
+// ── #999: machine check status capture ───────────────────────────────
+/// IA32_MCG_CAP: number of MCA banks in bits 7:0.
+const IA32_MCG_CAP: u32 = 0x179;
+/// IA32_MCG_STATUS: MCIP (bit 0), EIPV (bit 1), RIPV (bit 2).
+const IA32_MCG_STATUS: u32 = 0x17A;
+/// IA32_MC0_STATUS; each bank adds 4 MSRs (STATUS/ADDR/MISC/CTL).
+const IA32_MC0_STATUS: u32 = 0x401;
+
+/// True when CPUID advertises the Machine Check Architecture
+/// (CPUID.01H:EDX[14]).  Reading the MCA MSRs on a CPU without it raises #GP,
+/// which inside the #MC handler would escalate to #DF.
+fn has_mca() -> bool {
+    core::arch::x86_64::__cpuid(1).edx & (1 << 14) != 0
+}
+
+/// Number of MCA status banks (0 when MCA is unavailable).
+pub fn machine_check_bank_count() -> u32 {
+    if !has_mca() { return 0; }
+    (unsafe { crate::hal::raw::raw_read_msr(IA32_MCG_CAP) } & 0xFF) as u32
+}
+
+/// IA32_MCG_STATUS (0 when MCA is unavailable or unreadable).
+pub fn machine_check_global_status() -> u64 {
+    if !has_mca() { return 0; }
+    unsafe { crate::hal::raw::raw_read_msr(IA32_MCG_STATUS) }
+}
+
+/// #999: capture MCG_STATUS and every valid MCi_STATUS before the panic.
+/// Serial only (the #MC handler may run with the logger/console lock held).
+pub fn dump_machine_check(rip: u64, rsp: u64) {
+    if !has_mca() {
+        crate::raw_serial_println!(
+            "[MCE] CPUID MCA=0 (no machine-check MSRs); rip=0x{:x} rsp=0x{:x}",
+            rip, rsp);
+        dump_crash(CAUSE_MACHINE_CHECK, &[rip, rsp, 0, 0], rip, rsp);
+        return;
+    }
+
+    let cap = unsafe { crate::hal::raw::raw_read_msr(IA32_MCG_CAP) };
+    let status = unsafe { crate::hal::raw::raw_read_msr(IA32_MCG_STATUS) };
+    let banks = (cap & 0xFF) as u32;
+    crate::raw_serial_println!(
+        "[MCE] rip=0x{:x} rsp=0x{:x} MCG_CAP=0x{:x} banks={} MCG_STATUS=0x{:x} MCIP={} EIPV={} RIPV={}",
+        rip, rsp, cap, banks, status,
+        status & 1, (status >> 1) & 1, (status >> 2) & 1);
+
+    for bank in 0..banks {
+        let base = IA32_MC0_STATUS + bank * 4;
+        let bank_status = unsafe { crate::hal::raw::raw_read_msr(base) };
+        // VAL (bit 63) clear means the bank holds no valid error.
+        if bank_status & (1 << 63) == 0 {
+            continue;
+        }
+        let addr = unsafe { crate::hal::raw::raw_read_msr(base + 1) };
+        let misc = unsafe { crate::hal::raw::raw_read_msr(base + 2) };
+        crate::raw_serial_println!(
+            "[MCE] bank={} MCi_STATUS=0x{:x} MCi_ADDR=0x{:x} MCi_MISC=0x{:x}",
+            bank, bank_status, addr, misc);
+    }
+
+    dump_crash(CAUSE_MACHINE_CHECK, &[rip, rsp, status, cap], rip, rsp);
+}
+
 pub fn dump_watchdog(rip: u64, rsp: u64, event_id: u64) {
     let param = [rip, rsp, event_id, 0];
     dump_crash(CAUSE_WATCHDOG, &param, rip, rsp);
@@ -456,6 +524,7 @@ pub fn print_crash_dump_status() {
                 CAUSE_TRIPLE_FAULT => "TRIPLE_FAULT",
                 CAUSE_NMI => "NMI",
                 CAUSE_WATCHDOG => "WATCHDOG",
+                CAUSE_MACHINE_CHECK => "MACHINE_CHECK",
                 _ => "UNKNOWN",
             };
             crate::println!("  Crash dump present @ 0x{:x}", CRASH_DUMP_AREA_BASE);
