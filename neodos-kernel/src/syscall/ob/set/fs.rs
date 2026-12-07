@@ -587,6 +587,9 @@ pub(super) fn dispatch(
                 if let Some(fs) = vfs.drives[drive_idx].as_mut() {
                     let _ = fs.fsck(repair, deep, &mut result);
                 }
+                // Repair may have changed the namespace; drop cached metadata.
+                vfs.invalidate_lookup_drive(drive_idx);
+                vfs.invalidate_path_cache();
             });
             0
         }

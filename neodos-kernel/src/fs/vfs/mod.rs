@@ -199,6 +199,41 @@ const EMPTY_LOOKUP: LookupEntry = LookupEntry {
     valid: false,
 };
 
+/// Fixed capacity of the full-path cache (#85); inline because resolution runs
+/// under the VFS spinlock and must not allocate.
+const PATH_CACHE_CAPACITY: usize = 64;
+const PATH_CACHE_MAX: usize = 260;
+
+enum PathCacheHit {
+    Found(usize, VfsNode),
+    NotFound,
+}
+
+#[derive(Clone, Copy)]
+struct PathEntry {
+    drive: u8,
+    len: u16,
+    path: [u8; PATH_CACHE_MAX],
+    node: VfsNode,
+    found: bool,
+    generation: u32,
+    tick: u32,
+    expires: u32,
+    valid: bool,
+}
+
+const EMPTY_PATH: PathEntry = PathEntry {
+    drive: 0,
+    len: 0,
+    path: [0; PATH_CACHE_MAX],
+    node: VfsNode { inode: 0, mode: 0, size: 0 },
+    found: false,
+    generation: 0,
+    tick: 0,
+    expires: 0,
+    valid: false,
+};
+
 pub struct Vfs {
     pub drives: [Option<Box<dyn FileSystem>>; 26],
     mounts: [Option<Mount>; MAX_SUBDIR_MOUNTS],
@@ -209,6 +244,14 @@ pub struct Vfs {
     generations: [u32; 26],
     /// Drive aliases (subst): source letter -> physical target drive (#77).
     aliases: [Option<u8>; 26],
+    /// Full-path cache (#85): canonical/literal path -> final node.
+    paths: [PathEntry; PATH_CACHE_CAPACITY],
+    path_generation: u32,
+    path_clock: u32,
+    path_limit: usize,
+    path_ttl: u32,
+    path_hits: u64,
+    path_misses: u64,
     lookup_clock: u32,
     lookup_limit: usize,
     lookup_hits: u64,
@@ -235,11 +278,159 @@ impl Vfs {
             lookup: [EMPTY_LOOKUP; LOOKUP_CACHE_CAPACITY],
             generations: [0; 26],
             aliases: [None; 26],
+            paths: [EMPTY_PATH; PATH_CACHE_CAPACITY],
+            path_generation: 0,
+            path_clock: 0,
+            path_limit: PATH_CACHE_CAPACITY,
+            path_ttl: 0,
+            path_hits: 0,
+            path_misses: 0,
             lookup_clock: 0,
             lookup_limit: LOOKUP_CACHE_CAPACITY,
             lookup_hits: 0,
             lookup_misses: 0,
         }
+    }
+
+    // ── Path cache (#85) ───────────────────────────────────────────
+
+    fn next_path_tick(&mut self) -> u32 {
+        self.path_clock = self.path_clock.wrapping_add(1);
+        self.path_clock
+    }
+
+    pub fn path_cache_limit(&self) -> usize {
+        self.path_limit
+    }
+
+    /// Resize the path cache (0 disables it); any change drops all entries.
+    pub fn set_path_cache_limit(&mut self, max: usize) {
+        let max = max.min(PATH_CACHE_CAPACITY);
+        if max != self.path_limit {
+            self.path_limit = max;
+            self.invalidate_path_cache();
+        }
+    }
+
+    /// TTL in resolution ticks for path entries (0 = no expiry).
+    pub fn set_path_cache_ttl(&mut self, ticks: u32) {
+        self.path_ttl = ticks;
+        self.invalidate_path_cache();
+    }
+
+    pub fn path_cache_ttl(&self) -> u32 {
+        self.path_ttl
+    }
+
+    pub fn path_cache_stats(&self) -> (u64, u64) {
+        (self.path_hits, self.path_misses)
+    }
+
+    pub fn reset_path_cache_stats(&mut self) {
+        self.path_hits = 0;
+        self.path_misses = 0;
+    }
+
+    /// Drop every cached path after a namespace change.
+    pub fn invalidate_path_cache(&mut self) {
+        self.path_generation = self.path_generation.wrapping_add(1);
+    }
+
+    fn invalidate_path_inode(&mut self, drive_idx: usize, inode: u32) {
+        for e in self.paths.iter_mut().take(self.path_limit) {
+            if e.valid && e.drive as usize == drive_idx && e.node.inode == inode {
+                e.valid = false;
+            }
+        }
+    }
+
+    fn path_entry_matches(e: &PathEntry, path: &[u8], gen: u32) -> bool {
+        e.valid && e.generation == gen && e.len as usize == path.len() && &e.path[..path.len()] == path
+    }
+
+    fn path_cache_get(&mut self, path: &str) -> Option<PathCacheHit> {
+        if self.path_limit == 0 {
+            return None;
+        }
+        let bytes = path.as_bytes();
+        if bytes.len() > PATH_CACHE_MAX {
+            return None;
+        }
+        let gen = self.path_generation;
+        let clock = self.path_clock;
+        let mut hit = None;
+        for (i, e) in self.paths.iter().take(self.path_limit).enumerate() {
+            if Self::path_entry_matches(e, bytes, gen) {
+                if self.path_ttl != 0 && clock >= e.expires {
+                    // Expired: drop it and treat as a miss.
+                    self.paths[i].valid = false;
+                    hit = None;
+                } else {
+                    hit = Some((i, e.drive as usize, e.node, e.found));
+                }
+                break;
+            }
+        }
+        match hit {
+            Some((i, drive, node, found)) => {
+                self.path_hits += 1;
+                let tick = self.next_path_tick();
+                self.paths[i].tick = tick;
+                if found {
+                    Some(PathCacheHit::Found(drive, node))
+                } else {
+                    Some(PathCacheHit::NotFound)
+                }
+            }
+            None => {
+                self.path_misses += 1;
+                None
+            }
+        }
+    }
+
+    fn path_cache_put(&mut self, drive_idx: usize, path: &str, node: Option<VfsNode>) {
+        if self.path_limit == 0 {
+            return;
+        }
+        let bytes = path.as_bytes();
+        if bytes.len() > PATH_CACHE_MAX {
+            return;
+        }
+        let gen = self.path_generation;
+        let mut existing = None;
+        let mut invalid = None;
+        let mut lru_idx = 0usize;
+        let mut lru_tick = u32::MAX;
+        for (i, e) in self.paths.iter().take(self.path_limit).enumerate() {
+            if !e.valid || e.generation != gen {
+                if invalid.is_none() { invalid = Some(i); }
+                continue;
+            }
+            if Self::path_entry_matches(e, bytes, gen) {
+                existing = Some(i);
+                break;
+            }
+            if e.tick < lru_tick {
+                lru_tick = e.tick;
+                lru_idx = i;
+            }
+        }
+        let idx = existing.or(invalid).unwrap_or(lru_idx);
+        let mut path_buf = [0u8; PATH_CACHE_MAX];
+        path_buf[..bytes.len()].copy_from_slice(bytes);
+        let tick = self.next_path_tick();
+        self.paths[idx] = PathEntry {
+            drive: drive_idx as u8,
+            len: bytes.len() as u16,
+            path: path_buf,
+            node: node.unwrap_or(VfsNode { inode: 0, mode: 0, size: 0 }),
+            found: node.is_some(),
+            generation: gen,
+            tick,
+            expires: tick.wrapping_add(self.path_ttl),
+            valid: true,
+        };
     }
 
     // ── Lookup cache (#84) ─────────────────────────────────────────
@@ -324,6 +515,7 @@ impl Vfs {
         self.aliases[idx] = Some(physical as u8);
         self.invalidate_lookup_drive(idx);
         self.invalidate_lookup_drive(physical);
+        self.invalidate_path_cache();
         Ok(())
     }
 
@@ -334,6 +526,7 @@ impl Vfs {
             return Err(VfsError::NotFound);
         }
         self.invalidate_lookup_drive(idx);
+        self.invalidate_path_cache();
         Ok(())
     }
 
@@ -465,6 +658,7 @@ impl Vfs {
         self.drives[idx] = Some(fs);
         self.aliases[idx] = None;
         self.invalidate_lookup_drive(idx);
+        self.invalidate_path_cache();
         Ok(())
     }
 
@@ -472,6 +666,7 @@ impl Vfs {
         let idx = Self::drive_index(letter).ok_or(VfsError::InvalidPath)?;
         self.drives[idx] = None;
         self.invalidate_lookup_drive(idx);
+        self.invalidate_path_cache();
         // Drop aliases that pointed at the unmounted drive.
         let mut dangling = [false; 26];
         for (i, alias) in self.aliases.iter().enumerate() {
@@ -579,6 +774,25 @@ impl Vfs {
     }
 
     fn resolve_path_exact(&mut self, path: &str) -> Result<(usize, VfsNode), VfsError> {
+        match self.path_cache_get(path) {
+            Some(PathCacheHit::Found(drive, node)) => return Ok((drive, node)),
+            Some(PathCacheHit::NotFound) => return Err(VfsError::NotFound),
+            None => {}
+        }
+        match self.resolve_path_uncached(path) {
+            Ok((drive, node)) => {
+                self.path_cache_put(drive, path, Some(node));
+                Ok((drive, node))
+            }
+            Err(VfsError::NotFound) => {
+                self.path_cache_put(0, path, None);
+                Err(VfsError::NotFound)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn resolve_path_uncached(&mut self, path: &str) -> Result<(usize, VfsNode), VfsError> {
         let (drive_letter, rest) = Self::split_drive(path)?;
         let drive_idx = Self::drive_index(drive_letter).ok_or(VfsError::InvalidPath)?;
 
@@ -588,14 +802,18 @@ impl Vfs {
 
         // Prefer the node from the final lookup: `stat(inode)` alone cannot
         // distinguish an empty file (inode 0) from the root directory.
-        if let Some(node) = node {
+        let resolved = if let Some(node) = node {
             if node.inode == inode {
-                return Ok((drive_idx, node));
+                node
+            } else {
+                let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
+                fs.stat(inode)?
             }
-        }
-        let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
-        let node = fs.stat(inode)?;
-        Ok((drive_idx, node))
+        } else {
+            let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
+            fs.stat(inode)?
+        };
+        Ok((drive_idx, resolved))
     }
 
     pub fn split_drive(path: &str) -> Result<(char, &str), VfsError> {
@@ -663,7 +881,10 @@ impl Vfs {
             .and_then(|d| d.as_mut())
             .ok_or(VfsError::NotFound)?
             .write(inode, offset, buf);
-        if result.is_ok() { self.invalidate_lookup_inode(drive_idx, inode); }
+        if result.is_ok() {
+            self.invalidate_lookup_inode(drive_idx, inode);
+            self.invalidate_path_inode(drive_idx, inode);
+        }
         result
     }
 
@@ -742,6 +963,7 @@ impl Vfs {
         });
         self.mount_count += 1;
         self.invalidate_all_lookup();
+        self.invalidate_path_cache();
         Ok(())
     }
 
@@ -762,6 +984,7 @@ impl Vfs {
                     }
                     self.mount_count -= 1;
                     self.invalidate_all_lookup();
+                    self.invalidate_path_cache();
                     return Ok(());
                 }
             }
@@ -800,7 +1023,10 @@ impl Vfs {
             .as_mut()
             .ok_or(VfsError::NotFound)?
             .mkdir(parent_inode, leaf);
-        if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
+        if result.is_ok() {
+            self.invalidate_lookup_drive(drive_idx);
+            self.invalidate_path_cache();
+        }
         result
     }
 
@@ -819,7 +1045,10 @@ impl Vfs {
             .as_mut()
             .ok_or(VfsError::NotFound)?
             .create(parent_inode, leaf);
-        if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
+        if result.is_ok() {
+            self.invalidate_lookup_drive(drive_idx);
+            self.invalidate_path_cache();
+        }
         result
     }
 
@@ -837,7 +1066,10 @@ impl Vfs {
             .as_mut()
             .ok_or(VfsError::NotFound)?
             .remove_file(parent_inode, leaf);
-        if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
+        if result.is_ok() {
+            self.invalidate_lookup_drive(drive_idx);
+            self.invalidate_path_cache();
+        }
         result
     }
 
@@ -855,7 +1087,10 @@ impl Vfs {
             .as_mut()
             .ok_or(VfsError::NotFound)?
             .remove_dir(parent_inode, leaf);
-        if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
+        if result.is_ok() {
+            self.invalidate_lookup_drive(drive_idx);
+            self.invalidate_path_cache();
+        }
         result
     }
 
@@ -879,7 +1114,10 @@ impl Vfs {
             .as_mut()
             .ok_or(VfsError::NotFound)?
             .rename(parent_inode, leaf, new_leaf);
-        if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
+        if result.is_ok() {
+            self.invalidate_lookup_drive(drive_idx);
+            self.invalidate_path_cache();
+        }
         result
     }
 
@@ -892,7 +1130,10 @@ impl Vfs {
     pub fn snapshot_restore(&mut self, drive_idx: usize, id: u64) -> Result<(), VfsError> {
         let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
         let result = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?.snapshot_restore(id);
-        if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
+        if result.is_ok() {
+            self.invalidate_lookup_drive(drive_idx);
+            self.invalidate_path_cache();
+        }
         result
     }
 
@@ -911,7 +1152,10 @@ impl Vfs {
     pub fn snapshot_extract(&mut self, drive_idx: usize, id: u64, src: &str, dst: &str) -> Result<u64, VfsError> {
         let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
         let result = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?.snapshot_extract(id, src, dst);
-        if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
+        if result.is_ok() {
+            self.invalidate_lookup_drive(drive_idx);
+            self.invalidate_path_cache();
+        }
         result
     }
 
@@ -941,6 +1185,8 @@ pub fn register_lookup_cache_tests() {
 
     crate::test_case!("vfs_lookup_cache_hits_and_write_invalidation", {
         let (mut vfs, dev_id) = test_volume("CACHE");
+        // Measure the lookup cache in isolation from the path cache (#85).
+        vfs.set_path_cache_limit(0);
         vfs.create("C:\\A.TXT").unwrap();
         vfs.reset_lookup_cache_stats();
 
@@ -1000,6 +1246,7 @@ pub fn register_lookup_cache_tests() {
 
     crate::test_case!("vfs_lookup_cache_limit_and_lru_eviction", {
         let (mut vfs, dev_id) = test_volume("CACHE5");
+        vfs.set_path_cache_limit(0);
         vfs.create("C:\\A.TXT").unwrap();
         vfs.create("C:\\B.TXT").unwrap();
 
@@ -1058,6 +1305,106 @@ pub fn register_lookup_cache_tests() {
         vfs.unmount('C').unwrap();
         crate::test_eq!(vfs.drive_alias('E'), None);
         crate::test_true!(vfs.resolve_path("E:\\").is_err());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("vfs_path_cache_hit_and_write_invalidation", {
+        let (mut vfs, dev_id) = test_volume("PATH1");
+        vfs.create("C:\\A.TXT").unwrap();
+        vfs.reset_path_cache_stats();
+
+        let (_, first) = vfs.resolve_path("C:\\A.TXT").unwrap();
+        let (hits_first, misses_first) = vfs.path_cache_stats();
+        let (_, second) = vfs.resolve_path("C:\\A.TXT").unwrap();
+        let (hits_second, misses_second) = vfs.path_cache_stats();
+        crate::test_true!(hits_second > hits_first);
+        crate::test_eq!(misses_second, misses_first);
+        crate::test_eq!(second.inode, first.inode);
+
+        let data = [0x33u8; 5000];
+        vfs.write(2, first.inode, 0, &data).unwrap();
+        let (_, grown) = vfs.resolve_path("C:\\A.TXT").unwrap();
+        crate::test_eq!(grown.size, 5000);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("vfs_path_cache_invalidated_on_rename_and_mount", {
+        let (mut vfs, dev1) = test_volume("PATH2");
+        vfs.create("C:\\A.TXT").unwrap();
+        crate::test_true!(vfs.resolve_path("C:\\A.TXT").is_ok());
+        vfs.rename("C:\\A.TXT", "B.TXT").unwrap();
+        crate::test_true!(vfs.resolve_path("C:\\A.TXT").is_err());
+        crate::test_true!(vfs.resolve_path("C:\\B.TXT").is_ok());
+
+        vfs.unmount('C').unwrap();
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev2 = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev2);
+        mkfs_ne2(&io, 256, "PATH3").unwrap();
+        vfs.mount('C', Box::new(NeoDosFsV2::new(io).unwrap())).unwrap();
+        crate::test_true!(vfs.resolve_path("C:\\B.TXT").is_err());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev1);
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev2);
+    });
+
+    crate::test_case!("vfs_path_cache_limit_alias_and_lru", {
+        let (mut vfs, dev_id) = test_volume("PATH4");
+        vfs.create("C:\\A.TXT").unwrap();
+        vfs.create("C:\\B.TXT").unwrap();
+
+        vfs.set_path_cache_limit(0);
+        crate::test_eq!(vfs.path_cache_limit(), 0);
+        vfs.reset_path_cache_stats();
+        let _ = vfs.resolve_path("C:\\A.TXT").unwrap();
+        let _ = vfs.resolve_path("C:\\A.TXT").unwrap();
+        crate::test_eq!(vfs.path_cache_stats().0, 0);
+
+        vfs.set_path_cache_limit(1);
+        vfs.reset_path_cache_stats();
+        let _ = vfs.resolve_path("C:\\A.TXT").unwrap();
+        let _ = vfs.resolve_path("C:\\B.TXT").unwrap();
+        let before = vfs.path_cache_stats();
+        let _ = vfs.resolve_path("C:\\A.TXT").unwrap();
+        crate::test_eq!(vfs.path_cache_stats().0, 0);
+        crate::test_true!(vfs.path_cache_stats().1 >= 3);
+        crate::test_eq!(before.1, 2);
+
+        // Alias creation/removal invalidates the cached path.
+        vfs.set_path_cache_limit(PATH_CACHE_CAPACITY);
+        vfs.alias_drive('D', 'C').unwrap();
+        crate::test_true!(vfs.resolve_path("D:\\A.TXT").is_ok());
+        vfs.remove_drive_alias('D').unwrap();
+        crate::test_true!(vfs.resolve_path("D:\\A.TXT").is_err());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("vfs_path_cache_negative_and_ttl", {
+        let (mut vfs, dev_id) = test_volume("PATH5");
+        vfs.set_path_cache_limit(PATH_CACHE_CAPACITY);
+        vfs.set_path_cache_ttl(0);
+        vfs.reset_path_cache_stats();
+
+        // A missing path is cached as NotFound; creating it invalidates the
+        // negative entry through the generation bump.
+        crate::test_true!(vfs.resolve_path("C:\\MISSING.TXT").is_err());
+        crate::test_true!(vfs.resolve_path("C:\\MISSING.TXT").is_err());
+        crate::test_true!(vfs.path_cache_stats().0 >= 1);
+        vfs.create("C:\\MISSING.TXT").unwrap();
+        crate::test_true!(vfs.resolve_path("C:\\MISSING.TXT").is_ok());
+
+        // TTL: an entry expires after `ttl` resolution ticks.
+        vfs.set_path_cache_ttl(1);
+        vfs.reset_path_cache_stats();
+        crate::test_true!(vfs.resolve_path("C:\\MISSING.TXT").is_ok());
+        crate::test_true!(vfs.resolve_path("C:\\MISSING.TXT").is_ok());
+        crate::test_true!(vfs.resolve_path("C:\\MISSING.TXT").is_ok());
+        let (hits, misses) = vfs.path_cache_stats();
+        crate::test_true!(hits >= 1);
+        crate::test_true!(misses >= 2);
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
