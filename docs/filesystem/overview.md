@@ -152,6 +152,23 @@ is configurable 0..=64 (`set_path_cache_limit`), with `path_cache_stats()`.
 and clears them), and `set_path_cache_ttl(ticks)` expires entries after N
 resolution ticks (0 disables TTL).
 
+### Overlay mounts (#79)
+
+Source: `src/fs/overlay.rs`. `OverlayFs` is a `FileSystem` that stacks a
+writable upper volume over a read-only lower one and mounts on one drive letter.
+
+- `lookup`/`readdir` merge both layers (upper wins on duplicate names).
+- The first write to a lower file copies its full content into the upper layer;
+  the presented inode stays stable, so open handles keep working. Writing inside
+  a lower directory mirrors that directory (recursively) in the upper layer.
+- Deleting a lower-only entry creates a whiteout file under the upper
+  directory's `.overlay-wh/` (filtered from listings). Recreating the name
+  clears the whiteout. Upper entries shadow lower ones.
+- Upper inodes set bit 31; lower inodes keep their native value. Overlay
+  metadata is bounded (`MAX_MAP = 512`).
+- `rename` of a file copies it up first and whiteouts a lower target.
+  `snapshot*`/FSCK stay on the underlying filesystems (`NotImplemented`).
+
 ### Mount Manager
 
 Source: `src/fs/vfs/mount.rs`. Creates ObObject entries for mounted filesystems

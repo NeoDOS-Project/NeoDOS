@@ -255,6 +255,7 @@ pub fn register_tests() {
     crate::fs::vfs::partition::register_partition_tests();
     crate::fs::vfs::register_lookup_cache_tests();
     crate::fs::writeback::register_tests();
+    crate::fs::overlay::register_tests();
     crate::fs::freelist::register_freelist_tests();
     crate::fs::snapshot::register_snapshot_tests();
     crate::fs::neodos_dir::register_dir_tests();
