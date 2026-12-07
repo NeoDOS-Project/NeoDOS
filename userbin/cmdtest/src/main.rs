@@ -634,7 +634,9 @@ fn run_pathslash_probe() -> u32 {
         "C:__slash_probe",
     ] {
         match syscall::ob_file_create(path) {
-            Err(e) if e == EPERM => {}
+            // VFS DACL denials report EACCES; keep accepting EPERM so the
+            // probe does not depend on the old errno (#44).
+            Err(e) if e == EPERM || e == syscall::EACCES => {}
             Ok(fd) => {
                 let _ = syscall::ob_file_delete(fd);
                 write_str(b"[PATHSLASH] FAIL created in protected parent\r\n");

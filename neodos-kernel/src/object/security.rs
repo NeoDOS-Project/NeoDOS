@@ -132,6 +132,11 @@ pub fn ob_open_path(
                         descriptor.as_deref(),
                         crate::security::acl::ACCESS_EXECUTE,
                     ) {
+                        crate::security::access::audit_vfs_denied(
+                            token,
+                            crate::security::acl::ACCESS_EXECUTE,
+                            &prefix,
+                        );
                         return Err(VfsOpenError::Denied);
                     }
                 }
@@ -159,6 +164,7 @@ pub fn ob_open_path(
                         descriptor.as_deref(),
                         desired_access,
                     ) {
+                        crate::security::access::audit_vfs_denied(token, desired_access, vfs_path);
                         return Err(ObError::AccessDenied);
                     }
                     let is_dir = (node.mode & MODE_DIR) != 0;

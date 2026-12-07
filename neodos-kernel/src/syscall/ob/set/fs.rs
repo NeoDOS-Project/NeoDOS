@@ -34,11 +34,15 @@ pub(crate) fn revalidate_path( token: &crate::security::token::Token, path: &str
     crate::globals::with_vfs(|vfs| {
         let (drive, node) = vfs.resolve_path(path).ok()?;
         let descriptor = vfs.security_bytes(drive, node.inode);
-        Some(crate::security::access::vfs_access_check(
+        let allowed = crate::security::access::vfs_access_check(
             token,
             descriptor.as_deref(),
             access,
-        ))
+        );
+        if !allowed {
+            crate::security::access::audit_vfs_denied(token, access, path);
+        }
+        Some(allowed)
     })
 }
 
@@ -56,7 +60,7 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Inval);
             }
             if entry.access & crate::security::acl::ACCESS_DELETE == 0 {
-                return err_to_u64(SyscallError::Perm);
+                return err_to_u64(SyscallError::Acces);
             }
             let obj = match crate::object::ob_lookup(entry.object_id) {
                 Some(o) => o,
@@ -71,7 +75,12 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Inval);
             }
             if crate::paths::is_runtime_immutable(old_vfs_path) {
-                return err_to_u64(SyscallError::Perm);
+                crate::security::access::audit_vfs_denied(
+                    &crate::security::current_token(),
+                    crate::security::acl::ACCESS_DELETE,
+                    old_vfs_path,
+                );
+                return err_to_u64(SyscallError::Acces);
             }
             if revalidate_path(
                 &crate::security::current_token(),
@@ -79,7 +88,7 @@ pub(super) fn dispatch(
                 crate::security::acl::ACCESS_DELETE,
             ) == Some(false)
             {
-                return err_to_u64(SyscallError::Perm);
+                return err_to_u64(SyscallError::Acces);
             }
             let new_path = {
                 let mut tmp = [0u8; 256];
@@ -96,7 +105,12 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Inval);
             }
             if crate::paths::is_runtime_immutable(&new_path) {
-                return err_to_u64(SyscallError::Perm);
+                crate::security::access::audit_vfs_denied(
+                    &crate::security::current_token(),
+                    crate::security::acl::ACCESS_DELETE,
+                    &new_path,
+                );
+                return err_to_u64(SyscallError::Acces);
             }
             // A rename must not replace a protected target without DELETE on
             // that target. Checking only the source handle would allow
@@ -116,7 +130,12 @@ pub(super) fn dispatch(
                 }
             });
             if target_allowed == Some(false) {
-                return err_to_u64(SyscallError::Perm);
+                crate::security::access::audit_vfs_denied(
+                    &token,
+                    crate::security::acl::ACCESS_DELETE,
+                    &new_path,
+                );
+                return err_to_u64(SyscallError::Acces);
             }
             match crate::globals::with_vfs(|vfs| vfs.rename(old_vfs_path, &new_path)) {
                 Ok(_) => {
@@ -136,14 +155,19 @@ pub(super) fn dispatch(
             if entry.obj_type() == Some(crate::object::ObType::Filesystem)
                 && entry.access & crate::security::acl::ACCESS_WRITE == 0
             {
-                return err_to_u64(SyscallError::Perm);
+                return err_to_u64(SyscallError::Acces);
             }
             // #87: the `\Resource\` namespace is a read-only view. Reject writes
             // on the object name too, so a handle that somehow carried WRITE
             // still cannot mutate an installed package.
             if let Some(obj) = crate::object::ob_lookup(entry.object_id) {
                 if crate::object::resource::is_resource_path(obj.name_str()) {
-                    return err_to_u64(SyscallError::Perm);
+                    crate::security::access::audit_vfs_denied(
+                        &crate::security::current_token(),
+                        crate::security::acl::ACCESS_WRITE,
+                        obj.name_str(),
+                    );
+                    return err_to_u64(SyscallError::Acces);
                 }
             }
             // Revalidate the current DACL, not only the access granted at open.
@@ -152,10 +176,15 @@ pub(super) fn dispatch(
                 if let Some(path) = name.strip_prefix("\\Global\\FileSystem\\") {
                     let token = crate::security::current_token();
                     if crate::paths::is_runtime_immutable(path) {
-                        return err_to_u64(SyscallError::Perm);
+                        crate::security::access::audit_vfs_denied(
+                            &token,
+                            crate::security::acl::ACCESS_WRITE,
+                            path,
+                        );
+                        return err_to_u64(SyscallError::Acces);
                     }
                     if revalidate_path(&token, path, crate::security::acl::ACCESS_WRITE) == Some(false) {
-                        return err_to_u64(SyscallError::Perm);
+                        return err_to_u64(SyscallError::Acces);
                     }
                 }
             }
@@ -208,7 +237,7 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Inval);
             }
             if !flush_access_allowed(entry.access) {
-                return err_to_u64(SyscallError::Perm);
+                return err_to_u64(SyscallError::Acces);
             }
             let drive = entry.drive().unwrap_or(0xFF);
             if drive == 0xFF {
@@ -278,7 +307,7 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Inval);
             }
             if entry.access & crate::security::acl::ACCESS_READ == 0 {
-                return err_to_u64(SyscallError::Perm);
+                return err_to_u64(SyscallError::Acces);
             }
             let mut payload = [0u8; 9];
             if copy_from_user(&mut payload, buf_ptr).is_err() {
@@ -324,7 +353,12 @@ pub(super) fn dispatch(
             };
             if !path_str.contains(':') { return err_to_u64(SyscallError::Inval); }
             if crate::paths::is_runtime_immutable(&path_str) {
-                return err_to_u64(SyscallError::Perm);
+                crate::security::access::audit_vfs_denied(
+                    &crate::security::current_token(),
+                    crate::security::acl::ACCESS_WRITE,
+                    &path_str,
+                );
+                return err_to_u64(SyscallError::Acces);
             }
             let token = crate::security::current_token();
             // Accept `\` and `/` (the VFS treats them as equivalent) and check
@@ -346,7 +380,14 @@ pub(super) fn dispatch(
                 });
                 match info {
                     Some((true, descriptor)) => descriptor,
-                    Some((false, _)) => return err_to_u64(SyscallError::Perm),
+                    Some((false, _)) => {
+                        crate::security::access::audit_vfs_denied(
+                            &token,
+                            crate::security::acl::ACCESS_WRITE | crate::security::acl::ACCESS_EXECUTE,
+                            &parent,
+                        );
+                        return err_to_u64(SyscallError::Acces);
+                    }
                     None => return err_to_u64(SyscallError::NoEnt),
                 }
             };
@@ -403,7 +444,7 @@ pub(super) fn dispatch(
         _ if info_class == ObSetInfoClass::FileDelete as u32 => {
             if entry.object_id == 0 { return err_to_u64(SyscallError::BadF); }
             if entry.access & crate::security::acl::ACCESS_DELETE == 0 {
-                return err_to_u64(SyscallError::Perm);
+                return err_to_u64(SyscallError::Acces);
             }
             let obj = match crate::object::ob_lookup(entry.object_id) {
                 Some(o) => o,
@@ -421,7 +462,12 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Inval);
             }
             if crate::paths::is_runtime_immutable(vfs_path) {
-                return err_to_u64(SyscallError::Perm);
+                crate::security::access::audit_vfs_denied(
+                    &crate::security::current_token(),
+                    crate::security::acl::ACCESS_DELETE,
+                    vfs_path,
+                );
+                return err_to_u64(SyscallError::Acces);
             }
             if revalidate_path(
                 &crate::security::current_token(),
@@ -429,7 +475,7 @@ pub(super) fn dispatch(
                 crate::security::acl::ACCESS_DELETE,
             ) == Some(false)
             {
-                return err_to_u64(SyscallError::Perm);
+                return err_to_u64(SyscallError::Acces);
             }
             let _ = crate::globals::with_vfs(|vfs| vfs.remove_file(vfs_path));
             let _ = crate::object::namespace::ob_remove_object(obj_name);

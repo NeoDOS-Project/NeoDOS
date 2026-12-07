@@ -15,6 +15,31 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObInfoClass::FileSecurity as u32
 }
 
+/// Re-check the live VFS DACL of the object's path before answering a query.
+///
+/// A handle carries the access granted at open time, but the descriptor may
+/// have changed. `revalidate_path` reports the denial to the Event Bus (#44).
+fn revalidate_query(entry: &crate::handle::HandleEntry, access: u32) -> Result<(), SyscallError> {
+    if !entry.has_ob_object() {
+        return Ok(());
+    }
+    let Some(obj) = crate::object::ob_lookup(entry.object_id) else {
+        return Ok(());
+    };
+    let Some(path) = obj.name_str().strip_prefix("\\Global\\FileSystem\\") else {
+        return Ok(());
+    };
+    if path.is_empty() {
+        return Ok(());
+    }
+    let token = crate::security::current_token();
+    match crate::syscall::revalidate_path(&token, path, access) {
+        Some(true) => Ok(()),
+        Some(false) => Err(SyscallError::Acces),
+        None => Err(SyscallError::NoEnt),
+    }
+}
+
 /// Dispatch the `fs` info classes.
 pub(super) fn dispatch(
     info_class: u32,
@@ -27,6 +52,9 @@ pub(super) fn dispatch(
         _ if info_class == ObInfoClass::File as u32 => {
             if entry.obj_type() != Some(crate::object::ObType::Filesystem) {
                 return err_to_u64(SyscallError::Inval);
+            }
+            if let Err(e) = revalidate_query(&entry, crate::security::acl::ACCESS_READ) {
+                return err_to_u64(e);
             }
             let drive = entry.drive().unwrap_or(0);
             let inode = entry.native_id().unwrap_or(0) as u32;
@@ -54,6 +82,9 @@ pub(super) fn dispatch(
                 Some(crate::object::ObType::Filesystem)
                 | Some(crate::object::ObType::Directory) => {}
                 _ => return err_to_u64(SyscallError::Inval),
+            }
+            if let Err(e) = revalidate_query(&entry, crate::security::acl::ACCESS_READ) {
+                return err_to_u64(e);
             }
             let drive = entry.drive().unwrap_or(0);
             let inode = entry.native_id().unwrap_or(0) as u32;
@@ -106,27 +137,12 @@ pub(super) fn dispatch(
             if entry.obj_type() == Some(crate::object::ObType::Filesystem)
                 && entry.access & crate::security::acl::ACCESS_READ == 0
             {
-                return err_to_u64(SyscallError::Perm);
+                return err_to_u64(SyscallError::Acces);
             }
             // #1001: the handle mask is not enough; revalidate the live VFS
             // path (DACL + traversal) before reading, as write/delete do.
-            if entry.has_ob_object() {
-                if let Some(obj) = crate::object::ob_lookup(entry.object_id) {
-                    if let Some(vfs_path) = obj.name_str().strip_prefix("\\Global\\FileSystem\\") {
-                        if !vfs_path.is_empty() {
-                            let token = crate::security::current_token();
-                            match crate::syscall::ob::set::fs::revalidate_path(
-                                &token,
-                                vfs_path,
-                                crate::security::acl::ACCESS_READ,
-                            ) {
-                                Some(true) => {}
-                                Some(false) => return err_to_u64(SyscallError::Perm),
-                                None => return err_to_u64(SyscallError::NoEnt),
-                            }
-                        }
-                    }
-                }
+            if let Err(e) = revalidate_query(&entry, crate::security::acl::ACCESS_READ) {
+                return err_to_u64(e);
             }
             let (drive_idx, inode_num, handle_offset) = crate::hal::without_interrupts(|| {
                 let s = scheduler::current_scheduler();

@@ -168,6 +168,7 @@ pub fn open_resource(path: &str, token: &Token, desired_access: u32) -> Result<O
     let (drive_idx, inode) = resolve_resource_file(path)?;
     let descriptor = crate::globals::with_vfs(|vfs| vfs.security_bytes(drive_idx, inode));
     if !crate::security::access::vfs_access_check(token, descriptor.as_deref(), ACCESS_READ) {
+        crate::security::access::audit_vfs_denied(token, ACCESS_READ, path);
         return Err(ObError::AccessDenied);
     }
 
