@@ -207,6 +207,8 @@ pub struct Vfs {
     /// invalidation O(1) after a structural change.
     lookup: [LookupEntry; LOOKUP_CACHE_CAPACITY],
     generations: [u32; 26],
+    /// Drive aliases (subst): source letter -> physical target drive (#77).
+    aliases: [Option<u8>; 26],
     lookup_clock: u32,
     lookup_limit: usize,
     lookup_hits: u64,
@@ -232,6 +234,7 @@ impl Vfs {
             mount_count: 0,
             lookup: [EMPTY_LOOKUP; LOOKUP_CACHE_CAPACITY],
             generations: [0; 26],
+            aliases: [None; 26],
             lookup_clock: 0,
             lookup_limit: LOOKUP_CACHE_CAPACITY,
             lookup_hits: 0,
@@ -282,6 +285,63 @@ impl Vfs {
         for gen in &mut self.generations {
             *gen = gen.wrapping_add(1);
         }
+    }
+
+    /// Physical drive behind `idx`: a subst alias points at a mounted drive.
+    /// Returns `None` for a dangling alias (target unmounted).
+    fn physical_drive(&self, idx: usize) -> Option<usize> {
+        match self.aliases.get(idx).copied().flatten() {
+            Some(target) => {
+                let target = target as usize;
+                if target < self.drives.len() && self.drives[target].is_some() {
+                    Some(target)
+                } else {
+                    None
+                }
+            }
+            None => Some(idx),
+        }
+    }
+
+    /// Create/update a subst alias `letter -> target` (#77).
+    ///
+    /// The source letter must be free (no mounted filesystem) and the target
+    /// must be a mounted drive, which becomes its physical drive. Aliases are
+    /// one hop: pointing at another alias resolves to its physical drive.
+    pub fn alias_drive(&mut self, letter: char, target: char) -> Result<(), VfsError> {
+        let idx = Self::drive_index(letter).ok_or(VfsError::InvalidPath)?;
+        let target_idx = Self::drive_index(target).ok_or(VfsError::InvalidPath)?;
+        if idx == target_idx {
+            return Err(VfsError::InvalidPath);
+        }
+        if self.drives[idx].is_some() {
+            return Err(VfsError::AlreadyMounted);
+        }
+        let physical = self.physical_drive(target_idx).ok_or(VfsError::NotFound)?;
+        if self.drives[physical].is_none() {
+            return Err(VfsError::NotFound);
+        }
+        self.aliases[idx] = Some(physical as u8);
+        self.invalidate_lookup_drive(idx);
+        self.invalidate_lookup_drive(physical);
+        Ok(())
+    }
+
+    /// Remove a subst alias. Returns `NotFound` when the letter has none.
+    pub fn remove_drive_alias(&mut self, letter: char) -> Result<(), VfsError> {
+        let idx = Self::drive_index(letter).ok_or(VfsError::InvalidPath)?;
+        if self.aliases[idx].take().is_none() {
+            return Err(VfsError::NotFound);
+        }
+        self.invalidate_lookup_drive(idx);
+        Ok(())
+    }
+
+    /// Target letter of a subst alias, if any.
+    pub fn drive_alias(&self, letter: char) -> Option<char> {
+        let idx = Self::drive_index(letter)?;
+        let target = self.aliases[idx]? as usize;
+        Some((b'A' + target as u8) as char)
     }
 
     /// Drop entries for one inode (a write changes its cached size).
@@ -403,6 +463,7 @@ impl Vfs {
     pub fn mount(&mut self, letter: char, fs: Box<dyn FileSystem>) -> Result<(), VfsError> {
         let idx = Self::drive_index(letter).ok_or(VfsError::InvalidPath)?;
         self.drives[idx] = Some(fs);
+        self.aliases[idx] = None;
         self.invalidate_lookup_drive(idx);
         Ok(())
     }
@@ -411,6 +472,19 @@ impl Vfs {
         let idx = Self::drive_index(letter).ok_or(VfsError::InvalidPath)?;
         self.drives[idx] = None;
         self.invalidate_lookup_drive(idx);
+        // Drop aliases that pointed at the unmounted drive.
+        let mut dangling = [false; 26];
+        for (i, alias) in self.aliases.iter().enumerate() {
+            if *alias == Some(idx as u8) {
+                dangling[i] = true;
+            }
+        }
+        for (i, is_dangling) in dangling.iter().enumerate() {
+            if *is_dangling {
+                self.aliases[i] = None;
+                self.invalidate_lookup_drive(i);
+            }
+        }
         let mut kept = 0;
         for i in 0..self.mount_count {
             if let Some(ref m) = self.mounts[i] {
@@ -432,6 +506,7 @@ impl Vfs {
     /// re-querying `stat(inode)`, which cannot tell an empty FAT32 file
     /// (start cluster 0) from the root directory (#1067).
     fn walk_components(&mut self, mut drive_idx: usize, mut inode: u32, components: &[&str]) -> Result<(usize, u32, Option<VfsNode>), VfsError> {
+        drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
         // Fixed-size stack: path resolution must not allocate under the VFS
         // lock. Depth is bounded by MAX_PATH_COMPONENTS (+1 root, +1 per mount
         // crossing); we check before every push.
@@ -533,6 +608,7 @@ impl Vfs {
     }
 
     pub fn read(&mut self, drive_idx: usize, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
         let fs = self
             .drives
             .get_mut(drive_idx)
@@ -542,6 +618,7 @@ impl Vfs {
     }
 
     pub fn stat(&mut self, drive_idx: usize, inode: u32) -> Result<VfsNode, VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
         let fs = self
             .drives
             .get_mut(drive_idx)
@@ -551,6 +628,7 @@ impl Vfs {
     }
 
     pub fn security_id(&mut self, drive_idx: usize, inode: u32) -> u32 {
+        let Some(drive_idx) = self.physical_drive(drive_idx) else { return 0; };
         self.drives
             .get_mut(drive_idx)
             .and_then(|d| d.as_mut())
@@ -559,6 +637,7 @@ impl Vfs {
     }
 
     pub fn security_bytes(&mut self, drive_idx: usize, inode: u32) -> Option<alloc::vec::Vec<u8>> {
+        let drive_idx = self.physical_drive(drive_idx)?;
         self.drives
             .get_mut(drive_idx)
             .and_then(|d| d.as_mut())
@@ -571,11 +650,13 @@ impl Vfs {
         inode: u32,
         bytes: &[u8],
     ) -> Result<(), VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
         let fs = self.drives.get_mut(drive_idx).and_then(|d| d.as_mut()).ok_or(VfsError::NotFound)?;
         fs.set_security_bytes(inode, bytes)
     }
 
     pub fn write(&mut self, drive_idx: usize, inode: u32, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
         let result = self
             .drives
             .get_mut(drive_idx)
@@ -588,6 +669,7 @@ impl Vfs {
 
     /// Commit a file's dirty data to the device (NT `FlushFileBuffers`).
     pub fn sync(&mut self, drive_idx: usize, inode: u32) -> Result<(), VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
         let fs = self
             .drives
             .get_mut(drive_idx)
@@ -597,6 +679,7 @@ impl Vfs {
     }
 
     pub fn readdir(&mut self, drive_idx: usize, inode: u32, index: usize) -> Result<Option<DirEntry>, VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
         let fs = self
             .drives
             .get_mut(drive_idx)
@@ -607,12 +690,14 @@ impl Vfs {
 
     pub fn volume_label(&mut self, drive: char) -> Result<String, VfsError> {
         let idx = Self::drive_index(drive).ok_or(VfsError::InvalidPath)?;
+        let idx = self.physical_drive(idx).ok_or(VfsError::NotFound)?;
         let fs = self.drives[idx].as_mut().ok_or(VfsError::NotFound)?;
         fs.volume_label()
     }
 
     pub fn set_volume_label(&mut self, drive: char, label: &str) -> Result<(), VfsError> {
         let idx = Self::drive_index(drive).ok_or(VfsError::InvalidPath)?;
+        let idx = self.physical_drive(idx).ok_or(VfsError::NotFound)?;
         let fs = self.drives[idx].as_mut().ok_or(VfsError::NotFound)?;
         fs.set_volume_label(label)
     }
@@ -799,33 +884,39 @@ impl Vfs {
     }
 
     pub fn snapshot_create(&mut self, drive_idx: usize) -> Result<u64, VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
         let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
         fs.snapshot_create()
     }
 
     pub fn snapshot_restore(&mut self, drive_idx: usize, id: u64) -> Result<(), VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
         let result = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?.snapshot_restore(id);
         if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
         result
     }
 
     pub fn snapshot_list(&mut self, drive_idx: usize, buf: &mut [u8]) -> Result<usize, VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
         let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
         fs.snapshot_list(buf)
     }
 
     pub fn snapshot_delete(&mut self, drive_idx: usize, id: u64) -> Result<(), VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
         let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
         fs.snapshot_delete(id)
     }
 
     pub fn snapshot_extract(&mut self, drive_idx: usize, id: u64, src: &str, dst: &str) -> Result<u64, VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
         let result = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?.snapshot_extract(id, src, dst);
         if result.is_ok() { self.invalidate_lookup_drive(drive_idx); }
         result
     }
 
     pub fn snapshot_purge(&mut self, drive_idx: usize) -> Result<(), VfsError> {
+        let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
         let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
         fs.snapshot_purge()
     }
@@ -932,6 +1023,41 @@ pub fn register_lookup_cache_tests() {
         // A was the only entry and B evicted it; the next A is a miss.
         crate::test_eq!(vfs.lookup_cache_stats().0, before);
         crate::test_true!(vfs.lookup_cache_stats().1 >= 3);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("vfs_alias_resolves_and_shares_drive", {
+        let (mut vfs, dev_id) = test_volume("ALIAS1");
+        vfs.create("C:\\A.TXT").unwrap();
+        vfs.alias_drive('D', 'C').unwrap();
+        crate::test_eq!(vfs.drive_alias('D'), Some('C'));
+
+        let (drive, node) = vfs.resolve_path("D:\\A.TXT").unwrap();
+        crate::test_eq!(drive, 2); // physical C:
+        let data = [0x5Au8; 5];
+        crate::test_eq!(vfs.write(3, node.inode, 0, &data).unwrap(), 5); // through D:
+        let (_, grown) = vfs.resolve_path("D:\\A.TXT").unwrap();
+        crate::test_eq!(grown.size, 5);
+        let (_, from_c) = vfs.resolve_path("C:\\A.TXT").unwrap();
+        crate::test_eq!(from_c.size, 5);
+
+        vfs.remove_file("D:\\A.TXT").unwrap();
+        crate::test_true!(vfs.resolve_path("C:\\A.TXT").is_err());
+        vfs.remove_drive_alias('D').unwrap();
+        crate::test_eq!(vfs.drive_alias('D'), None);
+        crate::test_true!(vfs.resolve_path("D:\\A.TXT").is_err());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("vfs_alias_dropped_when_target_unmounts", {
+        let (mut vfs, dev_id) = test_volume("ALIAS2");
+        vfs.alias_drive('E', 'C').unwrap();
+        crate::test_true!(vfs.resolve_path("E:\\").is_ok());
+        vfs.unmount('C').unwrap();
+        crate::test_eq!(vfs.drive_alias('E'), None);
+        crate::test_true!(vfs.resolve_path("E:\\").is_err());
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });

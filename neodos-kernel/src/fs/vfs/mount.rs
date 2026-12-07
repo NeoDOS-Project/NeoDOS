@@ -89,6 +89,7 @@ fn drive_letter_free(letter: char) -> bool {
     crate::globals::with_vfs(|vfs| {
         let Some(idx) = crate::fs::vfs::Vfs::drive_index(letter) else { return false; };
         vfs.drives[idx].is_none()
+            && vfs.drive_alias(letter).is_none()
             && with_mount_manager(|mgr| mgr.find_by_letter(letter).is_none())
     })
 }
@@ -115,6 +116,116 @@ pub fn vfs_mount_filesystem_auto(
         }
     }
     Ok((letter, id))
+}
+
+/// Parse a persisted value as a drive reference (`C:` or `\Device\C:`).
+fn parse_drive_target(value: &str) -> Option<char> {
+    let s = value.strip_prefix("\\Device\\").unwrap_or(value);
+    let mut chars = s.chars();
+    let letter = chars.next()?;
+    if letter.is_ascii_alphabetic() && chars.next() == Some(':') && chars.next().is_none() {
+        Some(letter.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Create or update a subst-style alias: letter -> mounted target drive (#77).
+///
+/// The alias is reflected in VFS resolution, the `\DosDevices\X:` symlink and
+/// the Registry, and survives reboots via [`restore_drive_aliases`].
+pub fn map_dos_device(letter: char, target: char) -> Result<(), crate::fs::vfs::VfsError> {
+    use crate::fs::vfs::VfsError;
+    let letter = letter.to_ascii_uppercase();
+    let mut target = target.to_ascii_uppercase();
+
+    // Resolve an alias target to its physical drive for the symlink.
+    target = crate::globals::with_vfs(|vfs| vfs.drive_alias(target).unwrap_or(target));
+    crate::globals::with_vfs(|vfs| vfs.alias_drive(letter, target))?;
+
+    let symlink = alloc::format!("\\DosDevices\\{}:", letter);
+    let volume = alloc::format!("\\Device\\{}:", target);
+    // Update: replace a previous symlink for this letter.
+    let _ = ns::ob_remove_symlink(&symlink);
+    let _ = ns::ob_create_directory("\\DosDevices");
+    let linked = ns::ob_insert_symlink(&symlink, &volume).is_ok();
+    if !linked {
+        let _ = crate::globals::with_vfs(|vfs| vfs.remove_drive_alias(letter));
+        return Err(VfsError::IOError);
+    }
+
+    let persisted = {
+        let Some(key) = dosdevices_persist_key() else { return Err(VfsError::IOError); };
+        let name = alloc::format!("{}", letter);
+        crate::cm::cm_set_value(
+            key,
+            &name,
+            crate::cm::hive::REG_SZ,
+            alloc::format!("{}:", target).as_bytes(),
+        ).is_ok()
+    };
+    if !persisted {
+        let _ = ns::ob_remove_symlink(&symlink);
+        let _ = crate::globals::with_vfs(|vfs| vfs.remove_drive_alias(letter));
+        return Err(VfsError::IOError);
+    }
+    crate::cm::cm_flush_all_hives();
+    Ok(())
+}
+
+/// Remove a subst alias, its `\DosDevices` symlink and its persisted value.
+pub fn unmap_dos_device(letter: char) -> Result<(), crate::fs::vfs::VfsError> {
+    use crate::fs::vfs::VfsError;
+    let letter = letter.to_ascii_uppercase();
+    crate::globals::with_vfs(|vfs| vfs.remove_drive_alias(letter))?;
+    let symlink = alloc::format!("\\DosDevices\\{}:", letter);
+    let _ = ns::ob_remove_symlink(&symlink);
+    let _ = forget_mount_assignment(letter);
+    crate::cm::cm_flush_all_hives();
+    Ok(())
+}
+
+/// Re-apply persisted drive aliases after the Registry is mounted.
+///
+/// Physical volume mappings (letter -> `\Device\Name`) are skipped; only
+/// values that parse as a drive reference (`C:`) are restored.
+pub fn restore_drive_aliases() -> usize {
+    let Some(key) = dosdevices_persist_key() else { return 0; };
+    let mut aliases: Vec<(char, char)> = Vec::new();
+    for i in 0..62 {
+        let Ok(name) = crate::cm::cm_enum_value(key, i) else { break; };
+        let Ok(value) = crate::cm::cm_query_value(key, &name) else { continue; };
+        let Some(value) = value.as_str() else { continue; };
+        let mut chars = name.chars();
+        let Some(source) = chars.next() else { continue; };
+        if chars.next().is_some() || !source.is_ascii_alphabetic() {
+            continue;
+        }
+        if let Some(target) = parse_drive_target(value) {
+            aliases.push((source.to_ascii_uppercase(), target));
+        }
+    }
+
+    let mut restored = 0;
+    for (source, target) in aliases {
+        if crate::globals::with_vfs(|vfs| vfs.alias_drive(source, target)).is_err() {
+            continue;
+        }
+        let symlink = alloc::format!("\\DosDevices\\{}:", source);
+        let volume = alloc::format!("\\Device\\{}:", target);
+        let _ = ns::ob_create_directory("\\DosDevices");
+        // Idempotent: an already-active alias keeps its symlink.
+        if ns::ob_has_symlink(&symlink) {
+            restored += 1;
+            continue;
+        }
+        if ns::ob_insert_symlink(&symlink, &volume).is_ok() {
+            restored += 1;
+        } else {
+            let _ = crate::globals::with_vfs(|vfs| vfs.remove_drive_alias(source));
+        }
+    }
+    restored
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -185,7 +296,7 @@ impl MountManager {
         // Remove DosDevices symlink
         if let Some(ref m) = self.mounts.get(index) {
             let symlink_path = alloc::format!("\\DosDevices\\{}", m.name);
-            let _ = ns::ob_remove_object(&symlink_path);
+            let _ = ns::ob_remove_symlink(&symlink_path);
             // Remove MountPoint from \FileSystem\Mounts
             let _ = ns::ob_remove_object(&m.volume_path);
             // Destroy ObObject
@@ -548,6 +659,61 @@ pub fn register_mount_tests() {
             persisted_letter_for_device("\\Device\\EspVolume0"),
             Some('A')
         );
+    });
+
+    crate::test_case!("vfs_dos_device_subst_roundtrip", {
+        let letter = 'X';
+        let _ = unmap_dos_device(letter); // clean a previous failed run
+        let _ = forget_mount_assignment(letter);
+
+        crate::test_true!(map_dos_device(letter, 'C').is_ok());
+        crate::test_eq!(
+            crate::globals::with_vfs(|vfs| vfs.drive_alias(letter)),
+            Some('C')
+        );
+        crate::test_eq!(persisted_letter_for_device("C:"), Some(letter));
+        crate::test_true!(crate::object::namespace::ob_has_symlink("\\DosDevices\\X:"));
+        crate::test_false!(drive_letter_free(letter));
+        crate::test_true!(
+            crate::globals::with_vfs(|vfs| vfs.resolve_path("X:\\").is_ok())
+        );
+
+        // restore is idempotent for an already-mounted alias.
+        let _ = restore_drive_aliases();
+
+        crate::test_true!(unmap_dos_device(letter).is_ok());
+        crate::test_eq!(
+            crate::globals::with_vfs(|vfs| vfs.drive_alias(letter)),
+            None
+        );
+        crate::test_eq!(persisted_letter_for_device("C:"), None);
+        crate::test_true!(!crate::object::namespace::ob_has_symlink("\\DosDevices\\X:"));
+        crate::test_true!(drive_letter_free(letter));
+    });
+
+    crate::test_case!("vfs_dos_device_restore_after_registry_reset", {
+        let letter = 'W';
+        let _ = unmap_dos_device(letter);
+        let _ = forget_mount_assignment(letter);
+        crate::test_true!(map_dos_device(letter, 'C').is_ok());
+        // Simulate a reboot: VFS aliases/symlink are gone but the Registry
+        // value survives; boot restores it.
+        crate::globals::with_vfs(|vfs| vfs.remove_drive_alias(letter)).unwrap();
+        let _ = crate::object::namespace::ob_remove_symlink("\\DosDevices\\W:");
+        crate::test_eq!(
+            crate::globals::with_vfs(|vfs| vfs.drive_alias(letter)),
+            None
+        );
+
+        crate::test_true!(restore_drive_aliases() >= 1);
+        crate::test_eq!(
+            crate::globals::with_vfs(|vfs| vfs.drive_alias(letter)),
+            Some('C')
+        );
+        crate::test_true!(crate::object::namespace::ob_has_symlink("\\DosDevices\\W:"));
+
+        crate::test_true!(unmap_dos_device(letter).is_ok());
+        crate::test_eq!(persisted_letter_for_device("C:"), None);
     });
 
     crate::test_case!("vfs_mount_manager_consistent", {

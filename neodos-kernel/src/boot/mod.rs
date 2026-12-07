@@ -590,6 +590,8 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     if vfs::mount::persist_current_mounts() > 0 {
         crate::cm::cm_flush_all_hives();
     }
+    // #77: restore subst aliases persisted by `subst`.
+    let _ = vfs::mount::restore_drive_aliases();
     // ============================================
     // PHASE 3.882: Service Manager (Sm) init
     // Loads configured services from Registry,

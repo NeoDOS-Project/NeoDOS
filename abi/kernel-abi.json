@@ -15,7 +15,7 @@
     "syscalls": 37,
     "ob_types": 24,
     "ob_info_classes": 56,
-    "ob_set_info_classes": 57
+    "ob_set_info_classes": 58
   },
   "syscalls": [
     { "rax": 0, "name": "exit", "handler": "handler_exit", "permission": "user" },
@@ -197,6 +197,7 @@
     { "value": 60, "name": "SamCreateUser" },
     { "value": 61, "name": "SamDeleteUser" },
     { "value": 62, "name": "SamSetUser" },
-    { "value": 63, "name": "FlushFile" }
+    { "value": 63, "name": "FlushFile" },
+    { "value": 64, "name": "DosDeviceMap" }
   ]
 }

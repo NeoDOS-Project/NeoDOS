@@ -158,6 +158,11 @@ path) and removed on unmount. Boot mounts `C:`/`A:` before the Registry
 exists, so the boot sequence calls `persist_current_mounts()` right after
 `init_cm` and flushes the hives; auto-mounts persist immediately.
 
+`subst X: C:` (`userbin/subst`, `ObSetInfoClass::DosDeviceMap = 64`) creates a
+persisted alias: VFS resolves `X:` to the target's filesystem, `\DosDevices\X:`
+points at `\Device\C:`, and the Registry value is written. `subst /D X:`
+removes all three; `restore_drive_aliases()` re-applies them after boot.
+
 ## IoStack
 
 Source: `src/fs/vfs/io.rs`, `src/fs/vfs/partition.rs`. Unified block I/O abstraction.
