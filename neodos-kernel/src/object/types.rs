@@ -209,6 +209,9 @@ pub enum ObInfoClass {
     /// `FsckStatsRaw` payload as `FsckStatus`, but reads file content and
     /// compares the stored CRC32 (#758).
     FsckStatusDeep = 55,
+    /// Extended attributes (#80). Payload: `u8 op` (0 = get, 1 = list),
+    /// then the xattr name for `get`. Returns the value / NUL-separated names.
+    Xattr = 56,
 }
 
 /// Info classes for sys_ob_set_info (RAX=43).
@@ -298,6 +301,9 @@ pub enum ObSetInfoClass {
     /// `u8 letter`, `u8 flags` (bit0 = delete), then the target drive as
     /// ASCII (`C:` or `C`). Admin/SYSTEM only.
     DosDeviceMap = 64,
+    /// Set/remove an extended attribute (#80). Payload:
+    /// `u8 op` (0 = set, 1 = remove), `u8 name_len`, name, value.
+    Xattr = 65,
 }
 
 // ═══════════════════════════════════════════════════════════════════════

@@ -97,6 +97,9 @@ pub enum ObInfoClass {
     PowerPlanInfo = 54,
     /// FSCK report with file-content CRC verification (`fsck --deep`) (#758).
     FsckStatusDeep = 55,
+    /// Extended attributes (#80). Payload: `u8 op` (0 = get, 1 = list),
+    /// then the xattr name for `get`. Returns the value / NUL-separated names.
+    Xattr = 56,
 }
 
 pub mod ob_type {
@@ -206,6 +209,9 @@ pub enum ObSetInfoClass {
     /// `u8 letter`, `u8 flags` (bit0 = delete), then the target drive as
     /// ASCII (`C:` or `C`). Admin/SYSTEM only.
     DosDeviceMap = 64,
+    /// Set/remove an extended attribute (#80). Payload:
+    /// `u8 op` (0 = set, 1 = remove), `u8 name_len`, name, value.
+    Xattr = 65,
 }
 
 /// Backward-compatible constants for `ObSetInfoClass`.

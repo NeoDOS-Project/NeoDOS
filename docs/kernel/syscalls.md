@@ -418,6 +418,15 @@ updates VFS resolution (`X:\` resolves to the target volume), the
 (`\Registry\Machine\Software\NeoDOS\Storage\DosDevices`); aliases are
 restored at boot. Userland command: `subst X: C:` / `subst /D X:`.
 
+Extended attributes (#80): `ObInfoClass::Xattr = 56` reads one attribute
+(payload `u8 op = 0`, name; returns the value) or lists names (`op = 1`,
+NUL-separated). `ObSetInfoClass::Xattr = 65` sets (`op = 0`) or removes
+(`op = 1`) one attribute (payload `u8 op`, `u8 name_len`, name, value) and
+requires a writable handle. Names must use the `user.`, `system.`, `security.`
+or `trusted.` namespace; setting `security.`/`trusted.` also requires an
+administrator. NeoFS stores the blob in one 4 KB block referenced from the
+inode entry; values are capped at 1024 bytes.
+
 File durability: `ObSetInfoClass::FlushFile = 63` on a `Filesystem` handle with
 write access flushes the inode's dirty extent pages (NT `FlushFileBuffers`).
 NeoFS already commits data before publishing the root/superblock and `save_sb`

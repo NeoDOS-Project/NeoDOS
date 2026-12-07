@@ -123,3 +123,62 @@ pub fn ob_dos_device_delete(letter: u8) -> Result<(), i64> {
     };
     if r < 0 { Err(r) } else { Ok(()) }
 }
+
+/// Get an extended attribute (#80). Returns the value length.
+pub fn ob_get_xattr(fd: u8, name: &str, out: &mut [u8]) -> Result<usize, i64> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err(EINVAL);
+    }
+    // The kernel reads the name from the same buffer it writes the value to,
+    // so request the full maximum to leave room for the result.
+    let mut req = [0u8; 1 + 64 + 1024];
+    req[0] = 0;
+    req[1..1 + bytes.len()].copy_from_slice(bytes);
+    let n = sys_ob_query_info(fd, ObInfoClass::Xattr, &mut req)?;
+    if n > out.len() {
+        return Err(EINVAL);
+    }
+    out[..n].copy_from_slice(&req[..n]);
+    Ok(n)
+}
+
+/// List extended attribute names, NUL-separated (#80).
+pub fn ob_list_xattr(fd: u8, out: &mut [u8]) -> Result<usize, i64> {
+    let mut req = [0u8; 1 + 1024];
+    req[0] = 1;
+    let n = sys_ob_query_info(fd, ObInfoClass::Xattr, &mut req)?;
+    if n > out.len() {
+        return Err(EINVAL);
+    }
+    out[..n].copy_from_slice(&req[..n]);
+    Ok(n)
+}
+
+/// Set an extended attribute (#80).
+pub fn ob_set_xattr(fd: u8, name: &str, value: &[u8]) -> Result<(), i64> {
+    let n = name.as_bytes();
+    if n.is_empty() || n.len() > 64 || value.len() > 1024 {
+        return Err(EINVAL);
+    }
+    let mut buf = [0u8; 2 + 64 + 1024];
+    let total = 2 + n.len() + value.len();
+    buf[0] = 0;
+    buf[1] = n.len() as u8;
+    buf[2..2 + n.len()].copy_from_slice(n);
+    buf[2 + n.len()..total].copy_from_slice(value);
+    sys_ob_set_info(fd, ObSetInfoClass::Xattr, &buf[..total])
+}
+
+/// Remove an extended attribute (#80).
+pub fn ob_remove_xattr(fd: u8, name: &str) -> Result<(), i64> {
+    let n = name.as_bytes();
+    if n.is_empty() || n.len() > 64 {
+        return Err(EINVAL);
+    }
+    let mut buf = [0u8; 2 + 64];
+    buf[0] = 1;
+    buf[1] = n.len() as u8;
+    buf[2..2 + n.len()].copy_from_slice(n);
+    sys_ob_set_info(fd, ObSetInfoClass::Xattr, &buf[..2 + n.len()])
+}

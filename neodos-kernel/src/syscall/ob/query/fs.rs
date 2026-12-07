@@ -1,7 +1,7 @@
 //! Ob query — file, cwd, volume label and FSCK status.
 
 use crate::object::types::ObInfoClass;
-use crate::syscall::{err_to_u64, SyscallError, copy_to_user};
+use crate::syscall::{err_to_u64, SyscallError, copy_from_user, copy_to_user};
 use crate::scheduler;
 use crate::syscall::ob::types::{ObFileInfo, ObFileSecurity};
 
@@ -13,6 +13,7 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObInfoClass::FsckStatus as u32
         || info_class == ObInfoClass::FsckStatusDeep as u32
         || info_class == ObInfoClass::FileSecurity as u32
+        || info_class == ObInfoClass::Xattr as u32
 }
 
 /// Re-check the live VFS DACL of the object's path before answering a query.
@@ -274,6 +275,56 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Fault);
             }
             sz as u64
+        }
+        _ if info_class == ObInfoClass::Xattr as u32 => {
+            match entry.obj_type() {
+                Some(crate::object::ObType::Filesystem)
+                | Some(crate::object::ObType::Directory) => {}
+                _ => return err_to_u64(SyscallError::Inval),
+            }
+            if entry.access & crate::security::acl::ACCESS_READ == 0 {
+                return err_to_u64(SyscallError::Acces);
+            }
+            if let Err(e) = revalidate_query(&entry, crate::security::acl::ACCESS_READ) {
+                return err_to_u64(e);
+            }
+            if buf_size < 1 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let hdr_len = buf_size.min(65);
+            let mut payload = [0u8; 65];
+            if copy_from_user(&mut payload[..hdr_len], buf_ptr).is_err() {
+                return err_to_u64(SyscallError::Fault);
+            }
+            let op = payload[0];
+            let raw_name = &payload[1..hdr_len];
+            let name = match core::str::from_utf8(raw_name) {
+                Ok(s) => s.trim_end_matches('\0'),
+                Err(_) => return err_to_u64(SyscallError::Inval),
+            };
+            let drive = entry.drive().unwrap_or(0);
+            let inode = entry.native_id().unwrap_or(0) as u32;
+            let mut out = [0u8; 1024];
+            let result = match op {
+                0 => {
+                    if name.is_empty() {
+                        return err_to_u64(SyscallError::Inval);
+                    }
+                    crate::globals::with_vfs(|vfs| vfs.get_xattr(drive as usize, inode, name, &mut out))
+                }
+                1 => crate::globals::with_vfs(|vfs| vfs.list_xattr(drive as usize, inode, &mut out)),
+                _ => return err_to_u64(SyscallError::Inval),
+            };
+            match result {
+                Ok(n) if n <= buf_size => {
+                    if copy_to_user(buf_ptr, &out[..n]).is_err() {
+                        return err_to_u64(SyscallError::Fault);
+                    }
+                    n as u64
+                }
+                Ok(_) => err_to_u64(SyscallError::NoMem),
+                Err(e) => err_to_u64(crate::syscall::vfs_err_to_syscall(e)),
+            }
         }
         _ => err_to_u64(SyscallError::Inval),
     }

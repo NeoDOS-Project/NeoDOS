@@ -312,6 +312,19 @@ batch every `WRITEBACK_INTERVAL_TICKS`; the timer/syscall-return path and
 `\Registry\Machine\Software\NeoDOS\Storage\WriteBack` (defaults 75 and
 180 ticks).
 
+### Extended attributes (#80)
+
+NeoFS stores a file's xattrs in one 4 KB block referenced by `xattr_lba`
+(bytes 116..120 of the directory entry, previously padding). The block is a
+`u16` count followed by `u8 name_len, name, u16 value_len, value` records;
+names are namespaced (`user.`, `system.`, `security.`, `trusted.`), values are
+capped at 1024 bytes and the total must fit one block. Updates write a fresh
+block and publish the new pointer through the COW directory entry, queueing the
+old block for reclaim; removing the last attribute publishes `0`. The VFS
+exposes `get_xattr`/`list_xattr`/`set_xattr`/`remove_xattr`; FAT32 and other
+filesystems return `NotImplemented`. Overlays route reads to the copied-up
+upper entry and copy up on the first xattr write.
+
 ## Registry & Mount Layering (NEODOS-07 / #637)
 
 Two structures are involved in mounting, and they are **different resources**,
