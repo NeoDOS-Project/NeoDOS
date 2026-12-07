@@ -71,9 +71,27 @@ Tests: disks enumeration, six-entry GPT (more than the old cap), unique GUID /
 attributes / name decoding, small output buffer truncation, disk without GPT,
 an out-of-range disk index, and mounted volume/mount projection (C:).
 
+## CLI (#495, read-only slice)
+
+`userbin/neodisk` is the Ring 3 CLI over `\Global\Info\Storage`:
+
+- One-shot: `neodisk list disk|partition|volume|filesystem|mount`,
+  `/DISK:n` for partitions, `/JSON` (or `--json`) for the versioned envelope
+  `{"schema":"neodisk/1","ok":true,"command":"list.disk","data":[...]}`.
+- Session: no arguments enters `NEODISK>`, with `select disk N`,
+  `detail disk|partition`, `help` and `exit` (0).
+- Exit codes: 0 success, 2 usage, 4 not found, 7 I/O.
+- `/SELFTEST` checks the four collections (used by NeoInit at boot).
+- The binary contains no storage logic: all queries go through
+  `libneodos::syscall::storage`.
+
+Mutating commands (`format`, `mount`, `create/delete partition`, `assign`,
+`rescan`) remain in #496-#499; `rescan` also depends on #410.
+
 ## Pending
 
-- **#494**: `neodisk` CLI and the stable `--json` schema (#495).
+- **#494/#495**: mutating commands (#496-#499) and `rescan` (#410). The
+  read-only CLI and JSON contract are implemented.
 - **#497**: mount/unmount/assign/remove API.
 - **#498**: runtime mkfs NE2/FAT32.
 - **#499**: GPT create/delete.
