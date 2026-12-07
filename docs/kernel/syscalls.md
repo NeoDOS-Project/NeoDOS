@@ -427,6 +427,13 @@ bounded table holds 16 outstanding requests (overlapped per descriptor) and a
 Ring-0 worker executes them highest priority first, publishing
 `EVENT_ASYNC_IO_COMPLETE`.
 
+Storage format (#498): `ObSetInfoClass::StorageFormat = 69` (admin/SYSTEM,
+destructive) takes `u32 disk`, `u32 partition`, `u8 fs` (0 = NeoFS v2,
+1 = FAT32), `u8 label_len`, `label[32]`. It formats NE2 via `mkfs_ne2`
+(superblock/CRC32, empty root B-tree, free list) and returns 0; FAT32 runtime
+format returns `ENOSYS`, the boot disk (0) and mounted partitions return
+`BUSY`, and a bad index/label returns `ENOENT`/`EINVAL`.
+
 Storage read model (#493/#494): query `\Global\Info\Storage` (Key
 `native_id = 14`) with `ObInfoClass::StorageDisks = 58`,
 `StoragePartitions = 59` (input `u32 disk`, then overwritten with entries),

@@ -16,6 +16,8 @@ const EXIT_OK: u32 = 0;
 const EXIT_USAGE: u32 = 2;
 const EXIT_NOT_FOUND: u32 = 4;
 const EXIT_IO: u32 = 7;
+const EXIT_UNSUPPORTED: u32 = 5;
+const EXIT_DESTRUCTIVE: u32 = 9;
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -266,7 +268,8 @@ fn help() {
     write_str(b"  neodisk list partition /DISK:0\r\n");
     write_str(b"  neodisk /JSON list volume\r\n");
     write_str(b"  neodisk mount volume 0 1 [/LETTER:D]\r\n");
-    write_str(b"  neodisk unmount D: | assign D: E: | remove E:\r\n\r\n");
+    write_str(b"  neodisk unmount D: | assign D: E: | remove E:\r\n");
+    write_str(b"  neodisk format volume 0 1 /FS:ne2 /LABEL:DATA /YES\r\n\r\n");
 }
 
 fn map_err(e: i64) -> u32 {
@@ -275,6 +278,7 @@ fn map_err(e: i64) -> u32 {
         syscall::ENOENT => EXIT_NOT_FOUND,
         syscall::EBUSY => 10,
         syscall::EINVAL => EXIT_USAGE,
+        syscall::ENOSYS => EXIT_UNSUPPORTED,
         _ => EXIT_IO,
     }
 }
@@ -350,6 +354,40 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
                     write_str(b"Mounted as "); write_str(&[l]); write_str(b":\r\n"); EXIT_OK
                 }
                 Err(e) => map_err(e),
+            }
+        }
+        "format" => {
+            if toks.next() != Some("volume") { return EXIT_USAGE; }
+            let Some(disk) = toks.next().and_then(|v| v.parse::<u32>().ok()) else { return EXIT_USAGE; };
+            let Some(part) = toks.next().and_then(|v| v.parse::<u32>().ok()) else { return EXIT_USAGE; };
+            let mut fs = 0u8;
+            let mut label = [0u8; 32];
+            let mut label_len = 0usize;
+            let mut yes = false;
+            while let Some(t) = toks.next() {
+                if let Some(v) = t.strip_prefix("/FS:").or_else(|| t.strip_prefix("/fs:")) {
+                    fs = if v.eq_ignore_ascii_case("fat32") { 1 } else { 0 };
+                } else if let Some(v) = t.strip_prefix("/LABEL:").or_else(|| t.strip_prefix("/label:")) {
+                    let b = v.as_bytes();
+                    label_len = b.len().min(32);
+                    label[..label_len].copy_from_slice(&b[..label_len]);
+                } else if t.eq_ignore_ascii_case("/YES") || t.eq_ignore_ascii_case("--yes") {
+                    yes = true;
+                }
+            }
+            if !yes {
+                write_str(b"neodisk: destructive operation; add /YES to confirm\r\n");
+                return EXIT_DESTRUCTIVE;
+            }
+            let label = core::str::from_utf8(&label[..label_len]).unwrap_or("");
+            match syscall::storage_format(disk, part, fs, label) {
+                Ok(()) => { write_str(b"Formatted.\r\n"); EXIT_OK }
+                Err(e) => {
+                    if e == syscall::ENOSYS {
+                        write_str(b"neodisk: FAT32 runtime format is not supported\r\n");
+                    }
+                    map_err(e)
+                }
             }
         }
         "unmount" | "remove" => {

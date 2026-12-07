@@ -15,7 +15,7 @@
     "syscalls": 37,
     "ob_types": 24,
     "ob_info_classes": 62,
-    "ob_set_info_classes": 62
+    "ob_set_info_classes": 63
   },
   "syscalls": [
     { "rax": 0, "name": "exit", "handler": "handler_exit", "permission": "user" },
@@ -208,6 +208,7 @@
     { "value": 65, "name": "Xattr" },
     { "value": 66, "name": "AsyncRead" },
     { "value": 67, "name": "AsyncWrite" },
-    { "value": 68, "name": "StorageMount" }
+    { "value": 68, "name": "StorageMount" },
+    { "value": 69, "name": "StorageFormat" }
   ]
 }

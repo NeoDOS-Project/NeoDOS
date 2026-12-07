@@ -22,6 +22,7 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::AsyncRead as u32
         || info_class == ObSetInfoClass::AsyncWrite as u32
         || info_class == ObSetInfoClass::StorageMount as u32
+        || info_class == ObSetInfoClass::StorageFormat as u32
 }
 
 /// Registry key (under the Software hive) that overrides the extension map.
@@ -658,6 +659,38 @@ pub(super) fn dispatch(
             match result {
                 Ok(id) => id,
                 Err(()) => err_to_u64(SyscallError::NoMem),
+            }
+        }
+        _ if info_class == ObSetInfoClass::StorageFormat as u32 => {
+            if !crate::syscall::is_current_admin() {
+                return err_to_u64(SyscallError::Perm);
+            }
+            if buf_size < 42 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let mut p = [0u8; 42];
+            if copy_from_user(&mut p, buf_ptr).is_err() {
+                return err_to_u64(SyscallError::Fault);
+            }
+            let disk = u32::from_le_bytes(p[0..4].try_into().unwrap_or([0; 4]));
+            let partition = u32::from_le_bytes(p[4..8].try_into().unwrap_or([0; 4]));
+            let fs = match p[8] {
+                0 => crate::storage::FormatFs::NeoFs2,
+                1 => crate::storage::FormatFs::Fat32,
+                _ => return err_to_u64(SyscallError::Inval),
+            };
+            let label_len = (p[9] as usize).min(32);
+            let label = match core::str::from_utf8(&p[10..10 + label_len]) {
+                Ok(s) => s,
+                Err(_) => return err_to_u64(SyscallError::Inval),
+            };
+            match crate::storage::format_partition(disk, partition, label, fs) {
+                Ok(()) => 0,
+                Err(crate::storage::FormatError::Invalid) => err_to_u64(SyscallError::Inval),
+                Err(crate::storage::FormatError::NotFound) => err_to_u64(SyscallError::NoEnt),
+                Err(crate::storage::FormatError::Busy) => err_to_u64(SyscallError::Busy),
+                Err(crate::storage::FormatError::NotSupported) => err_to_u64(SyscallError::NoSys),
+                Err(crate::storage::FormatError::Io) => err_to_u64(SyscallError::Io),
             }
         }
         _ if info_class == ObSetInfoClass::StorageMount as u32 => {
