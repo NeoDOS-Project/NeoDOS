@@ -1,8 +1,8 @@
-//! neodisk — read-only storage CLI over `\Global\Info\Storage` (#495).
+//! neodisk — storage CLI over `\Global\Info\Storage` (#495-#499).
 //!
-//! Supports `list disk|partition|volume|mount`, a minimal session
-//! (`select disk N`, `detail disk|partition`, `exit`) and the versioned
-//! `/JSON` (or `--json`) envelope. Mutations belong to #496-#499.
+//! Read model (`list`/`select`/`detail`, `/JSON`) plus destructive storage
+//! operations (format, GPT create/delete, mount/unmount/assign) guarded by
+//! `/YES` or an interactive confirmation (#496).
 
 #![no_std]
 #![no_main]
@@ -14,8 +14,10 @@ use libneodos::syscall::storage::{
 
 const EXIT_OK: u32 = 0;
 const EXIT_USAGE: u32 = 2;
+const EXIT_SELECTION: u32 = 3;
 const EXIT_NOT_FOUND: u32 = 4;
 const EXIT_IO: u32 = 7;
+const EXIT_FS: u32 = 8;
 const EXIT_UNSUPPORTED: u32 = 5;
 const EXIT_DESTRUCTIVE: u32 = 9;
 
@@ -262,6 +264,58 @@ fn self_test() -> u32 {
     if ok { write_str(b"[NEODISK] SELFTEST PASS\r\n"); EXIT_OK } else { write_str(b"[NEODISK] SELFTEST FAIL\r\n"); EXIT_IO }
 }
 
+/// `/CONTRACTTEST` (#500): verifies the CLI contract without touching any
+/// device: destructive classification, the non-TTY gate, letter parsing and
+/// the complete documented exit-code mapping from #495.
+fn contract_test() -> u32 {
+    let mut ok = true;
+    macro_rules! check {
+        ($cond:expr, $name:expr) => {
+            if $cond {
+                write_str(b"[NEODISK] PASS ");
+            } else {
+                write_str(b"[NEODISK] FAIL ");
+                ok = false;
+            }
+            write_str($name);
+            write_str(b"\r\n");
+        };
+    }
+    check!(is_destructive("format volume 0 1"), b"destructive.format");
+    check!(is_destructive("create partition /DISK:1"), b"destructive.create");
+    check!(is_destructive("delete partition /DISK:1 0"), b"destructive.delete");
+    check!(!is_destructive("list disk"), b"readonly.list");
+    check!(!is_destructive("mount volume 0 1"), b"readonly.mount");
+
+    check!(destructive_gate("format volume 0 1") == Some(EXIT_DESTRUCTIVE), b"gate.no_yes");
+    check!(destructive_gate("format volume 0 1 /YES").is_none(), b"gate.yes");
+    check!(destructive_gate("format volume 0 1 /DRYRUN").is_none(), b"gate.dry_run");
+    check!(destructive_gate("list volume").is_none(), b"gate.readonly");
+
+    check!(map_err(syscall::EPERM) == 6, b"exit.eperm");
+    check!(map_err(syscall::EACCES) == 6, b"exit.eacces");
+    check!(map_err(syscall::ENOENT) == EXIT_NOT_FOUND, b"exit.enoent");
+    check!(map_err(syscall::EBUSY) == 10, b"exit.ebusy");
+    check!(map_err(syscall::EINVAL) == EXIT_USAGE, b"exit.einval");
+    check!(map_err(syscall::ENOSYS) == EXIT_UNSUPPORTED, b"exit.enosys");
+    check!(map_err(syscall::EIO) == EXIT_IO, b"exit.eio");
+    check!(map_fs_err(syscall::EIO) == EXIT_FS, b"exit.efs");
+    check!(map_fs_err(syscall::ENOENT) == EXIT_NOT_FOUND, b"exit.efs_fallback");
+    check!(dispatch("list partition", false, &mut None) == EXIT_SELECTION, b"exit.selection");
+    check!(EXIT_OK == 0, b"exit.ok");
+    check!(parse_letter("d:") == Some(b'D'), b"letter.lower");
+    check!(parse_letter("Z") == Some(b'Z'), b"letter.upper");
+    check!(parse_letter("ab") == None, b"letter.invalid");
+
+    if ok {
+        write_str(b"[NEODISK] CONTRACT PASS\r\n");
+        EXIT_OK
+    } else {
+        write_str(b"[NEODISK] CONTRACT FAIL\r\n");
+        EXIT_IO
+    }
+}
+
 fn help() {
     write_str(b"\r\nneodisk [list disk|partition|volume|mount] [/DISK:n] [/JSON]\r\n");
     write_str(b"  neodisk                       interactive session\r\n");
@@ -285,6 +339,12 @@ fn map_err(e: i64) -> u32 {
     }
 }
 
+/// Filesystem-level failures use the documented exit 8; everything else
+/// falls back to the generic mapping.
+fn map_fs_err(e: i64) -> u32 {
+    if e == syscall::EIO { EXIT_FS } else { map_err(e) }
+}
+
 fn has_switch(text: &str, name: &str) -> bool {
     text.split_whitespace().any(|t| t.eq_ignore_ascii_case(name))
 }
@@ -296,6 +356,18 @@ fn is_destructive(command: &str) -> bool {
         || c.starts_with("delete partition")
         || c.starts_with("create volume")
         || c.starts_with("delete volume")
+}
+
+/// Returns `Some(EXIT_DESTRUCTIVE)` when a destructive one-shot command was
+/// invoked without `/YES` or `/DRYRUN` (#496/#500). Read-only commands and
+/// confirmed/dry-run invocations return `None`.
+fn destructive_gate(text: &str) -> Option<u32> {
+    if !is_destructive(text) {
+        return None;
+    }
+    let dry_run = has_switch(text, "/DRYRUN") || has_switch(text, "--dry-run");
+    let confirmed = has_switch(text, "/YES") || has_switch(text, "--yes");
+    if dry_run || confirmed { None } else { Some(EXIT_DESTRUCTIVE) }
 }
 
 fn parse_letter(t: &str) -> Option<u8> {
@@ -326,7 +398,7 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
                     }
                     match disk {
                         Some(d) => list_partitions(d, json),
-                        None => { write_str(b"neodisk: select a disk first (select disk N)\r\n"); EXIT_USAGE }
+                        None => { write_str(b"neodisk: select a disk first (select disk N)\r\n"); EXIT_SELECTION }
                     }
                 }
                 "volume" | "volumes" | "filesystem" | "filesystems" => list_volumes(json),
@@ -345,11 +417,11 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
             match kind {
                 "disk" => match *selected_disk {
                     Some(d) => { let _ = d; list_disks(json) }
-                    None => EXIT_USAGE,
+                    None => EXIT_SELECTION,
                 },
                 "partition" => match *selected_disk {
                     Some(d) => list_partitions(d, json),
-                    None => EXIT_USAGE,
+                    None => EXIT_SELECTION,
                 },
                 _ => EXIT_USAGE,
             }
@@ -368,7 +440,7 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
                 Ok(l) => {
                     write_str(b"Mounted as "); write_str(&[l]); write_str(b":\r\n"); EXIT_OK
                 }
-                Err(e) => map_err(e),
+                Err(e) => map_fs_err(e),
             }
         }
         "create" => {
@@ -461,7 +533,7 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
                     if e == syscall::ENOSYS {
                         write_str(b"neodisk: FAT32 runtime format is not supported\r\n");
                     }
-                    map_err(e)
+                    map_fs_err(e)
                 }
             }
         }
@@ -494,6 +566,9 @@ pub extern "C" fn _start() -> ! {
 
     if lowered_has("/SELFTEST") || lowered_has("--selftest") {
         syscall::sys_exit(self_test());
+    }
+    if lowered_has("/CONTRACTTEST") || lowered_has("--contract-test") {
+        syscall::sys_exit(contract_test());
     }
     let json = lowered_has("/JSON") || lowered_has("--json");
     // Remove the JSON switch from the command text without allocating.
@@ -531,9 +606,7 @@ pub extern "C" fn _start() -> ! {
             if cmd.eq_ignore_ascii_case("exit") || cmd.eq_ignore_ascii_case("quit") {
                 syscall::sys_exit(EXIT_OK);
             }
-            let dry_run = has_switch(cmd, "/DRYRUN") || has_switch(cmd, "--dry-run");
-            let confirmed = has_switch(cmd, "/YES") || has_switch(cmd, "--yes");
-            if is_destructive(cmd) && !dry_run && !confirmed {
+            if destructive_gate(cmd).is_some() {
                 write_str(b"Type YES to confirm: ");
                 let mut answer_buf = [0u8; 16];
                 let m = match syscall::sys_read(0, &mut answer_buf) {
@@ -555,11 +628,9 @@ pub extern "C" fn _start() -> ! {
         help();
         syscall::sys_exit(EXIT_OK);
     }
-    let dry_run = lowered_has("/DRYRUN") || lowered_has("--dry-run");
-    let confirmed = lowered_has("/YES") || lowered_has("--yes");
-    if is_destructive(command) && !dry_run && !confirmed {
+    if let Some(code) = destructive_gate(command) {
         write_str(b"neodisk: destructive operation requires /YES (or /DRYRUN)\r\n");
-        syscall::sys_exit(EXIT_DESTRUCTIVE);
+        syscall::sys_exit(code);
     }
     syscall::sys_exit(dispatch(command, json, &mut None))
 }

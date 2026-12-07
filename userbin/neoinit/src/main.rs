@@ -197,6 +197,9 @@ pub extern "C" fn _start() -> ! {
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "ASYNCTEST", false, b"ASYNCTEST");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "STORAGETEST", false, b"STORAGETEST");
         try_spawn_test_with_args("C:\\Programs\\neodisk.nxe", "NEODISKTEST", false, b"/SELFTEST");
+        // #500: CLI contract (destructive gate + documented exit codes) runs
+        // without touching any device.
+        try_spawn_test_with_args("C:\\Programs\\neodisk.nxe", "NEODISK-CONTRACT", false, b"/CONTRACTTEST");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTAUTH-ADMIN", false, b"TRUSTAUTH-ADMIN");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTPERSIST", false, b"TRUSTPERSIST");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTCORRUPT", false, b"TRUSTCORRUPT");

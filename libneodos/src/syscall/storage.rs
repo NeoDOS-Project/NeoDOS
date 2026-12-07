@@ -79,9 +79,29 @@ fn count<T>(bytes: usize) -> usize {
     if size == 0 { 0 } else { bytes / size }
 }
 
+// Wire layout guards (#500): the kernel writes `version`/`size` in every
+// entry, exactly like `ProcessSnapshot`, so a mismatch is rejected instead of
+// being reinterpreted as a newer/older struct.
+const _: () = {
+    assert!(core::mem::size_of::<StorageDisk>() == 64);
+    assert!(core::mem::size_of::<StoragePartition>() == 144);
+    assert!(core::mem::size_of::<StorageVolume>() == 80);
+    assert!(core::mem::size_of::<StorageMount>() == 88);
+};
+
+fn entry_ok(version: u32, size: u32, expected: usize) -> bool {
+    version == STORAGE_VERSION && size as usize == expected
+}
+
 pub fn storage_list_disks(fd: u8, out: &mut [StorageDisk]) -> Result<usize, i64> {
     let n = sys_ob_query_info(fd, ObInfoClass::StorageDisks, as_bytes(out))?;
-    Ok(count::<StorageDisk>(n))
+    let n = count::<StorageDisk>(n);
+    for d in &out[..n] {
+        if !entry_ok(d.version, d.size, core::mem::size_of::<StorageDisk>()) {
+            return Err(EINVAL);
+        }
+    }
+    Ok(n)
 }
 
 pub fn storage_list_partitions(fd: u8, disk: u32, out: &mut [StoragePartition]) -> Result<usize, i64> {
@@ -91,17 +111,35 @@ pub fn storage_list_partitions(fd: u8, disk: u32, out: &mut [StoragePartition]) 
     }
     bytes[0..4].copy_from_slice(&disk.to_le_bytes());
     let n = sys_ob_query_info(fd, ObInfoClass::StoragePartitions, bytes)?;
-    Ok(count::<StoragePartition>(n))
+    let n = count::<StoragePartition>(n);
+    for p in &out[..n] {
+        if !entry_ok(p.version, p.size, core::mem::size_of::<StoragePartition>()) {
+            return Err(EINVAL);
+        }
+    }
+    Ok(n)
 }
 
 pub fn storage_list_volumes(fd: u8, out: &mut [StorageVolume]) -> Result<usize, i64> {
     let n = sys_ob_query_info(fd, ObInfoClass::StorageVolumes, as_bytes(out))?;
-    Ok(count::<StorageVolume>(n))
+    let n = count::<StorageVolume>(n);
+    for v in &out[..n] {
+        if !entry_ok(v.version, v.size, core::mem::size_of::<StorageVolume>()) {
+            return Err(EINVAL);
+        }
+    }
+    Ok(n)
 }
 
 pub fn storage_list_mounts(fd: u8, out: &mut [StorageMount]) -> Result<usize, i64> {
     let n = sys_ob_query_info(fd, ObInfoClass::StorageMounts, as_bytes(out))?;
-    Ok(count::<StorageMount>(n))
+    let n = count::<StorageMount>(n);
+    for m in &out[..n] {
+        if !entry_ok(m.version, m.size, core::mem::size_of::<StorageMount>()) {
+            return Err(EINVAL);
+        }
+    }
+    Ok(n)
 }
 
 /// Helpers to turn the fixed arrays into `&str` (trimmed at NUL).
