@@ -69,6 +69,13 @@ pub const EVENT_KEY_CHAR: EventType = 29;
 pub const EVENT_KBD_MODIFIER: EventType = 30;
 #[allow(dead_code)] // reserved keyboard ABI slot
 pub const EVENT_KBD_REPEAT: EventType = 31;
+/// Filesystem change notifications (#81). `data0` = FNV path hash,
+/// `data1` = old-path hash for renames.
+pub const EVENT_FILE_CREATED: EventType = 34;
+pub const EVENT_FILE_MODIFIED: EventType = 35;
+pub const EVENT_FILE_DELETED: EventType = 36;
+pub const EVENT_FILE_RENAMED: EventType = 37;
+pub const EVENT_DIR_CHANGED: EventType = 38;
 pub const EVENT_USER: EventType = 0x2000;
 pub const EVENT_WILDCARD: EventType = 0xFFFFFFFF;
 

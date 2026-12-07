@@ -325,6 +325,20 @@ exposes `get_xattr`/`list_xattr`/`set_xattr`/`remove_xattr`; FAT32 and other
 filesystems return `NotImplemented`. Overlays route reads to the copied-up
 upper entry and copy up on the first xattr write.
 
+### File notifications (#81)
+
+`src/fs/notify.rs` publishes namespace changes on the Event Bus. Watchers are
+bounded kernel subscriptions with a path prefix and a mask
+(`FILE_CREATED`, `FILE_MODIFIED`, `FILE_DELETED`, `FILE_RENAMED`,
+`DIR_CHANGED`); events are only pushed when a subscription prefix matches.
+`Vfs::create`/`mkdir`/`remove_file`/`remove_dir`/`rename` emit the namespace
+events, and the `WriteContent` syscall emits `FILE_MODIFIED` for the object
+path. Payloads carry FNV-1a hashes (new path in `data0`, old path in `data1`
+for renames) because `Event` has no dynamic path field. Rapid repeats of the
+same `(kind, path)` are coalesced within `COALESCE_TICKS` (default 2, 0
+disables) so a write burst produces one notification. Event types are 34-38
+in `docs/kernel/ipc.md`.
+
 ## Registry & Mount Layering (NEODOS-07 / #637)
 
 Two structures are involved in mounting, and they are **different resources**,
