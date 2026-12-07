@@ -160,10 +160,13 @@ Caben ~170 entradas por nodo. Máximo 64 snapshots (anillo circular). El `id` qu
 usa la API es la **generación** (no se reutiliza al borrar/expulsar).
 
 La tabla **se persiste en disco** como un único nodo tipo 4: `save_sb` la
-serializa, guarda su LBA en `snapshot_table_lba` y libera el bloque anterior, de
-modo que los snapshots sobreviven a un remontaje/reinicio. La tabla vacía se
+escribe en un bloque **nuevo** (COW), guarda su LBA en `snapshot_table_lba` y
+libera el bloque anterior solo después de publicar el superbloque. Un corte
+nunca deja el puntero apuntando a una tabla a medio escribir. La tabla vacía se
 representa con `snapshot_table_lba = 0` (no ocupa bloque). Al montar se carga si
-el puntero es distinto de cero.
+el puntero es distinto de cero; si el bloque no deserializa (tipo de nodo o CRC
+inválidos) el montaje **falla** en vez de sustituirlo por una tabla vacía, que
+perdería los snapshots y reutilizaría sus bloques.
 
 ---
 
@@ -508,6 +511,8 @@ neodos-kernel/src/
 | `neofs_v2_recreate_releases_extents` | Recrear trunca y libera extents (100 veces) |
 | `neofs_v2_snapshot_create_list` | Crear snapshots → listar → IDs correctos |
 | `neofs_v2_snapshot_restore` | Modificar, snapshot, modificar más, restaurar → datos del snapshot |
+| `neofs_v2_snapshot_table_is_cow` | Cada guardado va a un bloque nuevo; el anterior se libera tras publicar el superbloque |
+| `neofs_v2_corrupt_snapshot_table_refuses_mount` | Tabla corrupta → el montaje falla, no se sustituye por vacía |
 | `neofs_v2_freelist_alloc_free` | Alocar bloque → usado. Liberar → libre |
 | `neofs_v2_freelist_merge_adjacent` | Liberar bloques adyacentes → una región |
 | `neofs_v2_freelist_survives_remount` | Free list persistida → remontar → misma lista y archivos |

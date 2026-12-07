@@ -101,6 +101,11 @@ pub struct NeoDosFsV2 {
     cow_garbage: Vec<(u64, u32)>,
     /// `true` si la tabla de snapshots cambió desde la última persistencia.
     snapshot_dirty: bool,
+    /// Bloques de tablas de snapshots reemplazadas por COW y pendientes de
+    /// liberar. Solo se devuelven a la free list después de publicar el
+    /// superbloque; si el commit falla, el superbloque sigue apuntando a la
+    /// tabla anterior (#1044).
+    pending_snapshot_free: Vec<u64>,
 }
 
 impl BTreeIO for NeoDosFsV2 {
@@ -304,7 +309,19 @@ impl NeoDosFsV2 {
                     }
                 }
             });
-            SnapshotTable::deserialize(&node_buf).unwrap_or_else(|| SnapshotTable::new())
+            match SnapshotTable::deserialize(&node_buf) {
+                Some(table) => table,
+                None => {
+                    // #1044: never replace a corrupt table with an empty one;
+                    // that would silently lose every snapshot and free blocks
+                    // still referenced by their trees. Fail the mount instead.
+                    let corrupt_lba = sb.snapshot_table_lba;
+                    kerror!(crate::log::LogSubsys::Fs,
+                        "snapshot table at block {} is corrupt; refusing to mount",
+                        corrupt_lba);
+                    return Err(());
+                }
+            }
         } else {
             SnapshotTable::new()
         };
@@ -319,6 +336,7 @@ impl NeoDosFsV2 {
             freelist_chain: Vec::new(),
             cow_garbage: Vec::new(),
             snapshot_dirty: false,
+            pending_snapshot_free: Vec::new(),
         };
 
         // Recuperar la free list: si el superblock apunta a una cadena
@@ -439,6 +457,11 @@ impl NeoDosFsV2 {
     /// Persistir la tabla de snapshots (nodo tipo 4, una sola página) y
     /// actualizar `sb.snapshot_table_lba`. La tabla vacía se representa con
     /// `snapshot_table_lba = 0` (no ocupa bloque).
+    ///
+    /// #1044: la tabla se escribe siempre en un bloque **nuevo** (COW). El
+    /// bloque anterior solo se libera después de que `save_sb` publique el
+    /// superbloque; así un corte a mitad nunca deja el superbloque apuntando a
+    /// una tabla a medio escribir.
     fn save_snapshot_table(&mut self) -> Result<(), ()> {
         // Sin cambios desde la última persistencia → nada que hacer.
         if !self.snapshot_dirty {
@@ -446,28 +469,30 @@ impl NeoDosFsV2 {
         }
         if self.snapshot_table.snapshot_count() == 0 {
             if self.sb.snapshot_table_lba != 0 {
-                self.freelist.free(self.sb.snapshot_table_lba, 1);
+                self.pending_snapshot_free.push(self.sb.snapshot_table_lba);
                 self.sb.snapshot_table_lba = 0;
             }
             self.snapshot_dirty = false;
             return Ok(());
         }
-        // Reutilizar el bloque actual (in-place) si ya existe.
-        let lba = if self.sb.snapshot_table_lba != 0 {
-            self.sb.snapshot_table_lba
-        } else {
-            match self.freelist.alloc(1) {
-                Some((lba, _)) => lba,
-                // Keep the dirty flag: the table is retried by the next save.
-                None => return Err(()),
-            }
+
+        // COW: nunca reutilizar el bloque actual.
+        let new_lba = match self.freelist.alloc(1) {
+            Some((lba, _)) => lba,
+            // Keep the dirty flag: the table is retried by the next save.
+            None => return Err(()),
         };
         let mut buf = [0u8; NODE_SIZE];
         self.snapshot_table.serialize(&mut buf);
-        if !self.write_block_raw(lba, &buf) {
+        if !self.write_block_raw(new_lba, &buf) {
+            self.freelist.free(new_lba, 1);
             return Err(());
         }
-        self.sb.snapshot_table_lba = lba;
+        let old_lba = self.sb.snapshot_table_lba;
+        self.sb.snapshot_table_lba = new_lba;
+        if old_lba != 0 {
+            self.pending_snapshot_free.push(old_lba);
+        }
         self.snapshot_dirty = false;
         Ok(())
     }
@@ -872,6 +897,14 @@ impl NeoDosFsV2 {
         // would claim a commit that never hit the device (#757).
         self.io_stack.write_sector(0, &sector).map_err(|_| ())?;
         invalidate_cache(&self.io_stack, 0, 1);
+        // #1044: the superblock now points at the new snapshot table; the
+        // replaced blocks can safely return to the free list. If the write
+        // above failed we return early and keep them pending.
+        for lba in core::mem::take(&mut self.pending_snapshot_free) {
+            if lba >= 2 {
+                self.freelist.free(lba, 1);
+            }
+        }
         Ok(())
     }
 }
@@ -1472,6 +1505,68 @@ pub fn register_neodos_v2_tests() {
         let fs3 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
         crate::test_eq!(fs3.sb.snapshot_table_lba, 0);
         crate::test_eq!(fs3.snapshot_table.snapshot_count(), 0);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #1044: each snapshot-table update writes a new block and only frees the
+    // previous one after the superblock publishes the new location.
+    crate::test_case!("neofs_v2_snapshot_table_is_cow", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.create(0, "A.TXT").unwrap();
+        let id0 = fs.snapshot_create().unwrap();
+        let lba0 = fs.sb.snapshot_table_lba;
+        crate::test_true!(lba0 > 0);
+
+        let id1 = fs.snapshot_create().unwrap();
+        let lba1 = fs.sb.snapshot_table_lba;
+        crate::test_ne!(lba0, lba1);
+        // The replaced table is only released after the new superblock hits
+        // the device, so it is free now and still valid on disk.
+        crate::test_true!(fs.freelist.contains(lba0));
+        drop(fs);
+
+        let fs2 = NeoDosFsV2::new(IoStack::new(dev_id)).unwrap();
+        crate::test_eq!(fs2.sb.snapshot_table_lba, lba1);
+        crate::test_eq!(fs2.snapshot_table.snapshot_count(), 2);
+        crate::test_true!(fs2.snapshot_table.restore(id0).is_some());
+        crate::test_true!(fs2.snapshot_table.restore(id1).is_some());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #1044: a corrupt/zeroed table must fail the mount instead of silently
+    // becoming an empty table (which would lose the snapshots and reuse their
+    // blocks).
+    crate::test_case!("neofs_v2_corrupt_snapshot_table_refuses_mount", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        fs.snapshot_create().unwrap();
+        let lba = fs.sb.snapshot_table_lba;
+        crate::test_true!(lba > 0);
+        drop(fs);
+
+        // Simulate a torn write: the table block is zeroed.
+        let zero = [0u8; 512];
+        crate::globals::with_block_devices(|bdevs| {
+            if let Some(dev) = bdevs.get(dev_id) {
+                for i in 0..8u64 {
+                    let _ = dev.write_blocks(lba * 8 + i, 1, &zero);
+                }
+            }
+        });
+        crate::globals::with_page_cache(|pc| pc.invalidate_device(dev_id as u64));
+
+        crate::test_true!(NeoDosFsV2::new(IoStack::new(dev_id)).is_err());
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
