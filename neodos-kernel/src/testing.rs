@@ -257,6 +257,7 @@ pub fn register_tests() {
     crate::fs::writeback::register_tests();
     crate::fs::overlay::register_tests();
     crate::fs::notify::register_tests();
+    crate::fs::async_io::register_tests();
     crate::fs::freelist::register_freelist_tests();
     crate::fs::snapshot::register_snapshot_tests();
     crate::fs::neodos_dir::register_dir_tests();

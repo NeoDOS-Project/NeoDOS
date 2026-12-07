@@ -325,6 +325,19 @@ exposes `get_xattr`/`list_xattr`/`set_xattr`/`remove_xattr`; FAT32 and other
 filesystems return `NotImplemented`. Overlays route reads to the copied-up
 upper entry and copy up on the first xattr write.
 
+### Async VFS / IOCP core (#82)
+
+`src/fs/async_io.rs` implements the completion-port core: `enqueue_read` and
+`enqueue_write` copy the payload and return a request id immediately; a
+bounded table (16 entries) allows multiple outstanding overlapped requests per
+descriptor. The Ring-0 `asyncio` worker (started after the boot test suite)
+picks the highest-priority queued request, performs the VFS read/write, stores
+`{status, bytes, data}` and publishes `EVENT_ASYNC_IO_COMPLETE` (id + bytes).
+`take_completion(id)` returns `Pending` until done and removes the request
+after delivery; a too-small caller buffer requeues it. Kernel tests drive
+`process_pending()` synchronously; Ring 3 uses `ObSetInfoClass::AsyncRead/
+AsyncWrite` and `ObInfoClass::IoCompletion`.
+
 ### File notifications (#81)
 
 `src/fs/notify.rs` publishes namespace changes on the Event Bus. Watchers are

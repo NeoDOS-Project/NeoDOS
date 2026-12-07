@@ -14,8 +14,8 @@
   "counts": {
     "syscalls": 37,
     "ob_types": 24,
-    "ob_info_classes": 57,
-    "ob_set_info_classes": 59
+    "ob_info_classes": 58,
+    "ob_set_info_classes": 61
   },
   "syscalls": [
     { "rax": 0, "name": "exit", "handler": "handler_exit", "permission": "user" },
@@ -139,7 +139,8 @@
     { "value": 53, "name": "SamUsers" },
     { "value": 54, "name": "PowerPlanInfo" },
     { "value": 55, "name": "FsckStatusDeep" },
-    { "value": 56, "name": "Xattr" }
+    { "value": 56, "name": "Xattr" },
+    { "value": 57, "name": "IoCompletion" }
   ],
   "ob_set_info_classes": [
     { "value": 0, "name": "ProcessPriority" },
@@ -200,6 +201,8 @@
     { "value": 62, "name": "SamSetUser" },
     { "value": 63, "name": "FlushFile" },
     { "value": 64, "name": "DosDeviceMap" },
-    { "value": 65, "name": "Xattr" }
+    { "value": 65, "name": "Xattr" },
+    { "value": 66, "name": "AsyncRead" },
+    { "value": 67, "name": "AsyncWrite" }
   ]
 }

@@ -19,6 +19,8 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::FlushFile as u32
         || info_class == ObSetInfoClass::DosDeviceMap as u32
         || info_class == ObSetInfoClass::Xattr as u32
+        || info_class == ObSetInfoClass::AsyncRead as u32
+        || info_class == ObSetInfoClass::AsyncWrite as u32
 }
 
 /// Registry key (under the Software hive) that overrides the extension map.
@@ -603,6 +605,59 @@ pub(super) fn dispatch(
                 vfs.invalidate_path_cache();
             });
             0
+        }
+        _ if info_class == ObSetInfoClass::AsyncRead as u32
+            || info_class == ObSetInfoClass::AsyncWrite as u32 =>
+        {
+            if entry.obj_type() != Some(crate::object::ObType::Filesystem) {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let is_write = info_class == ObSetInfoClass::AsyncWrite as u32;
+            let needed = if is_write { crate::security::acl::ACCESS_WRITE } else { crate::security::acl::ACCESS_READ };
+            if entry.access & needed == 0 {
+                return err_to_u64(SyscallError::Acces);
+            }
+            if let Some(obj) = crate::object::ob_lookup(entry.object_id) {
+                if let Some(path) = obj.name_str().strip_prefix("\\Global\\FileSystem\\") {
+                    if revalidate_path(&crate::security::current_token(), path, needed) == Some(false) {
+                        return err_to_u64(SyscallError::Acces);
+                    }
+                }
+            }
+            if buf_size < 13 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let mut hdr = [0u8; 13];
+            if copy_from_user(&mut hdr, buf_ptr).is_err() {
+                return err_to_u64(SyscallError::Fault);
+            }
+            let priority = hdr[0];
+            if priority > 2 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let offset = u64::from_le_bytes(hdr[1..9].try_into().unwrap_or([0; 8]));
+            let len = u32::from_le_bytes(hdr[9..13].try_into().unwrap_or([0; 4])) as usize;
+            if len == 0 || len > 64 * 1024 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let drive = entry.drive().unwrap_or(0);
+            let inode = entry.native_id().unwrap_or(0) as u32;
+            let result = if is_write {
+                if buf_size != 13 + len {
+                    return err_to_u64(SyscallError::Inval);
+                }
+                let mut data = alloc::vec![0u8; len];
+                if copy_from_user(&mut data, buf_ptr + 13).is_err() {
+                    return err_to_u64(SyscallError::Fault);
+                }
+                crate::fs::async_io::enqueue_write(drive as usize, inode, offset, &data, priority)
+            } else {
+                crate::fs::async_io::enqueue_read(drive as usize, inode, offset, len, priority)
+            };
+            match result {
+                Ok(id) => id,
+                Err(()) => err_to_u64(SyscallError::NoMem),
+            }
         }
         _ if info_class == ObSetInfoClass::Xattr as u32 => {
             match entry.obj_type() {

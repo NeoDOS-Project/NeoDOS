@@ -182,3 +182,55 @@ pub fn ob_remove_xattr(fd: u8, name: &str) -> Result<(), i64> {
     buf[2..2 + n.len()].copy_from_slice(n);
     sys_ob_set_info(fd, ObSetInfoClass::Xattr, &buf[..2 + n.len()])
 }
+
+/// Queue an async VFS read (#82); returns the request id.
+pub fn ob_async_read(fd: u8, offset: u64, len: usize, priority: u8) -> Result<u64, i64> {
+    if len == 0 || len > 64 * 1024 || priority > 2 {
+        return Err(EINVAL);
+    }
+    let mut buf = [0u8; 13];
+    buf[0] = priority;
+    buf[1..9].copy_from_slice(&offset.to_le_bytes());
+    buf[9..13].copy_from_slice(&(len as u32).to_le_bytes());
+    let r = unsafe {
+        ob_syscall_4!(43, fd as u64, ObSetInfoClass::AsyncRead as u32 as u64,
+            buf.as_ptr() as u64, buf.len() as u64)
+    };
+    if r < 0 { Err(r) } else { Ok(r as u64) }
+}
+
+/// Queue an async VFS write (#82); returns the request id.
+pub fn ob_async_write(fd: u8, offset: u64, data: &[u8], priority: u8) -> Result<u64, i64> {
+    if data.is_empty() || data.len() > 4096 || priority > 2 {
+        return Err(EINVAL);
+    }
+    let mut buf = [0u8; 13 + 4096];
+    buf[0] = priority;
+    buf[1..9].copy_from_slice(&offset.to_le_bytes());
+    buf[9..13].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    buf[13..13 + data.len()].copy_from_slice(data);
+    let r = unsafe {
+        ob_syscall_4!(43, fd as u64, ObSetInfoClass::AsyncWrite as u32 as u64,
+            buf.as_ptr() as u64, (13 + data.len()) as u64)
+    };
+    if r < 0 { Err(r) } else { Ok(r as u64) }
+}
+
+/// Poll an async completion (#82). `EAGAIN` means "not finished yet"; on
+/// success returns `(status, bytes_written)` and copies read data to `out`.
+pub fn ob_io_completion(fd: u8, id: u64, out: &mut [u8]) -> Result<(i32, usize), i64> {
+    let mut buf = [0u8; 16 + 4096];
+    buf[0..8].copy_from_slice(&id.to_le_bytes());
+    let n = sys_ob_query_info(fd, ObInfoClass::IoCompletion, &mut buf)?;
+    if n < 16 {
+        return Err(EINVAL);
+    }
+    let status = i32::from_le_bytes(buf[8..12].try_into().unwrap_or([0; 4]));
+    let bytes = u32::from_le_bytes(buf[12..16].try_into().unwrap_or([0; 4])) as usize;
+    let data_len = n - 16;
+    if data_len > out.len() {
+        return Err(EINVAL);
+    }
+    out[..data_len].copy_from_slice(&buf[16..n]);
+    Ok((status, bytes))
+}

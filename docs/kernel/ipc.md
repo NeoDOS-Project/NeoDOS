@@ -251,6 +251,7 @@ Used for DPC dispatch, event bus delivery, background I/O completion callbacks.
 | `EVENT_FILE_DELETED` | 36 | File/dir deleted (data0 = path hash) |
 | `EVENT_FILE_RENAMED` | 37 | Renamed (data0 = new hash, data1 = old hash) |
 | `EVENT_DIR_CHANGED` | 38 | Directory contents changed (data0 = dir hash) |
+| `EVENT_ASYNC_IO_COMPLETE` | 39 | Async VFS request completed (data0 = request id, data1 = bytes) |
 | `USER` | 0x1000+ | User-defined event types |
 
 ### Event Sources
