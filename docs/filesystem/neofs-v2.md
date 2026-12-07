@@ -282,6 +282,10 @@ que dos resoluciones no creen dos inodos sobre el mismo árbol (#844). Un nodo
 interno vacío (bloque liberado o a cero) se trata como árbol ausente en
 `lookup`/`insert`/`delete`, nunca como `entries[0]`.
 
+El inodo es el índice en `inode_cache`; al borrar un hijo se libera su slot y
+`alloc_inum` reutiliza el primer hueco. Un bucle crear/borrar mantiene el `Vec`
+acotado en vez de crecer ~120 B por iteración hasta agotar el heap (#1045).
+
 ### 3.5 Borrar directorio
 
 ```text
@@ -523,6 +527,7 @@ neodos-kernel/src/
 | `neofs_v2_snapshot_restore` | Modificar, snapshot, modificar más, restaurar → datos del snapshot |
 | `neofs_v2_snapshot_table_is_cow` | Cada guardado va a un bloque nuevo; el anterior se libera tras publicar el superbloque |
 | `neofs_v2_snapshot_restore_purge_preserves_live_tree` | RESTORE + PURGE no libera la raíz/extents restaurados |
+| `neofs_v2_inode_cache_reuses_deleted_slots` | Crear/borrar 1000 veces reutiliza el mismo inodo y no crece la caché |
 | `neofs_v2_corrupt_snapshot_table_refuses_mount` | Tabla corrupta → el montaje falla, no se sustituye por vacía |
 | `neofs_v2_freelist_alloc_free` | Alocar bloque → usado. Liberar → libre |
 | `neofs_v2_freelist_merge_adjacent` | Liberar bloques adyacentes → una región |

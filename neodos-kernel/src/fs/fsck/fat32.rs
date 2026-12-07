@@ -34,12 +34,20 @@ impl FsckTrait for Fat32Driver {
 struct Analysis {
     stats: FsckStats,
     orphans: Vec<u32>,
+    /// False when the walk could not enumerate the whole volume (I/O error,
+    /// cycle/cross-link, invalid link). Freeing "orphans" then risks deleting
+    /// live data, so repair is skipped (#1047).
+    can_repair: bool,
 }
 
 fn fat32_fsck(fs: &Fat32Driver, repair: bool) -> FsckStats {
     let first = analyze(fs);
-    if !repair || first.orphans.is_empty() {
+    if !repair || !first.can_repair || first.orphans.is_empty() {
         let mut stats = first.stats;
+        if repair && !first.can_repair && !first.orphans.is_empty() {
+            // The analysis was incomplete: report that repair was skipped.
+            stats.warnings += 1;
+        }
         stats.total_nodes = stats.total_dirs + stats.total_files;
         return stats;
     }
@@ -61,48 +69,49 @@ fn fat32_fsck(fs: &Fat32Driver, repair: bool) -> FsckStats {
 fn analyze(fs: &Fat32Driver) -> Analysis {
     let mut stats = FsckStats::default();
     let mut orphans = Vec::new();
+    let mut can_repair = true;
     let bs = &fs.boot_sector;
 
     // 1. Geometry sanity.
     let spc = bs.sectors_per_cluster as u64;
     if bs.bytes_per_sector != 512 || spc == 0 || !spc.is_power_of_two() {
         stats.errors += 1;
-        return Analysis { stats, orphans };
+        return Analysis { stats, orphans, can_repair: false };
     }
     if bs.reserved_sectors == 0 || bs.num_fats == 0 || bs.sectors_per_fat == 0 {
         stats.errors += 1;
-        return Analysis { stats, orphans };
+        return Analysis { stats, orphans, can_repair: false };
     }
     let data_start = bs.data_start() as u64;
     let total_sectors = bs.total_sectors_32 as u64;
     if total_sectors <= data_start {
         stats.errors += 1;
-        return Analysis { stats, orphans };
+        return Analysis { stats, orphans, can_repair: false };
     }
     let total_clusters = (total_sectors - data_start) / spc;
     if total_clusters == 0 {
         stats.errors += 1;
-        return Analysis { stats, orphans };
+        return Analysis { stats, orphans, can_repair: false };
     }
     let max_cluster = total_clusters + 2;
     stats.total_blocks = total_clusters;
 
     if total_clusters > MAX_TRACKED_CLUSTERS {
         stats.warnings += 1;
-        return Analysis { stats, orphans };
+        return Analysis { stats, orphans, can_repair: false };
     }
 
     // FAT must be large enough to address every cluster.
     let fat_capacity = bs.sectors_per_fat as u64 * (512 / 4);
     if max_cluster > fat_capacity {
         stats.errors += 1;
-        return Analysis { stats, orphans };
+        return Analysis { stats, orphans, can_repair: false };
     }
 
     let root = bs.root_cluster as u64;
     if root < 2 || root >= max_cluster {
         stats.errors += 1;
-        return Analysis { stats, orphans };
+        return Analysis { stats, orphans, can_repair: false };
     }
 
     // The root directory itself counts as a directory.
@@ -112,7 +121,10 @@ fn analyze(fs: &Fat32Driver) -> Analysis {
     match fs.read_fat_entry(0) {
         Ok(v) if v & 0x0FFF_FF00 == 0x0FFF_F800 => {}
         Ok(_) => stats.warnings += 1,
-        Err(_) => stats.errors += 1,
+        Err(_) => {
+            stats.errors += 1;
+            can_repair = false;
+        }
     }
 
     // 2. Walk reachable chains. `state`: 0 = free/unseen, 1 = claimed.
@@ -121,22 +133,30 @@ fn analyze(fs: &Fat32Driver) -> Analysis {
     let mut file_starts: Vec<u32> = Vec::new();
 
     // Root directory first.
-    let root_chain = claim_chain(fs, &mut state, max_cluster, bs.root_cluster, &mut stats);
-    collect_dir_entries(fs, &root_chain, spc, data_start, &mut dir_queue, &mut file_starts, &mut stats);
+    let (root_chain, root_ok) = claim_chain(fs, &mut state, max_cluster, bs.root_cluster, &mut stats);
+    if !root_ok { can_repair = false; }
+    if !collect_dir_entries(fs, &root_chain, spc, data_start, &mut dir_queue, &mut file_starts, &mut stats) {
+        can_repair = false;
+    }
 
     let mut guard = 0u64;
     while let Some(dir) = dir_queue.pop() {
         guard += 1;
         if guard > max_cluster {
             stats.errors += 1;
+            can_repair = false;
             break;
         }
-        let chain = claim_chain(fs, &mut state, max_cluster, dir, &mut stats);
-        collect_dir_entries(fs, &chain, spc, data_start, &mut dir_queue, &mut file_starts, &mut stats);
+        let (chain, chain_ok) = claim_chain(fs, &mut state, max_cluster, dir, &mut stats);
+        if !chain_ok { can_repair = false; }
+        if !collect_dir_entries(fs, &chain, spc, data_start, &mut dir_queue, &mut file_starts, &mut stats) {
+            can_repair = false;
+        }
     }
 
     for start in file_starts {
-        let _ = claim_chain(fs, &mut state, max_cluster, start, &mut stats);
+        let (_, ok) = claim_chain(fs, &mut state, max_cluster, start, &mut stats);
+        if !ok { can_repair = false; }
     }
 
     // 3. Classify every cluster from the FAT.
@@ -153,6 +173,7 @@ fn analyze(fs: &Fat32Driver) -> Analysis {
             }
             Err(_) => {
                 stats.errors += 1;
+                can_repair = false;
                 break;
             }
         }
@@ -163,30 +184,35 @@ fn analyze(fs: &Fat32Driver) -> Analysis {
     stats.free_blocks = free;
     stats.errors += orphans.len() as u32;
 
-    Analysis { stats, orphans }
+    Analysis { stats, orphans, can_repair }
 }
 
 /// Follow and claim a cluster chain starting at `start`, returning the
-/// ordered list of clusters. Detects cycles, cross-links and invalid links.
+/// ordered list of clusters and whether the walk was complete. Detects cycles,
+/// cross-links and invalid links; `false` means the orphan set is not safe to
+/// repair (#1047).
 fn claim_chain(
     fs: &Fat32Driver,
     state: &mut [u8],
     max_cluster: u64,
     start: u32,
     stats: &mut FsckStats,
-) -> Vec<u32> {
+) -> (Vec<u32>, bool) {
     let mut chain = Vec::new();
     let mut cluster = start;
+    let mut complete = true;
 
     loop {
         if (cluster as u64) < 2 || (cluster as u64) >= max_cluster {
             stats.errors += 1;
+            complete = false;
             break;
         }
         let idx = (cluster - 2) as usize;
         if state[idx] == 1 {
             // Already owned by another chain: cross-link or cycle.
             stats.errors += 1;
+            complete = false;
             break;
         }
         state[idx] = 1;
@@ -194,6 +220,7 @@ fn claim_chain(
 
         if chain.len() as u64 > max_cluster {
             stats.errors += 1;
+            complete = false;
             break;
         }
 
@@ -201,11 +228,13 @@ fn claim_chain(
             Ok(v) => v,
             Err(_) => {
                 stats.errors += 1;
+                complete = false;
                 break;
             }
         };
         if next == FAT_FREE {
             stats.errors += 1;
+            complete = false;
             break;
         }
         if next >= FAT_EOC_MIN {
@@ -213,16 +242,18 @@ fn claim_chain(
         }
         if next == FAT_BAD {
             stats.errors += 1;
+            complete = false;
             break;
         }
         if (next as u64) < 2 || (next as u64) >= max_cluster {
             stats.errors += 1;
+            complete = false;
             break;
         }
         cluster = next;
     }
 
-    chain
+    (chain, complete)
 }
 
 /// Parse the directory entries stored in `chain` and queue subdirectories and
@@ -235,7 +266,8 @@ fn collect_dir_entries(
     dir_queue: &mut Vec<u32>,
     file_starts: &mut Vec<u32>,
     stats: &mut FsckStats,
-) {
+) -> bool {
+    let mut complete = true;
     'outer: for &cluster in chain {
         let lba = data_start + (cluster as u64 - 2) * spc;
         for s in 0..spc {
@@ -243,6 +275,7 @@ fn collect_dir_entries(
                 Ok(x) => x,
                 Err(_) => {
                     stats.errors += 1;
+                    complete = false;
                     continue;
                 }
             };
@@ -278,6 +311,7 @@ fn collect_dir_entries(
             }
         }
     }
+    complete
 }
 
 // ── FSCK tests ──────────────────────────────────────────────────────
@@ -509,6 +543,34 @@ pub fn register_tests() {
 
         crate::test_true!(fs.lookup(0, "MISSING").is_err());
         crate::test_true!(fs.readdir(0, 10_000).is_err());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #1047: if the analysis cannot read a subdirectory, the remaining
+    // unclaimed clusters are not proven orphans; repair must not free them.
+    crate::test_case!("fat32_fsck_skips_repair_on_incomplete_analysis", {
+        let mut sectors = build_fat32_image();
+        let root = &mut sectors[2];
+        root[32..43].copy_from_slice(b"SUBDIR     ");
+        root[32 + 11] = 0x10; // directory
+        root[32 + 26..32 + 28].copy_from_slice(&4u16.to_le_bytes());
+        set_fat(&mut sectors[1], 4, 0x0FFF_FFFF);
+        // Cluster 6 is referenced by nothing (looks orphan) but the walk
+        // cannot finish because reading cluster 4 fails.
+        set_fat(&mut sectors[1], 6, 0x0FFF_FFFF);
+
+        let dev_id = crate::fs::fsck::register_failing_test_device(sectors, 4);
+        let io = IoStack::new(dev_id);
+        let fs = Fat32Driver::new(io).unwrap();
+
+        let checked = fs.check();
+        crate::test_true!(checked.errors >= 1);
+
+        let repaired = fs.repair();
+        crate::test_eq!(repaired.repaired, 0);
+        // The orphan-looking cluster must still be allocated.
+        crate::test_eq!(fs.read_fat_entry(6).unwrap(), 0x0FFF_FFFF);
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
