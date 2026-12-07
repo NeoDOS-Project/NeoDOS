@@ -170,6 +170,12 @@ pub fn file_write(
             continue;
         }
 
+        // #1042: the block comes from the free list, so its on-disk content is
+        // whatever a deleted file left there. Clear it before seeding the old
+        // content and the new bytes; otherwise a hole between the old EOF and
+        // `offset` would expose data from freed blocks.
+        page.fill(0);
+
         // 1. Seed the block with the previous content (bytes not overwritten).
         if let Some(ref old) = old {
             let n = to_write.min(old.len().saturating_sub(block_start));
