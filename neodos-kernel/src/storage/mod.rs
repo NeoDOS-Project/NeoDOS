@@ -272,6 +272,99 @@ pub fn list_mounts(out: &mut [MountInfo]) -> usize {
     n
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountError {
+    Invalid,
+    NotFound,
+    Busy,
+    Io,
+}
+
+fn letter_free(letter: char) -> bool {
+    crate::globals::with_vfs(|vfs| {
+        let Some(idx) = crate::fs::vfs::Vfs::drive_index(letter) else { return false; };
+        vfs.drives[idx].is_none()
+            && vfs.drive_alias(letter).is_none()
+            && crate::fs::vfs::mount::with_mount_manager(|m| m.find_by_letter(letter).is_none())
+    })
+}
+
+/// Mount GPT partition `partition` of `disk` on `letter` (or the first free
+/// letter from C:). The filesystem is probed read-only first.
+pub fn mount_partition(disk: u32, partition: u32, letter: Option<char>) -> Result<char, MountError> {
+    let mut parts = alloc::vec![PartitionInfo {
+        disk: 0, number: 0, base_lba: 0, sector_count: 0,
+        type_guid: [0; 16], unique_guid: [0; 16], attributes: 0, name: [0; 72],
+    }; 16];
+    let count = list_partitions(disk, &mut parts);
+    let part = parts[..count]
+        .iter()
+        .find(|p| p.number == partition)
+        .copied()
+        .ok_or(MountError::NotFound)?;
+    let probed = probe_partition(disk, part.base_lba).ok_or(MountError::NotFound)?;
+
+    let info = crate::fs::vfs::partition::PartitionInfo::new(
+        part.base_lba,
+        part.sector_count,
+        part.type_guid,
+    );
+    let io = crate::fs::vfs::io::IoStack::with_partition(
+        disk as usize,
+        info,
+        crate::fs::vfs::io::PageCacheLevel::L1,
+    );
+    let fs_type = if &probed.fs_type[..3] == b"NE2" {
+        crate::fs::vfs::mount::FilesystemType::NeoDosFs
+    } else if &probed.fs_type[..5] == b"FAT32" {
+        crate::fs::vfs::mount::FilesystemType::Fat32
+    } else {
+        return Err(MountError::Invalid);
+    };
+    let fs: alloc::boxed::Box<dyn crate::fs::vfs::FileSystem> = match fs_type {
+        crate::fs::vfs::mount::FilesystemType::NeoDosFs => alloc::boxed::Box::new(
+            crate::fs::neodos_v2::NeoDosFsV2::new(io).map_err(|_| MountError::Io)?,
+        ),
+        crate::fs::vfs::mount::FilesystemType::Fat32 => alloc::boxed::Box::new(
+            crate::fs::fat32::Fat32Driver::new(io).map_err(|_| MountError::Io)?,
+        ),
+    };
+    let device = alloc::format!("\\Device\\Harddisk{disk}\\Partition{partition}");
+    match letter.map(|l| l.to_ascii_uppercase()) {
+        Some(letter) => {
+            if !letter_free(letter) {
+                return Err(MountError::Invalid);
+            }
+            crate::fs::vfs::mount::vfs_mount_filesystem(&device, letter, fs, fs_type)
+                .map(|_| letter)
+                .map_err(|_| MountError::Io)
+        }
+        None => crate::fs::vfs::mount::vfs_mount_filesystem_auto(&device, fs, fs_type)
+            .map(|(letter, _)| letter)
+            .map_err(|_| MountError::Busy),
+    }
+}
+
+pub fn unmount_letter(letter: char) -> Result<(), MountError> {
+    let letter = letter.to_ascii_uppercase();
+    let idx = crate::fs::vfs::Vfs::drive_index(letter).ok_or(MountError::Invalid)?;
+    if crate::globals::with_vfs(|vfs| vfs.drives[idx].is_none()) {
+        return Err(MountError::NotFound);
+    }
+    if crate::scheduler::drive_has_open_handles(idx as u8) {
+        return Err(MountError::Busy);
+    }
+    crate::fs::vfs::mount::vfs_unmount_filesystem(letter).map_err(|_| MountError::Io)
+}
+
+pub fn assign_letter(from: char, to: char) -> Result<(), MountError> {
+    crate::fs::vfs::mount::vfs_assign_filesystem(from, to).map_err(|e| match e {
+        "volume in use" => MountError::Busy,
+        "source not mounted" | "source missing from MountManager" => MountError::NotFound,
+        _ => MountError::Invalid,
+    })
+}
+
 /// Maximum entries a caller-sized buffer can receive.
 pub const MAX_PARTITIONS: usize = MAX_GPT_ENTRIES;
 
@@ -406,6 +499,49 @@ pub fn register_tests() {
         crate::test_eq!(&fat.label[..fat.label_len as usize], b"FATVOL");
         crate::test_eq!(fat.total_sectors, 2000);
 
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("storage_mount_assign_unmount_partition", {
+        // GPT with one FAT32 partition at LBA 8.
+        let mut sectors = alloc::vec![[0u8; 512]; 512];
+        sectors[1][0..8].copy_from_slice(b"EFI PART");
+        sectors[1][72..80].copy_from_slice(&2u64.to_le_bytes());
+        sectors[1][80..84].copy_from_slice(&1u32.to_le_bytes());
+        sectors[1][84..88].copy_from_slice(&128u32.to_le_bytes());
+        sectors[2][0..16].copy_from_slice(&crate::fs::vfs::gpt::PART_TYPE_NEODOS);
+        sectors[2][32..40].copy_from_slice(&8u64.to_le_bytes());
+        sectors[2][40..48].copy_from_slice(&250u64.to_le_bytes());
+        // FAT32 boot sector at LBA 8.
+        sectors[8][11..13].copy_from_slice(&512u16.to_le_bytes());
+        sectors[8][13] = 1; // sectors/cluster
+        sectors[8][14..16].copy_from_slice(&1u16.to_le_bytes());
+        sectors[8][16] = 1;
+        sectors[8][32..36].copy_from_slice(&200u32.to_le_bytes());
+        sectors[8][36..40].copy_from_slice(&1u32.to_le_bytes());
+        sectors[8][44..48].copy_from_slice(&2u32.to_le_bytes());
+        sectors[8][82..90].copy_from_slice(b"FAT32   ");
+        sectors[8][510] = 0x55;
+        sectors[8][511] = 0xAA;
+
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let letter = mount_partition(dev_id as u32, 0, Some('D')).unwrap();
+        crate::test_eq!(letter, 'D');
+        crate::test_true!(crate::globals::with_vfs(|vfs| vfs.drives[3].is_some()));
+        crate::test_true!(crate::fs::vfs::mount::with_mount_manager(|m| m.find_by_letter('D').is_some()));
+        crate::test_true!(crate::object::namespace::ob_has_symlink("\\DosDevices\\D:"));
+
+        assign_letter('D', 'E').unwrap();
+        crate::test_true!(crate::globals::with_vfs(|vfs| vfs.drives[3].is_none()));
+        crate::test_true!(crate::globals::with_vfs(|vfs| vfs.drives[4].is_some()));
+        crate::test_true!(crate::object::namespace::ob_has_symlink("\\DosDevices\\E:"));
+
+        unmount_letter('E').unwrap();
+        crate::test_true!(crate::globals::with_vfs(|vfs| vfs.drives[4].is_none()));
+        crate::test_true!(!crate::object::namespace::ob_has_symlink("\\DosDevices\\E:"));
+
+        crate::test_eq!(unmount_letter('E'), Err(MountError::NotFound));
+        crate::test_eq!(mount_partition(dev_id as u32, 9, Some('D')), Err(MountError::NotFound));
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 }

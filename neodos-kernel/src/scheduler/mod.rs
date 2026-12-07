@@ -593,6 +593,17 @@ lazy_static! {
     static ref SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler::new());
 }
 
+/// True when any live process holds an open handle on `drive`.
+pub fn drive_has_open_handles(drive: u8) -> bool {
+    let sched = current_scheduler();
+    let sched = sched.lock();
+    sched
+        .eprocesses
+        .iter()
+        .flatten()
+        .any(|ep| ep.handle_table.any_on_drive(drive))
+}
+
 pub fn current_scheduler() -> &'static Mutex<Scheduler> {
     &SCHEDULER
 }

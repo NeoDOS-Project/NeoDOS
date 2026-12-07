@@ -223,6 +223,10 @@ pub enum ObSetInfoClass {
     /// Queue an async write (#82): `u8 priority`, `u64 offset`, `u32 len`,
     /// then the payload.
     AsyncWrite = 67,
+    /// Storage mount operation (#497). Payload:
+    /// `u8 op` (0 mount, 1 unmount, 2 assign), `u8 letter`, `u8 target`,
+    /// `u32 disk`, `u32 partition`. Admin/SYSTEM only.
+    StorageMount = 68,
 }
 
 /// Backward-compatible constants for `ObSetInfoClass`.

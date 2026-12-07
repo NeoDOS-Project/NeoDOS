@@ -548,6 +548,30 @@ impl Vfs {
         Ok(())
     }
 
+    /// Move a mounted filesystem from one drive index to another without
+    /// dropping it (used by `assign`). Both indices are physical letters.
+    pub fn move_mount(&mut self, from: usize, to: usize) -> Result<(), VfsError> {
+        if from == to {
+            return Ok(());
+        }
+        if from >= self.drives.len() || to >= self.drives.len() {
+            return Err(VfsError::InvalidPath);
+        }
+        if self.drives[from].is_none() {
+            return Err(VfsError::NotFound);
+        }
+        if self.drives[to].is_some() || self.aliases[to].is_some() {
+            return Err(VfsError::AlreadyMounted);
+        }
+        let fs = self.drives[from].take();
+        self.drives[to] = fs;
+        self.aliases[to] = None;
+        self.invalidate_lookup_drive(from);
+        self.invalidate_lookup_drive(to);
+        self.invalidate_path_cache();
+        Ok(())
+    }
+
     /// Target letter of a subst alias, if any.
     pub fn drive_alias(&self, letter: char) -> Option<char> {
         let idx = Self::drive_index(letter)?;

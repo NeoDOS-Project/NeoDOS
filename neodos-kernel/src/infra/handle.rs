@@ -212,6 +212,11 @@ pub struct HandleTable {
 }
 
 impl HandleTable {
+    /// True when any open handle points at `drive` (used by unmount).
+    pub fn any_on_drive(&self, drive: u8) -> bool {
+        self.entries.iter().any(|e| e.is_open() && e.drive() == Some(drive))
+    }
+
     pub fn new() -> Self {
         HandleTable { entries: Vec::new() }
     }
