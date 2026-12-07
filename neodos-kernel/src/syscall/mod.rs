@@ -20,6 +20,7 @@ pub mod permission;
 mod handlers;
 mod ob;
 pub(crate) use ob::set::fs::revalidate_path;
+pub(crate) use ob::destroy::register_destroy_tests;
 mod cm;
 mod tests;
 pub mod util;

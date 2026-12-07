@@ -1,6 +1,6 @@
 [package]
 name = "libneodos-nxl"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "NeoDOS shared library (NXL) — compiled as standalone binary at 0x1e000000"
 
