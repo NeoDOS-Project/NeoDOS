@@ -186,7 +186,9 @@ instead of underflowing or spinning with the VFS lock held (#1003).
 inode, since a FAT32 inode is just its start cluster. `stat` answers with that
 real size instead of 0, and `read`/`read_file` clamp to it so the padding of the
 last cluster is never returned (#974). An empty file still shares inode `0`
-with the root directory (tracked in #1067).
+with the root directory, so `resolve_path` returns the node produced by the
+final `lookup` (which knows it is a file) instead of calling `stat(0)`;
+`stat(0)` itself remains the root directory (#1067).
 
 FAT32 repairs write every FAT copy (`num_fats`) and update the FSInfo free
 count/next-free hint; `check` compares the mirrored FATs and reports a

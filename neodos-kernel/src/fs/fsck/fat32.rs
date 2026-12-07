@@ -843,4 +843,31 @@ pub fn register_tests() {
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
+
+    // #1067: an empty FAT32 file has start cluster 0, the same inode as the
+    // root directory. resolve_path must use the last lookup node so it still
+    // reports MODE_FILE/0 instead of stat(0) = root directory.
+    crate::test_case!("fat32_empty_file_resolves_as_file", {
+        use crate::fs::vfs::{Vfs, MODE_DIR, MODE_FILE};
+
+        let dev_id = crate::fs::fsck::register_test_device(build_fat32_sizes_image());
+        let io = IoStack::new(dev_id);
+        let mut fs = Fat32Driver::new(io).unwrap();
+        let node = fs.lookup(0, "EMPTY.TXT").unwrap();
+        crate::test_eq!(node.inode, 0);
+        crate::test_eq!(node.mode, MODE_FILE);
+
+        let mut vfs = Vfs::new();
+        vfs.mount('A', alloc::boxed::Box::new(fs)).unwrap();
+        let (_, empty) = vfs.resolve_path("A:\\EMPTY.TXT").unwrap();
+        crate::test_eq!(empty.inode, 0);
+        crate::test_eq!(empty.mode, MODE_FILE);
+        crate::test_eq!(empty.size, 0);
+
+        // The root still resolves as a directory.
+        let (_, root) = vfs.resolve_path("A:\\").unwrap();
+        crate::test_eq!(root.mode, MODE_DIR);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
 }

@@ -230,12 +230,19 @@ impl Vfs {
         Ok(())
     }
 
-    fn walk_components(&mut self, mut drive_idx: usize, mut inode: u32, components: &[&str]) -> Result<(usize, u32), VfsError> {
+    /// Resolve `components` from `(drive_idx, inode)`.
+    ///
+    /// Also returns the [`VfsNode`] produced by the last real `lookup`, when
+    /// the final component was one. `resolve_path` uses it instead of
+    /// re-querying `stat(inode)`, which cannot tell an empty FAT32 file
+    /// (start cluster 0) from the root directory (#1067).
+    fn walk_components(&mut self, mut drive_idx: usize, mut inode: u32, components: &[&str]) -> Result<(usize, u32, Option<VfsNode>), VfsError> {
         // Fixed-size stack: path resolution must not allocate under the VFS
         // lock. Depth is bounded by MAX_PATH_COMPONENTS (+1 root, +1 per mount
         // crossing); we check before every push.
         let mut stack: [(usize, u32); MAX_PATH_COMPONENTS + 2] = [(0, 0); MAX_PATH_COMPONENTS + 2];
         let mut depth = 0usize;
+        let mut last: Option<VfsNode> = None;
 
         if let Some(mounted) = Self::find_mount(&self.mounts, self.mount_count, drive_idx, inode) {
             drive_idx = mounted;
@@ -253,6 +260,7 @@ impl Vfs {
                         drive_idx = d;
                         inode = i;
                     }
+                    last = None;
                     continue;
                 }
                 _ => {}
@@ -262,6 +270,7 @@ impl Vfs {
                 let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
                 fs.lookup(inode, comp)?
             };
+            last = Some(node);
             inode = node.inode;
             if depth >= stack.len() { return Err(VfsError::InvalidPath); }
             stack[depth] = (drive_idx, inode);
@@ -270,13 +279,15 @@ impl Vfs {
             if let Some(mounted) = Self::find_mount(&self.mounts, self.mount_count, drive_idx, inode) {
                 drive_idx = mounted;
                 inode = 0;
+                // The result is the mounted root, not the lookup node.
+                last = None;
                 if depth >= stack.len() { return Err(VfsError::InvalidPath); }
                 stack[depth] = (drive_idx, inode);
                 depth += 1;
             }
         }
 
-        Ok((drive_idx, inode))
+        Ok((drive_idx, inode, last))
     }
 
     /// Resolve `path`, trying the canonical spelling of a legacy (#398) path
@@ -298,8 +309,15 @@ impl Vfs {
 
         let (components, n) = split_components(rest)?;
 
-        let (drive_idx, inode) = self.walk_components(drive_idx, 0, &components[..n])?;
+        let (drive_idx, inode, node) = self.walk_components(drive_idx, 0, &components[..n])?;
 
+        // Prefer the node from the final lookup: `stat(inode)` alone cannot
+        // distinguish an empty file (inode 0) from the root directory.
+        if let Some(node) = node {
+            if node.inode == inode {
+                return Ok((drive_idx, node));
+            }
+        }
         let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
         let node = fs.stat(inode)?;
         Ok((drive_idx, node))
@@ -404,7 +422,7 @@ impl Vfs {
 
         let (components, n) = split_components(rest)?;
 
-        let (resolved_drive, resolved_inode) = self.walk_components(drive_idx, 0, &components[..n])?;
+        let (resolved_drive, resolved_inode, _) = self.walk_components(drive_idx, 0, &components[..n])?;
 
         {
             let fs = self.drives[resolved_drive].as_mut().ok_or(VfsError::NotFound)?;
@@ -445,7 +463,7 @@ impl Vfs {
 
         let (components, n) = split_components(rest)?;
 
-        let (resolved_drive, resolved_inode) = self.walk_components(drive_idx, 0, &components[..n])?;
+        let (resolved_drive, resolved_inode, _) = self.walk_components(drive_idx, 0, &components[..n])?;
 
         for i in 0..self.mount_count {
             if let Some(ref m) = self.mounts[i] {
@@ -487,7 +505,7 @@ impl Vfs {
 
         let (parent_components, n) = split_components(parent_path)?;
 
-        let (drive_idx, parent_inode) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
+        let (drive_idx, parent_inode, _) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
 
         let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
         fs.mkdir(parent_inode, leaf)
@@ -502,7 +520,7 @@ impl Vfs {
 
         let (parent_components, n) = split_components(parent_path)?;
 
-        let (drive_idx, parent_inode) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
+        let (drive_idx, parent_inode, _) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
 
         let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
         fs.create(parent_inode, leaf)
@@ -516,7 +534,7 @@ impl Vfs {
 
         let (parent_components, n) = split_components(parent_path)?;
 
-        let (drive_idx, parent_inode) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
+        let (drive_idx, parent_inode, _) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
 
         let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
         fs.remove_file(parent_inode, leaf)
@@ -530,7 +548,7 @@ impl Vfs {
 
         let (parent_components, n) = split_components(parent_path)?;
 
-        let (drive_idx, parent_inode) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
+        let (drive_idx, parent_inode, _) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
 
         let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
         fs.remove_dir(parent_inode, leaf)
@@ -550,7 +568,7 @@ impl Vfs {
 
         let (parent_components, n) = split_components(parent_path)?;
 
-        let (drive_idx, parent_inode) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
+        let (drive_idx, parent_inode, _) = self.walk_components(drive_idx, 0, &parent_components[..n])?;
 
         let fs = self.drives[drive_idx].as_mut().ok_or(VfsError::NotFound)?;
         fs.rename(parent_inode, leaf, new_leaf)
