@@ -81,6 +81,9 @@ pub fn register_fsck_tests() {
 
 pub(crate) struct TestBlockDevice {
     pub sectors: alloc::vec::Vec<[u8; 512]>,
+    /// Optional sector whose reads fail, to exercise fsck's incomplete-analysis
+    /// path (#1047).
+    pub fail_lba: Option<u64>,
 }
 
 impl crate::drivers::block::BlockDevice for TestBlockDevice {
@@ -89,6 +92,11 @@ impl crate::drivers::block::BlockDevice for TestBlockDevice {
     }
 
     fn read_blocks(&mut self, lba: u64, count: u8, buf: &mut [u8]) -> Result<(), ()> {
+        if let Some(fail) = self.fail_lba {
+            if lba <= fail && fail < lba.saturating_add(count as u64) {
+                return Err(());
+            }
+        }
         let start = lba as usize;
         let end = start + count as usize;
         if end > self.sectors.len() {
@@ -126,7 +134,22 @@ impl crate::drivers::block::BlockDevice for TestBlockDevice {
 
 /// Register an in-memory device and return its index.
 pub(crate) fn register_test_device(sectors: alloc::vec::Vec<[u8; 512]>) -> usize {
-    let dev = TestBlockDevice { sectors };
+    register_test_device_with_failure(sectors, None)
+}
+
+/// Register a test device whose reads of `fail_lba` fail (#1047).
+pub(crate) fn register_failing_test_device(
+    sectors: alloc::vec::Vec<[u8; 512]>,
+    fail_lba: u64,
+) -> usize {
+    register_test_device_with_failure(sectors, Some(fail_lba))
+}
+
+fn register_test_device_with_failure(
+    sectors: alloc::vec::Vec<[u8; 512]>,
+    fail_lba: Option<u64>,
+) -> usize {
+    let dev = TestBlockDevice { sectors, fail_lba };
     let id = crate::globals::with_block_devices(|bdevs| {
         bdevs.register(alloc::boxed::Box::new(dev)).unwrap()
     });
