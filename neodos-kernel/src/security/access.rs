@@ -192,6 +192,67 @@ pub fn default_vfs_descriptor() -> SecurityDescriptor {
     sd
 }
 
+/// Built-in POSIX-style mode for a new file extension (#45).
+///
+/// Returns `None` for extensions without a default, so the caller falls back
+/// to inheriting the parent directory descriptor. The Registry override is
+/// handled by the syscall layer (it owns the Cm dependency).
+pub fn default_mode_for_extension(ext: &str) -> Option<u32> {
+    match ext {
+        "nxe" => Some(0o755),
+        "txt" | "toml" => Some(0o644),
+        _ => None,
+    }
+}
+
+fn mode_bits(bits: u32) -> u32 {
+    let mut access = 0;
+    if bits & 0o4 != 0 { access |= super::acl::ACCESS_READ; }
+    if bits & 0o2 != 0 { access |= super::acl::ACCESS_WRITE; }
+    if bits & 0o1 != 0 { access |= super::acl::ACCESS_EXECUTE; }
+    access
+}
+
+/// Build the descriptor for a new file from a POSIX mode.
+///
+/// Owner/group/other read/write/execute map to the NT access bits. When the
+/// owner has write permission it also gets DELETE, because NeoFS authorizes
+/// file removal on the file's own DACL (a 0644 file would otherwise be
+/// undeletable by its creator). The group ACE is emitted once per token
+/// group; with no groups the owner and Everyone ACEs carry the policy.
+pub fn descriptor_for_mode(token: &Token, mode: u32) -> SecurityDescriptor {
+    let mut owner_access = mode_bits((mode >> 6) & 0o7);
+    if owner_access & super::acl::ACCESS_WRITE != 0 {
+        owner_access |= super::acl::ACCESS_DELETE;
+    }
+    let group_access = mode_bits((mode >> 3) & 0o7);
+    let world_access = mode_bits(mode & 0o7);
+
+    let mut dacl = Acl::new();
+    dacl.insert_ace_canonical(Ace::allow(token.sid, owner_access));
+    for group in &token.groups {
+        if group_access != 0 {
+            dacl.insert_ace_canonical(Ace::allow(*group, group_access));
+        }
+    }
+    if world_access != 0 {
+        dacl.insert_ace_canonical(Ace::allow(crate::security::sid::sid_world(), world_access));
+    }
+
+    let group = token
+        .groups
+        .first()
+        .copied()
+        .unwrap_or_else(crate::security::sid::sid_builtin_administrators);
+    SecurityDescriptor {
+        revision: 1,
+        owner: Some(token.sid),
+        group: Some(group),
+        dacl: Some(dacl),
+        sacl: None,
+    }
+}
+
 /// Descriptor for a newly created file/directory: the caller owns it; the
 /// owner gets full access and Everyone can read.
 pub fn descriptor_for_token(token: &Token) -> SecurityDescriptor {
@@ -356,5 +417,45 @@ pub fn register_access_tests() {
         let sd = SecurityDescriptor::new().with_dacl(dacl);
         crate::test_true!(se_access_check_inner(&user, Some(&sd), super::acl::ACCESS_READ));
         crate::test_false!(se_access_check_inner(&user, Some(&sd), super::acl::ACCESS_WRITE));
+    });
+
+    crate::test_case!("default_file_modes_by_extension", {
+        crate::test_eq!(default_mode_for_extension("nxe"), Some(0o755));
+        crate::test_eq!(default_mode_for_extension("txt"), Some(0o644));
+        crate::test_eq!(default_mode_for_extension("toml"), Some(0o644));
+        crate::test_eq!(default_mode_for_extension("bin"), None);
+        crate::test_eq!(default_mode_for_extension(""), None);
+    });
+
+    crate::test_case!("descriptor_for_mode_enforces_bits", {
+        use crate::security::sid::{sid_builtin_guest, sid_builtin_user};
+        let owner = Token::new(sid_builtin_user(), false);
+        let guest = Token::new(sid_builtin_guest(), false);
+
+        let text = descriptor_for_mode(&owner, 0o644);
+        crate::test_true!(se_access_check_inner(
+            &owner, Some(&text), super::acl::ACCESS_READ | super::acl::ACCESS_WRITE
+        ));
+        crate::test_true!(se_access_check_inner(
+            &owner, Some(&text), super::acl::ACCESS_DELETE
+        ));
+        crate::test_false!(se_access_check_inner(
+            &owner, Some(&text), super::acl::ACCESS_EXECUTE
+        ));
+        // Everyone: read only.
+        crate::test_true!(se_access_check_inner(
+            &guest, Some(&text), super::acl::ACCESS_READ
+        ));
+        crate::test_false!(se_access_check_inner(
+            &guest, Some(&text), super::acl::ACCESS_WRITE
+        ));
+
+        let exe = descriptor_for_mode(&owner, 0o755);
+        crate::test_true!(se_access_check_inner(
+            &guest, Some(&exe), super::acl::ACCESS_READ | super::acl::ACCESS_EXECUTE
+        ));
+        crate::test_false!(se_access_check_inner(
+            &guest, Some(&exe), super::acl::ACCESS_WRITE
+        ));
     });
 }

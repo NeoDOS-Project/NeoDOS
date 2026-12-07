@@ -156,7 +156,7 @@ pub fn validate_datetime(second: u8, minute: u8, hour: u8, day: u8, month: u8, y
 // ═══════════════════════════════════════════════════════════════════════
 
 pub fn register_ob_set_tests() {
-    use crate::{test_case, test_true};
+    use crate::{test_case, test_eq, test_true};
 
     // #745: a range that starts inside the heap region but is not fully inside
     // this process's break must be rejected, not accepted through the USER
@@ -171,6 +171,62 @@ pub fn register_ob_set_tests() {
             // A range that starts before the break but ends past it is rejected.
             test_true!(!crate::syscall::util::is_user_ptr_valid(brk - 4, 8));
         }
+    });
+
+    // #45: default permissions for newly created files.
+    test_case!("file_default_permissions_by_extension", {
+        use fs::default_file_mode;
+        test_eq!(default_file_mode("C:\\A.NXE"), Some(0o755));
+        test_eq!(default_file_mode("c:\\dir\\a.TxT"), Some(0o644));
+        test_eq!(default_file_mode("a.toml"), Some(0o644));
+        test_eq!(default_file_mode("a.bin"), None);
+        test_eq!(default_file_mode("noext"), None);
+        test_eq!(default_file_mode("a."), None);
+    });
+
+    test_case!("file_default_permissions_registry_override", {
+        fn permission_key() -> Option<u64> {
+            let mut key = crate::cm::cm_hive_root_native_id("\\Registry\\Machine\\Software")?;
+            for part in ["NeoDOS", "Security", "FilePermissions"] {
+                key = crate::cm::cm_open_key(key, part)
+                    .or_else(|_| crate::cm::cm_create_key(key, part))
+                    .ok()?;
+            }
+            Some(key)
+        }
+
+        // A unique extension keeps the override from affecting other tests.
+        if let Some(key) = permission_key() {
+            let mode = 0o600u32;
+            let ok = crate::cm::cm_set_value(
+                key,
+                "t45",
+                crate::cm::hive::REG_DWORD,
+                &mode.to_le_bytes(),
+            ).is_ok();
+            test_true!(ok);
+            test_eq!(fs::default_file_mode("X.T45"), Some(mode));
+            let _ = crate::cm::cm_delete_value(key, "t45");
+        }
+    });
+
+    test_case!("file_create_descriptor_selection", {
+        use crate::security::access::se_access_check;
+        use crate::security::acl::{ACCESS_EXECUTE, ACCESS_READ};
+        use crate::security::sid::sid_builtin_user;
+        use crate::security::token::Token;
+
+        let token = Token::new(sid_builtin_user(), false);
+        // New .txt: 0644 has no execute rights for the owner.
+        let txt = fs::new_file_descriptor("C:\\A.TXT", false, None, &token);
+        test_true!(se_access_check(&token, Some(&txt), ACCESS_READ));
+        test_true!(!se_access_check(&token, Some(&txt), ACCESS_EXECUTE));
+        // Unknown extension inherits the parent/default descriptor (full owner).
+        let bin = fs::new_file_descriptor("C:\\A.BIN", false, None, &token);
+        test_true!(se_access_check(&token, Some(&bin), ACCESS_EXECUTE));
+        // An existing .txt is not re-permissioned on truncate.
+        let existing = fs::new_file_descriptor("C:\\A.TXT", true, None, &token);
+        test_true!(se_access_check(&token, Some(&existing), ACCESS_EXECUTE));
     });
 
     test_case!("ob_set_empty_payload_classes", {
