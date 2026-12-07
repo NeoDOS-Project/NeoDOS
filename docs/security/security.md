@@ -51,6 +51,12 @@ pub struct Sid {
   SYSTEM full, no Everyone access. New files inherit the parent DACL. The
   shared `C:\Users` container stays owned by Administrators with `Users`
   limited to read/traverse, so no account controls another's tree.
+- New files created through `FileCreate` get extension defaults (#45):
+  `.nxe` → 0755 and `.txt`/`.toml` → 0644, mapped to owner/group/Everyone
+  ACEs. A `REG_DWORD` value named after the extension (without the dot) under
+  `\Registry\Machine\Software\NeoDOS\Security\FilePermissions`
+  overrides the built-in map (e.g. `nxe` = 493 = 0o755). Unknown extensions
+  and recreated files keep the inherited descriptor.
 - Logon binds a token to an `ObType::Session` object; `LOGON`/`RUNAS` spawn a
   shell with that session token (bit 33). See "Sessions and logon" below.
 

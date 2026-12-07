@@ -19,6 +19,55 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::FlushFile as u32
 }
 
+/// Registry key (under the Software hive) that overrides the extension map.
+///
+/// Values are `REG_DWORD` POSIX modes named after the extension without the
+/// dot (`nxe`, `txt`, `toml`, ...), e.g. 493 = 0o755 (#45).
+const FILE_PERMISSIONS_KEY: &str = "NeoDOS\\Security\\FilePermissions";
+
+fn extension_of(path: &str) -> Option<alloc::string::String> {
+    let name = path.rsplit(['\\', '/']).next()?;
+    let (_, ext) = name.rsplit_once('.')?;
+    if ext.is_empty() || ext.len() > 16 {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
+}
+
+fn registry_file_mode(ext: &str) -> Option<u32> {
+    let root = crate::cm::cm_hive_root_native_id("\\Registry\\Machine\\Software")?;
+    let key = crate::cm::cm_open_key(root, FILE_PERMISSIONS_KEY).ok()?;
+    let value = crate::cm::cm_query_value(key, ext).ok()?;
+    if value.value_type == crate::cm::hive::REG_DWORD {
+        value.as_dword()
+    } else {
+        None
+    }
+}
+
+/// POSIX mode for a newly created file: Registry override, then built-ins.
+pub(crate) fn default_file_mode(path: &str) -> Option<u32> {
+    let ext = extension_of(path)?;
+    registry_file_mode(&ext)
+        .or_else(|| crate::security::access::default_mode_for_extension(&ext))
+}
+
+/// Descriptor for a file being created: extension defaults for a new file,
+/// otherwise the parent's descriptor (existing files keep inheritance).
+pub(crate) fn new_file_descriptor(
+    path: &str,
+    existed: bool,
+    parent: Option<&[u8]>,
+    token: &crate::security::token::Token,
+) -> crate::security::acl::SecurityDescriptor {
+    if !existed {
+        if let Some(mode) = default_file_mode(path) {
+            return crate::security::access::descriptor_for_mode(token, mode);
+        }
+    }
+    crate::security::access::child_descriptor(parent, token)
+}
+
 /// `FlushFileBuffers` needs a writable handle.
 pub(crate) fn flush_access_allowed(access: u32) -> bool {
     access & crate::security::acl::ACCESS_WRITE != 0
@@ -391,6 +440,9 @@ pub(super) fn dispatch(
                     None => return err_to_u64(SyscallError::NoEnt),
                 }
             };
+            // Default permissions apply only to a new file; recreating an
+            // existing one keeps the inherited/current descriptor.
+            let existed = crate::globals::with_vfs(|vfs| vfs.resolve_path(&path_str).is_ok());
             let node = match crate::globals::with_vfs(|vfs| vfs.create(&path_str)) {
                 Ok(n) => n,
                 Err(e) => return err_to_u64(vfs_err_to_syscall(e)),
@@ -400,9 +452,13 @@ pub(super) fn dispatch(
                 (drive_letter - b'A') as usize
             };
             let inode = node.inode;
-            if let Some(bytes) = crate::security::acl::serialize_security_descriptor(
-                &crate::security::access::child_descriptor(parent_descriptor.as_deref(), &token),
-            ) {
+            let descriptor = new_file_descriptor(
+                &path_str,
+                existed,
+                parent_descriptor.as_deref(),
+                &token,
+            );
+            if let Some(bytes) = crate::security::acl::serialize_security_descriptor(&descriptor) {
                 let _ = crate::globals::with_vfs(|vfs| {
                     vfs.set_security_bytes(drive_idx, inode, &bytes)
                 });
