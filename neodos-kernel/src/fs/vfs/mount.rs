@@ -791,6 +791,62 @@ pub fn register_mount_tests() {
         crate::test_eq!(persisted_letter_for_device("C:"), None);
     });
 
+    // #1105: a file/dir handle from an unmounted (or remounted) volume must
+    // not resolve against the new filesystem published on the same letter.
+    crate::test_case!("vfs_stale_handle_after_remount_is_rejected", {
+        use crate::fs::neodos_v2::{mkfs_ne2, NeoDosFsV2};
+        use crate::fs::vfs::io::IoStack;
+        use crate::fs::vfs::Vfs;
+
+        let make_fs = || -> (Box<dyn FileSystem>, usize) {
+            let sectors = alloc::vec![[0u8; 512]; 2048];
+            let dev_id = crate::fs::fsck::register_test_device(sectors);
+            let io = IoStack::new(dev_id);
+            mkfs_ne2(&io, 256, "STALE").unwrap();
+            (Box::new(NeoDosFsV2::new(io).unwrap()), dev_id)
+        };
+        let letter = ('C'..='Z')
+            .rev()
+            .find(|c| {
+                Vfs::drive_index(*c)
+                    .map(|i| crate::globals::with_vfs(|vfs| vfs.drives[i].is_none()))
+                    .unwrap_or(false)
+            })
+            .unwrap();
+        let device = "\\Device\\StaleHandleProbe";
+
+        let (fs1, dev1) = make_fs();
+        vfs_mount_filesystem(device, letter, fs1, FilesystemType::NeoDosFs).unwrap();
+        let idx = Vfs::drive_index(letter).unwrap();
+        let mid = crate::globals::with_vfs(|vfs| vfs.mount_id(idx));
+        let id = crate::object::ob_create_object(
+            crate::object::ObType::Filesystem,
+            "stale1105",
+            1,
+            idx as u32 | (mid << 8),
+            None,
+        )
+        .unwrap();
+        let entry = crate::handle::HandleEntry::ob_object(id, u32::MAX);
+        crate::test_true!(entry.fs_mount_valid());
+        crate::test_eq!(entry.live_fs_target(), Some((idx, 1)));
+
+        vfs_unmount_filesystem(letter).unwrap();
+        crate::test_true!(!entry.fs_mount_valid());
+        crate::test_eq!(entry.live_fs_target(), None);
+
+        // A different volume on the same letter gets a new mount id; the old
+        // handle must stay invalid.
+        let (fs2, dev2) = make_fs();
+        vfs_mount_filesystem(device, letter, fs2, FilesystemType::NeoDosFs).unwrap();
+        crate::test_true!(!entry.fs_mount_valid());
+
+        let _ = crate::object::ob_destroy_object(id);
+        vfs_unmount_filesystem(letter).unwrap();
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev1);
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev2);
+    });
+
     crate::test_case!("vfs_mount_manager_consistent", {
         // NEODOS-07 (#637): a fresh mount manager is empty and drive-letter
         // lookup is exact, so the volume registry never reports a mount that is

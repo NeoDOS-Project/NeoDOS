@@ -110,6 +110,15 @@ pub(super) fn dispatch(
     buf_ptr: u64,
     buf_size: usize,
 ) -> u64 {
+    // #1105: reject writes/renames/truncates through a handle whose volume was
+    // unmounted or replaced.
+    if matches!(
+        entry.obj_type(),
+        Some(crate::object::ObType::Filesystem) | Some(crate::object::ObType::Directory)
+    ) && !entry.fs_mount_valid()
+    {
+        return err_to_u64(SyscallError::BadF);
+    }
     match info_class {
         _ if info_class == ObSetInfoClass::VfsRename as u32 => {
             if entry.object_id == 0 {
@@ -252,7 +261,7 @@ pub(super) fn dispatch(
                     if e.has_ob_object() {
                         if let Some(obj) = crate::object::ob_lookup(e.object_id) {
                             if obj.obj_type == crate::object::ObType::Filesystem {
-                                return (obj.flags as usize, obj.native_id as u32, e.offset);
+                                return ((obj.flags & 0xFF) as usize, obj.native_id as u32, e.offset);
                             }
                         }
                     }
@@ -480,9 +489,11 @@ pub(super) fn dispatch(
                 });
             }
             let ob_name = alloc::format!("\\Global\\FileSystem\\{}", path_str);
+            let flags = drive_idx as u32
+                | (crate::globals::with_vfs(|vfs| vfs.mount_id(drive_idx)) << 8);
             let ob_id = match crate::object::ob_create_object(
                 crate::object::ObType::Filesystem, &ob_name,
-                inode as u64, drive_idx as u32, None,
+                inode as u64, flags, None,
             ) {
                 Ok(id) => id,
                 Err(_) => return err_to_u64(SyscallError::NoMem),
