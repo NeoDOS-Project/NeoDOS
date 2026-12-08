@@ -1,8 +1,9 @@
 # VFS per-drive locking (#83) — v0.52 design
 
-**Status:** phases 1-3 implemented (`DriveHandle`, `with_drive`, phased
-`resolve_path`, per-drive read/write/stat/readdir/xattr with inode locks);
-removing the global mutex and making `FileSystem` truly shareable is phase 4.
+**Status:** phases 1-3 and 4a implemented: `DriveHandle`, `with_drive`,
+phased `resolve_path`, per-inode locks, and a shareable read path
+(`FileSystem: Send + Sync`, `read`/`stat`/xattr-get take `&self`, drives use
+an `RwLock`). Removing the remaining metadata mutex is phase 4b.
 **Issue:** #83.
 **Companion:** [`vfs-lock-contention-83-report.md`](vfs-lock-contention-83-report.md)
 and [`vfs-lock-contention-83-baseline.md`](vfs-lock-contention-83-baseline.md).
@@ -138,7 +139,7 @@ drops.
 | 1 | **Implemented:** `DriveHandle`, `Arc` drive table, `with_drive`; `Vfs` still takes the namespace lock for compatibility | existing suite, new per-drive access test |
 | 2 | **Implemented:** phased `resolve_path` with namespace snapshot, generation revalidation, one retry and whole-VFS fallback | path cache, negative cache, mount crossing, alias, unmount race |
 | 3 | **Implemented:** read/write/stat/readdir/xattr through `globals` with the per-drive lock plus striped inode read/write locks | concurrent reads same inode, independent inodes, mixed read/write, fsck |
-| 4 | Remove the global `VFS` mutex; keep `VFS_NAMESPACE` for metadata | 1/2/4 vCPU suite, lock-order counters, contention benchmark |
+| 4a | **Implemented:** `FileSystem: Send + Sync`; read/stat/get/list-xattr use `&self`; `DriveHandle` uses `RwLock`; readers run concurrently, writers exclude them | parallel read/write locks, inode + drive concurrency tests |
 
 Each phase keeps the previous public behaviour. A phase is merged only when
 `neodev test` passes at 1, 2 and 4 vCPU and `lock_order::violations() == 0`.

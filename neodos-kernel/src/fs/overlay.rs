@@ -274,7 +274,7 @@ impl OverlayFs {
 }
 
 impl FileSystem for OverlayFs {
-    fn read(&mut self, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+    fn read(&self, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         if let Some(i) = self.entry_index(inode) {
             if let Some(upper) = self.entries[i].upper_inode {
                 return self.upper.read(upper, offset, buf);
@@ -419,7 +419,7 @@ impl FileSystem for OverlayFs {
         Ok(())
     }
 
-    fn stat(&mut self, inode: u32) -> Result<VfsNode, VfsError> {
+    fn stat(&self, inode: u32) -> Result<VfsNode, VfsError> {
         if let Some(i) = self.entry_index(inode) {
             if let Some(upper) = self.entries[i].upper_inode {
                 return self.upper.stat(upper);
@@ -468,7 +468,7 @@ impl FileSystem for OverlayFs {
         self.upper.set_security_bytes(target, bytes)
     }
 
-    fn get_xattr(&mut self, inode: u32, name: &str, buf: &mut [u8]) -> Result<usize, VfsError> {
+    fn get_xattr(&self, inode: u32, name: &str, buf: &mut [u8]) -> Result<usize, VfsError> {
         if let Some(i) = self.entry_index(inode) {
             if let Some(upper) = self.entries[i].upper_inode {
                 return self.upper.get_xattr(upper, name, buf);
@@ -481,7 +481,7 @@ impl FileSystem for OverlayFs {
         }
     }
 
-    fn list_xattr(&mut self, inode: u32, buf: &mut [u8]) -> Result<usize, VfsError> {
+    fn list_xattr(&self, inode: u32, buf: &mut [u8]) -> Result<usize, VfsError> {
         if let Some(i) = self.entry_index(inode) {
             if let Some(upper) = self.entries[i].upper_inode {
                 return self.upper.list_xattr(upper, buf);

@@ -66,8 +66,8 @@ pub struct DirEntry {
     pub node: VfsNode,
 }
 
-pub trait FileSystem: Send {
-    fn read(&mut self, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError>;
+pub trait FileSystem: Send + Sync {
+    fn read(&self, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError>;
     fn write(&mut self, inode: u32, offset: u64, buf: &[u8]) -> Result<usize, VfsError>;
     /// Commit any buffered data for `inode` to the device (fsync).
     fn flush(&mut self, _inode: u32) -> Result<(), VfsError> {
@@ -77,7 +77,7 @@ pub trait FileSystem: Send {
     fn readdir(&mut self, dir_inode: u32, index: usize) -> Result<Option<DirEntry>, VfsError>;
     fn mkdir(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError>;
     fn create(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError>;
-    fn stat(&mut self, inode: u32) -> Result<VfsNode, VfsError>;
+    fn stat(&self, inode: u32) -> Result<VfsNode, VfsError>;
 
     /// Serialized NT security descriptor for `inode`, if the filesystem
     /// supports persistence. `None` means "use the default descriptor".
@@ -95,11 +95,11 @@ pub trait FileSystem: Send {
 
     /// Extended attributes (#80). Names are namespaced (`user.`, `system.`,
     /// `security.`, `trusted.`). Implementations may return `NotImplemented`.
-    fn get_xattr(&mut self, _inode: u32, _name: &str, _buf: &mut [u8]) -> Result<usize, VfsError> {
+    fn get_xattr(&self, _inode: u32, _name: &str, _buf: &mut [u8]) -> Result<usize, VfsError> {
         Err(VfsError::NotImplemented)
     }
 
-    fn list_xattr(&mut self, _inode: u32, _buf: &mut [u8]) -> Result<usize, VfsError> {
+    fn list_xattr(&self, _inode: u32, _buf: &mut [u8]) -> Result<usize, VfsError> {
         Err(VfsError::NotImplemented)
     }
 
@@ -312,13 +312,13 @@ pub struct InodeWriteGuard<'a> {
 }
 
 pub struct DriveHandle {
-    fs: spin::Mutex<Box<dyn FileSystem>>,
+    fs: spin::RwLock<Box<dyn FileSystem>>,
     inodes: InodeLocks,
 }
 
 impl DriveHandle {
     pub fn new(fs: Box<dyn FileSystem>) -> Self {
-        Self { fs: spin::Mutex::new(fs), inodes: InodeLocks::new() }
+        Self { fs: spin::RwLock::new(fs), inodes: InodeLocks::new() }
     }
 
     /// Lock this drive and tag the acquisition in the lock-order graph. The
@@ -326,8 +326,22 @@ impl DriveHandle {
     pub fn lock(&self) -> DriveGuard<'_> {
         DriveGuard {
             _order: crate::lock_order::Guard::new(crate::lock_order::DRIVE),
-            fs: self.fs.lock(),
+            fs: self.fs.write(),
         }
+    }
+
+    /// Shared drive lock: read/stat/xattr-get can run concurrently with other
+    /// readers (#83 phase 4).
+    pub fn lock_read(&self) -> DriveReadGuard<'_> {
+        DriveReadGuard {
+            _order: crate::lock_order::Guard::new(crate::lock_order::DRIVE),
+            fs: self.fs.read(),
+        }
+    }
+
+    /// Non-blocking writer probe (concurrency tests).
+    pub fn try_lock_write(&self) -> bool {
+        self.fs.try_write().is_some()
     }
 
     /// Shared lock for one inode: concurrent reads of the same file are
@@ -356,10 +370,23 @@ impl DriveHandle {
     }
 }
 
-/// A locked drive. Holds the `DRIVE` lock-order tag for its whole lifetime.
+/// A write-locked drive. Holds the `DRIVE` lock-order tag for its lifetime.
 pub struct DriveGuard<'a> {
     _order: crate::lock_order::Guard,
-    fs: spin::MutexGuard<'a, Box<dyn FileSystem>, spin::Spin>,
+    fs: spin::RwLockWriteGuard<'a, Box<dyn FileSystem>>,
+}
+
+/// A read-locked drive for the shared read path.
+pub struct DriveReadGuard<'a> {
+    _order: crate::lock_order::Guard,
+    fs: spin::RwLockReadGuard<'a, Box<dyn FileSystem>>,
+}
+
+impl Deref for DriveReadGuard<'_> {
+    type Target = dyn FileSystem;
+    fn deref(&self) -> &Self::Target {
+        &**self.fs
+    }
 }
 
 impl Deref for DriveGuard<'_> {
@@ -444,6 +471,10 @@ impl Vfs {
     /// canonical order is `VFS -> DRIVE`).
     pub fn drive_guard(&self, idx: usize) -> Option<DriveGuard<'_>> {
         Some(self.drive_handle(idx)?.lock())
+    }
+
+    pub fn drive_read_guard(&self, idx: usize) -> Option<DriveReadGuard<'_>> {
+        Some(self.drive_handle(idx)?.lock_read())
     }
 
     // ── Path cache (#85) ───────────────────────────────────────────
@@ -1029,11 +1060,11 @@ impl Vfs {
             if node.inode == inode {
                 node
             } else {
-                let mut fs = self.drive_guard(drive_idx).ok_or(VfsError::NotFound)?;
+                let fs = self.drive_read_guard(drive_idx).ok_or(VfsError::NotFound)?;
                 fs.stat(inode)?
             }
         } else {
-            let mut fs = self.drive_guard(drive_idx).ok_or(VfsError::NotFound)?;
+            let fs = self.drive_read_guard(drive_idx).ok_or(VfsError::NotFound)?;
             fs.stat(inode)?
         };
         Ok((drive_idx, resolved))
@@ -1050,13 +1081,13 @@ impl Vfs {
 
     pub fn read(&mut self, drive_idx: usize, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
-        let mut fs = self.drive_guard(drive_idx).ok_or(VfsError::NotFound)?;
+        let fs = self.drive_read_guard(drive_idx).ok_or(VfsError::NotFound)?;
         fs.read(inode, offset, buf)
     }
 
     pub fn stat(&mut self, drive_idx: usize, inode: u32) -> Result<VfsNode, VfsError> {
         let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
-        let mut fs = self.drive_guard(drive_idx).ok_or(VfsError::NotFound)?;
+        let fs = self.drive_read_guard(drive_idx).ok_or(VfsError::NotFound)?;
         fs.stat(inode)
     }
 
@@ -1076,13 +1107,13 @@ impl Vfs {
 
     pub fn get_xattr(&mut self, drive_idx: usize, inode: u32, name: &str, buf: &mut [u8]) -> Result<usize, VfsError> {
         let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
-        let mut fs = self.drive_guard(drive_idx).ok_or(VfsError::NotFound)?;
+        let fs = self.drive_read_guard(drive_idx).ok_or(VfsError::NotFound)?;
         fs.get_xattr(inode, name, buf)
     }
 
     pub fn list_xattr(&mut self, drive_idx: usize, inode: u32, buf: &mut [u8]) -> Result<usize, VfsError> {
         let drive_idx = self.physical_drive(drive_idx).ok_or(VfsError::NotFound)?;
-        let mut fs = self.drive_guard(drive_idx).ok_or(VfsError::NotFound)?;
+        let fs = self.drive_read_guard(drive_idx).ok_or(VfsError::NotFound)?;
         fs.list_xattr(inode, buf)
     }
 
@@ -1509,10 +1540,10 @@ fn walk_path_phased(
         if node.inode == inode {
             node
         } else {
-            handle.lock().stat(inode)?
+            handle.lock_read().stat(inode)?
         }
     } else {
-        handle.lock().stat(inode)?
+        handle.lock_read().stat(inode)?
     };
     Ok((drive_idx, resolved))
 }
@@ -1817,6 +1848,26 @@ pub fn register_lookup_cache_tests() {
         crate::globals::with_vfs(|vfs| vfs.mount('Y', Box::new(fs))).unwrap();
         dev_id
     }
+
+    crate::test_case!("vfs_drive_read_lock_allows_parallel_reads", {
+        use crate::fs::neodos_v2::{mkfs_ne2, NeoDosFsV2};
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "RWLOCK").unwrap();
+        let handle = DriveHandle::new(Box::new(NeoDosFsV2::new(io).unwrap()));
+
+        // Two read guards coexist; a writer waits until both are dropped.
+        let r1 = handle.lock_read();
+        let r2 = handle.lock_read();
+        crate::test_true!(!handle.try_lock_write());
+        drop(r1);
+        crate::test_true!(!handle.try_lock_write());
+        drop(r2);
+        crate::test_true!(handle.try_lock_write());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
 
     crate::test_case!("vfs_inode_locks_allow_concurrent_reads", {
         use crate::fs::neodos_v2::{mkfs_ne2, NeoDosFsV2};

@@ -557,7 +557,7 @@ impl From<Fat32Error> for VfsError {
 }
 
 impl FileSystem for Fat32Driver {
-    fn read(&mut self, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+    fn read(&self, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         crate::serial_println!("[FAT32_READ] alloc {} bytes", buf.len() + offset as usize);
         let mut temp_buf = alloc::vec![0u8; buf.len() + offset as usize];
         crate::serial_println!("[FAT32_READ] alloc OK, read_file_by_cluster inode={}", inode);
@@ -677,7 +677,7 @@ impl FileSystem for Fat32Driver {
         Err(VfsError::PermissionDenied)
     }
 
-    fn stat(&mut self, inode: u32) -> Result<VfsNode, VfsError> {
+    fn stat(&self, inode: u32) -> Result<VfsNode, VfsError> {
         if inode == 0 || inode == self.boot_sector.root_cluster {
             return Ok(VfsNode {
                 inode: self.boot_sector.root_cluster,
