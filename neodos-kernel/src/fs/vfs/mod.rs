@@ -30,6 +30,8 @@ pub enum VfsError {
     DirectoryNotEmpty,
     /// The name does not fit in a directory entry (`NAME_MAX` bytes).
     NameTooLong,
+    /// The namespace/device changed while an operation was in flight.
+    Busy,
 }
 
 impl fmt::Display for VfsError {
@@ -209,6 +211,11 @@ pub static PHASED_RESOLVE_RACE: core::sync::atomic::AtomicU8 =
 /// Test probe: 0 = unset, 1 = the last phased mutation observed a free VFS
 /// lock, 2 = the global VFS lock was still held (#83 phase 4b).
 pub static PHASED_MUTATION_PROBE: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
+/// Test hook for the phased-mutation race: 1 = invalidate the namespace once
+/// before the mutation's generation check.
+pub static PHASED_MUTATION_RACE: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
 
 fn phased_race_hook() {
@@ -594,40 +601,62 @@ impl InodeLocks {
 }
 
 pub struct InodeReadGuard<'a> {
-    _order: crate::lock_order::Guard,
     _guard: spin::RwLockReadGuard<'a, ()>,
+    _order: crate::lock_order::Guard,
 }
 
 pub struct InodeWriteGuard<'a> {
-    _order: crate::lock_order::Guard,
     _guard: spin::RwLockWriteGuard<'a, ()>,
+    _order: crate::lock_order::Guard,
 }
 
 pub struct DriveHandle {
     fs: spin::RwLock<Box<dyn FileSystem>>,
     inodes: InodeLocks,
+    retired: core::sync::atomic::AtomicBool,
 }
 
 impl DriveHandle {
     pub fn new(fs: Box<dyn FileSystem>) -> Self {
-        Self { fs: spin::RwLock::new(fs), inodes: InodeLocks::new() }
+        Self {
+            fs: spin::RwLock::new(fs),
+            inodes: InodeLocks::new(),
+            retired: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Mark the handle as no longer published by the namespace. The caller
+    /// must hold the drive write lock so no in-flight mutation can race the
+    /// retirement.
+    pub fn retire(&self) {
+        self.retired.store(true, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(core::sync::atomic::Ordering::SeqCst)
     }
 
     /// Lock this drive and tag the acquisition in the lock-order graph. The
     /// guard derefs to `dyn FileSystem`, so callers do not depend on `spin`.
     pub fn lock(&self) -> DriveGuard<'_> {
+        let preempt = PreemptGuard::new();
+        let fs = self.fs.write();
         DriveGuard {
+            fs,
             _order: crate::lock_order::Guard::new(crate::lock_order::DRIVE),
-            fs: self.fs.write(),
+            _preempt: preempt,
         }
     }
 
     /// Shared drive lock: read/stat/xattr-get can run concurrently with other
     /// readers (#83 phase 4).
     pub fn lock_read(&self) -> DriveReadGuard<'_> {
+        let preempt = PreemptGuard::new();
+        let fs = self.fs.read();
         DriveReadGuard {
+            fs,
             _order: crate::lock_order::Guard::new(crate::lock_order::DRIVE),
-            fs: self.fs.read(),
+            _preempt: preempt,
         }
     }
 
@@ -662,16 +691,34 @@ impl DriveHandle {
     }
 }
 
-/// A write-locked drive. Holds the `DRIVE` lock-order tag for its lifetime.
+struct PreemptGuard;
+
+impl PreemptGuard {
+    fn new() -> Self {
+        crate::scheduler::preempt_disable();
+        Self
+    }
+}
+
+impl Drop for PreemptGuard {
+    fn drop(&mut self) {
+        crate::scheduler::preempt_enable();
+    }
+}
+
+/// A write-locked drive. Fields drop in declaration order: release the
+/// filesystem lock, then the order tag, then re-enable preemption.
 pub struct DriveGuard<'a> {
-    _order: crate::lock_order::Guard,
     fs: spin::RwLockWriteGuard<'a, Box<dyn FileSystem>>,
+    _order: crate::lock_order::Guard,
+    _preempt: PreemptGuard,
 }
 
 /// A read-locked drive for the shared read path.
 pub struct DriveReadGuard<'a> {
-    _order: crate::lock_order::Guard,
     fs: spin::RwLockReadGuard<'a, Box<dyn FileSystem>>,
+    _order: crate::lock_order::Guard,
+    _preempt: PreemptGuard,
 }
 
 impl Deref for DriveReadGuard<'_> {
@@ -740,11 +787,15 @@ impl Vfs {
     /// Lock one drive's filesystem. The caller must already hold `VFS` (the
     /// canonical order is `VFS -> DRIVE`).
     pub fn drive_guard(&self, idx: usize) -> Option<DriveGuard<'_>> {
-        Some(self.drive_handle(idx)?.lock())
+        let handle = self.drive_handle(idx)?;
+        if handle.is_retired() { return None; }
+        Some(handle.lock())
     }
 
     pub fn drive_read_guard(&self, idx: usize) -> Option<DriveReadGuard<'_>> {
-        Some(self.drive_handle(idx)?.lock_read())
+        let handle = self.drive_handle(idx)?;
+        if handle.is_retired() { return None; }
+        Some(handle.lock_read())
     }
 
     // ── Path cache (#85, separate lock since #83 phase 4c) ─────────
@@ -999,6 +1050,13 @@ impl Vfs {
 
     pub fn unmount(&mut self, letter: char) -> Result<(), VfsError> {
         let idx = Self::drive_index(letter).ok_or(VfsError::InvalidPath)?;
+        if let Some(handle) = self.drives[idx].as_ref() {
+            // Wait for any in-flight reader/writer, then mark it retired so a
+            // snapshot/guard that already owns the Arc cannot mutate it after
+            // the namespace removal.
+            let _guard = handle.lock();
+            handle.retire();
+        }
         self.drives[idx] = None;
         self.invalidate_lookup_drive(idx);
         self.invalidate_path_cache();
@@ -1568,7 +1626,11 @@ fn walk_components_phased(
                 let mut fs = handle.lock();
                 let node = fs.lookup(inode, comp)?;
                 drop(fs);
-                LOOKUP_CACHE.lock().put(drive_idx, inode, comp, node);
+                // Do not publish a result produced by a drive that was
+                // unmounted/remounted while the lookup was in flight (#1109).
+                if PATH_CACHE.lock().generation == snap.generation {
+                    LOOKUP_CACHE.lock().put(drive_idx, inode, comp, node);
+                }
                 node
             }
         };
@@ -1699,6 +1761,17 @@ fn phased_parent<'a>(
     Ok((snap, drive_idx, parent_inode, leaf))
 }
 
+fn phased_check(snap: &NamespaceSnapshot) -> Result<(), VfsError> {
+    use core::sync::atomic::Ordering;
+    if PHASED_MUTATION_RACE.swap(0, Ordering::SeqCst) == 1 {
+        PATH_CACHE.lock().invalidate();
+    }
+    if PATH_CACHE.lock().generation != snap.generation {
+        return Err(VfsError::Busy);
+    }
+    Ok(())
+}
+
 fn phased_invalidate(drive_idx: usize) {
     LOOKUP_CACHE.lock().invalidate_drive(drive_idx);
     PATH_CACHE.lock().invalidate();
@@ -1706,7 +1779,9 @@ fn phased_invalidate(drive_idx: usize) {
 
 pub fn mkdir_path(path: &str) -> Result<VfsNode, VfsError> {
     let (snap, drive_idx, parent_inode, leaf) = phased_parent(path)?;
+    phased_check(&snap)?;
     let handle = snap.handles[drive_idx].as_ref().ok_or(VfsError::NotFound)?;
+    if handle.is_retired() { return Err(VfsError::Busy); }
     let free = crate::globals::try_with_vfs(|_| ()).is_ok();
     let _ = PHASED_MUTATION_PROBE.compare_exchange(
         0,
@@ -1729,7 +1804,9 @@ pub fn mkdir_path(path: &str) -> Result<VfsNode, VfsError> {
 
 pub fn create_path(path: &str) -> Result<VfsNode, VfsError> {
     let (snap, drive_idx, parent_inode, leaf) = phased_parent(path)?;
+    phased_check(&snap)?;
     let handle = snap.handles[drive_idx].as_ref().ok_or(VfsError::NotFound)?;
+    if handle.is_retired() { return Err(VfsError::Busy); }
     let result = {
         let mut fs = handle.lock();
         let _inode = handle.inode_write(parent_inode);
@@ -1744,7 +1821,9 @@ pub fn create_path(path: &str) -> Result<VfsNode, VfsError> {
 
 pub fn remove_file_path(path: &str) -> Result<(), VfsError> {
     let (snap, drive_idx, parent_inode, leaf) = phased_parent(path)?;
+    phased_check(&snap)?;
     let handle = snap.handles[drive_idx].as_ref().ok_or(VfsError::NotFound)?;
+    if handle.is_retired() { return Err(VfsError::Busy); }
     let result = {
         let mut fs = handle.lock();
         let _inode = handle.inode_write(parent_inode);
@@ -1759,7 +1838,9 @@ pub fn remove_file_path(path: &str) -> Result<(), VfsError> {
 
 pub fn remove_dir_path(path: &str) -> Result<(), VfsError> {
     let (snap, drive_idx, parent_inode, leaf) = phased_parent(path)?;
+    phased_check(&snap)?;
     let handle = snap.handles[drive_idx].as_ref().ok_or(VfsError::NotFound)?;
+    if handle.is_retired() { return Err(VfsError::Busy); }
     let result = {
         let mut fs = handle.lock();
         let _inode = handle.inode_write(parent_inode);
@@ -1794,6 +1875,7 @@ pub fn rename_path(path: &str, new_name: &str) -> Result<(), VfsError> {
 pub fn sync_inode(drive_idx: usize, inode: u32) -> Result<(), VfsError> {
     let (_, handle) = crate::globals::drive_handle_for(drive_idx)?;
     let mut fs = handle.lock();
+    if handle.is_retired() { return Err(VfsError::Busy); }
     let _inode = handle.inode_write(inode);
     fs.flush(inode)
 }
@@ -1803,6 +1885,7 @@ pub fn set_volume_label_path(drive: char, label: &str) -> Result<(), VfsError> {
     let (_, handle) = crate::globals::drive_handle_for(idx)?;
     let result = {
         let mut fs = handle.lock();
+        if handle.is_retired() { return Err(VfsError::Busy); }
         fs.set_volume_label(label)
     };
     if result.is_ok() {
@@ -2064,6 +2147,27 @@ pub fn register_lookup_cache_tests() {
         crate::globals::with_vfs(|vfs| vfs.mount('Y', Box::new(fs))).unwrap();
         dev_id
     }
+
+    crate::test_case!("vfs_phased_mutation_rejects_stale_snapshot", {
+        let dev_id = global_volume("MUTATE");
+        crate::globals::with_vfs(|vfs| vfs.create("Y:\\BASE.TXT")).unwrap();
+        PHASED_MUTATION_RACE.store(1, core::sync::atomic::Ordering::SeqCst);
+        crate::test_true!(matches!(
+            crate::globals::mkdir_path("Y:\\RACE"),
+            Err(VfsError::Busy)
+        ));
+        crate::test_true!(resolve_path("Y:\\RACE").is_err());
+        crate::globals::with_vfs(|vfs| vfs.unmount('Y')).unwrap();
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("vfs_drive_is_retired_on_unmount", {
+        let (mut vfs, dev_id) = test_volume("RETIRE");
+        let handle = vfs.drives[2].as_ref().unwrap().clone();
+        vfs.unmount('C').unwrap();
+        crate::test_true!(handle.is_retired());
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
 
     crate::test_case!("vfs_caches_do_not_require_namespace_lock", {
         // #83 phase 4c: both caches are leaf locks independent of VFS_NAMESPACE.

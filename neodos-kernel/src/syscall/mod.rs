@@ -190,7 +190,7 @@ pub fn vfs_err_to_syscall(e: crate::fs::vfs::VfsError) -> SyscallError {
         VfsError::AlreadyExists => SyscallError::Exist,
         VfsError::NoSpace => SyscallError::NoMem,
         VfsError::PermissionDenied => SyscallError::Acces,
-        VfsError::DirectoryNotEmpty => SyscallError::Busy,
+        VfsError::DirectoryNotEmpty | VfsError::Busy => SyscallError::Busy,
         VfsError::NameTooLong => SyscallError::NameTooLong,
         VfsError::IOError
         | VfsError::NotAFile

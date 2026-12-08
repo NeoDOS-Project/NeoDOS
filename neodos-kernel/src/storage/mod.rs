@@ -337,7 +337,7 @@ pub fn mount_partition(disk: u32, partition: u32, letter: Option<char>) -> Resul
             }
             crate::fs::vfs::mount::vfs_mount_filesystem(&device, letter, fs, fs_type)
                 .map(|_| letter)
-                .map_err(|_| MountError::Io)
+                .map_err(|e| if e.contains("already mounted") { MountError::Busy } else { MountError::Io })
         }
         None => crate::fs::vfs::mount::vfs_mount_filesystem_auto(&device, fs, fs_type)
             .map(|(letter, _)| letter)
@@ -861,6 +861,10 @@ pub fn register_tests() {
 
         let letter = mount_partition(disk, 0, Some('G')).unwrap();
         crate::test_eq!(letter, 'G');
+        crate::test_eq!(
+            mount_partition(disk, 0, Some('H')),
+            Err(MountError::Busy)
+        );
         // #83 phase 1: the drive can be used through its own lock without the
         // global VFS lock.
         crate::test_eq!(

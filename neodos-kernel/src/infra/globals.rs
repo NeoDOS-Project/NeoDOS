@@ -120,6 +120,9 @@ where
             .ok_or(crate::fs::vfs::VfsError::NotFound)
     })?;
     let mut guard = handle.lock();
+    if handle.is_retired() {
+        return Err(crate::fs::vfs::VfsError::Busy);
+    }
     Ok(f(&mut *guard))
 }
 
@@ -157,6 +160,7 @@ pub fn read(
 ) -> Result<usize, crate::fs::vfs::VfsError> {
     let (_, handle) = drive_handle_for(drive_idx)?;
     let fs = handle.lock_read();
+    if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
     let _inode = handle.inode_read(inode);
     fs.read(inode, offset, buf)
 }
@@ -172,6 +176,7 @@ pub fn write(
     let (idx, handle) = drive_handle_for(drive_idx)?;
     let result = {
         let mut fs = handle.lock();
+        if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
         let _inode = handle.inode_write(inode);
         fs.write(inode, offset, buf)
     };
@@ -190,6 +195,7 @@ pub fn stat(
 ) -> Result<crate::fs::vfs::VfsNode, crate::fs::vfs::VfsError> {
     let (_, handle) = drive_handle_for(drive_idx)?;
     let fs = handle.lock_read();
+    if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
     let _inode = handle.inode_read(inode);
     fs.stat(inode)
 }
@@ -201,6 +207,7 @@ pub fn readdir(
 ) -> Result<Option<crate::fs::vfs::DirEntry>, crate::fs::vfs::VfsError> {
     let (_, handle) = drive_handle_for(drive_idx)?;
     let mut fs = handle.lock();
+    if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
     let _inode = handle.inode_read(inode);
     fs.readdir(inode, index)
 }
@@ -213,6 +220,7 @@ pub fn get_xattr(
 ) -> Result<usize, crate::fs::vfs::VfsError> {
     let (_, handle) = drive_handle_for(drive_idx)?;
     let fs = handle.lock_read();
+    if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
     let _inode = handle.inode_read(inode);
     fs.get_xattr(inode, name, buf)
 }
@@ -224,6 +232,7 @@ pub fn list_xattr(
 ) -> Result<usize, crate::fs::vfs::VfsError> {
     let (_, handle) = drive_handle_for(drive_idx)?;
     let fs = handle.lock_read();
+    if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
     let _inode = handle.inode_read(inode);
     fs.list_xattr(inode, buf)
 }
@@ -237,6 +246,7 @@ pub fn set_xattr(
     let (idx, handle) = drive_handle_for(drive_idx)?;
     let result = {
         let mut fs = handle.lock();
+        if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
         let _inode = handle.inode_write(inode);
         fs.set_xattr(inode, name, value)
     };
@@ -257,6 +267,7 @@ pub fn remove_xattr(
     let (idx, handle) = drive_handle_for(drive_idx)?;
     let result = {
         let mut fs = handle.lock();
+        if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
         let _inode = handle.inode_write(inode);
         fs.remove_xattr(inode, name)
     };

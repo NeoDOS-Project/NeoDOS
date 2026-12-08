@@ -267,6 +267,9 @@ impl MountManager {
         if self.mounts.len() >= MAX_MOUNTS {
             return Err("MountManager: max mounts reached");
         }
+        if self.mounts.iter().any(|m| m.device_path == device_path) {
+            return Err("MountManager: device already mounted");
+        }
         let mount_id = self.mounts.len();
         let letter_upper = drive_letter.to_ascii_uppercase();
         let name = alloc::format!("{}:", letter_upper);
