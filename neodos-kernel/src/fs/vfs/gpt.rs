@@ -422,6 +422,42 @@ pub fn register_gpt_tests() {
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 
+    crate::test_case!("gpt_delete_rejects_nonstandard_entry_size", {
+        let dev_id = crate::fs::fsck::register_test_device(alloc::vec![[0u8; 512]; 8192]);
+        crate::globals::with_block_devices(|devs| {
+            let dev = devs.get(dev_id).unwrap();
+            initialize_gpt(dev, 8192).unwrap();
+            let mut header = dev.read_sector(1).unwrap();
+            header[84..88].copy_from_slice(&1u32.to_le_bytes());
+            header[16..20].fill(0);
+            let crc = crate::fs::crc32::crc32(&header[..92]);
+            header[16..20].copy_from_slice(&crc.to_le_bytes());
+            dev.write_sector(1, &header).unwrap();
+            crate::test_eq!(
+                delete_partition(dev, 1, true, false, false),
+                Err(GptError::Invalid)
+            );
+            Ok::<(), &str>(())
+        })
+        .unwrap();
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("gpt_writes_flush_the_device", {
+        let dev_id = crate::fs::fsck::register_test_device(alloc::vec![[0u8; 512]; 8192]);
+        crate::fs::fsck::reset_test_flush_count();
+        crate::globals::with_block_devices(|devs| {
+            let dev = devs.get(dev_id).unwrap();
+            initialize_gpt(dev, 8192).unwrap();
+            create_partition(dev, PART_TYPE_NEODOS, 64, false).unwrap();
+            delete_partition(dev, 0, true, false, false).unwrap();
+            Ok::<(), &str>(())
+        })
+        .unwrap();
+        crate::test_true!(crate::fs::fsck::test_flush_count() >= 3);
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
     crate::test_case!("gpt_write_dry_run_does_not_modify", {
         let dev_id = crate::fs::fsck::register_test_device(alloc::vec![[0u8; 512]; 8192]);
         crate::globals::with_block_devices(|devs| {
@@ -511,7 +547,12 @@ fn write_headers(
     }
     let entries_crc = crate::fs::crc32::crc32(entries);
     let entries_sectors = (bytes + 511) / 512;
+    let backup_entries_lba = header
+        .backup_lba
+        .checked_sub(entries_sectors as u64)
+        .ok_or(GptError::Invalid)?;
 
+    // Build both header sectors before touching the disk.
     let mut sector = [0u8; 512];
     sector[0..8].copy_from_slice(b"EFI PART");
     sector[8..12].copy_from_slice(&header.revision.to_le_bytes());
@@ -527,33 +568,40 @@ fn write_headers(
     sector[88..92].copy_from_slice(&entries_crc.to_le_bytes());
     let crc = crate::fs::crc32::crc32(&sector[..header.header_size as usize]);
     sector[16..20].copy_from_slice(&crc.to_le_bytes());
-    dev.write_sector(1, &sector).map_err(|_| GptError::Io)?;
 
-    // Backup header at the last LBA (its current/backup roles are swapped).
     let mut backup = sector;
     backup[24..32].copy_from_slice(&header.backup_lba.to_le_bytes());
     backup[32..40].copy_from_slice(&1u64.to_le_bytes());
-    let backup_entries_lba = header
-        .backup_lba
-        .checked_sub(entries_sectors as u64)
-        .ok_or(GptError::Invalid)?;
     backup[72..80].copy_from_slice(&backup_entries_lba.to_le_bytes());
     backup[16..20].fill(0);
     let crc = crate::fs::crc32::crc32(&backup[..header.header_size as usize]);
     backup[16..20].copy_from_slice(&crc.to_le_bytes());
-    dev.write_sector(header.backup_lba, &backup).map_err(|_| GptError::Io)?;
 
-    let mut chunk = [0u8; 512];
-    for i in 0..entries_sectors as u64 {
-        chunk.fill(0);
-        let start = (i as usize) * 512;
-        let end = (start + 512).min(entries.len());
-        chunk[..end - start].copy_from_slice(&entries[start..end]);
-        let lba = header.entries_lba.checked_add(i).ok_or(GptError::Invalid)?;
-        dev.write_sector(lba, &chunk).map_err(|_| GptError::Io)?;
-        let blba = backup_entries_lba.checked_add(i).ok_or(GptError::Invalid)?;
-        dev.write_sector(blba, &chunk).map_err(|_| GptError::Io)?;
-    }
+    // Keep at least one complete, valid copy at every point. The primary table
+    // is written before its header; the backup remains the old valid copy until
+    // the primary is published. The backup is updated only afterwards.
+    let write_entries = |dev: &mut dyn BlockDevice, base: u64| -> Result<(), GptError> {
+        let mut chunk = [0u8; 512];
+        for i in 0..entries_sectors as u64 {
+            chunk.fill(0);
+            let start = (i as usize) * 512;
+            let end = (start + 512).min(entries.len());
+            chunk[..end - start].copy_from_slice(&entries[start..end]);
+            let lba = base.checked_add(i).ok_or(GptError::Invalid)?;
+            dev.write_sector(lba, &chunk).map_err(|_| GptError::Io)?;
+        }
+        Ok(())
+    };
+
+    write_entries(dev, header.entries_lba)?;
+    dev.flush().map_err(|_| GptError::Io)?;
+    dev.write_sector(1, &sector).map_err(|_| GptError::Io)?;
+    dev.flush().map_err(|_| GptError::Io)?;
+
+    write_entries(dev, backup_entries_lba)?;
+    dev.flush().map_err(|_| GptError::Io)?;
+    dev.write_sector(header.backup_lba, &backup).map_err(|_| GptError::Io)?;
+    dev.flush().map_err(|_| GptError::Io)?;
 
     // Protective MBR.
     let mut mbr = [0u8; 512];
@@ -565,6 +613,7 @@ fn write_headers(
     mbr[510] = 0x55;
     mbr[511] = 0xAA;
     dev.write_sector(0, &mbr).map_err(|_| GptError::Io)?;
+    dev.flush().map_err(|_| GptError::Io)?;
     Ok(())
 }
 
@@ -666,8 +715,12 @@ pub fn delete_partition(
 ) -> Result<(), GptError> {
     let mut read = |lba: u32| dev.read_sector(lba as u64);
     let header = read_gpt_header(&mut read).ok_or(GptError::Invalid)?;
+    if header.entry_size != GPT_ENTRY_SIZE { return Err(GptError::Invalid); }
     let mut entries = read_entries(&mut read, &header).ok_or(GptError::Invalid)?;
     if number >= header.num_entries { return Err(GptError::NotFound); }
+    if number as usize * GPT_ENTRY_SIZE as usize + 128 > entries.len() {
+        return Err(GptError::Invalid);
+    }
     let off = number as usize * GPT_ENTRY_SIZE as usize;
     let kind: [u8; 16] = entries[off..off + 16].try_into().map_err(|_| GptError::Invalid)?;
     if kind == [0u8; 16] { return Err(GptError::NotFound); }
