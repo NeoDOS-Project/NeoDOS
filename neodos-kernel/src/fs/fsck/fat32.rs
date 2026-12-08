@@ -798,7 +798,7 @@ pub fn register_tests() {
             crate::test_eq!(fs.stat(entry.node.inode).unwrap().size, entry.node.size);
         }
 
-        let mut vfs = Vfs::new();
+        let mut vfs = Vfs::new_test();
         vfs.mount('A', alloc::boxed::Box::new(fs)).unwrap();
         let (drive, node) = vfs.resolve_path("A:\\BIG.TXT").unwrap();
         crate::test_eq!(node.size, 4097);
@@ -857,7 +857,7 @@ pub fn register_tests() {
         crate::test_eq!(node.inode, 0);
         crate::test_eq!(node.mode, MODE_FILE);
 
-        let mut vfs = Vfs::new();
+        let mut vfs = Vfs::new_test();
         vfs.mount('A', alloc::boxed::Box::new(fs)).unwrap();
         let (_, empty) = vfs.resolve_path("A:\\EMPTY.TXT").unwrap();
         crate::test_eq!(empty.inode, 0);

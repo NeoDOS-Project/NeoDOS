@@ -264,7 +264,7 @@ pub fn register_tests() {
         let dev_id = crate::fs::fsck::register_test_device(sectors);
         let io = IoStack::new(dev_id);
         mkfs_ne2(&io, 256, "NOTIFY").unwrap();
-        let mut vfs = Vfs::new();
+        let mut vfs = Vfs::new_test();
         vfs.mount('C', alloc::boxed::Box::new(NeoDosFsV2::new(io).unwrap())).unwrap();
         vfs.mkdir("C:\\NotifyC").unwrap();
         vfs.create("C:\\NotifyC\\A.TXT").unwrap();

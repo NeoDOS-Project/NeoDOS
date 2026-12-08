@@ -312,7 +312,7 @@ pub fn register_tests() {
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
     test_case!("vfs_invalid_drive_index_rejected", {
-        let mut vfs = crate::fs::vfs::Vfs::new();
+        let mut vfs = crate::fs::vfs::Vfs::new_test();
         test_true!(vfs.read(26, 0, 0, &mut [0u8; 1]).is_err());
         test_true!(vfs.write(999, 0, 0, &[0u8; 1]).is_err());
         test_true!(vfs.stat(26, 0).is_err());
@@ -322,7 +322,7 @@ pub fn register_tests() {
         // Name validation happens before drive/parent resolution, so it works
         // even with no filesystem mounted (#759).
         use crate::fs::vfs::{NAME_MAX, VfsError};
-        let mut vfs = crate::fs::vfs::Vfs::new();
+        let mut vfs = crate::fs::vfs::Vfs::new_test();
         let long = "L".repeat(NAME_MAX + 12);
         let path = alloc::format!("C:\\{}", long);
         test_eq!(vfs.create(&path).unwrap_err(), VfsError::NameTooLong);

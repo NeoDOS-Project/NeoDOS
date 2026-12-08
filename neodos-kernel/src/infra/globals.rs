@@ -11,7 +11,7 @@ lazy_static! {
     pub static ref BLOCK_DEVICES: Mutex<crate::drivers::block::BlockDeviceManager> = Mutex::new(crate::drivers::block::BlockDeviceManager::new());
 }
 pub static PAGE_CACHE: Mutex<PageCache> = Mutex::new(PageCache::new());
-pub static VFS: Mutex<crate::fs::vfs::Vfs> = Mutex::new(crate::fs::vfs::Vfs::new());
+pub static VFS_NAMESPACE: Mutex<crate::fs::vfs::Vfs> = Mutex::new(crate::fs::vfs::Vfs::new());
 
 pub static NEED_CACHE_FLUSH: AtomicBool = AtomicBool::new(false);
 pub static LAST_FLUSH_TICK: AtomicU64 = AtomicU64::new(0);
@@ -66,11 +66,11 @@ where
     // lock would be held forever.
     crate::scheduler::preempt_disable();
     // Canonical order VFS -> PAGE_CACHE -> BLOCK_DEVICES (#343).
-    let _order = crate::lock_order::Guard::new(crate::lock_order::VFS);
+    let _order = crate::lock_order::Guard::new(crate::lock_order::VFS_NAMESPACE);
     let res = if diag_enabled() {
         let tid = crate::scheduler::current_tid();
         let _ = tid;
-        if let Some(mut lock) = VFS.try_lock() {
+        if let Some(mut lock) = VFS_NAMESPACE.try_lock() {
             crate::scheduler::diag::vfs_owner_acquired(site);
             let res = f(&mut lock);
             crate::scheduler::diag::vfs_owner_released();
@@ -79,7 +79,7 @@ where
             lock_wait("VFS");
             // #345 Phase 2B: record the waiter + a bounded snapshot of the owner.
             let start = crate::scheduler::diag::vfs_waiter_begin(site);
-            let mut lock = VFS.lock();
+            let mut lock = VFS_NAMESPACE.lock();
             crate::scheduler::diag::vfs_wait_end(start, site);
             crate::scheduler::diag::vfs_owner_acquired(site);
             lock_acquire("VFS");
@@ -89,7 +89,7 @@ where
             res
         }
     } else {
-        let mut lock = VFS.lock();
+        let mut lock = VFS_NAMESPACE.lock();
         crate::scheduler::diag::vfs_owner_acquired(site);
         let res = f(&mut lock);
         crate::scheduler::diag::vfs_owner_released();
@@ -308,8 +308,8 @@ where
     F: FnOnce(&mut crate::fs::vfs::Vfs) -> R,
 {
     crate::scheduler::preempt_disable();
-    let _order = crate::lock_order::Guard::new(crate::lock_order::VFS);
-    let res = match VFS.try_lock() {
+    let _order = crate::lock_order::Guard::new(crate::lock_order::VFS_NAMESPACE);
+    let res = match VFS_NAMESPACE.try_lock() {
         Some(mut lock) => {
             crate::scheduler::diag::vfs_owner_acquired(crate::scheduler::diag::VFS_SITE_OTHER);
             let r = f(&mut lock);

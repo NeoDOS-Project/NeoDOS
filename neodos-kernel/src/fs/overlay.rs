@@ -561,7 +561,7 @@ pub fn register_tests() {
 
     fn mounted(lower: NeoDosFsV2, upper: NeoDosFsV2) -> (Vfs, usize, usize) {
         let overlay = OverlayFs::new(Box::new(upper), Box::new(lower));
-        let mut vfs = Vfs::new();
+        let mut vfs = Vfs::new_test();
         vfs.mount('C', Box::new(overlay)).unwrap();
         (vfs, 0, 0)
     }
