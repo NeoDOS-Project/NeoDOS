@@ -206,6 +206,11 @@ struct NamespaceSnapshot {
 pub static PHASED_RESOLVE_RACE: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
 
+/// Test probe: 0 = unset, 1 = the last phased mutation observed a free VFS
+/// lock, 2 = the global VFS lock was still held (#83 phase 4b).
+pub static PHASED_MUTATION_PROBE: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
 fn phased_race_hook() {
     use core::sync::atomic::Ordering;
     let action = PHASED_RESOLVE_RACE.swap(0, Ordering::SeqCst);
@@ -1595,6 +1600,142 @@ pub fn resolve_path(path: &str) -> Result<(usize, VfsNode), VfsError> {
     resolve_path_exact_phased(path)
 }
 
+// ── Phased mutation paths (#83 phase 4b) ─────────────────────────
+
+/// Resolve the parent directory of `path` with the phased walk, returning the
+/// namespace snapshot, the physical drive, the parent inode and the leaf.
+fn phased_parent<'a>(
+    path: &'a str,
+) -> Result<(NamespaceSnapshot, usize, u32, &'a str), VfsError> {
+    let snap = crate::globals::with_vfs(|vfs| vfs.namespace_snapshot());
+    let (drive_letter, rest) = Vfs::split_drive(path)?;
+    let letter_idx = Vfs::drive_index(drive_letter).ok_or(VfsError::InvalidPath)?;
+    let drive_idx = snap.physical[letter_idx] as usize;
+    if drive_idx >= 26 || snap.handles[drive_idx].is_none() {
+        return Err(VfsError::NotFound);
+    }
+    let (parent_path, leaf) = Vfs::split_parent_leaf(rest);
+    Vfs::validate_name(leaf)?;
+    let (components, n) = split_components(parent_path)?;
+    let (drive_idx, parent_inode, _) =
+        walk_components_phased(&snap, drive_idx, 0, &components[..n])?;
+    Ok((snap, drive_idx, parent_inode, leaf))
+}
+
+fn phased_invalidate(drive_idx: usize) {
+    crate::globals::with_vfs(|vfs| {
+        vfs.invalidate_lookup_drive(drive_idx);
+        vfs.invalidate_path_cache();
+    });
+}
+
+pub fn mkdir_path(path: &str) -> Result<VfsNode, VfsError> {
+    let (snap, drive_idx, parent_inode, leaf) = phased_parent(path)?;
+    let handle = snap.handles[drive_idx].as_ref().ok_or(VfsError::NotFound)?;
+    let free = crate::globals::try_with_vfs(|_| ()).is_ok();
+    let _ = PHASED_MUTATION_PROBE.compare_exchange(
+        0,
+        if free { 1 } else { 2 },
+        core::sync::atomic::Ordering::SeqCst,
+        core::sync::atomic::Ordering::SeqCst,
+    );
+    let result = {
+        let mut fs = handle.lock();
+        let _inode = handle.inode_write(parent_inode);
+        fs.mkdir(parent_inode, leaf)
+    };
+    if result.is_ok() {
+        phased_invalidate(drive_idx);
+        crate::fs::notify::created(path);
+        crate::fs::notify::dir_changed(path);
+    }
+    result
+}
+
+pub fn create_path(path: &str) -> Result<VfsNode, VfsError> {
+    let (snap, drive_idx, parent_inode, leaf) = phased_parent(path)?;
+    let handle = snap.handles[drive_idx].as_ref().ok_or(VfsError::NotFound)?;
+    let result = {
+        let mut fs = handle.lock();
+        let _inode = handle.inode_write(parent_inode);
+        fs.create(parent_inode, leaf)
+    };
+    if result.is_ok() {
+        phased_invalidate(drive_idx);
+        crate::fs::notify::created(path);
+    }
+    result
+}
+
+pub fn remove_file_path(path: &str) -> Result<(), VfsError> {
+    let (snap, drive_idx, parent_inode, leaf) = phased_parent(path)?;
+    let handle = snap.handles[drive_idx].as_ref().ok_or(VfsError::NotFound)?;
+    let result = {
+        let mut fs = handle.lock();
+        let _inode = handle.inode_write(parent_inode);
+        fs.remove_file(parent_inode, leaf)
+    };
+    if result.is_ok() {
+        phased_invalidate(drive_idx);
+        crate::fs::notify::deleted(path);
+    }
+    result
+}
+
+pub fn remove_dir_path(path: &str) -> Result<(), VfsError> {
+    let (snap, drive_idx, parent_inode, leaf) = phased_parent(path)?;
+    let handle = snap.handles[drive_idx].as_ref().ok_or(VfsError::NotFound)?;
+    let result = {
+        let mut fs = handle.lock();
+        let _inode = handle.inode_write(parent_inode);
+        fs.remove_dir(parent_inode, leaf)
+    };
+    if result.is_ok() {
+        phased_invalidate(drive_idx);
+        crate::fs::notify::deleted(path);
+    }
+    result
+}
+
+pub fn rename_path(path: &str, new_name: &str) -> Result<(), VfsError> {
+    let (snap, drive_idx, parent_inode, leaf) = phased_parent(path)?;
+    let new_leaf = new_name.rsplit(['\\', '/']).next().unwrap_or(new_name);
+    Vfs::validate_name(new_leaf)?;
+    let handle = snap.handles[drive_idx].as_ref().ok_or(VfsError::NotFound)?;
+    let result = {
+        let mut fs = handle.lock();
+        let _inode = handle.inode_write(parent_inode);
+        fs.rename(parent_inode, leaf, new_leaf)
+    };
+    if result.is_ok() {
+        phased_invalidate(drive_idx);
+        let parent_len = path.rfind(['\\', '/']).map(|i| i + 1).unwrap_or(0);
+        let new_path = alloc::format!("{}{}", &path[..parent_len], new_leaf);
+        crate::fs::notify::renamed(path, &new_path);
+    }
+    result
+}
+
+pub fn sync_inode(drive_idx: usize, inode: u32) -> Result<(), VfsError> {
+    let (_, handle) = crate::globals::drive_handle_for(drive_idx)?;
+    let mut fs = handle.lock();
+    let _inode = handle.inode_write(inode);
+    fs.flush(inode)
+}
+
+pub fn set_volume_label_path(drive: char, label: &str) -> Result<(), VfsError> {
+    let idx = Vfs::drive_index(drive).ok_or(VfsError::InvalidPath)?;
+    let (_, handle) = crate::globals::drive_handle_for(idx)?;
+    let result = {
+        let mut fs = handle.lock();
+        fs.set_volume_label(label)
+    };
+    if result.is_ok() {
+        phased_invalidate(idx);
+    }
+    result
+}
+
 // ── Lookup cache tests (#84) ───────────────────────────────────────
 
 pub fn register_lookup_cache_tests() {
@@ -1923,6 +2064,36 @@ pub fn register_lookup_cache_tests() {
             crate::globals::remove_xattr(drive, node.inode, "user.phase3").unwrap(),
             ()
         );
+
+        crate::globals::with_vfs(|vfs| vfs.unmount('Y')).unwrap();
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("vfs_phase4b_mutations_without_global_lock", {
+        let dev_id = global_volume("PHASE4B");
+        PHASED_MUTATION_PROBE.store(0, core::sync::atomic::Ordering::SeqCst);
+        crate::globals::mkdir_path("Y:\\D").unwrap();
+        crate::test_eq!(
+            PHASED_MUTATION_PROBE.load(core::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let node = crate::globals::create_path("Y:\\D\\F.TXT").unwrap();
+        crate::test_eq!(crate::globals::write(24, node.inode, 0, b"x").unwrap(), 1);
+        crate::globals::sync_inode(24, node.inode).unwrap();
+
+        crate::globals::rename_path("Y:\\D\\F.TXT", "G.TXT").unwrap();
+        crate::test_true!(resolve_path("Y:\\D\\G.TXT").is_ok());
+        crate::test_true!(resolve_path("Y:\\D\\F.TXT").is_err());
+
+        crate::globals::set_volume_label_path('Y', "PHASE4B").unwrap();
+        crate::test_eq!(
+            crate::globals::with_vfs(|vfs| vfs.volume_label('Y').unwrap()),
+            "PHASE4B"
+        );
+
+        crate::globals::remove_file_path("Y:\\D\\G.TXT").unwrap();
+        crate::globals::remove_dir_path("Y:\\D").unwrap();
+        crate::test_true!(resolve_path("Y:\\D").is_err());
 
         crate::globals::with_vfs(|vfs| vfs.unmount('Y')).unwrap();
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
