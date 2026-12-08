@@ -316,6 +316,37 @@ fn contract_test() -> u32 {
     }
 }
 
+/// `/FORMATTEST` (#1114 integration): format partition 1 of the second disk
+/// as a new NE2 volume through the same StorageFormat path as the CLI, then
+/// verify that the read model discovers the NEW label.
+fn format_test() -> u32 {
+    write_str(b"[NEODISK] FORMATTEST start\r\n");
+    if syscall::storage_format(1, 1, 0, "NEW", false, false).is_err() {
+        write_str(b"[NEODISK] FORMATTEST FAIL format\r\n");
+        return EXIT_IO;
+    }
+    let fd = match read_storage() { Ok(f) => f, Err(e) => return e };
+    let mut items = [StorageVolume {
+        version: 0, size: 0, disk: 0, partition: 0, letter: 0, _pad0: [0; 3],
+        fs_type: [0; 8], label_len: 0, label: [0; 31], total_sectors: 0, _pad1: [0; 4],
+    }; 32];
+    let n = syscall::storage_list_volumes(fd, &mut items).unwrap_or(0);
+    let _ = syscall::sys_close(fd);
+    let found = items[..n].iter().any(|v| {
+        v.disk == 1
+            && v.partition == 1
+            && &v.fs_type[..3] == b"NE2"
+            && &v.label[..v.label_len as usize] == b"NEW"
+    });
+    if found {
+        write_str(b"[NEODISK] FORMATTEST PASS\r\n");
+        EXIT_OK
+    } else {
+        write_str(b"[NEODISK] FORMATTEST FAIL verify\r\n");
+        EXIT_IO
+    }
+}
+
 fn help() {
     write_str(b"\r\nneodisk [list disk|partition|volume|mount] [/DISK:n] [/JSON]\r\n");
     write_str(b"  neodisk                       interactive session\r\n");
@@ -569,6 +600,9 @@ pub extern "C" fn _start() -> ! {
     }
     if lowered_has("/CONTRACTTEST") || lowered_has("--contract-test") {
         syscall::sys_exit(contract_test());
+    }
+    if lowered_has("/FORMATTEST") || lowered_has("--format-test") {
+        syscall::sys_exit(format_test());
     }
     let json = lowered_has("/JSON") || lowered_has("--json");
     // Remove the JSON switch from the command text without allocating.
