@@ -535,7 +535,13 @@ impl NeoDosFsV2 {
             return;
         }
         for &lba in &self.freelist_chain {
-            self.freelist.free(lba, 1);
+            // Blocks 0/1 are reserved: the superblock and the initial root (or
+            // the image builder's free-list head). Releasing block 1 handed it
+            // to the next allocation and made an empty directory point at
+            // metadata (#1100).
+            if lba >= 2 {
+                self.freelist.free(lba, 1);
+            }
         }
         self.freelist_chain.clear();
         self.sb.freelist_lba = 0;
