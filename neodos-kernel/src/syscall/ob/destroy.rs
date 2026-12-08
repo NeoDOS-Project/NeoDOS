@@ -191,6 +191,10 @@ pub(crate) fn resolve_handle_drive(fd: u8) -> Result<usize, u64> {
         return Err(err_to_u64(SyscallError::Inval));
     }
 
+    // #1105: do not delete through a handle from a replaced mount.
+    if !entry.fs_mount_valid() {
+        return Err(err_to_u64(SyscallError::BadF));
+    }
     let drive_idx = if let Some(d) = entry.drive() {
         d as usize
     } else {

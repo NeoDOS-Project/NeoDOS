@@ -169,7 +169,11 @@ pub fn ob_open_path(
                     }
                     let is_dir = (node.mode & MODE_DIR) != 0;
                     let obj_type = if is_dir { ObType::Directory } else { ObType::Filesystem };
-                    let obj_id = ob_create_object(obj_type, path_str, node.inode as u64, drive_idx as u32, Some(&FILE_HANDLE_OPS))?;
+                    // Low 8 bits: drive. Upper bits: mount generation (#1105).
+                    let mount_id =
+                        crate::globals::with_vfs(|vfs| vfs.mount_id(drive_idx));
+                    let flags = drive_idx as u32 | (mount_id << 8);
+                    let obj_id = ob_create_object(obj_type, path_str, node.inode as u64, flags, Some(&FILE_HANDLE_OPS))?;
                     ob_reference(obj_id)?;
                     return Ok(obj_id);
                 }

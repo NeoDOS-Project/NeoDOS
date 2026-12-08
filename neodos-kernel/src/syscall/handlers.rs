@@ -96,8 +96,9 @@ pub(super) fn handler_write(regs: super::Registers) -> u64 {
             Err(_) => err_to_u64(SyscallError::Pipe),
         }
     } else if entry.obj_type() == Some(crate::object::ObType::Filesystem) {
-        let drive_idx = entry.drive().unwrap_or(0) as usize;
-        let inode_num = entry.native_id().unwrap_or(0) as u32;
+        let Some((drive_idx, inode_num)) = entry.live_fs_target() else {
+            return err_to_u64(SyscallError::BadF);
+        };
         let handle_offset = entry.offset;
         let result = crate::globals::write(drive_idx, inode_num, handle_offset, slice);
         match result {
@@ -408,7 +409,9 @@ pub(super) fn handler_mmap(regs: super::Registers) -> u64 {
             if let Some(ep) = lock.current_eprocess_mut() {
                 let entry = ep.handle_table[fd as usize];
                 if entry.obj_type() == Some(crate::object::ObType::Filesystem) {
-                    return (entry.drive().unwrap_or(0) as usize, entry.native_id().unwrap_or(0) as u32);
+                    if let Some((drive, inode)) = entry.live_fs_target() {
+                        return (drive, inode);
+                    }
                 }
             }
             (usize::MAX, 0)

@@ -747,6 +747,9 @@ pub struct Vfs {
     mount_count: usize,
     /// Drive aliases (subst): source letter -> physical target drive (#77).
     aliases: [Option<u8>; 26],
+    /// Per-drive mount generation. File/dir Ob handles capture it so a handle
+    /// that survives unmount/remount cannot address the new volume (#1105).
+    mount_ids: [u32; 26],
 }
 
 impl Vfs {
@@ -776,6 +779,7 @@ impl Vfs {
             mounts: [NONE_MOUNT; MAX_SUBDIR_MOUNTS],
             mount_count: 0,
             aliases: [None; 26],
+            mount_ids: [0; 26],
         }
     }
 
@@ -1039,8 +1043,14 @@ impl Vfs {
         }
     }
 
+    /// Current mount generation for `idx`; 0 when the drive was never mounted.
+    pub fn mount_id(&self, idx: usize) -> u32 {
+        self.mount_ids.get(idx).copied().unwrap_or(0)
+    }
+
     pub fn mount(&mut self, letter: char, fs: Box<dyn FileSystem>) -> Result<(), VfsError> {
         let idx = Self::drive_index(letter).ok_or(VfsError::InvalidPath)?;
+        self.mount_ids[idx] = self.mount_ids[idx].wrapping_add(1);
         self.drives[idx] = Some(Arc::new(DriveHandle::new(fs)));
         self.aliases[idx] = None;
         self.invalidate_lookup_drive(idx);
@@ -1059,6 +1069,9 @@ impl Vfs {
             let _guard = handle.lock();
             handle.retire();
         }
+        // Invalidate handles opened against this mount even if the letter is
+        // immediately reused by another volume (#1105).
+        self.mount_ids[idx] = self.mount_ids[idx].wrapping_add(1);
         let removed = self.drives[idx].take();
         self.invalidate_lookup_drive(idx);
         self.invalidate_path_cache();

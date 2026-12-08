@@ -202,6 +202,31 @@ impl HandleEntry {
         if !self.has_ob_object() { return None; }
         ob_lookup(self.object_id).map(|o| (o.flags & 0xFF) as u8)
     }
+
+    /// Mount generation captured when the filesystem object was opened.
+    pub fn mount_id(&self) -> Option<u32> {
+        if !self.has_ob_object() { return None; }
+        ob_lookup(self.object_id).map(|o| o.flags >> 8)
+    }
+
+    /// Resolve `(drive, inode)` only while the captured mount is still the
+    /// one published for that drive. A handle that survives unmount/remount
+    /// must not reach the new volume (#1105).
+    pub fn live_fs_target(&self) -> Option<(usize, u32)> {
+        let obj = ob_lookup(self.object_id)?;
+        let drive = (obj.flags & 0xFF) as usize;
+        let captured = obj.flags >> 8;
+        let current = crate::globals::with_vfs(|vfs| vfs.mount_id(drive));
+        if captured != current {
+            return None;
+        }
+        Some((drive, self.native_id()? as u32))
+    }
+
+    /// True when this filesystem handle still belongs to the live mount.
+    pub fn fs_mount_valid(&self) -> bool {
+        self.live_fs_target().is_some()
+    }
 }
 
 const CLOSED_SENTINEL: HandleEntry = HandleEntry::closed();

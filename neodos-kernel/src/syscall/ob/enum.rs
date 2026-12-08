@@ -47,6 +47,9 @@ pub fn handler_ob_enum(regs: crate::syscall::Registers) -> u64 {
         false
     };
     if use_vfs {
+        if !entry.fs_mount_valid() {
+            return err_to_u64(SyscallError::BadF);
+        }
         let drv = entry.drive().unwrap_or(0);
         let nid = entry.native_id().unwrap_or(0);
         let drive_idx = drv as usize;
