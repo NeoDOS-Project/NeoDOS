@@ -456,7 +456,7 @@ pub(super) fn dispatch(
             };
             // Default permissions apply only to a new file; recreating an
             // existing one keeps the inherited/current descriptor.
-            let existed = crate::globals::with_vfs(|vfs| vfs.resolve_path(&path_str).is_ok());
+            let existed = crate::globals::resolve_path(&path_str).is_ok();
             let node = match crate::globals::with_vfs(|vfs| vfs.create(&path_str)) {
                 Ok(n) => n,
                 Err(e) => return err_to_u64(vfs_err_to_syscall(e)),

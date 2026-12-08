@@ -128,7 +128,7 @@ pub fn resolve_resource_file(path: &str) -> Result<(usize, u32), ObError> {
 
     for dir in RESOURCE_DIRS {
         let candidate = format!("{}\\{}\\{}\\{}", APP_ROOT, app, dir, relative);
-        if let Ok((drive, node)) = crate::globals::with_vfs(|vfs| vfs.resolve_path(&candidate)) {
+        if let Ok((drive, node)) = crate::globals::resolve_path(&candidate) {
             if node.mode & MODE_FILE != 0 {
                 return Ok((drive, node.inode));
             }
@@ -138,7 +138,7 @@ pub fn resolve_resource_file(path: &str) -> Result<(usize, u32), ObError> {
     // Package-level layout (config/, icons/) and custom `NEM_RES_DIR` values
     // appear directly below the app root.
     let candidate = format!("{}\\{}\\{}", APP_ROOT, app, relative);
-    if let Ok((drive, node)) = crate::globals::with_vfs(|vfs| vfs.resolve_path(&candidate)) {
+    if let Ok((drive, node)) = crate::globals::resolve_path(&candidate) {
         if node.mode & MODE_FILE != 0 {
             return Ok((drive, node.inode));
         }
@@ -218,7 +218,7 @@ fn install_test_resource(app: &str, relative: &str, data: Option<&[u8]>) -> bool
         // AlreadyExists (a reused test path) is fine; anything else means the
         // test layout could not be created.
         if crate::globals::with_vfs(|vfs| vfs.mkdir(&current)).is_err()
-            && crate::globals::with_vfs(|vfs| vfs.resolve_path(&current)).is_err()
+            && crate::globals::resolve_path(&current).is_err()
         {
             return false;
         }
@@ -231,7 +231,7 @@ fn install_test_resource(app: &str, relative: &str, data: Option<&[u8]>) -> bool
     // `create` also reports `AlreadyExists` for a reused test path; resolving
     // afterwards covers both cases.
     let _ = crate::globals::with_vfs(|vfs| vfs.create(&full));
-    let (drive, node) = match crate::globals::with_vfs(|vfs| vfs.resolve_path(&full)) {
+    let (drive, node) = match crate::globals::resolve_path(&full) {
         Ok((drive, node)) => (drive, node),
         Err(_) => return false,
     };
