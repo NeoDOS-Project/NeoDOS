@@ -147,13 +147,13 @@ pub fn process_pending(budget: usize) -> usize {
         };
 
         let (status, bytes) = if kind == KIND_READ {
-            let result = crate::globals::with_vfs(|vfs| vfs.read(drive, inode, offset, &mut data));
+            let result = crate::globals::read(drive, inode, offset, &mut data);
             match result {
                 Ok(n) => (0i32, n as u32),
                 Err(e) => (vfs_status(e), 0),
             }
         } else {
-            let result = crate::globals::with_vfs(|vfs| vfs.write(drive, inode, offset, &data));
+            let result = crate::globals::write(drive, inode, offset, &data);
             match result {
                 Ok(n) => (0i32, n as u32),
                 Err(e) => (vfs_status(e), 0),

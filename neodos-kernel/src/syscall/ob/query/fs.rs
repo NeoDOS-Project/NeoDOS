@@ -170,9 +170,8 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Inval);
             }
             let mut temp_buf = alloc::vec![0u8; buf_size];
-            let result = crate::globals::with_vfs(|vfs| {
-                vfs.read(drive_idx, inode_num, handle_offset, &mut temp_buf)
-            });
+            let result =
+                crate::globals::read(drive_idx, inode_num, handle_offset, &mut temp_buf);
             match result {
                 Ok(bytes_read) => {
                     if copy_to_user(buf_ptr, &temp_buf[..bytes_read]).is_err() {
@@ -343,9 +342,9 @@ pub(super) fn dispatch(
                     if name.is_empty() {
                         return err_to_u64(SyscallError::Inval);
                     }
-                    crate::globals::with_vfs(|vfs| vfs.get_xattr(drive as usize, inode, name, &mut out))
+                    crate::globals::get_xattr(drive as usize, inode, name, &mut out)
                 }
-                1 => crate::globals::with_vfs(|vfs| vfs.list_xattr(drive as usize, inode, &mut out)),
+                1 => crate::globals::list_xattr(drive as usize, inode, &mut out),
                 _ => return err_to_u64(SyscallError::Inval),
             };
             match result {

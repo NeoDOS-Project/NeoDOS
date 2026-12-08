@@ -271,9 +271,8 @@ pub(super) fn dispatch(
             if copy_from_user(&mut temp_buf, buf_ptr).is_err() {
                 return err_to_u64(SyscallError::Fault);
             }
-            let result = crate::globals::with_vfs(|vfs| {
-                vfs.write(drive_idx, inode_num, handle_offset, &temp_buf)
-            });
+            let result =
+                crate::globals::write(drive_idx, inode_num, handle_offset, &temp_buf);
             match result {
                 Ok(bytes_written) => {
                     crate::hal::without_interrupts(|| {
@@ -386,7 +385,7 @@ pub(super) fn dispatch(
             if drive == 0xFF {
                 return err_to_u64(SyscallError::Inval);
             }
-            let size = crate::globals::with_vfs(|vfs| vfs.stat(drive as usize, inode).ok())
+            let size = crate::globals::stat(drive as usize, inode).ok()
                 .map(|n| n.size as u64)
                 .unwrap_or(0);
             let base: i128 = match whence {
@@ -812,8 +811,8 @@ pub(super) fn dispatch(
             let drive = entry.drive().unwrap_or(0);
             let inode = entry.native_id().unwrap_or(0) as u32;
             let result = match op {
-                0 => crate::globals::with_vfs(|vfs| vfs.set_xattr(drive as usize, inode, name, &value)),
-                1 => crate::globals::with_vfs(|vfs| vfs.remove_xattr(drive as usize, inode, name)),
+                0 => crate::globals::set_xattr(drive as usize, inode, name, &value),
+                1 => crate::globals::remove_xattr(drive as usize, inode, name),
                 _ => return err_to_u64(SyscallError::Inval),
             };
             match result {

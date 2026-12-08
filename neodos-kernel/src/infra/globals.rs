@@ -132,6 +132,143 @@ pub fn resolve_path(
     crate::fs::vfs::resolve_path(path)
 }
 
+fn drive_handle(
+    drive_idx: usize,
+) -> Result<(usize, alloc::sync::Arc<crate::fs::vfs::DriveHandle>), crate::fs::vfs::VfsError> {
+    with_vfs(|vfs| {
+        let idx = vfs
+            .physical_drive(drive_idx)
+            .ok_or(crate::fs::vfs::VfsError::NotFound)?;
+        let handle = vfs
+            .drive_handle(idx)
+            .cloned()
+            .ok_or(crate::fs::vfs::VfsError::NotFound)?;
+        Ok((idx, handle))
+    })
+}
+
+/// Read with the per-drive lock and a shared inode lock (#83 phase 3). The
+/// global VFS lock is only used to clone the drive handle.
+pub fn read(
+    drive_idx: usize,
+    inode: u32,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<usize, crate::fs::vfs::VfsError> {
+    let (_, handle) = drive_handle(drive_idx)?;
+    let mut fs = handle.lock();
+    let _inode = handle.inode_read(inode);
+    fs.read(inode, offset, buf)
+}
+
+/// Write with the per-drive lock and an exclusive inode lock. Cache
+/// invalidation happens after both locks are dropped.
+pub fn write(
+    drive_idx: usize,
+    inode: u32,
+    offset: u64,
+    buf: &[u8],
+) -> Result<usize, crate::fs::vfs::VfsError> {
+    let (idx, handle) = drive_handle(drive_idx)?;
+    let result = {
+        let mut fs = handle.lock();
+        let _inode = handle.inode_write(inode);
+        fs.write(inode, offset, buf)
+    };
+    if result.is_ok() {
+        with_vfs(|vfs| {
+            vfs.invalidate_lookup_drive(idx);
+            vfs.invalidate_path_cache();
+        });
+    }
+    result
+}
+
+pub fn stat(
+    drive_idx: usize,
+    inode: u32,
+) -> Result<crate::fs::vfs::VfsNode, crate::fs::vfs::VfsError> {
+    let (_, handle) = drive_handle(drive_idx)?;
+    let mut fs = handle.lock();
+    let _inode = handle.inode_read(inode);
+    fs.stat(inode)
+}
+
+pub fn readdir(
+    drive_idx: usize,
+    inode: u32,
+    index: usize,
+) -> Result<Option<crate::fs::vfs::DirEntry>, crate::fs::vfs::VfsError> {
+    let (_, handle) = drive_handle(drive_idx)?;
+    let mut fs = handle.lock();
+    let _inode = handle.inode_read(inode);
+    fs.readdir(inode, index)
+}
+
+pub fn get_xattr(
+    drive_idx: usize,
+    inode: u32,
+    name: &str,
+    buf: &mut [u8],
+) -> Result<usize, crate::fs::vfs::VfsError> {
+    let (_, handle) = drive_handle(drive_idx)?;
+    let mut fs = handle.lock();
+    let _inode = handle.inode_read(inode);
+    fs.get_xattr(inode, name, buf)
+}
+
+pub fn list_xattr(
+    drive_idx: usize,
+    inode: u32,
+    buf: &mut [u8],
+) -> Result<usize, crate::fs::vfs::VfsError> {
+    let (_, handle) = drive_handle(drive_idx)?;
+    let mut fs = handle.lock();
+    let _inode = handle.inode_read(inode);
+    fs.list_xattr(inode, buf)
+}
+
+pub fn set_xattr(
+    drive_idx: usize,
+    inode: u32,
+    name: &str,
+    value: &[u8],
+) -> Result<(), crate::fs::vfs::VfsError> {
+    let (idx, handle) = drive_handle(drive_idx)?;
+    let result = {
+        let mut fs = handle.lock();
+        let _inode = handle.inode_write(inode);
+        fs.set_xattr(inode, name, value)
+    };
+    if result.is_ok() {
+        with_vfs(|vfs| {
+            vfs.invalidate_lookup_drive(idx);
+            vfs.invalidate_path_cache();
+        });
+    }
+    result
+}
+
+pub fn remove_xattr(
+    drive_idx: usize,
+    inode: u32,
+    name: &str,
+) -> Result<(), crate::fs::vfs::VfsError> {
+    let (idx, handle) = drive_handle(drive_idx)?;
+    let result = {
+        let mut fs = handle.lock();
+        let _inode = handle.inode_write(inode);
+        fs.remove_xattr(inode, name)
+    };
+    if result.is_ok() {
+        with_vfs(|vfs| {
+            vfs.invalidate_lookup_drive(idx);
+            vfs.invalidate_path_cache();
+        });
+    }
+    result
+}
+
 /// Non-blocking, best-effort VFS access for IRQ / terminal paths
 /// (INV-3, Rule 3.5.1). Returns `Err(())` immediately when the lock is held
 /// elsewhere, instead of spinning forever on the interrupted CPU.

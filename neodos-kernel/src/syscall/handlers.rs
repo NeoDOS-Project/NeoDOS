@@ -99,9 +99,7 @@ pub(super) fn handler_write(regs: super::Registers) -> u64 {
         let drive_idx = entry.drive().unwrap_or(0) as usize;
         let inode_num = entry.native_id().unwrap_or(0) as u32;
         let handle_offset = entry.offset;
-        let result = crate::globals::with_vfs(|vfs| {
-            vfs.write(drive_idx, inode_num, handle_offset, slice)
-        });
+        let result = crate::globals::write(drive_idx, inode_num, handle_offset, slice);
         match result {
             Ok(bytes_written) => {
                 crate::hal::without_interrupts(|| {
@@ -420,9 +418,7 @@ pub(super) fn handler_mmap(regs: super::Registers) -> u64 {
             return err_to_u64(SyscallError::BadF);
         }
 
-        let file_info = crate::globals::with_vfs(|vfs| {
-            vfs.stat(drive_idx, inode_num)
-        });
+        let file_info = crate::globals::stat(drive_idx, inode_num);
         let (file_size, file_mode) = match file_info {
             Ok(node) => (node.size, node.mode),
             Err(_) => return err_to_u64(SyscallError::NoEnt),
