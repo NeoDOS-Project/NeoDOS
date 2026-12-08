@@ -161,6 +161,13 @@ pub extern "C" fn _start() -> ! {
         0
     };
 
+    // ── Read EnableDurabilityTest ──
+    let enable_durability = if key_fd != 0xFF {
+        read_reg_dword(key_fd, "EnableDurabilityTest").unwrap_or(0) != 0
+    } else {
+        false
+    };
+
     // ── Read EnableNetworkTest ──
     let enable_net_test = if key_fd != 0xFF {
         read_reg_dword(key_fd, "EnableNetworkTest").unwrap_or(0)
@@ -172,6 +179,9 @@ pub extern "C" fn _start() -> ! {
     if key_fd != 0xFF {
         let _ = syscall::sys_close(key_fd);
     }
+    if enable_durability {
+        write_str(b"[neoinit] durability test enabled\r\n");
+    }
 
     // ── Wait for network if configured ──
     if wait_for_network != 0 {
@@ -180,12 +190,20 @@ pub extern "C" fn _start() -> ! {
             syscall::sys_yield();
         }
     }
-
-    // ── Run user-mode test binaries (if enabled) ──
     if enable_tests != 0 {
         // AUDIT-001 / #809 end-to-end probe: cmdtest runs once with the
         // unprivileged account (must be denied) and once as SYSTEM (must not be
         // blocked by the authorization gate).
+        if enable_durability {
+            write_str(b"[neoinit] spawning durability probe\r\n");
+            try_spawn_test_with_args(
+                "C:\\NeoDOS\\System\\Tools\\durability.nxe",
+                "DURABILITY",
+                false,
+                b"DURABILITY",
+            );
+        }
+        if !enable_durability {
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "NEMAUTH-USER", true, b"NEMAUTH");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "NEMAUTH-ADMIN", false, b"NEMAUTH");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "NEMLOAD", false, b"NEMLOAD");
@@ -234,6 +252,7 @@ pub extern "C" fn _start() -> ! {
         try_spawn_test("C:\\System\\Tools\\netsrv.nxe", "NETSRV");
         try_spawn_test("C:\\System\\Tools\\stresscmd.nxe", "STRESSCMD");
         try_spawn_test("C:\\System\\Tools\\shtest.nxe", "SHTEST");
+        }
 
     }
 

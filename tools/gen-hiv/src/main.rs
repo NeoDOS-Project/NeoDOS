@@ -158,7 +158,7 @@ struct HiveResult {
     key_values: BTreeMap<u32, Vec<u32>>,
 }
 
-fn build_default_system_hive(enable_tests: bool, enable_network_test: bool) -> HiveResult {
+fn build_default_system_hive(enable_tests: bool, enable_network_test: bool, enable_durability: bool) -> HiveResult {
     let mut b = HiveBuilder::new();
 
     const _ROOT: u32 = 0;
@@ -243,25 +243,31 @@ fn build_default_system_hive(enable_tests: bool, enable_network_test: bool) -> H
     const _V_NETD_BPATH: u32 = 79;
     const _V_NETD_STYPE: u32 = 80;
     const _V_NETD_DNAME: u32 = 81;
+    const _V_DURABILITY: u32 = 82;
 
-    b.next_idx = 82;
+    b.next_idx = 83;
 
     let tests_val: u32 = if enable_tests { 1 } else { 0 };
     let net_test_val: u32 = if enable_network_test { 1 } else { 0 };
+    // The durability image must not have background services writing to the
+    // volume while the two-boot reset probe is running.
+    let svc_start: u32 = if enable_durability { 4 } else { 2 };
 
     // NeoInit values chain: EnableNetworkTest → EnableTests → AutoStartServices → EnableVT → DefaultShell
     b.add_value(_V_SHELL, "DefaultShell", REG_SZ, b"C:\\Programs\\neoshell.nxe\0", NULL_CELL, _NEO);
     b.add_value(_V_VT, "EnableVT", REG_DWORD, &1u32.to_le_bytes(), _V_SHELL, _NEO);
     b.add_value(_V_AUTO, "AutoStartServices", REG_SZ, b"", _V_VT, _NEO);
     b.add_value(_V_TESTS, "EnableTests", REG_DWORD, &tests_val.to_le_bytes(), _V_AUTO, _NEO);
-    b.add_value(_V_NETTEST, "EnableNetworkTest", REG_DWORD, &net_test_val.to_le_bytes(), _V_TESTS, _NEO);
+    let durability_val: u32 = if enable_durability { 1 } else { 0 };
+    b.add_value(_V_DURABILITY, "EnableDurabilityTest", REG_DWORD, &durability_val.to_le_bytes(), _V_TESTS, _NEO);
+    b.add_value(_V_NETTEST, "EnableNetworkTest", REG_DWORD, &net_test_val.to_le_bytes(), _V_DURABILITY, _NEO);
 
     // Dhcpc values chain: DisplayName → BinaryPath → ImagePath → StartType → RestartPolicy → MaxFailures → Dependencies → Description
     b.add_value(_V_DESC, "Description", REG_SZ, b"DHCP Client Service\0", NULL_CELL, _DHCPC);
     b.add_value(_V_DEPS, "Dependencies", REG_SZ, b"", _V_DESC, _DHCPC);
     b.add_value(_V_MFAIL, "MaxFailures", REG_DWORD, &3u32.to_le_bytes(), _V_DEPS, _DHCPC);
     b.add_value(_V_RPOL, "RestartPolicy", REG_DWORD, &1u32.to_le_bytes(), _V_MFAIL, _DHCPC);
-    b.add_value(_V_STYPE, "StartType", REG_DWORD, &2u32.to_le_bytes(), _V_RPOL, _DHCPC);
+    b.add_value(_V_STYPE, "StartType", REG_DWORD, &svc_start.to_le_bytes(), _V_RPOL, _DHCPC);
     b.add_value(_V_IPATH, "ImagePath", REG_SZ, b"C:\\System\\Tools\\dhcpd.nxe\0", _V_STYPE, _DHCPC);
     b.add_value(_V_BPATH, "BinaryPath", REG_SZ, b"C:\\System\\Tools\\dhcpd.nxe\0", _V_IPATH, _DHCPC);
     b.add_value(_V_DNAME, "DisplayName", REG_SZ, b"DHCP Client\0", _V_BPATH, _DHCPC);
@@ -271,7 +277,7 @@ fn build_default_system_hive(enable_tests: bool, enable_network_test: bool) -> H
     // (the single applier; dhcpd only publishes leases, netcfg is a one-shot
     // CLI). `netcfg` is deliberately NOT a service. See #314/#320/#365.
     b.add_value(_V_NA_BPATH, "BinaryPath", REG_SZ, b"C:\\System\\Tools\\netapplier.nxe\0", NULL_CELL, _NETAPPLIER);
-    b.add_value(_V_NA_STYPE, "StartType", REG_DWORD, &2u32.to_le_bytes(), _V_NA_BPATH, _NETAPPLIER);
+    b.add_value(_V_NA_STYPE, "StartType", REG_DWORD, &svc_start.to_le_bytes(), _V_NA_BPATH, _NETAPPLIER);
     b.add_value(_V_NA_DNAME, "DisplayName", REG_SZ, b"Network Configuration Applier\0", _V_NA_STYPE, _NETAPPLIER);
 
     // netd service: Ring 3 network service layer (identity + state monitoring).
@@ -284,14 +290,14 @@ fn build_default_system_hive(enable_tests: bool, enable_network_test: bool) -> H
     // boot auto-start window; `Demand` (unlike `Disabled`) keeps the service
     // manually startable. This is an integration workaround, NOT a #376 fix.
     b.add_value(_V_NETD_BPATH, "BinaryPath", REG_SZ, b"C:\\System\\Tools\\netd.nxe\0", NULL_CELL, _NETD);
-    b.add_value(_V_NETD_STYPE, "StartType", REG_DWORD, &2u32.to_le_bytes(), _V_NETD_BPATH, _NETD);
+    b.add_value(_V_NETD_STYPE, "StartType", REG_DWORD, &svc_start.to_le_bytes(), _V_NETD_BPATH, _NETD);
     b.add_value(_V_NETD_DNAME, "DisplayName", REG_SZ, b"Network Service\0", _V_NETD_STYPE, _NETD);
 
     // Ntpd service values: DisplayName → BinaryPath → StartType → RestartPolicy → MaxFailures.
     // Persistent NTP/SNTP synchronization daemon. StartType=Auto, restart on crash.
     b.add_value(_V_NTP_MFAIL, "MaxFailures", REG_DWORD, &3u32.to_le_bytes(), NULL_CELL, _NTPD);
     b.add_value(_V_NTP_RPOL, "RestartPolicy", REG_DWORD, &1u32.to_le_bytes(), _V_NTP_MFAIL, _NTPD);
-    b.add_value(_V_NTP_STYPE, "StartType", REG_DWORD, &2u32.to_le_bytes(), _V_NTP_RPOL, _NTPD);
+    b.add_value(_V_NTP_STYPE, "StartType", REG_DWORD, &svc_start.to_le_bytes(), _V_NTP_RPOL, _NTPD);
     b.add_value(_V_NTP_BPATH, "BinaryPath", REG_SZ, b"C:\\System\\Tools\\ntpd.nxe\0", _V_NTP_STYPE, _NTPD);
     b.add_value(_V_NTP_DNAME, "DisplayName", REG_SZ, b"NTP Client\0", _V_NTP_BPATH, _NTPD);
 
@@ -452,6 +458,7 @@ fn main() {
     let mut software = false;
     let mut user = false;
     let mut enable_tests = false;
+    let mut enable_durability = false;
     let mut enable_network_test = false;
     let mut i = 1;
 
@@ -459,6 +466,7 @@ fn main() {
         match args[i].as_str() {
             "--help" | "-h" => { print_usage(); return; }
             "--enable-tests" => enable_tests = true,
+            "--enable-durability" => { enable_tests = true; enable_durability = true; }
             "--enable-network-test" => enable_network_test = true,
             "--software" => software = true,
             "--user" => user = true,
@@ -493,7 +501,7 @@ fn main() {
     } else if software {
         build_default_software_hive()
     } else {
-        build_default_system_hive(enable_tests, enable_network_test)
+        build_default_system_hive(enable_tests, enable_network_test, enable_durability)
     };
     fs::write(&output, &result.data).unwrap_or_else(|e| {
         eprintln!("Error writing {}: {}", output.display(), e);
@@ -540,6 +548,7 @@ fn main() {
             let v = &result.values[vid];
             let display = match v.name.as_str() {
                 "EnableTests" => tests_val.to_string(),
+                "EnableDurabilityTest" => if enable_durability { "1".into() } else { "0".into() },
                 "EnableNetworkTest" => net_test_val.to_string(),
                 _ => v.display.clone(),
             };
