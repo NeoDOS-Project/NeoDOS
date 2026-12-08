@@ -4,15 +4,18 @@
 //! order:
 //!
 //! ```text
-//! VFS  ->  DRIVE  ->  MOUNT_MANAGER  ->  INODE  ->  PAGE_CACHE
-//!      ->  BLOCK_DEVICES
+//! VFS_NAMESPACE -> DRIVE -> MOUNT_MANAGER -> INODE -> PAGE_CACHE
+//!               -> BLOCK_DEVICES
+//!
+//! `PATH_CACHE` and `LOOKUP_CACHE` are leaf locks: they never acquire another
+//! lock and may be taken with or without `VFS_NAMESPACE` (#83 phase 4c).
 //! ```
 //!
 //! `MOUNT_MANAGER` protects the `MountManager` (drive mount points + their Ob
 //! namespace entries) and is only ever acquired while `VFS` is already held
 //! (`vfs_mount_filesystem` / `vfs_unmount_filesystem`) or on its own, so it
 //! ranks directly below `VFS`. Before this rank existed, the unified mount and
-//! unmount paths took `VFS` and `MOUNT_MANAGER` without any lock-order
+//! unmount paths took `VFS_NAMESPACE` and `MOUNT_MANAGER` without any lock-order
 //! bookkeeping (issue #519), so an inversion involving them would have been
 //! invisible to this checker.
 //!
@@ -39,7 +42,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// SCHEDULER -> USER_MEMORY_LOCK
 ///           -> ZOMBIE_QUEUE / KSTACK_QUARANTINE            (siblings)
 ///           -> OB_TABLE -> OB_NAMESPACE
-///           -> VFS -> DRIVE -> MOUNT_MANAGER -> INODE -> PAGE_CACHE
+///           -> VFS_NAMESPACE -> DRIVE -> MOUNT_MANAGER -> INODE -> PAGE_CACHE
 ///           -> BLOCK_DEVICES
 /// ```
 ///
@@ -53,11 +56,11 @@ pub const ZOMBIE_QUEUE: u8 = 10;
 pub const KSTACK_QUARANTINE: u8 = 9;
 pub const OB_TABLE: u8 = 8;
 pub const OB_NAMESPACE: u8 = 7;
-pub const VFS: u8 = 6;
-/// One mounted filesystem (#83 phase 1). Acquired under `VFS` when a caller
+pub const VFS_NAMESPACE: u8 = 6;
+/// One mounted filesystem (#83 phase 1). Acquired under `VFS_NAMESPACE` when a caller
 /// already holds the namespace, or standalone through `with_drive`.
 pub const DRIVE: u8 = 5;
-/// The `MountManager` (drive mount points). Acquired under `VFS`.
+/// The `MountManager` (drive mount points). Acquired under `VFS_NAMESPACE`.
 pub const MOUNT_MANAGER: u8 = 4;
 /// Per-inode read/write lock (phase 3 of #83).
 pub const INODE: u8 = 3;
@@ -129,7 +132,7 @@ pub fn register_tests() {
         // Reset and snapshot; other contexts are parked during tests.
         VIOLATIONS.store(0, Ordering::Relaxed);
         {
-            let _v = Guard::new(VFS);
+            let _v = Guard::new(VFS_NAMESPACE);
             let _d = Guard::new(DRIVE);
             let _m = Guard::new(MOUNT_MANAGER);
             let _i = Guard::new(INODE);
@@ -160,7 +163,7 @@ pub fn register_tests() {
         VIOLATIONS.store(0, Ordering::Relaxed);
         {
             let _p = Guard::new(PAGE_CACHE);
-            let _v = Guard::new(VFS);
+            let _v = Guard::new(VFS_NAMESPACE);
         }
         test_true!(violations() >= 1);
     });
@@ -171,13 +174,13 @@ pub fn register_tests() {
         VIOLATIONS.store(0, Ordering::Relaxed);
         {
             let _m = Guard::new(MOUNT_MANAGER);
-            let _v = Guard::new(VFS);
+            let _v = Guard::new(VFS_NAMESPACE);
         }
         test_true!(violations() >= 1);
         // VFS -> MOUNT_MANAGER is the canonical order and must stay clean.
         VIOLATIONS.store(0, Ordering::Relaxed);
         {
-            let _v = Guard::new(VFS);
+            let _v = Guard::new(VFS_NAMESPACE);
             let _m = Guard::new(MOUNT_MANAGER);
         }
         test_eq!(violations(), 0);
@@ -233,7 +236,7 @@ pub fn register_tests() {
         test_true!(violations() >= 1);
         VIOLATIONS.store(0, Ordering::Relaxed);
         {
-            let _v = Guard::new(VFS);
+            let _v = Guard::new(VFS_NAMESPACE);
             let _d = Guard::new(DRIVE);
             let _i = Guard::new(INODE);
         }

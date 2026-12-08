@@ -1,10 +1,10 @@
 # VFS per-drive locking (#83) — v0.52 design
 
-**Status:** phases 1-4b implemented: `DriveHandle`, `with_drive`, phased
-`resolve_path`, per-inode locks, a shareable read path (`FileSystem:
-Send + Sync`, reads use `&self`, drives use an `RwLock`) and phased mutation
-paths. The global VFS mutex now only guards in-memory metadata/caches;
-splitting those into the namespace lock is phase 4c.
+**Status:** all phases implemented (1-4c): `DriveHandle`, `with_drive`,
+phased `resolve_path`, per-inode locks, a shareable read path, phased
+mutations and independent path/lookup cache locks. `VFS` is now the
+`VFS_NAMESPACE` lock (drives/mounts/aliases); the monolithic VFS mutex is
+gone.
 **Issue:** #83.
 **Companion:** [`vfs-lock-contention-83-report.md`](vfs-lock-contention-83-report.md)
 and [`vfs-lock-contention-83-baseline.md`](vfs-lock-contention-83-baseline.md).

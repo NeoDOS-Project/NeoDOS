@@ -467,7 +467,7 @@ pub fn register_service_tests() {
     test_case!("process_create_malicious_elf_rejects_and_frees_slot", {
         // #762: a PT_LOAD that leaves the process slot must be rejected and the
         // reserved user slot released — no Ring 0 write, no slot leak.
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let test_file = "C:\\Temp\\_BADELF.NXE";
         let vaddr = crate::arch::x64::paging::USER_BASE
             + crate::arch::x64::paging::MAX_BIN_SIZE - 8;  // ends in the stack
@@ -496,7 +496,7 @@ pub fn register_service_tests() {
     test_case!("process_create_loads_real_userbin_image", {
         // #762 regression: a real Ring 3 image still loads into its process
         // slot with the region-bounded loader (copy only, no Ring 3 execution).
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let bytes = crate::globals::with_vfs(|vfs| -> Option<alloc::vec::Vec<u8>> {
             let (drive, node) = vfs.resolve_path("C:\\Programs\\coredir.nxe").ok()?;
             if node.size == 0 { return None; }

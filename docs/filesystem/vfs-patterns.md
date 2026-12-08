@@ -409,21 +409,28 @@ crate::globals::with_vfs(|vfs| {
 
 ## Synchronization Model
 
-The filesystem stack is protected by three global spinlocks declared in
-`infra/globals.rs`:
+The filesystem stack no longer has a single VFS mutex. Synchronization is
+split by responsibility:
 
 ```rust
-pub static BLOCK_DEVICES: Mutex<BlockDeviceManager> = ...;
+pub static VFS_NAMESPACE: Mutex<Vfs> = ...;      // drives, mounts, aliases
+pub static PATH_CACHE: Mutex<PathCacheState> = ...;   // leaf
+pub static LOOKUP_CACHE: Mutex<LookupCacheState> = ...; // leaf
+// each DriveHandle: RwLock<Box<dyn FileSystem>> + striped inode RwLocks
 pub static PAGE_CACHE: Mutex<PageCache> = ...;
-pub static VFS: Mutex<crate::fs::vfs::Vfs> = ...;
+pub static BLOCK_DEVICES: Mutex<BlockDeviceManager> = ...;
 ```
 
 The canonical acquisition order is enforced by the diagnostic lock-order
 checker (`infra/lock_order.rs`) and must be respected by every caller:
 
 ```text
-VFS  ->  MOUNT_MANAGER  ->  PAGE_CACHE  ->  BLOCK_DEVICES
+VFS_NAMESPACE -> DRIVE -> MOUNT_MANAGER -> INODE -> PAGE_CACHE
+              -> BLOCK_DEVICES
 ```
+
+`PATH_CACHE` and `LOOKUP_CACHE` are leaf locks: they never acquire another
+lock, so they can be taken with or without `VFS_NAMESPACE`.
 
 `MOUNT_MANAGER` (`fs/vfs/mount.rs`) is acquired only under `VFS` (unified
 mount/unmount) or on its own.
@@ -458,31 +465,23 @@ tag a caller for the #345 VFS owner/waiter diagnostics.
 
 ### Status of the global `VFS` lock (#83)
 
-The single `VFS` mutex is retained after the v0.51 review: the `FileSystem`
-trait is `&mut self` and `Vfs` owns the drive objects, so per-drive locking
-requires a `with_drive` API change plus compound-operation atomicity rules.
-Phases 1-2 are now implemented: each drive is an `Arc<DriveHandle>` with its
-own lock, `with_drive` clones the handle under a short `VFS` section and runs
-the operation without the global lock, and the lock order includes
-`DRIVE`/`INODE`. `resolve_path` snapshots the namespace, walks the drive
-outside `VFS`, and revalidates the namespace generation before publishing a
-cache entry (one retry, then whole-VFS fallback). Phase 3 adds
-`globals::{read,write,stat,readdir,*_xattr}`: the drive handle is cloned under
-a short VFS section, operations take the per-drive lock plus a striped inode
-read/write lock, and cache invalidation runs after both are dropped. The drive
-mutex still serializes writes. Phase 4a makes the read path shareable:
-`FileSystem` is `Send + Sync`, `read`/`stat`/xattr-get take `&self`, and
-`DriveHandle` uses an `RwLock`, so concurrent readers run in parallel while
-writers take the write side. Phase 4b moves create/mkdir/remove/rename/sync/
-label off the global mutex too: they resolve the parent with the phased walk
-and mutate under the drive lock. The global `VFS` mutex now protects only
-in-memory metadata/caches; splitting those is 4c.
-Moreover, every file operation still funnels through the single global
-`BLOCK_DEVICES` and one synchronous device, so removing the `VFS` lock alone
-would not increase throughput. The design and evidence are recorded in
-`docs/investigation/vfs-lock-contention-83-report.md`; the per-drive split is
-the v0.52 follow-up, with the ownership/API and phased migration recorded in
-[`vfs-per-drive-83-design.md`](../investigation/vfs-per-drive-83-design.md).
+The single `VFS` mutex is gone. Phases 1-4c replaced it with:
+
+- `Arc<DriveHandle>` per drive, an `RwLock<Box<dyn FileSystem>>` and striped
+  inode read/write locks;
+- a phased `resolve_path` (namespace snapshot, drive walk, generation
+  revalidation, one retry, fallback) and phased mutations;
+- `globals::{read,write,stat,readdir,*_xattr}` and
+  `mkdir/create/remove/rename/sync/label` paths that never hold the namespace
+  lock across filesystem I/O;
+- `VFS_NAMESPACE` for drives/mounts/aliases, with `PATH_CACHE` and
+  `LOOKUP_CACHE` as independent leaf locks.
+
+The remaining serialization is the device itself (`PAGE_CACHE` /
+`BLOCK_DEVICES`) and the namespace lock for mount/alias changes. A throughput
+benchmark is still limited by the single synchronous device; the concurrency
+tests cover parallel drive reads, inode readers vs writer, and cache access
+with the namespace lock held.
 
 ---
 

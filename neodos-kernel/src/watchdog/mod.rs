@@ -364,7 +364,7 @@ pub fn register_watchdog_tests() {
     // the lock held, `try_with_vfs` must return `Err` immediately; the old
     // blocking `with_vfs` would deadlock the tester's own thread here.
     test_case!("watchdog_try_with_vfs_is_non_blocking", {
-        let guard = crate::globals::VFS.lock();
+        let guard = crate::globals::VFS_NAMESPACE.lock();
         let res = crate::globals::try_with_vfs(|_| ());
         drop(guard);
         test_true!(res.is_err());

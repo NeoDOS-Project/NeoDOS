@@ -216,7 +216,7 @@ fn phased_race_hook() {
     let action = PHASED_RESOLVE_RACE.swap(0, Ordering::SeqCst);
     match action {
         1 => {
-            crate::globals::with_vfs(|vfs| vfs.invalidate_path_cache());
+            PATH_CACHE.lock().invalidate();
         }
         2 => {
             let _ = crate::globals::with_vfs(|vfs| vfs.unmount('Y'));
@@ -257,6 +257,7 @@ const EMPTY_LOOKUP: LookupEntry = LookupEntry {
 const PATH_CACHE_CAPACITY: usize = 64;
 const PATH_CACHE_MAX: usize = 260;
 
+#[derive(Clone, Copy)]
 enum PathCacheHit {
     Found(usize, VfsNode),
     NotFound,
@@ -286,6 +287,292 @@ const EMPTY_PATH: PathEntry = PathEntry {
     expires: 0,
     valid: false,
 };
+
+/// Full-path cache, kept outside the namespace lock (#83 phase 4c).
+struct PathCacheState {
+    paths: [PathEntry; PATH_CACHE_CAPACITY],
+    generation: u32,
+    clock: u32,
+    limit: usize,
+    ttl: u32,
+    hits: u64,
+    misses: u64,
+}
+
+impl PathCacheState {
+    const fn new() -> Self {
+        Self {
+            paths: [EMPTY_PATH; PATH_CACHE_CAPACITY],
+            generation: 0,
+            clock: 0,
+            limit: PATH_CACHE_CAPACITY,
+            ttl: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn next_tick(&mut self) -> u32 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn invalidate_inode(&mut self, drive_idx: usize, inode: u32) {
+        for e in self.paths.iter_mut().take(self.limit) {
+            if e.valid && e.drive as usize == drive_idx && e.node.inode == inode {
+                e.valid = false;
+            }
+        }
+    }
+
+    fn entry_matches(e: &PathEntry, path: &[u8], gen: u32) -> bool {
+        e.valid
+            && e.generation == gen
+            && e.len as usize == path.len()
+            && &e.path[..path.len()] == path
+    }
+
+    fn get(&mut self, path: &str) -> Option<PathCacheHit> {
+        if self.limit == 0 {
+            return None;
+        }
+        let bytes = path.as_bytes();
+        if bytes.len() > PATH_CACHE_MAX {
+            return None;
+        }
+        let gen = self.generation;
+        let clock = self.clock;
+        let mut hit = None;
+        for (i, e) in self.paths.iter().take(self.limit).enumerate() {
+            if Self::entry_matches(e, bytes, gen) {
+                if self.ttl != 0 && clock >= e.expires {
+                    self.paths[i].valid = false;
+                    hit = None;
+                } else {
+                    hit = Some((i, e.drive as usize, e.node, e.found));
+                }
+                break;
+            }
+        }
+        match hit {
+            Some((i, drive, node, found)) => {
+                self.hits += 1;
+                let tick = self.next_tick();
+                self.paths[i].tick = tick;
+                if found {
+                    Some(PathCacheHit::Found(drive, node))
+                } else {
+                    Some(PathCacheHit::NotFound)
+                }
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
+        }
+    }
+
+    fn put(&mut self, drive_idx: usize, path: &str, node: Option<VfsNode>) {
+        if self.limit == 0 {
+            return;
+        }
+        let bytes = path.as_bytes();
+        if bytes.len() > PATH_CACHE_MAX {
+            return;
+        }
+        let gen = self.generation;
+        let mut existing = None;
+        let mut invalid = None;
+        let mut lru_idx = 0usize;
+        let mut lru_tick = u32::MAX;
+        for (i, e) in self.paths.iter().take(self.limit).enumerate() {
+            if !e.valid || e.generation != gen {
+                if invalid.is_none() {
+                    invalid = Some(i);
+                }
+                continue;
+            }
+            if Self::entry_matches(e, bytes, gen) {
+                existing = Some(i);
+                break;
+            }
+            if e.tick < lru_tick {
+                lru_tick = e.tick;
+                lru_idx = i;
+            }
+        }
+        let idx = existing.or(invalid).unwrap_or(lru_idx);
+        let mut path_buf = [0u8; PATH_CACHE_MAX];
+        path_buf[..bytes.len()].copy_from_slice(bytes);
+        let tick = self.next_tick();
+        self.paths[idx] = PathEntry {
+            drive: drive_idx as u8,
+            len: bytes.len() as u16,
+            path: path_buf,
+            node: node.unwrap_or(VfsNode { inode: 0, mode: 0, size: 0 }),
+            found: node.is_some(),
+            generation: gen,
+            tick,
+            expires: tick.wrapping_add(self.ttl),
+            valid: true,
+        };
+    }
+}
+
+pub static PATH_CACHE: spin::Mutex<PathCacheState> = spin::Mutex::new(PathCacheState::new());
+
+/// Lookup cache, kept outside the namespace lock (#83 phase 4c).
+struct LookupCacheState {
+    entries: [LookupEntry; LOOKUP_CACHE_CAPACITY],
+    generations: [u32; 26],
+    clock: u32,
+    limit: usize,
+    hits: u64,
+    misses: u64,
+}
+
+impl LookupCacheState {
+    const fn new() -> Self {
+        Self {
+            entries: [EMPTY_LOOKUP; LOOKUP_CACHE_CAPACITY],
+            generations: [0; 26],
+            clock: 0,
+            limit: LOOKUP_CACHE_CAPACITY,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn next_tick(&mut self) -> u32 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn invalidate_drive(&mut self, drive_idx: usize) {
+        if let Some(gen) = self.generations.get_mut(drive_idx) {
+            *gen = gen.wrapping_add(1);
+        }
+    }
+
+    fn invalidate_all(&mut self) {
+        for gen in &mut self.generations {
+            *gen = gen.wrapping_add(1);
+        }
+    }
+
+    fn invalidate_inode(&mut self, drive_idx: usize, inode: u32) {
+        let gen = match self.generations.get(drive_idx) {
+            Some(g) => *g,
+            None => return,
+        };
+        for e in self.entries.iter_mut().take(self.limit) {
+            if e.valid
+                && e.generation == gen
+                && e.drive as usize == drive_idx
+                && e.node.inode == inode
+            {
+                e.valid = false;
+            }
+        }
+    }
+
+    fn entry_matches(e: &LookupEntry, drive_idx: usize, parent: u32, name: &[u8], gen: u32) -> bool {
+        e.valid
+            && e.generation == gen
+            && e.drive as usize == drive_idx
+            && e.parent == parent
+            && e.name_len as usize == name.len()
+            && &e.name[..name.len()] == name
+    }
+
+    fn get(&mut self, drive_idx: usize, parent: u32, name: &str) -> Option<VfsNode> {
+        if self.limit == 0 {
+            return None;
+        }
+        let bytes = name.as_bytes();
+        if bytes.len() > NAME_MAX {
+            return None;
+        }
+        let gen = match self.generations.get(drive_idx) {
+            Some(g) => *g,
+            None => return None,
+        };
+        let mut found = None;
+        for i in 0..self.limit {
+            if Self::entry_matches(&self.entries[i], drive_idx, parent, bytes, gen) {
+                found = Some((i, self.entries[i].node));
+                break;
+            }
+        }
+        if let Some((i, node)) = found {
+            self.hits += 1;
+            let tick = self.next_tick();
+            self.entries[i].tick = tick;
+            return Some(node);
+        }
+        self.misses += 1;
+        None
+    }
+
+    fn put(&mut self, drive_idx: usize, parent: u32, name: &str, node: VfsNode) {
+        if self.limit == 0 {
+            return;
+        }
+        let bytes = name.as_bytes();
+        if bytes.len() > NAME_MAX {
+            return;
+        }
+        let gen = match self.generations.get(drive_idx) {
+            Some(g) => *g,
+            None => return,
+        };
+        let mut existing = None;
+        let mut invalid = None;
+        let mut lru_idx = 0usize;
+        let mut lru_tick = u32::MAX;
+        for (i, e) in self.entries.iter().take(self.limit).enumerate() {
+            if !e.valid || e.generation != gen {
+                if invalid.is_none() {
+                    invalid = Some(i);
+                }
+                continue;
+            }
+            if Self::entry_matches(e, drive_idx, parent, bytes, gen) {
+                existing = Some(i);
+                break;
+            }
+            if e.tick < lru_tick {
+                lru_tick = e.tick;
+                lru_idx = i;
+            }
+        }
+        let idx = existing.or(invalid).unwrap_or(lru_idx);
+        let mut name_buf = [0u8; NAME_MAX];
+        name_buf[..bytes.len()].copy_from_slice(bytes);
+        let tick = self.next_tick();
+        self.entries[idx] = LookupEntry {
+            drive: drive_idx as u8,
+            parent,
+            name_len: bytes.len() as u8,
+            name: name_buf,
+            node,
+            generation: gen,
+            tick,
+            valid: true,
+        };
+    }
+}
+
+pub static LOOKUP_CACHE: spin::Mutex<LookupCacheState> =
+    spin::Mutex::new(LookupCacheState::new());
+
+/// Phased-lookup retries (kept outside the namespace lock).
+pub static PHASED_RETRIES: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
 
 /// One mounted drive. The filesystem object is owned by a spin mutex so a
 /// caller can clone the `Arc` under `VFS` and operate on the drive without the
@@ -411,25 +698,8 @@ pub struct Vfs {
     pub drives: [Option<Arc<DriveHandle>>; 26],
     mounts: [Option<Mount>; MAX_SUBDIR_MOUNTS],
     mount_count: usize,
-    /// `(drive,parent,name) -> node` cache (#84). Per-drive generations make
-    /// invalidation O(1) after a structural change.
-    lookup: [LookupEntry; LOOKUP_CACHE_CAPACITY],
-    generations: [u32; 26],
     /// Drive aliases (subst): source letter -> physical target drive (#77).
     aliases: [Option<u8>; 26],
-    /// Full-path cache (#85): canonical/literal path -> final node.
-    paths: [PathEntry; PATH_CACHE_CAPACITY],
-    path_generation: u32,
-    phased_retries: u32,
-    path_clock: u32,
-    path_limit: usize,
-    path_ttl: u32,
-    path_hits: u64,
-    path_misses: u64,
-    lookup_clock: u32,
-    lookup_limit: usize,
-    lookup_hits: u64,
-    lookup_misses: u64,
 }
 
 impl Vfs {
@@ -442,6 +712,15 @@ impl Vfs {
         None
     }
 
+    /// Fresh VFS with isolated cache state. Test-only: with the caches moved
+    /// out of the namespace lock (#83 phase 4c) local test instances would
+    /// otherwise share limits/stats with the kernel instance.
+    pub fn new_test() -> Self {
+        *PATH_CACHE.lock() = PathCacheState::new();
+        *LOOKUP_CACHE.lock() = LookupCacheState::new();
+        Self::new()
+    }
+
     pub const fn new() -> Self {
         const NONE_DRIVE: Option<Arc<DriveHandle>> = None;
         const NONE_MOUNT: Option<Mount> = None;
@@ -449,21 +728,7 @@ impl Vfs {
             drives: [NONE_DRIVE; 26],
             mounts: [NONE_MOUNT; MAX_SUBDIR_MOUNTS],
             mount_count: 0,
-            lookup: [EMPTY_LOOKUP; LOOKUP_CACHE_CAPACITY],
-            generations: [0; 26],
             aliases: [None; 26],
-            paths: [EMPTY_PATH; PATH_CACHE_CAPACITY],
-            path_generation: 0,
-            phased_retries: 0,
-            path_clock: 0,
-            path_limit: PATH_CACHE_CAPACITY,
-            path_ttl: 0,
-            path_hits: 0,
-            path_misses: 0,
-            lookup_clock: 0,
-            lookup_limit: LOOKUP_CACHE_CAPACITY,
-            lookup_hits: 0,
-            lookup_misses: 0,
         }
     }
 
@@ -482,63 +747,60 @@ impl Vfs {
         Some(self.drive_handle(idx)?.lock_read())
     }
 
-    // ── Path cache (#85) ───────────────────────────────────────────
-
-    fn next_path_tick(&mut self) -> u32 {
-        self.path_clock = self.path_clock.wrapping_add(1);
-        self.path_clock
-    }
+    // ── Path cache (#85, separate lock since #83 phase 4c) ─────────
 
     pub fn path_cache_limit(&self) -> usize {
-        self.path_limit
+        PATH_CACHE.lock().limit
     }
 
-    /// Resize the path cache (0 disables it); any change drops all entries.
     pub fn set_path_cache_limit(&mut self, max: usize) {
+        let mut cache = PATH_CACHE.lock();
         let max = max.min(PATH_CACHE_CAPACITY);
-        if max != self.path_limit {
-            self.path_limit = max;
-            self.invalidate_path_cache();
+        if max != cache.limit {
+            cache.limit = max;
+            cache.invalidate();
         }
     }
 
-    /// TTL in resolution ticks for path entries (0 = no expiry).
     pub fn set_path_cache_ttl(&mut self, ticks: u32) {
-        self.path_ttl = ticks;
-        self.invalidate_path_cache();
+        let mut cache = PATH_CACHE.lock();
+        cache.ttl = ticks;
+        cache.invalidate();
     }
 
     pub fn path_cache_ttl(&self) -> u32 {
-        self.path_ttl
+        PATH_CACHE.lock().ttl
     }
 
     pub fn path_cache_stats(&self) -> (u64, u64) {
-        (self.path_hits, self.path_misses)
+        let cache = PATH_CACHE.lock();
+        (cache.hits, cache.misses)
     }
 
     pub fn reset_path_cache_stats(&mut self) {
-        self.path_hits = 0;
-        self.path_misses = 0;
+        let mut cache = PATH_CACHE.lock();
+        cache.hits = 0;
+        cache.misses = 0;
     }
 
     /// Drop every cached path after a namespace change.
     pub fn invalidate_path_cache(&mut self) {
-        self.path_generation = self.path_generation.wrapping_add(1);
+        PATH_CACHE.lock().invalidate();
     }
 
     /// Current namespace generation (mount/unmount/alias/cache invalidations).
     pub fn namespace_generation(&self) -> u32 {
-        self.path_generation
+        PATH_CACHE.lock().generation
     }
 
     /// Number of phased lookups restarted because the namespace changed while
     /// the drive was walked outside the VFS lock (#83 phase 2).
     pub fn phased_retries(&self) -> u32 {
-        self.phased_retries
+        PHASED_RETRIES.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     fn note_phased_retry(&mut self) {
-        self.phased_retries = self.phased_retries.saturating_add(1);
+        PHASED_RETRIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// Copy the drive handles, aliases and subdirectory mounts so a phased
@@ -562,7 +824,7 @@ impl Vfs {
             }
         }
         NamespaceSnapshot {
-            generation: self.path_generation,
+            generation: PATH_CACHE.lock().generation,
             handles,
             physical,
             mounts,
@@ -571,145 +833,62 @@ impl Vfs {
     }
 
     fn invalidate_path_inode(&mut self, drive_idx: usize, inode: u32) {
-        for e in self.paths.iter_mut().take(self.path_limit) {
-            if e.valid && e.drive as usize == drive_idx && e.node.inode == inode {
-                e.valid = false;
-            }
-        }
-    }
-
-    fn path_entry_matches(e: &PathEntry, path: &[u8], gen: u32) -> bool {
-        e.valid && e.generation == gen && e.len as usize == path.len() && &e.path[..path.len()] == path
+        PATH_CACHE.lock().invalidate_inode(drive_idx, inode);
     }
 
     fn path_cache_get(&mut self, path: &str) -> Option<PathCacheHit> {
-        if self.path_limit == 0 {
-            return None;
-        }
-        let bytes = path.as_bytes();
-        if bytes.len() > PATH_CACHE_MAX {
-            return None;
-        }
-        let gen = self.path_generation;
-        let clock = self.path_clock;
-        let mut hit = None;
-        for (i, e) in self.paths.iter().take(self.path_limit).enumerate() {
-            if Self::path_entry_matches(e, bytes, gen) {
-                if self.path_ttl != 0 && clock >= e.expires {
-                    // Expired: drop it and treat as a miss.
-                    self.paths[i].valid = false;
-                    hit = None;
-                } else {
-                    hit = Some((i, e.drive as usize, e.node, e.found));
-                }
-                break;
-            }
-        }
-        match hit {
-            Some((i, drive, node, found)) => {
-                self.path_hits += 1;
-                let tick = self.next_path_tick();
-                self.paths[i].tick = tick;
-                if found {
-                    Some(PathCacheHit::Found(drive, node))
-                } else {
-                    Some(PathCacheHit::NotFound)
-                }
-            }
-            None => {
-                self.path_misses += 1;
-                None
-            }
-        }
+        PATH_CACHE.lock().get(path)
     }
 
     fn path_cache_put(&mut self, drive_idx: usize, path: &str, node: Option<VfsNode>) {
-        if self.path_limit == 0 {
-            return;
-        }
-        let bytes = path.as_bytes();
-        if bytes.len() > PATH_CACHE_MAX {
-            return;
-        }
-        let gen = self.path_generation;
-        let mut existing = None;
-        let mut invalid = None;
-        let mut lru_idx = 0usize;
-        let mut lru_tick = u32::MAX;
-        for (i, e) in self.paths.iter().take(self.path_limit).enumerate() {
-            if !e.valid || e.generation != gen {
-                if invalid.is_none() { invalid = Some(i); }
-                continue;
-            }
-            if Self::path_entry_matches(e, bytes, gen) {
-                existing = Some(i);
-                break;
-            }
-            if e.tick < lru_tick {
-                lru_tick = e.tick;
-                lru_idx = i;
-            }
-        }
-        let idx = existing.or(invalid).unwrap_or(lru_idx);
-        let mut path_buf = [0u8; PATH_CACHE_MAX];
-        path_buf[..bytes.len()].copy_from_slice(bytes);
-        let tick = self.next_path_tick();
-        self.paths[idx] = PathEntry {
-            drive: drive_idx as u8,
-            len: bytes.len() as u16,
-            path: path_buf,
-            node: node.unwrap_or(VfsNode { inode: 0, mode: 0, size: 0 }),
-            found: node.is_some(),
-            generation: gen,
-            tick,
-            expires: tick.wrapping_add(self.path_ttl),
-            valid: true,
-        };
+        PATH_CACHE.lock().put(drive_idx, path, node);
     }
 
-    // ── Lookup cache (#84) ─────────────────────────────────────────
-
-    fn next_lookup_tick(&mut self) -> u32 {
-        self.lookup_clock = self.lookup_clock.wrapping_add(1);
-        self.lookup_clock
-    }
+    // ── Lookup cache (#84, separate lock since #83 phase 4c) ───────
 
     /// Maximum number of cache entries (0 disables the cache).
     pub fn lookup_cache_limit(&self) -> usize {
-        self.lookup_limit
+        LOOKUP_CACHE.lock().limit
     }
 
     /// Resize the cache. Any change drops all entries so a smaller limit can
     /// never leave stale hits behind.
     pub fn set_lookup_cache_limit(&mut self, max: usize) {
+        let mut cache = LOOKUP_CACHE.lock();
         let max = max.min(LOOKUP_CACHE_CAPACITY);
-        if max != self.lookup_limit {
-            self.lookup_limit = max;
-            self.invalidate_all_lookup();
+        if max != cache.limit {
+            cache.limit = max;
+            cache.invalidate_all();
         }
     }
 
     /// `(hits, misses)` since boot (or the last reset).
     pub fn lookup_cache_stats(&self) -> (u64, u64) {
-        (self.lookup_hits, self.lookup_misses)
+        let cache = LOOKUP_CACHE.lock();
+        (cache.hits, cache.misses)
     }
 
     pub fn reset_lookup_cache_stats(&mut self) {
-        self.lookup_hits = 0;
-        self.lookup_misses = 0;
+        let mut cache = LOOKUP_CACHE.lock();
+        cache.hits = 0;
+        cache.misses = 0;
     }
 
     /// Drop every cached lookup for one drive (mount/unmount, rename, ...).
     pub fn invalidate_lookup_drive(&mut self, drive_idx: usize) {
-        if let Some(gen) = self.generations.get_mut(drive_idx) {
-            *gen = gen.wrapping_add(1);
-        }
+        LOOKUP_CACHE.lock().invalidate_drive(drive_idx);
     }
 
     fn invalidate_all_lookup(&mut self) {
-        for gen in &mut self.generations {
-            *gen = gen.wrapping_add(1);
-        }
+        LOOKUP_CACHE.lock().invalidate_all();
+    }
+
+    fn lookup_cache_get(&mut self, drive_idx: usize, parent: u32, name: &str) -> Option<VfsNode> {
+        LOOKUP_CACHE.lock().get(drive_idx, parent, name)
+    }
+
+    fn lookup_cache_put(&mut self, drive_idx: usize, parent: u32, name: &str, node: VfsNode) {
+        LOOKUP_CACHE.lock().put(drive_idx, parent, name, node);
     }
 
     /// Physical drive behind `idx`: a subst alias points at a mounted drive.
@@ -797,109 +976,7 @@ impl Vfs {
 
     /// Drop entries for one inode (a write changes its cached size).
     fn invalidate_lookup_inode(&mut self, drive_idx: usize, inode: u32) {
-        let gen = match self.generations.get(drive_idx) {
-            Some(g) => *g,
-            None => return,
-        };
-        for e in self.lookup.iter_mut().take(self.lookup_limit) {
-            if e.valid && e.generation == gen && e.drive as usize == drive_idx && e.node.inode == inode {
-                e.valid = false;
-            }
-        }
-    }
-
-    fn lookup_entry_matches(
-        e: &LookupEntry,
-        drive_idx: usize,
-        parent: u32,
-        name: &[u8],
-        gen: u32,
-    ) -> bool {
-        e.valid
-            && e.generation == gen
-            && e.drive as usize == drive_idx
-            && e.parent == parent
-            && e.name_len as usize == name.len()
-            && &e.name[..name.len()] == name
-    }
-
-    fn lookup_cache_get(&mut self, drive_idx: usize, parent: u32, name: &str) -> Option<VfsNode> {
-        if self.lookup_limit == 0 {
-            return None;
-        }
-        let bytes = name.as_bytes();
-        if bytes.len() > NAME_MAX {
-            return None;
-        }
-        let gen = match self.generations.get(drive_idx) {
-            Some(g) => *g,
-            None => return None,
-        };
-        let mut hit = None;
-        for (i, e) in self.lookup.iter().take(self.lookup_limit).enumerate() {
-            if Self::lookup_entry_matches(e, drive_idx, parent, bytes, gen) {
-                hit = Some((i, e.node));
-                break;
-            }
-        }
-        match hit {
-            Some((i, node)) => {
-                self.lookup_hits += 1;
-                let tick = self.next_lookup_tick();
-                self.lookup[i].tick = tick;
-                Some(node)
-            }
-            None => {
-                self.lookup_misses += 1;
-                None
-            }
-        }
-    }
-
-    fn lookup_cache_put(&mut self, drive_idx: usize, parent: u32, name: &str, node: VfsNode) {
-        if self.lookup_limit == 0 {
-            return;
-        }
-        let bytes = name.as_bytes();
-        if bytes.len() > NAME_MAX {
-            return;
-        }
-        let gen = match self.generations.get(drive_idx) {
-            Some(g) => *g,
-            None => return,
-        };
-        let mut existing = None;
-        let mut invalid = None;
-        let mut lru_idx = 0usize;
-        let mut lru_tick = u32::MAX;
-        for (i, e) in self.lookup.iter().take(self.lookup_limit).enumerate() {
-            if !e.valid || e.generation != gen {
-                if invalid.is_none() { invalid = Some(i); }
-                continue;
-            }
-            if Self::lookup_entry_matches(e, drive_idx, parent, bytes, gen) {
-                existing = Some(i);
-                break;
-            }
-            if e.tick < lru_tick {
-                lru_tick = e.tick;
-                lru_idx = i;
-            }
-        }
-        let idx = existing.or(invalid).unwrap_or(lru_idx);
-        let mut name_buf = [0u8; NAME_MAX];
-        name_buf[..bytes.len()].copy_from_slice(bytes);
-        let tick = self.next_lookup_tick();
-        self.lookup[idx] = LookupEntry {
-            drive: drive_idx as u8,
-            parent,
-            name_len: bytes.len() as u8,
-            name: name_buf,
-            node,
-            generation: gen,
-            tick,
-            valid: true,
-        };
+        LOOKUP_CACHE.lock().invalidate_inode(drive_idx, inode);
     }
 
     pub fn drive_index(letter: char) -> Option<usize> {
@@ -1479,9 +1556,8 @@ fn walk_components_phased(
             _ => {}
         }
 
-        let node = match crate::globals::with_vfs(|vfs| {
-            vfs.lookup_cache_get(drive_idx, inode, comp)
-        }) {
+        let cached = { LOOKUP_CACHE.lock().get(drive_idx, inode, comp) };
+        let node = match cached {
             Some(node) => node,
             None => {
                 let handle = snap
@@ -1492,9 +1568,7 @@ fn walk_components_phased(
                 let mut fs = handle.lock();
                 let node = fs.lookup(inode, comp)?;
                 drop(fs);
-                crate::globals::with_vfs(|vfs| {
-                    vfs.lookup_cache_put(drive_idx, inode, comp, node)
-                });
+                LOOKUP_CACHE.lock().put(drive_idx, inode, comp, node);
                 node
             }
         };
@@ -1554,7 +1628,8 @@ fn walk_path_phased(
 }
 
 fn resolve_path_exact_phased(path: &str) -> Result<(usize, VfsNode), VfsError> {
-    if let Some(hit) = crate::globals::with_vfs(|vfs| vfs.path_cache_get(path)) {
+    let path_hit = { PATH_CACHE.lock().get(path) };
+    if let Some(hit) = path_hit {
         match hit {
             PathCacheHit::Found(drive, node) => return Ok((drive, node)),
             PathCacheHit::NotFound => return Err(VfsError::NotFound),
@@ -1565,18 +1640,20 @@ fn resolve_path_exact_phased(path: &str) -> Result<(usize, VfsNode), VfsError> {
         let snap = crate::globals::with_vfs(|vfs| vfs.namespace_snapshot());
         let result = walk_path_phased(&snap, path);
         phased_race_hook();
-        let published = crate::globals::with_vfs(|vfs| {
-            if vfs.namespace_generation() != snap.generation {
-                vfs.note_phased_retry();
-                return false;
+        let published = {
+            let mut cache = PATH_CACHE.lock();
+            if cache.generation != snap.generation {
+                PHASED_RETRIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                false
+            } else {
+                match &result {
+                    Ok((drive, node)) => cache.put(*drive, path, Some(*node)),
+                    Err(VfsError::NotFound) => cache.put(0, path, None),
+                    _ => {}
+                }
+                true
             }
-            match &result {
-                Ok((drive, node)) => vfs.path_cache_put(*drive, path, Some(*node)),
-                Err(VfsError::NotFound) => vfs.path_cache_put(0, path, None),
-                _ => {}
-            }
-            true
-        });
+        };
         if published {
             return result;
         }
@@ -1623,10 +1700,8 @@ fn phased_parent<'a>(
 }
 
 fn phased_invalidate(drive_idx: usize) {
-    crate::globals::with_vfs(|vfs| {
-        vfs.invalidate_lookup_drive(drive_idx);
-        vfs.invalidate_path_cache();
-    });
+    LOOKUP_CACHE.lock().invalidate_drive(drive_idx);
+    PATH_CACHE.lock().invalidate();
 }
 
 pub fn mkdir_path(path: &str) -> Result<VfsNode, VfsError> {
@@ -1748,7 +1823,7 @@ pub fn register_lookup_cache_tests() {
         let io = IoStack::new(dev_id);
         mkfs_ne2(&io, 256, label).unwrap();
         let fs = NeoDosFsV2::new(io).unwrap();
-        let mut vfs = Vfs::new();
+        let mut vfs = Vfs::new_test();
         vfs.mount('C', Box::new(fs)).unwrap();
         (vfs, dev_id)
     }
@@ -1989,6 +2064,20 @@ pub fn register_lookup_cache_tests() {
         crate::globals::with_vfs(|vfs| vfs.mount('Y', Box::new(fs))).unwrap();
         dev_id
     }
+
+    crate::test_case!("vfs_caches_do_not_require_namespace_lock", {
+        // #83 phase 4c: both caches are leaf locks independent of VFS_NAMESPACE.
+        let _ns = crate::globals::VFS_NAMESPACE.lock();
+        let node = VfsNode { inode: 7, mode: MODE_FILE, size: 3 };
+        PATH_CACHE.lock().put(24, "Y:\\X.TXT", Some(node));
+        crate::test_true!(matches!(
+            PATH_CACHE.lock().get("Y:\\X.TXT"),
+            Some(PathCacheHit::Found(24, n)) if n.inode == 7
+        ));
+        LOOKUP_CACHE.lock().put(24, 1, "A.TXT", node);
+        crate::test_eq!(LOOKUP_CACHE.lock().get(24, 1, "A.TXT").unwrap().inode, 7);
+        PATH_CACHE.lock().invalidate();
+    });
 
     crate::test_case!("vfs_drive_read_lock_allows_parallel_reads", {
         use crate::fs::neodos_v2::{mkfs_ne2, NeoDosFsV2};
