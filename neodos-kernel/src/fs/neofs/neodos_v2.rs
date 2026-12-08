@@ -1213,6 +1213,11 @@ impl NeoDosFsV2 {
         self.reclaim_cow_garbage();
         // Persistir la free list: actualiza `sb.freelist_lba`.
         self.save_freelist();
+        // #1115: data/B-tree/freelist writes must reach the medium before the
+        // superblock is published. Without this barrier a reset can persist
+        // sector 0 while the metadata it references is still in the device
+        // cache (the final flush below then comes too late).
+        self.io_stack.flush().map_err(|_| ())?;
         self.sb.num_used = self.sb.num_blocks.saturating_sub(self.freelist.total_free());
         self.sb.num_free = self.freelist.total_free();
         let cksum = superblock_crc(&self.sb).to_le_bytes();
