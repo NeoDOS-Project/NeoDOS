@@ -554,6 +554,8 @@ neodos-kernel/src/
 | `neofs_v2_inode_cache_reuses_deleted_slots` | Crear/borrar 1000 veces reutiliza el mismo inodo y no crece la caché |
 | `neofs_v2_snapshot_extract_preserves_dacl` | SNAPSHOT EXTRACT conserva la DACL del origen; un origen sin DACL no inventa una |
 | `neofs_v2_commit_flushes_device` | Cada commit y `FlushFile` emiten `BlockDevice::flush` |
+| `neofs_v2_survives_simulated_power_loss` | Tras commit + drop de la caché volátil y del page cache, el volumen remonta y `fsck --deep` da 0 errores |
+| `test_device_volatile_cache_needs_flush` | El dispositivo de test pierde escrituras sin flush y las conserva con flush |
 | `neofs_v2_corrupt_snapshot_table_refuses_mount` | Tabla corrupta → el montaje falla, no se sustituye por vacía |
 | `neofs_v2_freelist_alloc_free` | Alocar bloque → usado. Liberar → libre |
 | `neofs_v2_freelist_merge_adjacent` | Liberar bloques adyacentes → una región |
