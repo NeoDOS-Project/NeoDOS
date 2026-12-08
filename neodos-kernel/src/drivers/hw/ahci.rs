@@ -10,7 +10,8 @@ use crate::irp::{self, IrpId, IrpOp, IrpTagMap, NCQ_MAX_TAGS};
 use crate::log::LogSubsys;
 /// Saved AHCI port info so we can reclaim the port after NEM AHCI driver overrides it.
 /// Stores (abar, port, clb, fb) — the DMA buffer addresses needed to restore the port.
-static BOOT_AHCI_INFO: spin::Mutex<Option<(u64, usize, u32, u32)>> = spin::Mutex::new(None);
+static BOOT_AHCI_PORTS: spin::Mutex<[Option<(u64, usize, u32, u32)>; MAX_PORTS]> =
+    spin::Mutex::new([None, None]);
 
 const MAX_PORTS: usize = 2;
 const MAX_CMD_SLOTS: usize = 32;
@@ -343,8 +344,8 @@ impl Drop for BootAhci {
 unsafe impl Send for BootAhci {}
 
 impl BootAhci {
-    pub fn probe() -> Option<Self> {
-        let mut found = None;
+    /// Locate the first AHCI controller and enable bus mastering.
+    fn find_controller() -> Option<u64> {
         for bus in 0..=0 {
             for dev in 0..32 {
                 for func in 0..8 {
@@ -359,75 +360,68 @@ impl BootAhci {
                     if class == 0x01 && subclass == 0x06 {
                         let bar5 = pci_config_read_dword(bus, dev, func, 0x24);
                         let abar = (bar5 & 0xFFFF_FFF0) as u64;
-                        if abar == 0 {
-                            continue;
-                        }
+                        if abar == 0 { continue; }
                         let cmd = pci_config_read_word(bus, dev, func, 0x04);
                         pci_config_write_word(bus, dev, func, 0x04, cmd | 0x06);
-                        found = Some((abar, bus, dev, func));
-                        break;
+                        kinfo!(LogSubsys::Ahci, "Found AHCI controller at PCI {:02x}:{:02x}.{:01x} ABAR=0x{:x}", bus, dev, func, abar);
+                        return Some(abar);
                     }
                 }
-                if found.is_some() { break; }
             }
-            if found.is_some() { break; }
         }
+        None
+    }
 
-        let (abar, bus, dev, func) = found?;
-        kinfo!(LogSubsys::Ahci, "Found AHCI controller at PCI {:02x}:{:02x}.{:01x} ABAR=0x{:x}", bus, dev, func, abar);
-
-        let pi = mmio_read32(abar, HBA_PI);
-        kinfo!(LogSubsys::Ahci, "Ports implemented: 0x{:08x}", pi);
-
+    fn enable_ahci(abar: u64) {
         let ghc = mmio_read32(abar, HBA_GHC);
         if (ghc & HBA_GHC_AE) == 0 {
             mmio_write32(abar, HBA_GHC, ghc | HBA_GHC_AE);
             fence(Ordering::SeqCst);
         }
+    }
 
-        let mut active_port = None;
+    /// First active ATA/ATAPI port, optionally skipping the boot port.
+    fn active_port(abar: u64, skip: Option<usize>) -> Option<usize> {
+        let pi = mmio_read32(abar, HBA_PI);
         for p in 0..MAX_PORTS {
-            if (pi & (1 << p)) == 0 {
+            if skip == Some(p) || (pi & (1 << p)) == 0 {
                 continue;
             }
             let ssts = port_read32(abar, p, PORT_SSTS);
-            let det = ssts & 0x0F;
-            if det != 0x03 {
+            if (ssts & 0x0F) != 0x03 {
                 continue;
             }
             let sig = port_read32(abar, p, PORT_SIG);
-            if sig != SATA_SIG_ATA && sig != SATA_SIG_ATAPI {
-                continue;
+            if sig == SATA_SIG_ATA || sig == SATA_SIG_ATAPI {
+                return Some(p);
             }
-            active_port = Some(p);
-            break;
         }
+        None
+    }
 
-        let port = active_port?;
+    /// Bring up one port and return a block device for it. Buffers are
+    /// per-device; two ports of the same controller get independent DMA rings.
+    fn init_port(abar: u64, port: usize) -> Option<Self> {
+        if port >= MAX_PORTS {
+            return None;
+        }
         let sig = port_read32(abar, port, PORT_SIG);
         let is_atapi = sig == SATA_SIG_ATAPI;
         kinfo!(LogSubsys::Ahci, "Using port {} sig=0x{:08x} {}", port, sig, if is_atapi { "ATAPI" } else { "ATA" });
 
-        // ── Allocate heap buffers for DMA (v0.40, replaces static buffers) ──
         let (cmd_list, recv_fis, cmd_table, dma_buf) = ahci_alloc_buffers();
         if cmd_list.is_null() || recv_fis.is_null() || cmd_table.is_null() || dma_buf.is_null() {
             kerror!(LogSubsys::Ahci, "Failed to allocate DMA buffers from heap");
             return None;
         }
-        kdebug!(LogSubsys::Ahci, "DMA buffers allocated: cmd_list=0x{:p} recv_fis=0x{:p} cmd_table=0x{:p} dma_buf=0x{:p}", cmd_list, recv_fis, cmd_table, dma_buf
-        );
 
         let (clb_val, fb_val) = unsafe {
             let clb = &*cmd_list.add(port) as *const CmdList as u32;
-            let clbu = 0u32;
             port_write32(abar, port, PORT_CLB, clb);
-            port_write32(abar, port, PORT_CLBU, clbu);
-
+            port_write32(abar, port, PORT_CLBU, 0);
             let fb = &*recv_fis.add(port) as *const RecvFis as u32;
-            let fbu = 0u32;
             port_write32(abar, port, PORT_FB, fb);
-            port_write32(abar, port, PORT_FBU, fbu);
-
+            port_write32(abar, port, PORT_FBU, 0);
             port_write32(abar, port, PORT_SERR, port_read32(abar, port, PORT_SERR));
             (clb, fb)
         };
@@ -437,7 +431,6 @@ impl BootAhci {
             return None;
         }
 
-        // ── Allocate NCQ per-slot buffers (32 slots) ──
         let ncq_ct_layout = Layout::from_size_align(
             core::mem::size_of::<CmdTable>() * NCQ_MAX_TAGS, 128).unwrap();
         let ncq_db_layout = Layout::from_size_align(
@@ -451,7 +444,6 @@ impl BootAhci {
             return None;
         }
 
-        // ── Detect NCQ support via IDENTIFY DEVICE ──
         let ncq_supported = self_detect_ncq(abar, port, is_atapi, cmd_list, cmd_table, dma_buf);
         if ncq_supported {
             kinfo!(LogSubsys::Ahci, "Device supports NCQ (32 tags)");
@@ -461,7 +453,10 @@ impl BootAhci {
 
         let num_sectors = 0x0012_4F00u64;
         kinfo!(LogSubsys::Ahci, "Boot AHCI ready on port {}", port);
-        *BOOT_AHCI_INFO.lock() = Some((abar, port, clb_val, fb_val));
+        let mut ports = BOOT_AHCI_PORTS.lock();
+        if let Some(slot) = ports.iter_mut().find(|p| p.is_none()) {
+            *slot = Some((abar, port, clb_val, fb_val));
+        }
 
         Some(BootAhci {
             abar, port, base_lba: 0, num_sectors, is_atapi,
@@ -474,12 +469,46 @@ impl BootAhci {
         })
     }
 
+    pub fn probe() -> Option<Self> {
+        let abar = Self::find_controller()?;
+        Self::enable_ahci(abar);
+        let pi = mmio_read32(abar, HBA_PI);
+        kinfo!(LogSubsys::Ahci, "Ports implemented: 0x{:08x}", pi);
+        let port = Self::active_port(abar, None)?;
+        Self::init_port(abar, port)
+    }
+
+    /// Expose the next active port of the boot controller as a second block
+    /// device (new disk attached to the same AHCI controller, #1114).
+    pub fn probe_secondary() -> Option<Self> {
+        let (abar, boot_port) = {
+            let ports = BOOT_AHCI_PORTS.lock();
+            let (abar, port, _, _) = (*ports.iter().flatten().next()?);
+            (abar, port)
+        };
+        let port = Self::active_port(abar, Some(boot_port))?;
+        Self::init_port(abar, port)
+    }
+
+    /// Physical port owned by the early-boot AHCI stub, if any. NEM AHCI
+    /// must not register a second block device for this port: the boot stub
+    /// keeps its own command list/FIS and I/O through the NEM path would be
+    /// broken after `reclaim_ahci_port` (#1118).
+    pub fn boot_ports() -> [Option<usize>; MAX_PORTS] {
+        let ports = BOOT_AHCI_PORTS.lock();
+        [ports[0].map(|p| p.1), ports[1].map(|p| p.1)]
+    }
+
     /// Reclaim the AHCI port after a NEM AHCI driver overrides PORT_CLB/PORT_FB.
     /// Must be called after boot_load_all() but before any further DMA via BootAhci.
     pub fn reclaim_ahci_port() {
-        let info = BOOT_AHCI_INFO.lock();
-        let Some((abar, port, saved_clb, saved_fb)) = *info else { return };
+        let snapshot = *BOOT_AHCI_PORTS.lock();
+        for entry in snapshot.into_iter().flatten() {
+            Self::reclaim_one(entry);
+        }
+    }
 
+    fn reclaim_one((abar, port, saved_clb, saved_fb): (u64, usize, u32, u32)) {
         kinfo!(LogSubsys::Ahci, "Reclaiming port {} after NEM driver init", port);
 
         // Stop the port so we can safely change CLB/FB
@@ -965,6 +994,10 @@ impl BootAhci {
 }
 
 impl BlockDevice for BootAhci {
+    fn stable_id(&self) -> u64 {
+        0x4148_4349_0000_0000 | ((self.abar & 0xFFFF_FFFF) << 8) | self.port as u64
+    }
+
     fn submit_irp(&mut self, irp_id: IrpId) -> Result<(), ()> {
         let params = irp::irp_get_params(irp_id).ok_or(())?;
         match params.op {

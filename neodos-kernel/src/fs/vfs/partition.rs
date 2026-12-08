@@ -38,7 +38,9 @@ pub fn find_partitions_by_type(
     dev: &mut dyn BlockDevice,
     type_guid: &[u8; 16],
 ) -> [Option<PartitionInfo>; MAX_PARTITIONS] {
-    let gpt_parts = gpt::parse_gpt_filter(|lba| gpt::read_sector_from_dev(dev, lba), type_guid);
+    let last_lba = dev.num_sectors().unwrap_or(0);
+    let gpt_parts =
+        gpt::parse_gpt_filter(|lba| gpt::read_sector_from_dev(dev, lba), last_lba, type_guid);
     let mut result = [None; MAX_PARTITIONS];
     for (i, part) in gpt_parts.iter().enumerate() {
         if let Some(p) = part {

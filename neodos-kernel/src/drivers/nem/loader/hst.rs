@@ -156,6 +156,18 @@ pub unsafe extern "C" fn hst_register_block_device(
         kerror!(LogSubsys::Isolation, "DENIED: hst_register_block_device with invalid name from driver {}", current_driver_id());
         return -1;
     }
+    // The early-boot AHCI stub already owns one port of the controller. The
+    // NEM AHCI driver sees the same ports and would otherwise register a
+    // duplicate (and unusable after reclaim) block device (#1118).
+    let dev_name = core::slice::from_raw_parts(name, name_len as usize);
+    if dev_name.starts_with(b"AHCI")
+        && crate::drivers::boot_ahci::BootAhci::boot_ports()
+            .iter()
+            .any(|p| *p == Some(device_id as usize))
+    {
+        kinfo!(LogSubsys::Driver, "Skipping NEM AHCI port {} (owned by boot stub)", device_id);
+        return -1;
+    }
     let dev = crate::drivers::block::NemBlockDevice::new(
         device_id, num_sectors, sector_size, read_fn, write_fn,
     );

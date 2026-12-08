@@ -342,7 +342,7 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
 
     // ── Boot tolerance: attempt storage init; warn on failure but continue ──
     println!("[+] Scanning GPT for partitions...");
-    let (neodos_io, esp_io) = {
+    let (mut neodos_io, mut esp_io) = {
         let mut bdevs = globals::BLOCK_DEVICES.lock();
         let dev = match bdevs.get(primary_idx) {
             Some(dev) => dev,
@@ -388,6 +388,11 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
 
         (neodos_io, esp_io)
     };
+
+    // #1111: the mounted system volumes hold a device reference. Acquire
+    // after dropping BLOCK_DEVICES (the stacks were built under the lock).
+    neodos_io.acquire();
+    esp_io.acquire();
 
     // Store partition base for shell commands (FSCK etc.)
     if let Some(ref part) = neodos_io.partition {

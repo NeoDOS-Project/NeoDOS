@@ -38,6 +38,7 @@ extern "C" {
     fn hst_inl(port: u16) -> u32;
     fn hst_outl(port: u16, val: u32);
     fn hst_log(level: u32, msg: *const u8, len: usize);
+    fn hst_virt_to_phys(virt: u64) -> u64;
     fn hst_register_block_device(
         name: *const u8,
         name_len: u32,
@@ -203,9 +204,14 @@ static mut PORT_CMD_TABLE: [CmdTable; MAX_PORTS] = [
     CmdTable(EMPTY_CMD_TABLE),
     CmdTable(EMPTY_CMD_TABLE),
 ];
-static mut PORT_DMA_BUF: [[u8; DMA_BUF_SIZE]; MAX_PORTS] = [
-    [0; DMA_BUF_SIZE],
-    [0; DMA_BUF_SIZE],
+/// DMA bounce buffer. Each entry must be page-aligned: a 4 KB transfer has a
+/// single PRDT entry and the controller needs physically contiguous memory.
+#[repr(C, align(4096))]
+struct DmaBlock([u8; DMA_BUF_SIZE]);
+
+static mut PORT_DMA_BUF: [DmaBlock; MAX_PORTS] = [
+    DmaBlock([0; DMA_BUF_SIZE]),
+    DmaBlock([0; DMA_BUF_SIZE]),
 ];
 
 // ── NCQ per-slot buffers (32 slots × 4 KB per port ──
@@ -219,7 +225,10 @@ struct NcqCtStorage([u8; NCQ_TOTAL_CTS]);
 #[repr(C, align(64))]
 struct NcqDmaStorage([u8; NCQ_TOTAL_DMA]);
 static mut PORT_NCQ_RAW_CT: NcqCtStorage = NcqCtStorage([0; NCQ_TOTAL_CTS]);
-static mut PORT_NCQ_RAW_DMA: NcqDmaStorage = NcqDmaStorage([0; NCQ_TOTAL_DMA]);
+#[repr(C, align(4096))]
+struct NcqDmaSlot([u8; NCQ_SLOT_BUF_SIZE]);
+static mut PORT_NCQ_RAW_DMA: [NcqDmaSlot; MAX_PORTS * NCQ_SLOT_COUNT] =
+    [const { NcqDmaSlot([0; NCQ_SLOT_BUF_SIZE]) }; MAX_PORTS * NCQ_SLOT_COUNT];
 
 // ── Driver state ──
 
@@ -242,6 +251,20 @@ static mut PORT_STATE: [AhciPortState; MAX_PORTS] = [
     AhciPortState { phys_port: 0, dev_type: DeviceType::Ata, present: 0, ncq_supported: 0, tag_busy: 0 },
     AhciPortState { phys_port: 0, dev_type: DeviceType::Ata, present: 0, ncq_supported: 0, tag_busy: 0 },
 ];
+
+/// Resolve the device id exposed to the block layer (the physical AHCI port)
+/// to the local `PORT_STATE` slot. The kernel skips the port owned by the
+/// boot stub, so slot order and physical port can differ (#1118).
+fn slot_for_port(device_id: u32) -> Option<usize> {
+    let count = PORT_COUNT.load(Ordering::Relaxed) as usize;
+    for i in 0..count.min(MAX_PORTS) {
+        let ps = unsafe { &*(core::ptr::addr_of!(PORT_STATE) as *const AhciPortState).add(i) };
+        if ps.present != 0 && ps.phys_port as u32 == device_id {
+            return Some(i);
+        }
+    }
+    None
+}
 
 // HBA pointer and metadata (stored as u32 since AHCI BAR5 is < 4 GB)
 static HBA_PTR: AtomicU32 = AtomicU32::new(0);
@@ -305,6 +328,13 @@ fn mmio_write32(addr: *mut u32, val: u32) {
 }
 
 // ── Logging helper ──
+
+/// Physical address for an AHCI DMA structure. Drivers run from the isolated
+/// region, whose virtual addresses are not identity-mapped; handing the
+/// controller a virtual address makes every transfer fail (#1118).
+fn phys_of(ptr: *const u8) -> u64 {
+    unsafe { hst_virt_to_phys(ptr as u64) }
+}
 
 fn log_msg(msg: &[u8]) {
     unsafe { hst_log(2, msg.as_ptr(), msg.len()) }
@@ -388,12 +418,12 @@ fn port_init(hba: *mut u32, port: usize) {
 
         mmio_write32(p.add(PORT_IS / 4), 0xFFFFFFFF);
 
-        let clb = core::ptr::addr_of!(PORT_CMD_LIST).add(port) as u32;
-        let fb = core::ptr::addr_of!(PORT_RECV_FIS).add(port) as u32;
-        mmio_write32(p.add(PORT_CLB / 4), clb);
-        mmio_write32(p.add(PORT_CLBU / 4), 0);
-        mmio_write32(p.add(PORT_FB / 4), fb);
-        mmio_write32(p.add(PORT_FBU / 4), 0);
+        let clb = phys_of(core::ptr::addr_of!(PORT_CMD_LIST).add(port) as *const u8);
+        let fb = phys_of(core::ptr::addr_of!(PORT_RECV_FIS).add(port) as *const u8);
+        mmio_write32(p.add(PORT_CLB / 4), clb as u32);
+        mmio_write32(p.add(PORT_CLBU / 4), (clb >> 32) as u32);
+        mmio_write32(p.add(PORT_FB / 4), fb as u32);
+        mmio_write32(p.add(PORT_FBU / 4), (fb >> 32) as u32);
 
         mmio_write32(p.add(PORT_IE / 4), 0);
         mmio_write32(p.add(PORT_SERR / 4), 0xFFFFFFFF);
@@ -485,21 +515,22 @@ fn dma_xfer(hba: *mut u32, port: usize, pi: usize, lba: u64, count: u8, is_write
             let remain = total.saturating_sub(off);
             let chunk = remain.min(DMA_BUF_SIZE);
             let dma_buf_ptr = (core::ptr::addr_of!(PORT_DMA_BUF) as *const u8).add(pi * DMA_BUF_SIZE + off);
-            table.prdt[i].data_base = dma_buf_ptr as u32;
-            table.prdt[i].data_base_hi = 0;
+            let dma_phys = phys_of(dma_buf_ptr);
+            table.prdt[i].data_base = dma_phys as u32;
+            table.prdt[i].data_base_hi = (dma_phys >> 32) as u32;
             table.prdt[i].count = (chunk as u32 - 1) | 0x8000_0000;
         }
 
         fence(Ordering::Release);
 
-        let ctba = core::ptr::addr_of!(PORT_CMD_TABLE).add(pi) as u32;
+        let ctba = phys_of(core::ptr::addr_of!(PORT_CMD_TABLE).add(pi) as *const u8);
         let cl_ptr: *mut [CmdHeader; MAX_CMD_SLOTS] = &mut (*(core::ptr::addr_of_mut!(PORT_CMD_LIST) as *mut CmdList).add(pi)).0;
         let cl = &mut *cl_ptr;
         cl[0].opts = CMD_ATA | CFLAG_C | CFLAG_P;
         cl[0].prdtl = prd_used as u16;
         cl[0].prdbc = 0;
-        cl[0].ctba = ctba;
-        cl[0].ctba_hi = 0;
+        cl[0].ctba = ctba as u32;
+        cl[0].ctba_hi = (ctba >> 32) as u32;
         cl[1..].fill(EMPTY_CMD_HEADER);
 
         mmio_write32(p.add(PORT_IE / 4), 0);
@@ -574,21 +605,22 @@ fn dma_packet(hba: *mut u32, port: usize, pi: usize, lba: u32, count: u8) -> i32
             let remain = total.saturating_sub(off);
             let chunk = remain.min(DMA_BUF_SIZE);
             let dma_buf_ptr = (core::ptr::addr_of!(PORT_DMA_BUF) as *const u8).add(pi * DMA_BUF_SIZE + off);
-            table.prdt[i].data_base = dma_buf_ptr as u32;
-            table.prdt[i].data_base_hi = 0;
+            let dma_phys = phys_of(dma_buf_ptr);
+            table.prdt[i].data_base = dma_phys as u32;
+            table.prdt[i].data_base_hi = (dma_phys >> 32) as u32;
             table.prdt[i].count = (chunk as u32 - 1) | 0x8000_0000;
         }
 
         fence(Ordering::Release);
 
-        let ctba = core::ptr::addr_of!(PORT_CMD_TABLE).add(pi) as u32;
+        let ctba = phys_of(core::ptr::addr_of!(PORT_CMD_TABLE).add(pi) as *const u8);
         let cl_ptr: *mut [CmdHeader; MAX_CMD_SLOTS] = &mut (*(core::ptr::addr_of_mut!(PORT_CMD_LIST) as *mut CmdList).add(pi)).0;
         let cl = &mut *cl_ptr;
         cl[0].opts = CMD_ATA | CFLAG_C | CFLAG_P | CFLAG_A;
         cl[0].prdtl = prd_used as u16;
         cl[0].prdbc = 0;
-        cl[0].ctba = ctba;
-        cl[0].ctba_hi = 0;
+        cl[0].ctba = ctba as u32;
+        cl[0].ctba_hi = (ctba >> 32) as u32;
         cl[1..].fill(EMPTY_CMD_HEADER);
 
         mmio_write32(p.add(PORT_IE / 4), 0);
@@ -669,20 +701,27 @@ unsafe fn ncq_setup_prdt(table: &mut CmdTableInner, total: usize, slot_buf: *mut
         let off = p * DMA_BUF_SIZE;
         let remain = total - off;
         let chunk = if remain > DMA_BUF_SIZE { DMA_BUF_SIZE } else { remain };
-        (*prdt_ptr.add(p)).data_base = slot_buf.add(off) as u32;
-        (*prdt_ptr.add(p)).data_base_hi = 0;
+        let data_phys = phys_of(slot_buf.add(off));
+        (*prdt_ptr.add(p)).data_base = data_phys as u32;
+        (*prdt_ptr.add(p)).data_base_hi = (data_phys >> 32) as u32;
         (*prdt_ptr.add(p)).count = (chunk as u32 - 1) | 0x8000_0000;
     }
     nprd as u16
 }
 
-unsafe fn ncq_setup_header(cl: &mut [CmdHeader; MAX_CMD_SLOTS], tag: u8, nprd: u16, table_addr: u32) {
+unsafe fn ncq_setup_header(
+    cl: &mut [CmdHeader; MAX_CMD_SLOTS],
+    tag: u8,
+    nprd: u16,
+    table_addr: u32,
+    table_addr_hi: u32,
+) {
     let h = &mut *cl.as_mut_ptr().add(tag as usize);
     h.opts = CMD_ATA | CFLAG_C | CFLAG_P;
     h.prdtl = nprd;
     h.prdbc = 0;
     h.ctba = table_addr;
-    h.ctba_hi = 0;
+    h.ctba_hi = table_addr_hi;
 }
 
 fn ncq_dma_xfer(hba: *mut u32, port: usize, pi: usize, lba: u64, count: u8, is_write: bool, tag: u8) -> i32 {
@@ -692,7 +731,7 @@ fn ncq_dma_xfer(hba: *mut u32, port: usize, pi: usize, lba: u64, count: u8, is_w
 
         let ct_base = core::ptr::addr_of!(PORT_NCQ_RAW_CT) as *const u8 as *mut CmdTable;
         let table: &mut CmdTableInner = &mut (*(ct_base.add(pi * NCQ_SLOT_COUNT + tag as usize))).0;
-        let table_addr = table as *mut CmdTableInner as u32;
+        let table_addr = phys_of(table as *mut CmdTableInner as *const u8);
 
         ncq_setup_fis(table, lba, count, is_write, tag);
 
@@ -707,7 +746,7 @@ fn ncq_dma_xfer(hba: *mut u32, port: usize, pi: usize, lba: u64, count: u8, is_w
 
         let cl_ptr: *mut [CmdHeader; MAX_CMD_SLOTS] =
             &mut (*(core::ptr::addr_of_mut!(PORT_CMD_LIST) as *mut CmdList).add(pi)).0;
-        ncq_setup_header(&mut *cl_ptr, tag, nprd, table_addr);
+        ncq_setup_header(&mut *cl_ptr, tag, nprd, table_addr as u32, (table_addr >> 32) as u32);
 
         fence(Ordering::SeqCst);
         mmio_write32(p.add(PORT_CI / 4), 1u32 << tag);
@@ -762,7 +801,7 @@ fn ncq_batch_xfer(hba: *mut u32, port: usize, pi: usize,
             let tag = *tags.get_unchecked(i);
 
             let table: &mut CmdTableInner = &mut (*(ct_base.add(pi * NCQ_SLOT_COUNT + tag as usize))).0;
-            let table_addr = table as *mut CmdTableInner as u32;
+            let table_addr = phys_of(table as *mut CmdTableInner as *const u8);
 
             ncq_setup_fis(table, lba, count, is_write, tag);
 
@@ -773,7 +812,7 @@ fn ncq_batch_xfer(hba: *mut u32, port: usize, pi: usize,
 
             let cl_ptr: *mut [CmdHeader; MAX_CMD_SLOTS] =
                 &mut (*(core::ptr::addr_of_mut!(PORT_CMD_LIST) as *mut CmdList).add(pi)).0;
-            ncq_setup_header(&mut *cl_ptr, tag, nprd, table_addr);
+            ncq_setup_header(&mut *cl_ptr, tag, nprd, table_addr as u32, (table_addr >> 32) as u32);
 
             ci_mask |= 1u32 << tag;
         }
@@ -826,21 +865,22 @@ fn identify_ncq_supported(hba: *mut u32, port: usize, pi: usize) -> bool {
         table.cfis[7] = 0x40;
 
         for e in table.prdt.iter_mut() { *e = EMPTY_PRD; }
-        table.prdt[0].data_base = dbuf as u32;
-        table.prdt[0].data_base_hi = 0;
+        let dbuf_phys = phys_of(dbuf);
+        table.prdt[0].data_base = dbuf_phys as u32;
+        table.prdt[0].data_base_hi = (dbuf_phys >> 32) as u32;
         table.prdt[0].count = (512 - 1) | 0x8000_0000;
 
         fence(Ordering::Release);
 
-        let ctba = core::ptr::addr_of!(PORT_CMD_TABLE).add(pi) as u32;
+        let ctba = phys_of(core::ptr::addr_of!(PORT_CMD_TABLE).add(pi) as *const u8);
         let cl_ptr: *mut [CmdHeader; MAX_CMD_SLOTS] =
             &mut (*(core::ptr::addr_of_mut!(PORT_CMD_LIST) as *mut CmdList).add(pi)).0;
         let cl = &mut *cl_ptr;
         cl[0].opts = CMD_ATA | CFLAG_C | CFLAG_P;
         cl[0].prdtl = 1;
         cl[0].prdbc = 0;
-        cl[0].ctba = ctba;
-        cl[0].ctba_hi = 0;
+        cl[0].ctba = ctba as u32;
+        cl[0].ctba_hi = (ctba >> 32) as u32;
         cl[1..].fill(EMPTY_CMD_HEADER);
 
         mmio_write32(p.add(PORT_IE / 4), 0);
@@ -865,8 +905,7 @@ fn identify_ncq_supported(hba: *mut u32, port: usize, pi: usize) -> bool {
 // ── Block device callbacks ──
 
 unsafe extern "C" fn ahci_read(device_id: u32, lba: u64, count: u8, buf: *mut u8) -> i32 {
-    let pi = device_id as usize;
-    if pi >= MAX_PORTS { return -1; }
+    let pi = match slot_for_port(device_id) { Some(p) => p, None => return -1 };
     let ps = &*(core::ptr::addr_of!(PORT_STATE) as *const AhciPortState).add(pi);
     if ps.present == 0 { return -1; }
     let hba = HBA_PTR.load(Ordering::Relaxed) as *mut u32;
@@ -921,8 +960,7 @@ unsafe extern "C" fn ahci_read(device_id: u32, lba: u64, count: u8, buf: *mut u8
 }
 
 unsafe extern "C" fn ahci_write(device_id: u32, lba: u64, count: u8, buf: *const u8) -> i32 {
-    let pi = device_id as usize;
-    if pi >= MAX_PORTS { return -1; }
+    let pi = match slot_for_port(device_id) { Some(p) => p, None => return -1 };
     let ps = &*(core::ptr::addr_of!(PORT_STATE) as *const AhciPortState).add(pi);
     if ps.present == 0 { return -1; }
     let hba = HBA_PTR.load(Ordering::Relaxed) as *mut u32;
@@ -1129,11 +1167,17 @@ pub extern "C" fn driver_init() -> i32 {
             ps.dev_type == DeviceType::Atapi
         };
         let sector_size = if is_atapi { ATAPI_SECTOR_SIZE as u32 } else { 512 };
+        // Expose the physical port as the device id: the kernel uses it to
+        // skip the port already owned by the boot stub.
+        let phys_port = unsafe {
+            let ps = &*(core::ptr::addr_of!(PORT_STATE) as *const AhciPortState).add(i);
+            ps.phys_port as u32
+        };
         let reg = unsafe {
             hst_register_block_device(
                 name.as_ptr(),
                 5,
-                i as u32,
+                phys_port,
                 0x0FFFFFFF,
                 sector_size,
                 ahci_read,

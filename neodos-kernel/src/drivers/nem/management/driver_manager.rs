@@ -242,6 +242,17 @@ impl DriverManager {
                     crate::drivers::hotreload::register_load_result(id, &load_result);
                     unsafe { crate::drivers::nem::driver::set_current_driver(id); }
 
+                    // Storage NEM drivers (AHCI/ATA/VirtIO) register block
+                    // devices at runtime. The SYSTEM category deliberately
+                    // omits CAP_BLOCK_DEVICE, so grant it to storage-class
+                    // drivers only instead of widening every SYSTEM driver.
+                    let class_caps =
+                        crate::drivers::caps::device_class_caps(desc.device_class);
+                    if class_caps != 0 {
+                        let caps = driver_runtime::get_capabilities(id).unwrap_or(0) | class_caps;
+                        let _ = driver_runtime::set_capabilities(id, caps);
+                    }
+
                     let init_ok = match load_result.entry_init {
                         Some(init_fn) => unsafe { init_fn() == 0 },
                         None => true,

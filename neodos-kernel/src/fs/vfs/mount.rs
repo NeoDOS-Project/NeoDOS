@@ -429,12 +429,13 @@ pub fn vfs_unmount_filesystem(drive_letter: char) -> Result<(), &'static str> {
     let letter_upper = drive_letter.to_ascii_uppercase();
     let idx = crate::fs::vfs::Vfs::drive_index(letter_upper).ok_or("invalid drive")?;
 
+    let mut removed = None;
     let result = crate::globals::with_vfs(|vfs| {
         // Step 1: Remove from Vfs.drives[]
         if vfs.drives[idx].is_none() {
             return Err("drive not mounted in VFS");
         }
-        vfs.unmount(letter_upper).map_err(|_| "Vfs::unmount failed")?;
+        removed = vfs.unmount(letter_upper).map_err(|_| "Vfs::unmount failed")?;
 
         // Step 2: Remove from MountManager (Ob MountPoint + DosDevices symlink)
         if !with_mount_manager(|mgr| mgr.unmount_by_letter(letter_upper)) {
@@ -442,6 +443,9 @@ pub fn vfs_unmount_filesystem(drive_letter: char) -> Result<(), &'static str> {
         }
         Ok(())
     });
+    // Drop the filesystem (and its block-device reference) after releasing the
+    // VFS and mount-manager locks: IoStack::drop takes BLOCK_DEVICES (#1111).
+    drop(removed);
     if result.is_ok() {
         if forget_mount_assignment(letter_upper) {
             crate::cm::cm_flush_all_hives();

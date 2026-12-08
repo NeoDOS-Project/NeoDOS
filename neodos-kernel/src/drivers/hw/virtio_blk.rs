@@ -258,6 +258,10 @@ impl Drop for VirtIoBlk {
 }
 
 impl BlockDevice for VirtIoBlk {
+    fn stable_id(&self) -> u64 {
+        0x5649_5254_0000_0000
+    }
+
     fn num_sectors(&self) -> Option<u64> { Some(self.num_sectors) }
     fn sector_size(&self) -> u32 { self.block_size }
 
