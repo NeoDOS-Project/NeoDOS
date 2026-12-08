@@ -95,6 +95,17 @@ pub extern "C" fn _start() -> ! {
         write_str(b"[DURABILITY] FAIL flush\r\n");
         syscall::sys_exit(1);
     }
+    let _ = syscall::ob_fsck_repair_ex(fd, true, true);
+    match syscall::ob_fsck_status_deep(fd) {
+        Ok(stats) => {
+            write_str(b"[DURABILITY] BASELINE errors=");
+            write_u32(stats.errors);
+            write_str(b" warnings=");
+            write_u32(stats.warnings);
+            write_str(b"\r\n");
+        }
+        Err(_) => write_str(b"[DURABILITY] BASELINE query-failed\r\n"),
+    }
     let _ = syscall::sys_close(fd);
     write_str(b"[DURABILITY] READY\r\n");
     syscall::sys_exit(0);
