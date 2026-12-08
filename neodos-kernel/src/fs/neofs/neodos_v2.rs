@@ -527,22 +527,15 @@ impl NeoDosFsV2 {
     /// (snapshot-aware). Los bloques de la cadena anterior se devuelven a la
     /// lista. La free list solo se persiste en disco al formatear (mkfs/imagen),
     /// que da un arranque rápido en volúmenes intactos.
-    fn save_freelist(&mut self) {
+    /// Drop the persistent free-list pointer and return the old chain so the
+    /// caller can release it *after* the superblock is durable (#1108).
+    fn take_freelist_chain(&mut self) -> Vec<u64> {
         if !self.freelist.dirty && self.sb.freelist_lba == 0 {
-            return;
+            return Vec::new();
         }
-        for &lba in &self.freelist_chain {
-            // Blocks 0/1 are reserved: the superblock and the initial root (or
-            // the image builder's free-list head). Releasing block 1 handed it
-            // to the next allocation and made an empty directory point at
-            // metadata (#1100).
-            if lba >= 2 {
-                self.freelist.free(lba, 1);
-            }
-        }
-        self.freelist_chain.clear();
         self.sb.freelist_lba = 0;
         self.freelist.dirty = false;
+        core::mem::take(&mut self.freelist_chain)
     }
 
     /// Persistir la tabla de snapshots (nodo tipo 4, una sola página) y
@@ -595,11 +588,21 @@ impl NeoDosFsV2 {
     ///
     /// Es seguro ahora que `propagate_dir_root` actualiza el `DirEntry` del
     /// padre al cambiar la raíz de un subdirectorio (#563).
-    fn reclaim_cow_garbage(&mut self) {
+    /// Take the COW garbage without handing it to the free list yet.
+    ///
+    /// #1108: freeing is only safe once the new superblock is durable. Until
+    /// then the old on-disk superblock still references these blocks, and a
+    /// failed commit followed by an allocation would overwrite live metadata.
+    fn take_cow_garbage(&mut self) -> Vec<(u64, u32)> {
         if self.snapshot_table.snapshot_count() > 0 {
-            return;
+            return Vec::new();
         }
-        let garbage = core::mem::take(&mut self.cow_garbage);
+        core::mem::take(&mut self.cow_garbage)
+    }
+
+    /// Return the deferred COW garbage to the free list after the superblock
+    /// that made it unreachable has been flushed.
+    fn free_cow_garbage(&mut self, garbage: Vec<(u64, u32)>) {
         // Never hand the same range to the free list twice: duplicate entries
         // in `cow_garbage` would create overlapping free regions and `alloc`
         // could return one block to two files (#753). `FreeList::free` also
@@ -1204,20 +1207,44 @@ impl NeoDosFsV2 {
     }
 
     fn save_sb(&mut self) -> Result<(), ()> {
+        // #1108: every block freed by this commit is still referenced by the
+        // old on-disk superblock until the new one is durable. Defer the frees
+        // and roll the in-memory state back if the commit fails.
+        let old_version = self.sb.root_version;
+        let old_timestamp = self.sb.root_timestamp;
+        let old_freelist_lba = self.sb.freelist_lba;
+        let old_freelist_dirty = self.freelist.dirty;
+        let old_chain = self.freelist_chain.clone();
+
+        let rollback = |fs: &mut Self, chain: Vec<u64>, garbage: Vec<(u64, u32)>| {
+            fs.sb.root_version = old_version;
+            fs.sb.root_timestamp = old_timestamp;
+            fs.sb.freelist_lba = old_freelist_lba;
+            fs.freelist.dirty = old_freelist_dirty;
+            fs.freelist_chain = chain;
+            fs.cow_garbage.extend(garbage);
+        };
+
         self.sb.root_version = self.sb.root_version.wrapping_add(1);
         self.sb.root_timestamp = crate::hal::get_ticks();
         // La tabla de snapshots se persiste antes que la free list: así el
         // bloque que ocupa queda excluido de la lista serializada.
-        self.save_snapshot_table()?;
-        // Reclamar nodos COW reemplazados (solo si no hay snapshots).
-        self.reclaim_cow_garbage();
+        if self.save_snapshot_table().is_err() {
+            rollback(self, old_chain, Vec::new());
+            return Err(());
+        }
+        // Take the reclaimed nodes but free them only after the publish.
+        let garbage = self.take_cow_garbage();
         // Persistir la free list: actualiza `sb.freelist_lba`.
-        self.save_freelist();
+        let chain = self.take_freelist_chain();
         // #1115: data/B-tree/freelist writes must reach the medium before the
         // superblock is published. Without this barrier a reset can persist
         // sector 0 while the metadata it references is still in the device
         // cache (the final flush below then comes too late).
-        self.io_stack.flush().map_err(|_| ())?;
+        if self.io_stack.flush().is_err() {
+            rollback(self, chain, garbage);
+            return Err(());
+        }
         self.sb.num_used = self.sb.num_blocks.saturating_sub(self.freelist.total_free());
         self.sb.num_free = self.freelist.total_free();
         let cksum = superblock_crc(&self.sb).to_le_bytes();
@@ -1227,19 +1254,35 @@ impl NeoDosFsV2 {
         sector.copy_from_slice(raw);
         // A failed superblock write must reach the caller: reporting success
         // would claim a commit that never hit the device (#757).
-        self.io_stack.write_sector(0, &sector).map_err(|_| ())?;
+        if self.io_stack.write_sector(0, &sector).is_err() {
+            rollback(self, chain, garbage);
+            return Err(());
+        }
         invalidate_cache(&self.io_stack, 0, 1);
-        // #1044: the superblock now points at the new snapshot table; the
-        // replaced blocks can safely return to the free list. If the write
-        // above failed we return early and keep them pending.
+        // #975: publish only after the device cache is flushed; a successful
+        // commit must survive a power cut. If this fails the on-disk
+        // superblock may still be the old one, so keep the frees deferred.
+        if self.io_stack.flush().is_err() {
+            rollback(self, chain, garbage);
+            return Err(());
+        }
+        // #1044/#1108: the new superblock is durable and no longer references
+        // the old snapshot table, free-list chain or COW garbage.
         for lba in core::mem::take(&mut self.pending_snapshot_free) {
             if lba >= 2 {
                 self.freelist.free(lba, 1);
             }
         }
-        // #975: publish only after the device cache is flushed; a successful
-        // commit must survive a power cut.
-        self.io_stack.flush().map_err(|_| ())?;
+        for lba in chain {
+            // Blocks 0/1 are reserved: the superblock and the initial root (or
+            // the image builder's free-list head). Releasing block 1 handed it
+            // to the next allocation and made an empty directory point at
+            // metadata (#1100).
+            if lba >= 2 {
+                self.freelist.free(lba, 1);
+            }
+        }
+        self.free_cow_garbage(garbage);
         Ok(())
     }
 }
@@ -2492,6 +2535,45 @@ pub fn register_neodos_v2_tests() {
         // The old inode no longer resolves.
         crate::test_true!(fs.write(first, 0, b"x").is_err());
         crate::test_true!(fs.read(first, 0, &mut [0u8; 1]).is_err());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    // #1108: a failed superblock write must not hand the blocks referenced by
+    // the old on-disk superblock (free-list chain, COW garbage) to the free
+    // list; a retry would otherwise overwrite live metadata.
+    crate::test_case!("neofs_v2_failed_superblock_write_keeps_freelist", {
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "TEST").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+
+        // Mount loaded the persistent chain (block 2); it is not free.
+        crate::test_eq!(fs.sb.freelist_lba, 2);
+        crate::test_eq!(fs.freelist_chain, alloc::vec![2]);
+        crate::test_true!(!fs.freelist.contains(2));
+        let old_sb = read_superblock_raw(&fs.io_stack).unwrap();
+        fs.cow_garbage.push((100, 1));
+
+        crate::fs::fsck::set_test_write_failure(dev_id, Some(0));
+        crate::test_true!(fs.create(0, "FAIL.TXT").is_err());
+        crate::fs::fsck::set_test_write_failure(dev_id, None);
+
+        // Rolled back: the old chain is still reserved and the pending COW
+        // garbage was not lost.
+        crate::test_eq!(fs.sb.freelist_lba, 2);
+        crate::test_eq!(fs.freelist_chain, alloc::vec![2]);
+        crate::test_true!(!fs.freelist.contains(2));
+        crate::test_true!(fs.cow_garbage.iter().any(|(lba, _)| *lba == 100));
+        crate::test_true!(read_superblock_raw(&fs.io_stack).unwrap() == old_sb);
+
+        // A successful retry publishes the new superblock first and only then
+        // releases the chain.
+        crate::test_true!(fs.save_sb().is_ok());
+        crate::test_eq!(fs.sb.freelist_lba, 0);
+        crate::test_true!(fs.freelist_chain.is_empty());
+        crate::test_true!(fs.freelist.contains(2));
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
