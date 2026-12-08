@@ -158,6 +158,11 @@ pub trait BlockDevice: Send {
 
     fn flush(&mut self) -> Result<(), ()> { Ok(()) }
 
+    /// Drop the device's volatile write cache without committing it. Used only
+    /// by the deterministic power-loss tests (#975); production drivers keep
+    /// the default no-op.
+    fn discard_volatile_cache(&mut self) {}
+
     fn set_base_lba(&mut self, lba: u64);
 
     fn base_lba(&self) -> u64;

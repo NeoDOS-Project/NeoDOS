@@ -2522,6 +2522,71 @@ pub fn register_neodos_v2_tests() {
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 
+    crate::test_case!("neofs_v2_survives_simulated_power_loss", {
+        // #975: with a volatile device cache, a committed file must survive a
+        // reset only because FileSystem::flush/save_sb issue dev.flush().
+        let dev_id = crate::fs::fsck::register_volatile_test_device(
+            alloc::vec![[0u8; 512]; 4096],
+        );
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 512, "PWR").unwrap();
+        let mut fs = NeoDosFsV2::new(io).unwrap();
+        let node = fs.create(0, "D.TXT").unwrap();
+        // `write` commits the superblock and flushes; no explicit FlushFile
+        // here, so this test covers the commit path.
+        fs.write(node.inode, 0, b"durable").unwrap();
+        drop(fs);
+
+        crate::fs::fsck::simulate_power_loss(dev_id);
+
+        let io2 = IoStack::new(dev_id);
+        let mut fs2 = NeoDosFsV2::new(io2).unwrap();
+        let n = fs2.lookup(0, "D.TXT").unwrap();
+        let mut buf = [0u8; 8];
+        crate::test_eq!(fs2.read(n.inode, 0, &mut buf).unwrap(), 7);
+        crate::test_eq!(&buf[..7], b"durable");
+        drop(fs2);
+
+        let io3 = IoStack::new(dev_id);
+        let stats = crate::fs::fsck::ne2::fsck_ne2(&io3, false, true);
+        crate::test_eq!(stats.errors, 0);
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("test_device_volatile_cache_needs_flush", {
+        let dev_id = crate::fs::fsck::register_volatile_test_device(
+            alloc::vec![[0u8; 512]; 8],
+        );
+        let data = [0xAAu8; 512];
+        crate::globals::with_block_devices(|bdevs| {
+            bdevs.get(dev_id).unwrap().write_sector(0, &data).unwrap();
+        });
+        crate::test_eq!(
+            crate::globals::with_block_devices(|bdevs| bdevs.get(dev_id).unwrap().read_sector(0).unwrap()),
+            data
+        );
+        crate::fs::fsck::simulate_power_loss(dev_id);
+        crate::test_eq!(
+            crate::globals::with_block_devices(|bdevs| bdevs.get(dev_id).unwrap().read_sector(0).unwrap()),
+            [0u8; 512]
+        );
+
+        // With a flush the same write is durable.
+        crate::globals::with_block_devices(|bdevs| {
+            let dev = bdevs.get(dev_id).unwrap();
+            dev.write_sector(0, &data).unwrap();
+            dev.flush().unwrap();
+        });
+        crate::fs::fsck::simulate_power_loss(dev_id);
+        crate::test_eq!(
+            crate::globals::with_block_devices(|bdevs| bdevs.get(dev_id).unwrap().read_sector(0).unwrap()),
+            data
+        );
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
     crate::test_case!("neofs_v2_dir_60_entries_multileaf", {
         // 60 entradas de directorio (128 B c/u) no caben en una hoja de 4 KB:
         // fuerza árbol de directorio multi-hoja y su persistencia.

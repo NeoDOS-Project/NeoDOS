@@ -84,6 +84,10 @@ pub(crate) struct TestBlockDevice {
     /// Optional sector whose reads fail, to exercise fsck's incomplete-analysis
     /// path (#1047).
     pub fail_lba: Option<u64>,
+    /// Volatile write cache (#975): writes land here until `flush` commits
+    /// them to `sectors`. `discard_volatile_cache` simulates a power loss.
+    pub pending: alloc::vec::Vec<(usize, [u8; 512])>,
+    pub volatile: bool,
 }
 
 /// Number of `flush()` calls on test devices, used to verify the durability
@@ -106,7 +110,16 @@ impl crate::drivers::block::BlockDevice for TestBlockDevice {
 
     fn flush(&mut self) -> Result<(), ()> {
         TEST_FLUSH_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        for (idx, data) in self.pending.drain(..) {
+            if idx < self.sectors.len() {
+                self.sectors[idx] = data;
+            }
+        }
         Ok(())
+    }
+
+    fn discard_volatile_cache(&mut self) {
+        self.pending.clear();
     }
 
     fn read_blocks(&mut self, lba: u64, count: u8, buf: &mut [u8]) -> Result<(), ()> {
@@ -123,7 +136,14 @@ impl crate::drivers::block::BlockDevice for TestBlockDevice {
         let mut off = 0;
         for i in start..end {
             let len = core::cmp::min(512, buf.len() - off);
-            buf[off..off + len].copy_from_slice(&self.sectors[i][..len]);
+            let sector = self
+                .pending
+                .iter()
+                .rev()
+                .find(|(idx, _)| *idx == i)
+                .map(|(_, data)| data)
+                .unwrap_or(&self.sectors[i]);
+            buf[off..off + len].copy_from_slice(&sector[..len]);
             off += len;
         }
         Ok(())
@@ -138,7 +158,19 @@ impl crate::drivers::block::BlockDevice for TestBlockDevice {
         let mut off = 0;
         for i in start..end {
             let len = core::cmp::min(512, buf.len() - off);
-            self.sectors[i][..len].copy_from_slice(&buf[off..off + len]);
+            if self.volatile {
+                let mut sector = [0u8; 512];
+                if let Some((_, current)) = self.pending.iter().rev().find(|(idx, _)| *idx == i) {
+                    sector = *current;
+                } else {
+                    sector = self.sectors[i];
+                }
+                sector[..len].copy_from_slice(&buf[off..off + len]);
+                self.pending.retain(|(idx, _)| *idx != i);
+                self.pending.push((i, sector));
+            } else {
+                self.sectors[i][..len].copy_from_slice(&buf[off..off + len]);
+            }
             off += len;
         }
         Ok(())
@@ -155,6 +187,12 @@ pub(crate) fn register_test_device(sectors: alloc::vec::Vec<[u8; 512]>) -> usize
     register_test_device_with_failure(sectors, None)
 }
 
+/// Register an in-memory device with a volatile write cache (#975). Writes are
+/// only committed by `flush`; `simulate_power_loss` drops them.
+pub(crate) fn register_volatile_test_device(sectors: alloc::vec::Vec<[u8; 512]>) -> usize {
+    register_test_device_inner(sectors, None, true)
+}
+
 /// Register a test device whose reads of `fail_lba` fail (#1047).
 pub(crate) fn register_failing_test_device(
     sectors: alloc::vec::Vec<[u8; 512]>,
@@ -163,11 +201,35 @@ pub(crate) fn register_failing_test_device(
     register_test_device_with_failure(sectors, Some(fail_lba))
 }
 
+/// Simulate an ungraceful reset: drop the device's volatile cache and the
+/// in-memory page cache without committing anything (#975).
+pub(crate) fn simulate_power_loss(dev_id: usize) {
+    crate::globals::with_block_devices(|bdevs| {
+        if let Some(dev) = bdevs.get(dev_id) {
+            dev.discard_volatile_cache();
+        }
+    });
+    crate::globals::with_page_cache(|pc| pc.invalidate_device(dev_id as u64));
+}
+
 fn register_test_device_with_failure(
     sectors: alloc::vec::Vec<[u8; 512]>,
     fail_lba: Option<u64>,
 ) -> usize {
-    let dev = TestBlockDevice { sectors, fail_lba };
+    register_test_device_inner(sectors, fail_lba, false)
+}
+
+fn register_test_device_inner(
+    sectors: alloc::vec::Vec<[u8; 512]>,
+    fail_lba: Option<u64>,
+    volatile: bool,
+) -> usize {
+    let dev = TestBlockDevice {
+        sectors,
+        fail_lba,
+        pending: alloc::vec::Vec::new(),
+        volatile,
+    };
     let id = crate::globals::with_block_devices(|bdevs| {
         bdevs.register(alloc::boxed::Box::new(dev)).unwrap()
     });
