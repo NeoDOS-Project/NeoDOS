@@ -43,29 +43,15 @@ pub extern "C" fn _start() -> ! {
             write_str(b"[DURABILITY] FAIL content\r\n");
             syscall::sys_exit(1);
         }
-        let mut stats = match syscall::ob_fsck_status_deep(file.fd()) {
+        let stats = match syscall::ob_fsck_status_deep(file.fd()) {
             Ok(stats) => stats,
             Err(_) => {
                 write_str(b"[DURABILITY] FAIL fsck-query\r\n");
                 syscall::sys_exit(1);
             }
         };
-        if stats.errors > 0 {
-            // The test image runs the kernel suite and services before this
-            // probe; repair that pre-existing test dirt, then require the
-            // reset to leave no unrepaired errors.
-            if syscall::ob_fsck_repair_ex(file.fd(), true, true).is_err() {
-                write_str(b"[DURABILITY] FAIL repair-query\r\n");
-                syscall::sys_exit(1);
-            }
-            stats = match syscall::ob_fsck_status_deep(file.fd()) {
-                Ok(stats) => stats,
-                Err(_) => {
-                    write_str(b"[DURABILITY] FAIL fsck-requery\r\n");
-                    syscall::sys_exit(1);
-                }
-            };
-        }
+        // The verdict is read-only: a repair would mask a post-reset
+        // inconsistency (#1117).
         if stats.errors == 0 {
             write_str(b"[DURABILITY] PASS\r\n");
             syscall::sys_exit(0);
@@ -95,7 +81,6 @@ pub extern "C" fn _start() -> ! {
         write_str(b"[DURABILITY] FAIL flush\r\n");
         syscall::sys_exit(1);
     }
-    let _ = syscall::ob_fsck_repair_ex(fd, true, true);
     match syscall::ob_fsck_status_deep(fd) {
         Ok(stats) => {
             write_str(b"[DURABILITY] BASELINE errors=");
