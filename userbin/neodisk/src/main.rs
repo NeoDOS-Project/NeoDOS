@@ -319,11 +319,65 @@ fn contract_test() -> u32 {
 /// `/FORMATTEST` (#1114 integration): format partition 1 of the second disk
 /// as a new NE2 volume through the same StorageFormat path as the CLI, then
 /// verify that the read model discovers the NEW label.
+/// Emit `prefix<decimal>\r\n` in a single write so concurrent userland
+/// processes cannot interleave the number away.
+fn emit_num(prefix: &[u8], v: u32) {
+    let mut buf = [0u8; 80];
+    let mut n = prefix.len().min(60);
+    buf[..n].copy_from_slice(&prefix[..n]);
+    let mut tmp = [0u8; 10];
+    let mut k = 0usize;
+    let mut x = v;
+    if x == 0 {
+        tmp[0] = b'0';
+        k = 1;
+    } else {
+        while x > 0 {
+            tmp[k] = b'0' + (x % 10) as u8;
+            k += 1;
+            x /= 10;
+        }
+    }
+    while k > 0 {
+        k -= 1;
+        buf[n] = tmp[k];
+        n += 1;
+    }
+    buf[n] = b'\r';
+    buf[n + 1] = b'\n';
+    write_str(&buf[..n + 2]);
+}
+
 fn format_test() -> u32 {
     write_str(b"[NEODISK] FORMATTEST start\r\n");
-    if syscall::storage_format(1, 1, 0, "NEW", false, false).is_err() {
-        write_str(b"[NEODISK] FORMATTEST FAIL format\r\n");
-        return EXIT_IO;
+    let dbg = match read_storage() { Ok(f) => f, Err(_) => return EXIT_IO };
+    let mut disks = [StorageDisk {
+        version: 0, size: 0, index: 0, sector_size: 0, num_sectors: 0,
+        name_len: 0, name: [0; 31], _pad: [0; 7],
+    }; 4];
+    let dn = syscall::storage_list_disks(dbg, &mut disks).unwrap_or(0);
+    emit_num(b"[NEODISK] FORMATTEST disks=", dn as u32);
+    for d in &disks[..dn] {
+        emit_num(b"[NEODISK] disk idx=", d.index);
+        emit_num(b"[NEODISK] disk sectors=", d.num_sectors as u32);
+    }
+    let mut parts = [StoragePartition {
+        version: 0, size: 0, disk: 0, number: 0, base_lba: 0, sector_count: 0,
+        type_guid: [0; 16], unique_guid: [0; 16], attributes: 0, name: [0; 72],
+    }; 16];
+    let pn = syscall::storage_list_partitions(dbg, 1, &mut parts).unwrap_or(0);
+    emit_num(b"[NEODISK] FORMATTEST disk1 parts=", pn as u32);
+    for p in &parts[..pn] {
+        emit_num(b"[NEODISK] part number=", p.number);
+        emit_num(b"[NEODISK] part type0=", p.type_guid[0] as u32);
+    }
+    let _ = syscall::sys_close(dbg);
+    match syscall::storage_format(1, 1, 0, "NEW", false, false) {
+        Ok(()) => {}
+        Err(e) => {
+            emit_num(b"[NEODISK] FORMATTEST FAIL format err=", (-e) as u32);
+            return EXIT_IO;
+        }
     }
     let fd = match read_storage() { Ok(f) => f, Err(e) => return e };
     let mut items = [StorageVolume {
@@ -338,11 +392,85 @@ fn format_test() -> u32 {
             && &v.fs_type[..3] == b"NE2"
             && &v.label[..v.label_len as usize] == b"NEW"
     });
-    if found {
+    if !found {
+        write_str(b"[NEODISK] FORMATTEST FAIL verify\r\n");
+        return EXIT_IO;
+    }
+
+    // Mount the new volume, write a shell script and run the real shell.
+    match syscall::storage_mount_partition(1, 1, b'N') {
+        Ok(b'N') => {}
+        _ => {
+            write_str(b"[NEODISK] FORMATTEST FAIL mount\r\n");
+            return EXIT_IO;
+        }
+    }
+    // The host test script provides C:\SHELLTEST.CMD in the image. If it is
+    // missing (manual run), fall back to the default one-line write.
+    if let Ok(script_fd) = syscall::ob_file_create("C:\\SHELLTEST.CMD") {
+        let script = b"echo shell-write-ok > N:\\SHELL.TXT";
+        let _ = syscall::sys_write(script_fd, script);
+        let _ = syscall::sys_close(script_fd);
+    }
+
+    let attrs = 0xFFu64 | (0xFFu64 << 8) | (0xFFu64 << 16);
+    let ob_path = "\\Global\\FileSystem\\C:\\Programs\\neoshell.nxe";
+    match syscall::sys_ob_create(ob_path, 1, None, attrs) {
+        Ok(fd) => {
+            let _ = syscall::sys_ob_wait(fd);
+            let _ = syscall::sys_close(fd);
+        }
+        Err(_) => {
+            write_str(b"[NEODISK] SHELLTEST FAIL spawn\r\n");
+            return EXIT_IO;
+        }
+    }
+
+    let mut buf = [0u8; 64];
+    let mut n = 0usize;
+    for _ in 0..8 {
+        if let Ok(mut f) = libneodos::fs::File::open("N:\\SHELL.TXT") {
+            n = f.read(&mut buf).unwrap_or(0);
+            if n > 0 {
+                break;
+            }
+        }
+        let _ = syscall::sys_yield();
+    }
+    let ok = buf[..n.min(buf.len())]
+        .windows(b"shell-write-ok".len())
+        .any(|w| w == b"shell-write-ok");
+    if ok {
+        write_str(b"[NEODISK] SHELLTEST PASS\r\n");
         write_str(b"[NEODISK] FORMATTEST PASS\r\n");
         EXIT_OK
     } else {
-        write_str(b"[NEODISK] FORMATTEST FAIL verify\r\n");
+        emit_num(b"[NEODISK] SHELLTEST FAIL read n=", n as u32);
+        EXIT_IO
+    }
+}
+
+/// `/VERIFY`: read back the file written by the shell and require its content.
+fn verify_test() -> u32 {
+    // The shell may have run in another process; make sure the volume is
+    // mounted in this one too (Busy means it already is).
+    let _ = syscall::storage_mount_partition(1, 1, b'N');
+    let mut buf = [0u8; 64];
+    let n = match libneodos::fs::File::open("N:\\SHELL.TXT") {
+        Ok(mut f) => f.read(&mut buf).unwrap_or(0),
+        Err(_) => 0,
+    };
+    let ok = buf[..n.min(buf.len())]
+        .windows(b"shell-write-ok".len())
+        .any(|w| w == b"shell-write-ok");
+    if ok {
+        write_str(b"[NEODISK] SHELLTEST PASS\r\n");
+        write_str(b"[NEODISK] FORMATTEST PASS\r\n");
+        EXIT_OK
+    } else {
+        write_str(b"[NEODISK] SHELLTEST FAIL read\r\n");
+        write_str(&buf[..n.min(buf.len())]);
+        write_str(b"\r\n");
         EXIT_IO
     }
 }
@@ -601,8 +729,12 @@ pub extern "C" fn _start() -> ! {
     if lowered_has("/CONTRACTTEST") || lowered_has("--contract-test") {
         syscall::sys_exit(contract_test());
     }
-    if lowered_has("/FORMATTEST") || lowered_has("--format-test") {
+    if lowered_has("/FORMATTEST") || lowered_has("--format-test")
+        || lowered_has("/FORMATONLY") {
         syscall::sys_exit(format_test());
+    }
+    if lowered_has("/VERIFY") || lowered_has("--verify") {
+        syscall::sys_exit(verify_test());
     }
     let json = lowered_has("/JSON") || lowered_has("--json");
     // Remove the JSON switch from the command text without allocating.

@@ -146,6 +146,16 @@ pub fn capability_for_category(cat: DriverCategory) -> CapabilitySet {
     }
 }
 
+/// Extra capabilities required by a driver's device class on top of its
+/// category set. Storage drivers register block devices at runtime, and the
+/// SYSTEM category deliberately does not include `CAP_BLOCK_DEVICE` (#1118).
+pub fn device_class_caps(class: crate::drivers::device::DeviceClass) -> u64 {
+    match class {
+        crate::drivers::device::DeviceClass::Storage => CAP_BLOCK_DEVICE,
+        _ => 0,
+    }
+}
+
 /// Check whether `driver_bits` (the driver's capability set) includes every
 /// capability in `required`. Returns `Ok(())` or an error listing the missing
 /// capabilities.
@@ -306,6 +316,16 @@ pub fn register_cap_tests() {
         test_true!(c.has(CAP_TIMING));
         test_eq!(c.has(CAP_ALLOC_PAGE), false);
         test_eq!(c.has(CAP_BLOCK_DEVICE), false);
+    });
+
+    test_case!("caps_storage_class_grants_block_device", {
+        use crate::drivers::device::DeviceClass;
+        test_eq!(
+            device_class_caps(DeviceClass::Storage) & CAP_BLOCK_DEVICE,
+            CAP_BLOCK_DEVICE
+        );
+        test_eq!(device_class_caps(DeviceClass::Network), 0);
+        test_eq!(device_class_caps(DeviceClass::System), 0);
     });
 
     test_case!("caps_category_demand", {

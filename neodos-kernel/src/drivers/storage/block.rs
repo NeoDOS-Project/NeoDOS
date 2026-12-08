@@ -138,6 +138,14 @@ pub trait BlockDevice: Send {
 
     fn sector_size(&self) -> u32 { 512 }
 
+    /// Stable identity of the physical device behind this block device.
+    ///
+    /// The registry index is a session slot that can be reused after a
+    /// hot-plug; destructive storage operations compare this identity to the
+    /// boot disk instead of trusting `disk == 0` (#1118). The default 0 means
+    /// "unknown" and never matches the boot disk.
+    fn stable_id(&self) -> u64 { 0 }
+
     /// Submit an I/O Request Packet to this device.
     /// The IRP must have been allocated from the global pool.
     /// The device processes the IRP (possibly asynchronously) and calls
@@ -162,6 +170,10 @@ pub trait BlockDevice: Send {
     /// by the deterministic power-loss tests (#975); production drivers keep
     /// the default no-op.
     fn discard_volatile_cache(&mut self) {}
+
+    /// Test-only fault injection: make writes that touch `lba` fail. Used to
+    /// exercise commit rollback (#1108); production drivers ignore it.
+    fn set_write_fail_lba(&mut self, _lba: Option<u64>) {}
 
     fn set_base_lba(&mut self, lba: u64);
 
@@ -260,6 +272,10 @@ impl BlockDevice for RamDisk {
 // ── Direct BlockDevice implementations ──────────────────────────────
 
 impl BlockDevice for crate::drivers::ata::BootAta {
+    fn stable_id(&self) -> u64 {
+        0x4154_4100_0000_0000
+    }
+
     fn submit_irp(&mut self, irp_id: IrpId) -> Result<(), ()> {
         let params = crate::irp::irp_get_params(irp_id).ok_or(())?;
         match params.op {
@@ -304,6 +320,10 @@ impl BlockDevice for crate::drivers::ata::BootAta {
 }
 
 impl BlockDevice for NvmeDriver {
+    fn stable_id(&self) -> u64 {
+        NvmeDriver::stable_id(self)
+    }
+
     fn submit_irp(&mut self, irp_id: IrpId) -> Result<(), ()> {
         let params = crate::irp::irp_get_params(irp_id).ok_or(())?;
         match params.op {
@@ -392,6 +412,10 @@ impl NemBlockDevice {
 }
 
 impl BlockDevice for NemBlockDevice {
+    fn stable_id(&self) -> u64 {
+        0x4E45_4D00_0000_0000 | (self.device_id as u64)
+    }
+
     fn num_sectors(&self) -> Option<u64> {
         Some(self.num_sectors)
     }

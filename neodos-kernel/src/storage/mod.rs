@@ -6,6 +6,37 @@
 //! land on top of it.
 
 use crate::fs::vfs::gpt::{self, MAX_GPT_ENTRIES};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Stable identity of the disk the kernel booted from. The registry index is
+/// a session slot (reused after hot-plug); destructive operations compare
+/// this identity instead of trusting `disk == 0` (#1118).
+static SYSTEM_DISK_ID: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_system_disk_id(id: u64) {
+    if id != 0 {
+        SYSTEM_DISK_ID.store(id, Ordering::Release);
+    }
+}
+
+/// True when `disk` currently names the boot disk, whatever its slot is.
+pub fn disk_is_system(disk: u32) -> bool {
+    let system = SYSTEM_DISK_ID.load(Ordering::Acquire);
+    if system == 0 {
+        return false;
+    }
+    crate::globals::with_block_devices(|devs| {
+        devs.get(disk as usize)
+            .map(|dev| dev.stable_id() == system)
+            .unwrap_or(false)
+    })
+}
+
+/// System-disk guard used by format/delete/create. Slot 0 is kept as an
+/// additional conservative rule for devices without a stable identity.
+fn is_system_disk_slot(disk: u32) -> bool {
+    disk == 0 || disk_is_system(disk)
+}
 
 /// Read-model descriptor for one registered `BlockDevice`.
 #[repr(C)]
@@ -309,11 +340,14 @@ pub fn mount_partition(disk: u32, partition: u32, letter: Option<char>) -> Resul
         part.sector_count,
         part.type_guid,
     );
-    let io = crate::fs::vfs::io::IoStack::with_partition(
+    let mut io = crate::fs::vfs::io::IoStack::with_partition(
         disk as usize,
         info,
         crate::fs::vfs::io::PageCacheLevel::L1,
     );
+    // #1111: hold a block-device reference for the whole mount so format/
+    // delete/create reject the disk while the volume is live.
+    io.acquire();
     let fs_type = if &probed.fs_type[..3] == b"NE2" {
         crate::fs::vfs::mount::FilesystemType::NeoDosFs
     } else if &probed.fs_type[..5] == b"FAT32" {
@@ -401,7 +435,7 @@ pub fn format_partition(
     }
     // Disk 0 is the boot/system disk (C:/A: mounted from it); formatting any
     // partition there is rejected until #496 tracks system volumes explicitly.
-    if disk == 0 && !force {
+    if is_system_disk_slot(disk) && !force {
         return Err(FormatError::Busy);
     }
     let device = alloc::format!("\\Device\\Harddisk{disk}\\Partition{partition}");
@@ -424,7 +458,8 @@ pub fn format_partition(
     if !force
         && (part.type_guid == crate::fs::vfs::gpt::PART_TYPE_ESP
             || part.type_guid == crate::fs::vfs::gpt::PART_TYPE_RECOVERY
-            || (disk == 0 && part.type_guid == crate::fs::vfs::gpt::PART_TYPE_NEODOS))
+            || (is_system_disk_slot(disk)
+                && part.type_guid == crate::fs::vfs::gpt::PART_TYPE_NEODOS))
     {
         return Err(FormatError::Busy);
     }
@@ -487,8 +522,16 @@ pub fn create_partition(
     force: bool,
     dry_run: bool,
 ) -> Result<u32, PartitionOpError> {
-    if (disk == 0 && !force) || size_sectors == 0 {
+    if (is_system_disk_slot(disk) && !force) || size_sectors == 0 {
         return Err(PartitionOpError::Busy);
+    }
+    if !dry_run {
+        if disk_has_mounted_partition(disk) {
+            return Err(PartitionOpError::Busy);
+        }
+        if crate::globals::with_block_devices(|devs| devs.refcount(disk as usize)) > 0 {
+            return Err(PartitionOpError::Busy);
+        }
     }
     let guid = crate::fs::vfs::gpt::type_guid_for_code(type_code).ok_or(PartitionOpError::Invalid)?;
     crate::globals::with_block_devices(|devs| {
@@ -517,9 +560,18 @@ pub fn delete_partition(
     if !dry_run && crate::globals::with_block_devices(|devs| devs.refcount(disk as usize)) > 0 {
         return Err(PartitionOpError::Busy);
     }
+    // Resolve the system-disk identity before taking BLOCK_DEVICES: the helper
+    // itself reads the registry, and the lock is not re-entrant (#1118).
+    let system_disk = is_system_disk_slot(disk);
     crate::globals::with_block_devices(|devs| {
         let dev = devs.get(disk as usize).ok_or(PartitionOpError::NotFound)?;
-        crate::fs::vfs::gpt::delete_partition(dev, partition, force, disk == 0, dry_run)
+        crate::fs::vfs::gpt::delete_partition(
+            dev,
+            partition,
+            force,
+            system_disk,
+            dry_run,
+        )
             .map_err(|e| match e {
                 crate::fs::vfs::gpt::GptError::Invalid => PartitionOpError::Invalid,
                 crate::fs::vfs::gpt::GptError::NotFound => PartitionOpError::NotFound,
@@ -535,6 +587,37 @@ pub const MAX_PARTITIONS: usize = MAX_GPT_ENTRIES;
 
 pub fn register_tests() {
     use crate::fs::vfs::gpt::PART_TYPE_NEODOS;
+
+    /// Finish a synthetic GPT: valid header CRC and entry-array CRC, as the
+    /// reader now requires (#1119).
+    fn finalize_gpt(sectors: &mut alloc::vec::Vec<[u8; 512]>, num_entries: u32) {
+        let last = (sectors.len() - 1) as u64;
+        let bytes = num_entries as usize * 128;
+        let mut entries = alloc::vec::Vec::with_capacity(bytes);
+        let mut left = bytes;
+        let mut lba = 2usize;
+        while left > 0 {
+            let n = left.min(512);
+            entries.extend_from_slice(&sectors[lba][..n]);
+            left -= n;
+            lba += 1;
+        }
+        let entries_crc = crate::fs::crc32::crc32(&entries);
+        let h = &mut sectors[1];
+        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&1u64.to_le_bytes());
+        h[32..40].copy_from_slice(&last.to_le_bytes());
+        h[40..48].copy_from_slice(&34u64.to_le_bytes());
+        h[48..56].copy_from_slice(&(last.saturating_sub(33)).to_le_bytes());
+        h[72..80].copy_from_slice(&2u64.to_le_bytes());
+        h[80..84].copy_from_slice(&num_entries.to_le_bytes());
+        h[84..88].copy_from_slice(&128u32.to_le_bytes());
+        h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        h[16..20].fill(0);
+        let crc = crate::fs::crc32::crc32(&h[..92]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+    }
 
     fn gpt_image(entries: usize) -> alloc::vec::Vec<[u8; 512]> {
         let mut sectors = alloc::vec![[0u8; 512]; 32];
@@ -557,6 +640,7 @@ pub fn register_tests() {
                 e[off + 56 + j * 2..off + 58 + j * 2].copy_from_slice(&ch.to_le_bytes());
             }
         }
+        finalize_gpt(&mut sectors, entries as u32);
         sectors
     }
 
@@ -646,6 +730,7 @@ pub fn register_tests() {
         sectors[64][82..90].copy_from_slice(b"FAT32   ");
         sectors[64][510] = 0x55;
         sectors[64][511] = 0xAA;
+        finalize_gpt(&mut sectors, 2);
 
         let dev_id = crate::fs::fsck::register_test_device(sectors);
         let mut volumes = [VolumeInfo {
@@ -688,6 +773,7 @@ pub fn register_tests() {
         sectors[8][82..90].copy_from_slice(b"FAT32   ");
         sectors[8][510] = 0x55;
         sectors[8][511] = 0xAA;
+        finalize_gpt(&mut sectors, 1);
 
         let dev_id = crate::fs::fsck::register_test_device(sectors);
         let letter = mount_partition(dev_id as u32, 0, Some('D')).unwrap();
@@ -719,6 +805,7 @@ pub fn register_tests() {
         sectors[2][0..16].copy_from_slice(&crate::fs::vfs::gpt::PART_TYPE_NEODOS);
         sectors[2][32..40].copy_from_slice(&8u64.to_le_bytes());
         sectors[2][40..48].copy_from_slice(&263u64.to_le_bytes());
+        finalize_gpt(&mut sectors, 1);
 
         let dev_id = crate::fs::fsck::register_test_device(sectors);
         crate::test_eq!(
@@ -782,6 +869,45 @@ pub fn register_tests() {
             delete_partition(0, 0, false, true),
             Err(PartitionOpError::Busy)
         );
+    });
+
+    crate::test_case!("storage_format_blocks_referenced_disk", {
+        let dev_id = crate::fs::fsck::register_test_device(alloc::vec![[0u8; 512]; 8192]);
+        crate::globals::with_block_devices(|devs| {
+            let dev = devs.get(dev_id).unwrap();
+            crate::fs::vfs::gpt::initialize_gpt(dev, 8192).unwrap();
+            crate::fs::vfs::gpt::create_partition(
+                dev,
+                crate::fs::vfs::gpt::PART_TYPE_BASIC_DATA,
+                64,
+                false,
+            )
+            .unwrap();
+            crate::fs::vfs::gpt::create_partition(
+                dev,
+                crate::fs::vfs::gpt::PART_TYPE_BASIC_DATA,
+                64,
+                false,
+            )
+            .unwrap();
+        });
+        // Simulate a mounted volume holding a device reference (#1111).
+        let mut ref_holder = crate::fs::vfs::io::IoStack::new(dev_id);
+        ref_holder.acquire();
+        crate::test_eq!(
+            crate::storage::format_partition(
+                dev_id as u32, 1, "REF", FormatFs::NeoFs2, false, false
+            ),
+            Err(FormatError::Busy)
+        );
+        drop(ref_holder);
+        crate::test_eq!(
+            crate::storage::format_partition(
+                dev_id as u32, 1, "REF", FormatFs::NeoFs2, false, false
+            ),
+            Ok(())
+        );
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 
     crate::test_case!("storage_format_rejects_esp_without_force", {

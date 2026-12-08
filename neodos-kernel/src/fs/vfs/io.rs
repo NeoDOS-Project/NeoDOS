@@ -22,30 +22,49 @@ pub struct IoStack {
     pub partition: Option<PartitionInfo>,
     pub cache_level: PageCacheLevel,
     pub stale: bool,
+    /// Set once this stack acquired a device reference (#1111).
+    owns_ref: bool,
 }
 
 impl IoStack {
     pub fn new(device_id: usize) -> Self {
-        IoStack {
+        let stack = IoStack {
             device_id,
             partition: None,
             cache_level: PageCacheLevel::L1,
             stale: false,
-        }
+            owns_ref: false,
+        };
+        stack
     }
 
     pub fn with_partition(device_id: usize, partition: PartitionInfo, cache: PageCacheLevel) -> Self {
-        IoStack {
+        let stack = IoStack {
             device_id,
             partition: Some(partition),
             cache_level: cache,
             stale: false,
-        }
+            owns_ref: false,
+        };
+        stack
     }
 
     /// Acquire a reference on the underlying device (increments refcount).
     pub fn acquire_ref(&self) {
         crate::globals::with_block_devices(|bdevs| { bdevs.acquire(self.device_id); });
+    }
+
+    /// Take ownership of a device reference for a mounted stack (#1111).
+    ///
+    /// Must be called with `BLOCK_DEVICES` unlocked (the boot mount creates the
+    /// stack while holding the registry lock).
+    pub fn acquire(&mut self) -> bool {
+        if self.owns_ref {
+            return true;
+        }
+        crate::globals::with_block_devices(|bdevs| bdevs.acquire(self.device_id));
+        self.owns_ref = true;
+        true
     }
 
     /// Release a reference on the underlying device (decrements refcount).
@@ -271,10 +290,19 @@ fn test_iostack_partition_read_device() -> Result<(), &'static str> {
         partition: None,
         cache_level: PageCacheLevel::None,
         stale: false,
+        owns_ref: false,
     };
     let io_sector = stack.read_sector(0).map_err(|_| "IoStack read failed")?;
     test_eq!(io_sector, sector0);
     Ok(())
+}
+
+impl Drop for IoStack {
+    fn drop(&mut self) {
+        if self.owns_ref {
+            self.release_ref();
+        }
+    }
 }
 
 fn test_iostack_partition_offset_correct() -> Result<(), &'static str> {

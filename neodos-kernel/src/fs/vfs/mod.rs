@@ -1048,7 +1048,9 @@ impl Vfs {
         Ok(())
     }
 
-    pub fn unmount(&mut self, letter: char) -> Result<(), VfsError> {
+    /// Unpublish a drive. Returns the removed handle so the caller can drop
+    /// it (and release its block-device reference) outside the VFS lock.
+    pub fn unmount(&mut self, letter: char) -> Result<Option<alloc::sync::Arc<DriveHandle>>, VfsError> {
         let idx = Self::drive_index(letter).ok_or(VfsError::InvalidPath)?;
         if let Some(handle) = self.drives[idx].as_ref() {
             // Wait for any in-flight reader/writer, then mark it retired so a
@@ -1057,7 +1059,7 @@ impl Vfs {
             let _guard = handle.lock();
             handle.retire();
         }
-        self.drives[idx] = None;
+        let removed = self.drives[idx].take();
         self.invalidate_lookup_drive(idx);
         self.invalidate_path_cache();
         // Drop aliases that pointed at the unmounted drive.
@@ -1084,7 +1086,7 @@ impl Vfs {
             }
         }
         self.mount_count = kept;
-        Ok(())
+        Ok(removed)
     }
 
     /// Resolve `components` from `(drive_idx, inode)`.

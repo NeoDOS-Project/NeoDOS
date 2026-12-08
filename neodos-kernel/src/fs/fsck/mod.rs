@@ -88,6 +88,8 @@ pub(crate) struct TestBlockDevice {
     /// them to `sectors`. `discard_volatile_cache` simulates a power loss.
     pub pending: alloc::vec::Vec<(usize, [u8; 512])>,
     pub volatile: bool,
+    /// Writes touching this sector fail (#1108).
+    pub fail_write_lba: Option<u64>,
 }
 
 /// Number of `flush()` calls on test devices, used to verify the durability
@@ -122,6 +124,10 @@ impl crate::drivers::block::BlockDevice for TestBlockDevice {
         self.pending.clear();
     }
 
+    fn set_write_fail_lba(&mut self, lba: Option<u64>) {
+        self.fail_write_lba = lba;
+    }
+
     fn read_blocks(&mut self, lba: u64, count: u8, buf: &mut [u8]) -> Result<(), ()> {
         if let Some(fail) = self.fail_lba {
             if lba <= fail && fail < lba.saturating_add(count as u64) {
@@ -150,6 +156,11 @@ impl crate::drivers::block::BlockDevice for TestBlockDevice {
     }
 
     fn write_blocks(&mut self, lba: u64, count: u8, buf: &[u8]) -> Result<(), ()> {
+        if let Some(fail) = self.fail_write_lba {
+            if lba <= fail && fail < lba.saturating_add(count as u64) {
+                return Err(());
+            }
+        }
         let start = lba as usize;
         let end = start + count as usize;
         if end > self.sectors.len() {
@@ -201,6 +212,15 @@ pub(crate) fn register_failing_test_device(
     register_test_device_with_failure(sectors, Some(fail_lba))
 }
 
+/// Inject a write failure on the test device (#1108).
+pub(crate) fn set_test_write_failure(dev_id: usize, lba: Option<u64>) {
+    crate::globals::with_block_devices(|bdevs| {
+        if let Some(dev) = bdevs.get(dev_id) {
+            dev.set_write_fail_lba(lba);
+        }
+    });
+}
+
 /// Simulate an ungraceful reset: drop the device's volatile cache and the
 /// in-memory page cache without committing anything (#975).
 pub(crate) fn simulate_power_loss(dev_id: usize) {
@@ -229,6 +249,7 @@ fn register_test_device_inner(
         fail_lba,
         pending: alloc::vec::Vec::new(),
         volatile,
+        fail_write_lba: None,
     };
     let id = crate::globals::with_block_devices(|bdevs| {
         bdevs.register(alloc::boxed::Box::new(dev)).unwrap()

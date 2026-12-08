@@ -784,6 +784,11 @@ impl NvmeDriver {
 
     pub fn num_sectors(&self) -> Option<u64> { Some(self.ns_sectors) }
 
+    /// Stable identity for the system-disk guard (#1118).
+    pub fn stable_id(&self) -> u64 {
+        0x4E56_4D45_0000_0000 | (self.nsid as u64)
+    }
+
     fn io_cmd(&mut self, opcode: u8, slba: u64, nlb: u16, prp1: u64) -> Result<(), u16> {
         let idx = self.iosq_tail;
         let cdw0 = (opcode as u32) | ((idx as u32) << 16);
