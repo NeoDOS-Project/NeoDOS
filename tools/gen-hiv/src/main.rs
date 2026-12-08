@@ -158,7 +158,7 @@ struct HiveResult {
     key_values: BTreeMap<u32, Vec<u32>>,
 }
 
-fn build_default_system_hive(enable_tests: bool, enable_network_test: bool, enable_durability: bool) -> HiveResult {
+fn build_default_system_hive(enable_tests: bool, enable_network_test: bool, enable_durability: bool, enable_neodisk_test: bool) -> HiveResult {
     let mut b = HiveBuilder::new();
 
     const _ROOT: u32 = 0;
@@ -244,8 +244,9 @@ fn build_default_system_hive(enable_tests: bool, enable_network_test: bool, enab
     const _V_NETD_STYPE: u32 = 80;
     const _V_NETD_DNAME: u32 = 81;
     const _V_DURABILITY: u32 = 82;
+    const _V_NEODISK_TEST: u32 = 83;
 
-    b.next_idx = 83;
+    b.next_idx = 84;
 
     let tests_val: u32 = if enable_tests { 1 } else { 0 };
     let net_test_val: u32 = if enable_network_test { 1 } else { 0 };
@@ -260,7 +261,9 @@ fn build_default_system_hive(enable_tests: bool, enable_network_test: bool, enab
     b.add_value(_V_TESTS, "EnableTests", REG_DWORD, &tests_val.to_le_bytes(), _V_AUTO, _NEO);
     let durability_val: u32 = if enable_durability { 1 } else { 0 };
     b.add_value(_V_DURABILITY, "EnableDurabilityTest", REG_DWORD, &durability_val.to_le_bytes(), _V_TESTS, _NEO);
-    b.add_value(_V_NETTEST, "EnableNetworkTest", REG_DWORD, &net_test_val.to_le_bytes(), _V_DURABILITY, _NEO);
+    let neodisk_val: u32 = if enable_neodisk_test { 1 } else { 0 };
+    b.add_value(_V_NEODISK_TEST, "EnableNeodiskTest", REG_DWORD, &neodisk_val.to_le_bytes(), _V_DURABILITY, _NEO);
+    b.add_value(_V_NETTEST, "EnableNetworkTest", REG_DWORD, &net_test_val.to_le_bytes(), _V_NEODISK_TEST, _NEO);
 
     // Dhcpc values chain: DisplayName → BinaryPath → ImagePath → StartType → RestartPolicy → MaxFailures → Dependencies → Description
     b.add_value(_V_DESC, "Description", REG_SZ, b"DHCP Client Service\0", NULL_CELL, _DHCPC);
@@ -459,6 +462,7 @@ fn main() {
     let mut user = false;
     let mut enable_tests = false;
     let mut enable_durability = false;
+    let mut enable_neodisk_test = false;
     let mut enable_network_test = false;
     let mut i = 1;
 
@@ -467,6 +471,7 @@ fn main() {
             "--help" | "-h" => { print_usage(); return; }
             "--enable-tests" => enable_tests = true,
             "--enable-durability" => { enable_tests = true; enable_durability = true; }
+            "--enable-neodisk-test" => { enable_tests = true; enable_neodisk_test = true; }
             "--enable-network-test" => enable_network_test = true,
             "--software" => software = true,
             "--user" => user = true,
@@ -501,7 +506,7 @@ fn main() {
     } else if software {
         build_default_software_hive()
     } else {
-        build_default_system_hive(enable_tests, enable_network_test, enable_durability)
+        build_default_system_hive(enable_tests, enable_network_test, enable_durability, enable_neodisk_test)
     };
     fs::write(&output, &result.data).unwrap_or_else(|e| {
         eprintln!("Error writing {}: {}", output.display(), e);
@@ -549,6 +554,7 @@ fn main() {
             let display = match v.name.as_str() {
                 "EnableTests" => tests_val.to_string(),
                 "EnableDurabilityTest" => if enable_durability { "1".into() } else { "0".into() },
+                "EnableNeodiskTest" => if enable_neodisk_test { "1".into() } else { "0".into() },
                 "EnableNetworkTest" => net_test_val.to_string(),
                 _ => v.display.clone(),
             };

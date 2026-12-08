@@ -168,6 +168,13 @@ pub extern "C" fn _start() -> ! {
         false
     };
 
+    // ── Read EnableNeodiskTest ──
+    let enable_neodisk_test = if key_fd != 0xFF {
+        read_reg_dword(key_fd, "EnableNeodiskTest").unwrap_or(0) != 0
+    } else {
+        false
+    };
+
     // ── Read EnableNetworkTest ──
     let enable_net_test = if key_fd != 0xFF {
         read_reg_dword(key_fd, "EnableNetworkTest").unwrap_or(0)
@@ -194,6 +201,14 @@ pub extern "C" fn _start() -> ! {
         // AUDIT-001 / #809 end-to-end probe: cmdtest runs once with the
         // unprivileged account (must be denied) and once as SYSTEM (must not be
         // blocked by the authorization gate).
+        if enable_neodisk_test {
+            try_spawn_test_with_args(
+                "C:\\Programs\\neodisk.nxe",
+                "NEODISK-FORMATTEST",
+                false,
+                b"/FORMATTEST",
+            );
+        }
         if enable_durability {
             write_str(b"[neoinit] spawning durability probe\r\n");
             try_spawn_test_with_args(
