@@ -102,8 +102,6 @@ pub struct NeoDosFsV2 {
     cow_garbage: Vec<(u64, u32)>,
     /// `true` si la tabla de snapshots cambió desde la última persistencia.
     snapshot_dirty: bool,
-    /// Inodos liberados (slots `None` de `inode_cache`) listos para reutilizar.
-    free_inodes: Vec<u32>,
     /// Bloques de tablas de snapshots reemplazadas por COW y pendientes de
     /// liberar. Solo se devuelven a la free list después de publicar el
     /// superbloque; si el commit falla, el superbloque sigue apuntando a la
@@ -408,7 +406,6 @@ impl NeoDosFsV2 {
             cow_garbage: Vec::new(),
             snapshot_dirty: false,
             pending_snapshot_free: Vec::new(),
-            free_inodes: Vec::new(),
         };
 
         // Recuperar la free list: si el superblock apunta a una cadena
@@ -742,16 +739,12 @@ impl NeoDosFsV2 {
     }
 
     fn alloc_inum(&mut self) -> u32 {
-        // #1045: reuse the slot of a deleted inode instead of growing the
-        // cache forever (create/delete loops used to exhaust the heap).
-        if let Some(i) = self.free_inodes.pop() {
-            if let Some(slot) = self.inode_cache.get(i as usize) {
-                if slot.is_none() {
-                    return i;
-                }
-            }
-            // Stale entry (should not happen): fall through and allocate fresh.
-        }
+        // #1110: never reuse an inode slot while the volume is mounted.
+        // Handles and the Ob layer reference `(drive,inode)` without a
+        // generation; reusing a slot after delete would make an old handle
+        // read/write the newly created file. A remount rebuilds the cache.
+        // This trades bounded memory for correctness until inode generations
+        // are part of the handle ABI.
         let i = self.next_inode; self.next_inode += 1; i
     }
 
@@ -1009,8 +1002,7 @@ impl NeoDosFsV2 {
         }
         for idx in freed {
             self.inode_cache[idx as usize] = None;
-            // #1045: make the slot available to the next create.
-            self.free_inodes.push(idx);
+            // #1110: keep the slot pinned until remount; see alloc_inum().
         }
     }
 
@@ -2479,9 +2471,9 @@ pub fn register_neodos_v2_tests() {
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 
-    // #1045: create/delete must reuse inode-cache slots instead of growing the
-    // vec (and the heap) without bound.
-    crate::test_case!("neofs_v2_inode_cache_reuses_deleted_slots", {
+    // #1110: a deleted inode slot must not be reused while a stale handle can
+    // still reference `(drive,inode)`. Slots stay pinned until remount.
+    crate::test_case!("neofs_v2_inode_slots_are_not_reused_while_mounted", {
         let sectors = alloc::vec![[0u8; 512]; 2048];
         let dev_id = crate::fs::fsck::register_test_device(sectors);
         let io = IoStack::new(dev_id);
@@ -2490,16 +2482,11 @@ pub fn register_neodos_v2_tests() {
         let mut fs = NeoDosFsV2::new(io).unwrap();
         let first = fs.create(0, "X.TXT").unwrap().inode;
         fs.remove_file(0, "X.TXT").unwrap();
-        let baseline = fs.inode_cache.len();
-        let next_before = fs.next_inode;
-
-        for _ in 0..1000 {
-            let node = fs.create(0, "X.TXT").unwrap();
-            crate::test_eq!(node.inode, first);
-            fs.remove_file(0, "X.TXT").unwrap();
-        }
-        crate::test_true!(fs.inode_cache.len() <= baseline + 1);
-        crate::test_eq!(fs.next_inode, next_before);
+        let second = fs.create(0, "X.TXT").unwrap().inode;
+        crate::test_ne!(second, first);
+        // The old inode no longer resolves.
+        crate::test_true!(fs.write(first, 0, b"x").is_err());
+        crate::test_true!(fs.read(first, 0, &mut [0u8; 1]).is_err());
 
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
