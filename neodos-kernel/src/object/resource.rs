@@ -217,7 +217,7 @@ fn install_test_resource(app: &str, relative: &str, data: Option<&[u8]>) -> bool
         current.push_str(component);
         // AlreadyExists (a reused test path) is fine; anything else means the
         // test layout could not be created.
-        if crate::globals::with_vfs(|vfs| vfs.mkdir(&current)).is_err()
+        if crate::globals::mkdir_path(&current).is_err()
             && crate::globals::resolve_path(&current).is_err()
         {
             return false;
@@ -230,7 +230,7 @@ fn install_test_resource(app: &str, relative: &str, data: Option<&[u8]>) -> bool
 
     // `create` also reports `AlreadyExists` for a reused test path; resolving
     // afterwards covers both cases.
-    let _ = crate::globals::with_vfs(|vfs| vfs.create(&full));
+    let _ = crate::globals::create_path(&full);
     let (drive, node) = match crate::globals::resolve_path(&full) {
         Ok((drive, node)) => (drive, node),
         Err(_) => return false,
@@ -249,7 +249,7 @@ fn uninstall_test_resource(app: &str, relative: &str) {
         full.push('\\');
         full.push_str(component);
     }
-    let _ = crate::globals::with_vfs(|vfs| vfs.remove_file(&full));
+    let _ = crate::globals::remove_file_path(&full);
 
     // Remove directories deepest first, including the app root.
     let mut current = full.clone();
@@ -259,7 +259,7 @@ fn uninstall_test_resource(app: &str, relative: &str) {
         } else {
             break;
         }
-        let _ = crate::globals::with_vfs(|vfs| vfs.remove_dir(&current));
+        let _ = crate::globals::remove_dir_path(&current);
         if current.eq_ignore_ascii_case(&base) {
             break;
         }

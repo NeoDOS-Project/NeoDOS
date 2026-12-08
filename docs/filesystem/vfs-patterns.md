@@ -473,8 +473,10 @@ read/write lock, and cache invalidation runs after both are dropped. The drive
 mutex still serializes writes. Phase 4a makes the read path shareable:
 `FileSystem` is `Send + Sync`, `read`/`stat`/xattr-get take `&self`, and
 `DriveHandle` uses an `RwLock`, so concurrent readers run in parallel while
-writers take the write side. The remaining global `VFS` mutex protects
-metadata and mutation paths; moving it fully to the namespace lock is 4b.
+writers take the write side. Phase 4b moves create/mkdir/remove/rename/sync/
+label off the global mutex too: they resolve the parent with the phased walk
+and mutate under the drive lock. The global `VFS` mutex now protects only
+in-memory metadata/caches; splitting those is 4c.
 Moreover, every file operation still funnels through the single global
 `BLOCK_DEVICES` and one synchronous device, so removing the `VFS` lock alone
 would not increase throughput. The design and evidence are recorded in

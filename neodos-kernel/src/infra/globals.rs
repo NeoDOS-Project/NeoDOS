@@ -132,7 +132,7 @@ pub fn resolve_path(
     crate::fs::vfs::resolve_path(path)
 }
 
-fn drive_handle(
+pub fn drive_handle_for(
     drive_idx: usize,
 ) -> Result<(usize, alloc::sync::Arc<crate::fs::vfs::DriveHandle>), crate::fs::vfs::VfsError> {
     with_vfs(|vfs| {
@@ -155,7 +155,7 @@ pub fn read(
     offset: u64,
     buf: &mut [u8],
 ) -> Result<usize, crate::fs::vfs::VfsError> {
-    let (_, handle) = drive_handle(drive_idx)?;
+    let (_, handle) = drive_handle_for(drive_idx)?;
     let fs = handle.lock_read();
     let _inode = handle.inode_read(inode);
     fs.read(inode, offset, buf)
@@ -169,7 +169,7 @@ pub fn write(
     offset: u64,
     buf: &[u8],
 ) -> Result<usize, crate::fs::vfs::VfsError> {
-    let (idx, handle) = drive_handle(drive_idx)?;
+    let (idx, handle) = drive_handle_for(drive_idx)?;
     let result = {
         let mut fs = handle.lock();
         let _inode = handle.inode_write(inode);
@@ -188,7 +188,7 @@ pub fn stat(
     drive_idx: usize,
     inode: u32,
 ) -> Result<crate::fs::vfs::VfsNode, crate::fs::vfs::VfsError> {
-    let (_, handle) = drive_handle(drive_idx)?;
+    let (_, handle) = drive_handle_for(drive_idx)?;
     let fs = handle.lock_read();
     let _inode = handle.inode_read(inode);
     fs.stat(inode)
@@ -199,7 +199,7 @@ pub fn readdir(
     inode: u32,
     index: usize,
 ) -> Result<Option<crate::fs::vfs::DirEntry>, crate::fs::vfs::VfsError> {
-    let (_, handle) = drive_handle(drive_idx)?;
+    let (_, handle) = drive_handle_for(drive_idx)?;
     let mut fs = handle.lock();
     let _inode = handle.inode_read(inode);
     fs.readdir(inode, index)
@@ -211,7 +211,7 @@ pub fn get_xattr(
     name: &str,
     buf: &mut [u8],
 ) -> Result<usize, crate::fs::vfs::VfsError> {
-    let (_, handle) = drive_handle(drive_idx)?;
+    let (_, handle) = drive_handle_for(drive_idx)?;
     let fs = handle.lock_read();
     let _inode = handle.inode_read(inode);
     fs.get_xattr(inode, name, buf)
@@ -222,7 +222,7 @@ pub fn list_xattr(
     inode: u32,
     buf: &mut [u8],
 ) -> Result<usize, crate::fs::vfs::VfsError> {
-    let (_, handle) = drive_handle(drive_idx)?;
+    let (_, handle) = drive_handle_for(drive_idx)?;
     let fs = handle.lock_read();
     let _inode = handle.inode_read(inode);
     fs.list_xattr(inode, buf)
@@ -234,7 +234,7 @@ pub fn set_xattr(
     name: &str,
     value: &[u8],
 ) -> Result<(), crate::fs::vfs::VfsError> {
-    let (idx, handle) = drive_handle(drive_idx)?;
+    let (idx, handle) = drive_handle_for(drive_idx)?;
     let result = {
         let mut fs = handle.lock();
         let _inode = handle.inode_write(inode);
@@ -254,7 +254,7 @@ pub fn remove_xattr(
     inode: u32,
     name: &str,
 ) -> Result<(), crate::fs::vfs::VfsError> {
-    let (idx, handle) = drive_handle(drive_idx)?;
+    let (idx, handle) = drive_handle_for(drive_idx)?;
     let result = {
         let mut fs = handle.lock();
         let _inode = handle.inode_write(inode);
@@ -267,6 +267,37 @@ pub fn remove_xattr(
         });
     }
     result
+}
+
+pub fn mkdir_path(path: &str) -> Result<crate::fs::vfs::VfsNode, crate::fs::vfs::VfsError> {
+    crate::fs::vfs::mkdir_path(path)
+}
+
+pub fn create_path(path: &str) -> Result<crate::fs::vfs::VfsNode, crate::fs::vfs::VfsError> {
+    crate::fs::vfs::create_path(path)
+}
+
+pub fn remove_file_path(path: &str) -> Result<(), crate::fs::vfs::VfsError> {
+    crate::fs::vfs::remove_file_path(path)
+}
+
+pub fn remove_dir_path(path: &str) -> Result<(), crate::fs::vfs::VfsError> {
+    crate::fs::vfs::remove_dir_path(path)
+}
+
+pub fn rename_path(path: &str, new_name: &str) -> Result<(), crate::fs::vfs::VfsError> {
+    crate::fs::vfs::rename_path(path, new_name)
+}
+
+pub fn sync_inode(drive_idx: usize, inode: u32) -> Result<(), crate::fs::vfs::VfsError> {
+    crate::fs::vfs::sync_inode(drive_idx, inode)
+}
+
+pub fn set_volume_label_path(
+    drive: char,
+    label: &str,
+) -> Result<(), crate::fs::vfs::VfsError> {
+    crate::fs::vfs::set_volume_label_path(drive, label)
 }
 
 /// Non-blocking, best-effort VFS access for IRQ / terminal paths

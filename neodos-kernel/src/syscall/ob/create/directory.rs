@@ -52,7 +52,7 @@ pub(super) fn dispatch(
                             None => return err_to_u64(SyscallError::NoEnt),
                         }
                     };
-                    let node = match crate::globals::with_vfs(|vfs| vfs.mkdir(vfs_path)) {
+                    let node = match crate::globals::mkdir_path(vfs_path) {
                         Ok(n) => n,
                         Err(e) => return err_to_u64(vfs_err_to_syscall(e)),
                     };

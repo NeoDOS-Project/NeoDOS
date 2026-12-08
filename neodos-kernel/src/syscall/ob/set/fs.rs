@@ -193,7 +193,7 @@ pub(super) fn dispatch(
                 );
                 return err_to_u64(SyscallError::Acces);
             }
-            match crate::globals::with_vfs(|vfs| vfs.rename(old_vfs_path, &new_path)) {
+            match crate::globals::rename_path(old_vfs_path, &new_path) {
                 Ok(_) => {
                     let _ = crate::object::namespace::ob_remove_object(obj_name);
                     let new_ob_name = alloc::format!("\\Global\\FileSystem\\{}", new_path);
@@ -306,7 +306,7 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Inval);
             }
             let inode = entry.native_id().unwrap_or(0) as u32;
-            match crate::globals::with_vfs(|vfs| vfs.sync(drive as usize, inode)) {
+            match crate::globals::sync_inode(drive as usize, inode) {
                 Ok(()) => 0,
                 Err(_) => err_to_u64(SyscallError::Io),
             }
@@ -359,7 +359,7 @@ pub(super) fn dispatch(
             if label.len() > 31 || label.is_empty() {
                 return err_to_u64(SyscallError::Inval);
             }
-            match crate::globals::with_vfs(|vfs| vfs.set_volume_label(drive_char, &label)) {
+            match crate::globals::set_volume_label_path(drive_char, &label) {
                 Ok(_) => 0,
                 Err(_) => err_to_u64(SyscallError::Io),
             }
@@ -456,7 +456,7 @@ pub(super) fn dispatch(
             // Default permissions apply only to a new file; recreating an
             // existing one keeps the inherited/current descriptor.
             let existed = crate::globals::resolve_path(&path_str).is_ok();
-            let node = match crate::globals::with_vfs(|vfs| vfs.create(&path_str)) {
+            let node = match crate::globals::create_path(&path_str) {
                 Ok(n) => n,
                 Err(e) => return err_to_u64(vfs_err_to_syscall(e)),
             };
@@ -549,7 +549,7 @@ pub(super) fn dispatch(
             {
                 return err_to_u64(SyscallError::Acces);
             }
-            let _ = crate::globals::with_vfs(|vfs| vfs.remove_file(vfs_path));
+            let _ = crate::globals::remove_file_path(vfs_path);
             let _ = crate::object::namespace::ob_remove_object(obj_name);
             crate::hal::without_interrupts(|| {
                 let s = scheduler::current_scheduler();
