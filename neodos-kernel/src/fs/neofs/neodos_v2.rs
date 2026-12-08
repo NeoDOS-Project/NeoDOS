@@ -903,7 +903,7 @@ impl NeoDosFsV2 {
         Ok(lba as u32)
     }
 
-    pub fn get_xattr(&mut self, inode: u32, name: &str, buf: &mut [u8]) -> Result<usize, VfsError> {
+    pub fn get_xattr(&self, inode: u32, name: &str, buf: &mut [u8]) -> Result<usize, VfsError> {
         if !Self::xattr_valid_name(name) {
             return Err(VfsError::InvalidPath);
         }
@@ -921,7 +921,7 @@ impl NeoDosFsV2 {
         Ok(value.len())
     }
 
-    pub fn list_xattr(&mut self, inode: u32, buf: &mut [u8]) -> Result<usize, VfsError> {
+    pub fn list_xattr(&self, inode: u32, buf: &mut [u8]) -> Result<usize, VfsError> {
         let entry = self.live_entry(inode).ok_or(VfsError::NotFound)?;
         let attrs = self.read_xattrs(entry.xattr_lba)?;
         let mut out = 0usize;
@@ -1162,7 +1162,7 @@ impl NeoDosFsV2 {
 
     /// Leer bytes de un `DirEntry` (inline o extents). Usado por `read` y por la
     /// extracción desde snapshots.
-    fn read_entry_bytes(&mut self, entry: &DirEntryV2, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+    fn read_entry_bytes(&self, entry: &DirEntryV2, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         let abs_lba = self.io_stack.translate_lba(entry.extent_lba * 8);
         let dev_id = self.io_stack.device_id;
         let mut adj_entry = entry.clone();
@@ -1278,7 +1278,7 @@ fn invalidate_cache(io_stack: &IoStack, start_sector: u64, count: u64) {
 }
 
 impl FileSystem for NeoDosFsV2 {
-    fn read(&mut self, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+    fn read(&self, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         let entry = self
             .live_entry(inode)
             .or_else(|| self.inode_cache.get(inode as usize).and_then(|x| x.as_ref()).map(|c| c.entry.clone()))
@@ -1467,7 +1467,7 @@ impl FileSystem for NeoDosFsV2 {
         Ok(VfsNode { inode: inum, mode: MODE_FILE | PERM_R | PERM_W | PERM_X | PERM_D, size: 0 })
     }
 
-    fn stat(&mut self, inode: u32) -> Result<VfsNode, VfsError> {
+    fn stat(&self, inode: u32) -> Result<VfsNode, VfsError> {
         let entry = self
             .live_entry(inode)
             .or_else(|| self.inode_cache.get(inode as usize).and_then(|x| x.as_ref()).map(|c| c.entry.clone()))
@@ -1492,11 +1492,11 @@ impl FileSystem for NeoDosFsV2 {
         NeoDosFsV2::set_security_bytes(self, inode, bytes)
     }
 
-    fn get_xattr(&mut self, inode: u32, name: &str, buf: &mut [u8]) -> Result<usize, VfsError> {
+    fn get_xattr(&self, inode: u32, name: &str, buf: &mut [u8]) -> Result<usize, VfsError> {
         NeoDosFsV2::get_xattr(self, inode, name, buf)
     }
 
-    fn list_xattr(&mut self, inode: u32, buf: &mut [u8]) -> Result<usize, VfsError> {
+    fn list_xattr(&self, inode: u32, buf: &mut [u8]) -> Result<usize, VfsError> {
         NeoDosFsV2::list_xattr(self, inode, buf)
     }
 

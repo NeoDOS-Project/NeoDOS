@@ -470,8 +470,11 @@ cache entry (one retry, then whole-VFS fallback). Phase 3 adds
 `globals::{read,write,stat,readdir,*_xattr}`: the drive handle is cloned under
 a short VFS section, operations take the per-drive lock plus a striped inode
 read/write lock, and cache invalidation runs after both are dropped. The drive
-mutex still serializes filesystem calls, so phase 4 (shareable `FileSystem`)
-and removing the global mutex remain.
+mutex still serializes writes. Phase 4a makes the read path shareable:
+`FileSystem` is `Send + Sync`, `read`/`stat`/xattr-get take `&self`, and
+`DriveHandle` uses an `RwLock`, so concurrent readers run in parallel while
+writers take the write side. The remaining global `VFS` mutex protects
+metadata and mutation paths; moving it fully to the namespace lock is 4b.
 Moreover, every file operation still funnels through the single global
 `BLOCK_DEVICES` and one synchronous device, so removing the `VFS` lock alone
 would not increase throughput. The design and evidence are recorded in

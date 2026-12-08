@@ -156,7 +156,7 @@ pub fn read(
     buf: &mut [u8],
 ) -> Result<usize, crate::fs::vfs::VfsError> {
     let (_, handle) = drive_handle(drive_idx)?;
-    let mut fs = handle.lock();
+    let fs = handle.lock_read();
     let _inode = handle.inode_read(inode);
     fs.read(inode, offset, buf)
 }
@@ -189,7 +189,7 @@ pub fn stat(
     inode: u32,
 ) -> Result<crate::fs::vfs::VfsNode, crate::fs::vfs::VfsError> {
     let (_, handle) = drive_handle(drive_idx)?;
-    let mut fs = handle.lock();
+    let fs = handle.lock_read();
     let _inode = handle.inode_read(inode);
     fs.stat(inode)
 }
@@ -212,7 +212,7 @@ pub fn get_xattr(
     buf: &mut [u8],
 ) -> Result<usize, crate::fs::vfs::VfsError> {
     let (_, handle) = drive_handle(drive_idx)?;
-    let mut fs = handle.lock();
+    let fs = handle.lock_read();
     let _inode = handle.inode_read(inode);
     fs.get_xattr(inode, name, buf)
 }
@@ -223,7 +223,7 @@ pub fn list_xattr(
     buf: &mut [u8],
 ) -> Result<usize, crate::fs::vfs::VfsError> {
     let (_, handle) = drive_handle(drive_idx)?;
-    let mut fs = handle.lock();
+    let fs = handle.lock_read();
     let _inode = handle.inode_read(inode);
     fs.list_xattr(inode, buf)
 }
