@@ -192,6 +192,34 @@ struct Mount {
     mounted_drive: usize,
 }
 
+struct NamespaceSnapshot {
+    generation: u32,
+    handles: [Option<Arc<DriveHandle>>; 26],
+    physical: [u8; 26],
+    mounts: [(u8, u32, u8); MAX_SUBDIR_MOUNTS],
+    mount_count: usize,
+}
+
+/// Deterministic test hook for the mount/unmount race (#83 phase 2): 0 = off,
+/// 1 = invalidate the namespace, 2 = unmount the scratch `Y:` drive. It is
+/// consumed once by the next phased lookup.
+pub static PHASED_RESOLVE_RACE: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
+fn phased_race_hook() {
+    use core::sync::atomic::Ordering;
+    let action = PHASED_RESOLVE_RACE.swap(0, Ordering::SeqCst);
+    match action {
+        1 => {
+            crate::globals::with_vfs(|vfs| vfs.invalidate_path_cache());
+        }
+        2 => {
+            let _ = crate::globals::with_vfs(|vfs| vfs.unmount('Y'));
+        }
+        _ => {}
+    }
+}
+
 /// Fixed capacity of the lookup cache. Entries are inline (no heap) because
 /// resolution runs under the VFS spinlock.
 const LOOKUP_CACHE_CAPACITY: usize = 256;
@@ -309,6 +337,7 @@ pub struct Vfs {
     /// Full-path cache (#85): canonical/literal path -> final node.
     paths: [PathEntry; PATH_CACHE_CAPACITY],
     path_generation: u32,
+    phased_retries: u32,
     path_clock: u32,
     path_limit: usize,
     path_ttl: u32,
@@ -342,6 +371,7 @@ impl Vfs {
             aliases: [None; 26],
             paths: [EMPTY_PATH; PATH_CACHE_CAPACITY],
             path_generation: 0,
+            phased_retries: 0,
             path_clock: 0,
             path_limit: PATH_CACHE_CAPACITY,
             path_ttl: 0,
@@ -407,6 +437,50 @@ impl Vfs {
     /// Drop every cached path after a namespace change.
     pub fn invalidate_path_cache(&mut self) {
         self.path_generation = self.path_generation.wrapping_add(1);
+    }
+
+    /// Current namespace generation (mount/unmount/alias/cache invalidations).
+    pub fn namespace_generation(&self) -> u32 {
+        self.path_generation
+    }
+
+    /// Number of phased lookups restarted because the namespace changed while
+    /// the drive was walked outside the VFS lock (#83 phase 2).
+    pub fn phased_retries(&self) -> u32 {
+        self.phased_retries
+    }
+
+    fn note_phased_retry(&mut self) {
+        self.phased_retries = self.phased_retries.saturating_add(1);
+    }
+
+    /// Copy the drive handles, aliases and subdirectory mounts so a phased
+    /// lookup can walk a consistent namespace without holding `VFS`.
+    fn namespace_snapshot(&self) -> NamespaceSnapshot {
+        let mut handles: [Option<Arc<DriveHandle>>; 26] = [const { None }; 26];
+        let mut physical = [u8::MAX; 26];
+        for i in 0..26 {
+            handles[i] = self.drives[i].clone();
+            if let Some(p) = self.physical_drive(i) {
+                physical[i] = p as u8;
+            }
+        }
+        let mut mounts = [(0u8, 0u32, 0u8); MAX_SUBDIR_MOUNTS];
+        let mut mount_count = 0usize;
+        for i in 0..self.mount_count {
+            if let Some(m) = self.mounts[i] {
+                mounts[mount_count] =
+                    (m.parent_drive as u8, m.parent_inode, m.mounted_drive as u8);
+                mount_count += 1;
+            }
+        }
+        NamespaceSnapshot {
+            generation: self.path_generation,
+            handles,
+            physical,
+            mounts,
+            mount_count,
+        }
     }
 
     fn invalidate_path_inode(&mut self, drive_idx: usize, inode: u32) {
@@ -1273,6 +1347,172 @@ impl Vfs {
     }
 }
 
+// ── Phased lookup (#83 phase 2) ────────────────────────────────────
+
+fn find_mount_snap(snap: &NamespaceSnapshot, drive: usize, inode: u32) -> Option<usize> {
+    for i in 0..snap.mount_count {
+        let (parent_drive, parent_inode, mounted) = snap.mounts[i];
+        if parent_drive as usize == drive && parent_inode == inode {
+            return Some(mounted as usize);
+        }
+    }
+    None
+}
+
+fn walk_components_phased(
+    snap: &NamespaceSnapshot,
+    mut drive_idx: usize,
+    mut inode: u32,
+    components: &[&str],
+) -> Result<(usize, u32, Option<VfsNode>), VfsError> {
+    let mut stack: [(usize, u32); MAX_PATH_COMPONENTS + 2] =
+        [(0, 0); MAX_PATH_COMPONENTS + 2];
+    let mut depth = 0usize;
+    let mut last: Option<VfsNode> = None;
+
+    if let Some(mounted) = find_mount_snap(snap, drive_idx, inode) {
+        drive_idx = mounted;
+    }
+    stack[depth] = (drive_idx, inode);
+    depth += 1;
+
+    for &comp in components {
+        match comp {
+            "" | "." => continue,
+            ".." => {
+                if depth > 1 {
+                    depth -= 1;
+                    let (d, i) = stack[depth - 1];
+                    drive_idx = d;
+                    inode = i;
+                }
+                last = None;
+                continue;
+            }
+            _ => {}
+        }
+
+        let node = match crate::globals::with_vfs(|vfs| {
+            vfs.lookup_cache_get(drive_idx, inode, comp)
+        }) {
+            Some(node) => node,
+            None => {
+                let handle = snap
+                    .handles
+                    .get(drive_idx)
+                    .and_then(|h| h.as_ref())
+                    .ok_or(VfsError::NotFound)?;
+                let mut fs = handle.lock();
+                let node = fs.lookup(inode, comp)?;
+                drop(fs);
+                crate::globals::with_vfs(|vfs| {
+                    vfs.lookup_cache_put(drive_idx, inode, comp, node)
+                });
+                node
+            }
+        };
+        last = Some(node);
+        inode = node.inode;
+        if depth >= stack.len() {
+            return Err(VfsError::InvalidPath);
+        }
+        stack[depth] = (drive_idx, inode);
+        depth += 1;
+
+        if let Some(mounted) = find_mount_snap(snap, drive_idx, inode) {
+            drive_idx = mounted;
+            inode = 0;
+            last = None;
+            if depth >= stack.len() {
+                return Err(VfsError::InvalidPath);
+            }
+            stack[depth] = (drive_idx, inode);
+            depth += 1;
+        }
+    }
+
+    Ok((drive_idx, inode, last))
+}
+
+fn walk_path_phased(
+    snap: &NamespaceSnapshot,
+    path: &str,
+) -> Result<(usize, VfsNode), VfsError> {
+    let (drive_letter, rest) = Vfs::split_drive(path)?;
+    let letter_idx = Vfs::drive_index(drive_letter).ok_or(VfsError::InvalidPath)?;
+    let drive_idx = snap.physical[letter_idx] as usize;
+    if drive_idx >= 26 || snap.handles[drive_idx].is_none() {
+        return Err(VfsError::NotFound);
+    }
+
+    let (components, n) = split_components(rest)?;
+    let (drive_idx, inode, node) =
+        walk_components_phased(snap, drive_idx, 0, &components[..n])?;
+
+    let handle = snap
+        .handles
+        .get(drive_idx)
+        .and_then(|h| h.as_ref())
+        .ok_or(VfsError::NotFound)?;
+    let resolved = if let Some(node) = node {
+        if node.inode == inode {
+            node
+        } else {
+            handle.lock().stat(inode)?
+        }
+    } else {
+        handle.lock().stat(inode)?
+    };
+    Ok((drive_idx, resolved))
+}
+
+fn resolve_path_exact_phased(path: &str) -> Result<(usize, VfsNode), VfsError> {
+    if let Some(hit) = crate::globals::with_vfs(|vfs| vfs.path_cache_get(path)) {
+        match hit {
+            PathCacheHit::Found(drive, node) => return Ok((drive, node)),
+            PathCacheHit::NotFound => return Err(VfsError::NotFound),
+        }
+    }
+
+    for _ in 0..2 {
+        let snap = crate::globals::with_vfs(|vfs| vfs.namespace_snapshot());
+        let result = walk_path_phased(&snap, path);
+        phased_race_hook();
+        let published = crate::globals::with_vfs(|vfs| {
+            if vfs.namespace_generation() != snap.generation {
+                vfs.note_phased_retry();
+                return false;
+            }
+            match &result {
+                Ok((drive, node)) => vfs.path_cache_put(*drive, path, Some(*node)),
+                Err(VfsError::NotFound) => vfs.path_cache_put(0, path, None),
+                _ => {}
+            }
+            true
+        });
+        if published {
+            return result;
+        }
+    }
+
+    // The namespace changed twice; fall back to the whole-VFS path, which is
+    // always consistent.
+    crate::globals::with_vfs(|vfs| vfs.resolve_path(path))
+}
+
+/// Resolve `path` without holding the global VFS lock while walking the
+/// filesystem (#83 phase 2). The namespace is snapshotted, the drive is locked
+/// independently and the result is published only if the generation did not
+/// change; a concurrent mount/unmount retries and then falls back.
+pub fn resolve_path(path: &str) -> Result<(usize, VfsNode), VfsError> {
+    if let Some(canonical) = crate::paths::canonicalize(path) {
+        if let Ok(node) = resolve_path_exact_phased(&canonical) {
+            return Ok(node);
+        }
+    }
+    resolve_path_exact_phased(path)
+}
+
 // ── Lookup cache tests (#84) ───────────────────────────────────────
 
 pub fn register_lookup_cache_tests() {
@@ -1513,6 +1753,46 @@ pub fn register_lookup_cache_tests() {
         crate::test_true!(hits >= 1);
         crate::test_true!(misses >= 2);
 
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    fn global_volume(label: &str) -> usize {
+        use crate::fs::neodos_v2::{mkfs_ne2, NeoDosFsV2};
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, label).unwrap();
+        let fs = NeoDosFsV2::new(io).unwrap();
+        crate::globals::with_vfs(|vfs| vfs.mount('Y', Box::new(fs))).unwrap();
+        dev_id
+    }
+
+    crate::test_case!("vfs_phased_resolve_retries_on_namespace_change", {
+        use core::sync::atomic::Ordering;
+        let dev_id = global_volume("RACE1");
+        crate::globals::with_vfs(|vfs| vfs.create("Y:\\RACE.TXT")).unwrap();
+        let before = crate::globals::with_vfs(|vfs| vfs.phased_retries());
+        PHASED_RESOLVE_RACE.store(1, Ordering::SeqCst);
+        let (drive, node) = resolve_path("Y:\\RACE.TXT").unwrap();
+        crate::test_eq!(drive, 24); // Y:
+        crate::test_eq!(node.size, 0);
+        let after = crate::globals::with_vfs(|vfs| vfs.phased_retries());
+        crate::test_true!(after > before);
+        crate::globals::with_vfs(|vfs| vfs.unmount('Y')).unwrap();
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("vfs_phased_resolve_does_not_return_unmounted_drive", {
+        use core::sync::atomic::Ordering;
+        let dev_id = global_volume("RACE2");
+        crate::globals::with_vfs(|vfs| vfs.create("Y:\\RACE.TXT")).unwrap();
+        // Unmount after the first walk: the stale snapshot must not be used.
+        PHASED_RESOLVE_RACE.store(2, Ordering::SeqCst);
+        crate::test_true!(matches!(
+            resolve_path("Y:\\RACE.TXT"),
+            Err(VfsError::NotFound)
+        ));
+        crate::test_true!(crate::globals::with_vfs(|vfs| vfs.drives[24].is_none()));
         let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 }

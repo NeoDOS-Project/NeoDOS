@@ -123,6 +123,15 @@ where
     Ok(f(&mut *guard))
 }
 
+/// Phased path resolution (#83 phase 2): the drive is walked without the
+/// global VFS lock. Exposed through `globals` so layers that may not depend on
+/// `fs::vfs` directly (e.g. `object`) can use it.
+pub fn resolve_path(
+    path: &str,
+) -> Result<(usize, crate::fs::vfs::VfsNode), crate::fs::vfs::VfsError> {
+    crate::fs::vfs::resolve_path(path)
+}
+
 /// Non-blocking, best-effort VFS access for IRQ / terminal paths
 /// (INV-3, Rule 3.5.1). Returns `Err(())` immediately when the lock is held
 /// elsewhere, instead of spinning forever on the interrupted CPU.
