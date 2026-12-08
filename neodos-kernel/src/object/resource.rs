@@ -235,7 +235,7 @@ fn install_test_resource(app: &str, relative: &str, data: Option<&[u8]>) -> bool
         Ok((drive, node)) => (drive, node),
         Err(_) => return false,
     };
-    crate::globals::with_vfs(|vfs| vfs.write(drive, node.inode, 0, data.unwrap())).is_ok()
+    crate::globals::write(drive, node.inode, 0, data.unwrap()).is_ok()
 }
 
 /// Remove the test app directory recursively (files first, then directories).
@@ -395,10 +395,9 @@ pub fn register_resource_tests() {
         test_eq!(obj.name_str(), path.as_str());
 
         let mut buf = [0u8; 32];
-        let read = crate::globals::with_vfs(|vfs| {
-            vfs.read(obj.flags as usize, obj.native_id as u32, 0, &mut buf)
-        })
-        .expect("backing file readable");
+        let read =
+            crate::globals::read(obj.flags as usize, obj.native_id as u32, 0, &mut buf)
+                .expect("backing file readable");
         test_eq!(read, payload.len());
         test_eq!(&buf[..read], payload);
 

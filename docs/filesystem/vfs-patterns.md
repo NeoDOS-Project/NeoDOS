@@ -466,8 +466,12 @@ own lock, `with_drive` clones the handle under a short `VFS` section and runs
 the operation without the global lock, and the lock order includes
 `DRIVE`/`INODE`. `resolve_path` snapshots the namespace, walks the drive
 outside `VFS`, and revalidates the namespace generation before publishing a
-cache entry (one retry, then whole-VFS fallback). Reads/writes and the global
-mutex removal remain phase 3-4.
+cache entry (one retry, then whole-VFS fallback). Phase 3 adds
+`globals::{read,write,stat,readdir,*_xattr}`: the drive handle is cloned under
+a short VFS section, operations take the per-drive lock plus a striped inode
+read/write lock, and cache invalidation runs after both are dropped. The drive
+mutex still serializes filesystem calls, so phase 4 (shareable `FileSystem`)
+and removing the global mutex remain.
 Moreover, every file operation still funnels through the single global
 `BLOCK_DEVICES` and one synchronous device, so removing the `VFS` lock alone
 would not increase throughput. The design and evidence are recorded in

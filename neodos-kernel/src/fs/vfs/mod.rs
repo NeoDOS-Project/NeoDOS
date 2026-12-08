@@ -286,13 +286,39 @@ const EMPTY_PATH: PathEntry = PathEntry {
 /// caller can clone the `Arc` under `VFS` and operate on the drive without the
 /// global VFS lock (#83 phase 1). The per-drive cache/inode locks land in the
 /// later phases described in `docs/investigation/vfs-per-drive-83-design.md`.
+const INODE_LOCK_STRIPES: usize = 64;
+
+/// Striped inode locks: inodes with the same stripe share a lock, so the
+/// table stays bounded while independent inodes (and all reads of one inode)
+/// do not serialize on each other.
+struct InodeLocks {
+    stripes: [spin::RwLock<()>; INODE_LOCK_STRIPES],
+}
+
+impl InodeLocks {
+    const fn new() -> Self {
+        Self { stripes: [const { spin::RwLock::new(()) }; INODE_LOCK_STRIPES] }
+    }
+}
+
+pub struct InodeReadGuard<'a> {
+    _order: crate::lock_order::Guard,
+    _guard: spin::RwLockReadGuard<'a, ()>,
+}
+
+pub struct InodeWriteGuard<'a> {
+    _order: crate::lock_order::Guard,
+    _guard: spin::RwLockWriteGuard<'a, ()>,
+}
+
 pub struct DriveHandle {
     fs: spin::Mutex<Box<dyn FileSystem>>,
+    inodes: InodeLocks,
 }
 
 impl DriveHandle {
     pub fn new(fs: Box<dyn FileSystem>) -> Self {
-        Self { fs: spin::Mutex::new(fs) }
+        Self { fs: spin::Mutex::new(fs), inodes: InodeLocks::new() }
     }
 
     /// Lock this drive and tag the acquisition in the lock-order graph. The
@@ -302,6 +328,31 @@ impl DriveHandle {
             _order: crate::lock_order::Guard::new(crate::lock_order::DRIVE),
             fs: self.fs.lock(),
         }
+    }
+
+    /// Shared lock for one inode: concurrent reads of the same file are
+    /// allowed, a writer excludes them (#83 phase 3).
+    pub fn inode_read(&self, inode: u32) -> InodeReadGuard<'_> {
+        let stripe = &self.inodes.stripes[inode as usize % INODE_LOCK_STRIPES];
+        InodeReadGuard {
+            _order: crate::lock_order::Guard::new(crate::lock_order::INODE),
+            _guard: stripe.read(),
+        }
+    }
+
+    /// Exclusive lock for one inode.
+    pub fn inode_write(&self, inode: u32) -> InodeWriteGuard<'_> {
+        let stripe = &self.inodes.stripes[inode as usize % INODE_LOCK_STRIPES];
+        InodeWriteGuard {
+            _order: crate::lock_order::Guard::new(crate::lock_order::INODE),
+            _guard: stripe.write(),
+        }
+    }
+
+    /// Non-blocking writer probe (used by the concurrency tests).
+    pub fn inode_try_write(&self, inode: u32) -> bool {
+        let stripe = &self.inodes.stripes[inode as usize % INODE_LOCK_STRIPES];
+        stripe.try_write().is_some()
     }
 }
 
@@ -1766,6 +1817,65 @@ pub fn register_lookup_cache_tests() {
         crate::globals::with_vfs(|vfs| vfs.mount('Y', Box::new(fs))).unwrap();
         dev_id
     }
+
+    crate::test_case!("vfs_inode_locks_allow_concurrent_reads", {
+        use crate::fs::neodos_v2::{mkfs_ne2, NeoDosFsV2};
+        let sectors = alloc::vec![[0u8; 512]; 2048];
+        let dev_id = crate::fs::fsck::register_test_device(sectors);
+        let io = IoStack::new(dev_id);
+        mkfs_ne2(&io, 256, "INODE").unwrap();
+        let handle = DriveHandle::new(Box::new(NeoDosFsV2::new(io).unwrap()));
+
+        // Two readers of the same inode coexist; a writer waits.
+        let r1 = handle.inode_read(7);
+        let r2 = handle.inode_read(7);
+        crate::test_true!(!handle.inode_try_write(7));
+        // A different inode (different stripe) is independent.
+        crate::test_true!(handle.inode_try_write(8));
+        drop(r1);
+        crate::test_true!(!handle.inode_try_write(7));
+        drop(r2);
+        crate::test_true!(handle.inode_try_write(7));
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
+
+    crate::test_case!("vfs_phase3_read_write_stat_readdir_xattr", {
+        let dev_id = global_volume("PHASE3");
+        crate::globals::with_vfs(|vfs| vfs.create("Y:\\PHASE3.TXT")).unwrap();
+        let (drive, node) = resolve_path("Y:\\PHASE3.TXT").unwrap();
+        crate::test_eq!(drive, 24);
+
+        crate::test_eq!(
+            crate::globals::write(drive, node.inode, 0, b"phase3").unwrap(),
+            6
+        );
+        let mut buf = [0u8; 16];
+        crate::test_eq!(
+            crate::globals::read(drive, node.inode, 0, &mut buf).unwrap(),
+            6
+        );
+        crate::test_eq!(&buf[..6], b"phase3");
+        crate::test_eq!(crate::globals::stat(drive, node.inode).unwrap().size, 6);
+        crate::test_true!(crate::globals::readdir(drive, 0, 0).unwrap().is_some());
+
+        crate::test_eq!(
+            crate::globals::set_xattr(drive, node.inode, "user.phase3", b"v").unwrap(),
+            ()
+        );
+        let mut xbuf = [0u8; 8];
+        let n = crate::globals::get_xattr(drive, node.inode, "user.phase3", &mut xbuf).unwrap();
+        crate::test_eq!(&xbuf[..n], b"v");
+        let mut lbuf = [0u8; 64];
+        crate::test_true!(crate::globals::list_xattr(drive, node.inode, &mut lbuf).unwrap() > 0);
+        crate::test_eq!(
+            crate::globals::remove_xattr(drive, node.inode, "user.phase3").unwrap(),
+            ()
+        );
+
+        crate::globals::with_vfs(|vfs| vfs.unmount('Y')).unwrap();
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
 
     crate::test_case!("vfs_phased_resolve_retries_on_namespace_change", {
         use core::sync::atomic::Ordering;

@@ -52,7 +52,7 @@ pub fn handler_ob_enum(regs: crate::syscall::Registers) -> u64 {
         let drive_idx = drv as usize;
         let dir_inode = nid as u32;
         let mut entries = alloc::vec::Vec::new();
-        let result: Result<(), ()> = crate::globals::with_vfs(|vfs| {
+        {
             let mut idx = 0usize;
             loop {
                 // The caller only receives `max_entries`, so stop reading the
@@ -60,7 +60,7 @@ pub fn handler_ob_enum(regs: crate::syscall::Registers) -> u64 {
                 if entries.len() >= max_entries {
                     break;
                 }
-                match vfs.readdir(drive_idx, dir_inode, idx) {
+                match crate::globals::readdir(drive_idx, dir_inode, idx) {
                     Ok(Some(vfs_entry)) => {
                         let name_bytes = vfs_entry.name.as_bytes();
                         let mut name_arr = [0u8; 32];
@@ -85,8 +85,8 @@ pub fn handler_ob_enum(regs: crate::syscall::Registers) -> u64 {
                     Err(_) => break,
                 }
             }
-            Ok(())
-        });
+        }
+        let result: Result<(), ()> = Ok(());
         return match result {
             Ok(()) => {
                 let count = core::cmp::min(max_entries, entries.len());
