@@ -421,6 +421,13 @@ pub fn format_partition(
         .find(|p| p.number == partition)
         .copied()
         .ok_or(FormatError::NotFound)?;
+    if !force
+        && (part.type_guid == crate::fs::vfs::gpt::PART_TYPE_ESP
+            || part.type_guid == crate::fs::vfs::gpt::PART_TYPE_RECOVERY
+            || (disk == 0 && part.type_guid == crate::fs::vfs::gpt::PART_TYPE_NEODOS))
+    {
+        return Err(FormatError::Busy);
+    }
     let num_blocks = part.sector_count / 8;
     if num_blocks < 4 {
         return Err(FormatError::Invalid);
@@ -455,6 +462,13 @@ pub enum PartitionOpError {
 
 fn partition_device_path(disk: u32, partition: u32) -> alloc::string::String {
     alloc::format!("\\Device\\Harddisk{disk}\\Partition{partition}")
+}
+
+fn disk_has_mounted_partition(disk: u32) -> bool {
+    let prefix = alloc::format!("\\Device\\Harddisk{disk}\\Partition");
+    crate::fs::vfs::mount::with_mount_manager(|m| {
+        m.iter().any(|mp| mp.device_path.starts_with(&prefix))
+    })
 }
 
 fn partition_mounted(disk: u32, partition: u32) -> bool {
@@ -768,6 +782,28 @@ pub fn register_tests() {
             delete_partition(0, 0, false, true),
             Err(PartitionOpError::Busy)
         );
+    });
+
+    crate::test_case!("storage_format_rejects_esp_without_force", {
+        let dev_id = crate::fs::fsck::register_test_device(alloc::vec![[0u8; 512]; 8192]);
+        crate::globals::with_block_devices(|devs| {
+            let dev = devs.get(dev_id).unwrap();
+            crate::fs::vfs::gpt::initialize_gpt(dev, 8192).unwrap();
+            crate::fs::vfs::gpt::create_partition(
+                dev,
+                crate::fs::vfs::gpt::PART_TYPE_ESP,
+                64,
+                false,
+            )
+            .unwrap();
+        });
+        crate::test_eq!(
+            crate::storage::format_partition(
+                dev_id as u32, 0, "ESP", FormatFs::NeoFs2, false, false
+            ),
+            Err(FormatError::Busy)
+        );
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
     });
 
     crate::test_case!("storage_scratch_disk_end_to_end", {
