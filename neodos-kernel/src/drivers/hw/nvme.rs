@@ -177,7 +177,7 @@ impl NvmeDriver {
             if (self.mmio_read32(NVME_CSTS) & CSTS_RDY) == target {
                 return true;
             }
-            crate::hal::hlt_once();
+            wait_tick();
         }
         false
     }
@@ -407,7 +407,7 @@ impl NvmeDriver {
         kinfo!(LogSubsys::Nvme, "Resetting...");
         unsafe { crate::hal::mmio::write32((bar + 0x14) as usize, 0u32) };
         fence(Ordering::SeqCst);
-        crate::hal::hlt_once();
+        wait_tick();
         if !Self::wait_rdy_raw(bar, timeout_ms, 0) {
             kerror!(LogSubsys::Nvme, "Reset timeout");
             return [None,];
@@ -441,7 +441,7 @@ impl NvmeDriver {
             crate::hal::mmio::write64((bar + 0x30) as usize, acq_phys);
         }
         fence(Ordering::SeqCst);
-        crate::hal::hlt_once();
+        wait_tick();
 
         // Enable controller
         // CC bits: [0]=EN, [3:2]=CSS=NVM, [5:4]=IOCQES, [7:6]=IOSQES, [19:16]=MPS
@@ -450,7 +450,7 @@ impl NvmeDriver {
         let cc_val = 1u32 | (6 << 16) | (4 << 20);
         unsafe { crate::hal::mmio::write32((bar + 0x14) as usize, cc_val) };
         fence(Ordering::SeqCst);
-        crate::hal::hlt_once();
+        wait_tick();
         if !Self::wait_rdy_raw(bar, timeout_ms, CSTS_RDY) {
             kerror!(LogSubsys::Nvme, "Enable timeout");
             Self::free_contig(asq_phys, asq_sz); Self::free_contig(acq_phys, acq_sz); Self::free_contig(dma_phys, dma_sz);
@@ -720,7 +720,7 @@ impl NvmeDriver {
             if (unsafe { crate::hal::mmio::read32((bar + 0x1C) as usize) } & CSTS_RDY) == target {
                 return true;
             }
-            crate::hal::hlt_once();
+            wait_tick();
         }
         false
     }
@@ -807,7 +807,7 @@ impl NvmeDriver {
                 if status != 0 { return Err(status); }
                 return Ok(());
             }
-            crate::hal::hlt_once();
+            wait_tick();
         }
         kerror!(LogSubsys::Nvme, "IOCQ timeout op={} head={} idx={}", opcode, self.iocq_head, idx);
         Err(0xFFFF)
@@ -839,6 +839,17 @@ impl Drop for NvmeDriver {
         if let Some(vec) = self.msi_vector {
             crate::interrupts::msi::msi_release(self.bus, self.dev, self.func, vec);
         }
+    }
+}
+
+/// Wait for one completion poll. `hlt` never wakes when interrupts are masked
+/// (some kernel tests run with IF=0); fall back to a busy spin instead of
+/// hanging the lookup forever (#1102).
+fn wait_tick() {
+    if crate::hal::interrupts_enabled() {
+        crate::hal::hlt_once();
+    } else {
+        core::hint::spin_loop();
     }
 }
 
