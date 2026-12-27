@@ -781,10 +781,9 @@ pub fn register_stress_tests() {
         let limit = base + crate::arch::x64::paging::MMAP_TOTAL_SIZE;
         let outside = |p: u64| !(p < limit && p + PAGE_SIZE > base);
 
-        unsafe {
-            let (_leaf, granularity) = walk_leaf(base).expect("mmap base not mapped");
-            test_eq!(granularity, PAGE_SIZE);
-        }
+        // #940: the boot split must leave mmap leaves non-present so the
+        // first Ring 3 access still triggers demand paging at 4 KiB granularity.
+        test_true!(unsafe { walk_leaf(base).is_none() });
 
         let cr3 = crate::hal::read_cr3() & !0xFFF;
         let pml4e = unsafe { *((cr3 + 8 * ((base >> 39) & 0x1FF)) as *const u64) };
@@ -803,7 +802,17 @@ pub fn register_stress_tests() {
         let phys = crate::arch::x64::paging::mmap_alloc_page(base, true)
             .expect("mmap_alloc_page failed");
         test_true!(phys < base || phys >= limit);
+        test_true!(phys != base);
+        // A freshly mapped anonymous page is zero-filled (no stale identity).
+        unsafe {
+            let bytes = core::slice::from_raw_parts(phys as *const u8, PAGE_SIZE as usize);
+            test_true!(bytes.iter().all(|&b| b == 0));
+        }
+        let (leaf, granularity) = unsafe { walk_leaf(base).expect("mmap page leaf missing") };
+        test_eq!(granularity, PAGE_SIZE);
+        test_true!(leaf & PTE_PRESENT != 0);
         crate::arch::x64::paging::mmap_free_page(base);
+        test_true!(unsafe { walk_leaf(base).is_none() });
     });
 
     test_case!("buddy_alloc_free_sanity", {

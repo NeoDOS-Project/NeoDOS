@@ -227,9 +227,18 @@ huge pages into 4 KB page tables.
 
 ### split_2mb_page
 
-Allocates one physical 4 KB frame for a new page table, fills 512 PTEs pointing at
-consecutive physical pages, and updates the Page Directory entry to point at the new
-table instead of a huge page.
+Allocates one physical 4 KB frame for a new page table and points the Page
+Directory entry at it instead of the huge page.
+
+- Kernel image / MMIO splits (`split_kernel_2mb_page`) keep present identity
+  leaves so `protect_kernel_image()` can apply per-page W^X (#650).
+- Low 2 MiB (TEB base / low memory) keeps its identity leaves when split.
+- Private demand-paging windows (heap, mmap, NXL, user) leave every leaf
+  **non-present** when splitting a huge page (#940). The first Ring 3 access
+  faults, allocates a private zero-filled frame (`phys != virt`), and maps it
+  with `USER|WRITABLE|NX`. `munmap` / `brk` shrink clear the owned leaves and
+  free the frames after remote TLB invalidation. This avoids present identity
+  mappings that would bypass demand paging, zero-fill, revocation and W^X.
 
 ### walk_ptes_4k
 
@@ -275,14 +284,18 @@ sys_exit -> heap_free_range(heap_base, heap_base + PROCESS_HEAP_SIZE)
 ## mmap (Lazy)
 
 Region: `0x20000000..0x22000000` (32 MB: `0x20000000..0x21000000` para VMAs
-normales y `0x21000000..0x22000000` para vistas de sección), initially split into 4 KB page table
-entries by `init_mmap_demand_paging()`.
+normales y `0x21000000..0x22000000` para vistas de sección). At boot
+`init_mmap_demand_paging()` splits each 2 MB huge page into an empty 4 KB page
+table (PDE present, **all leaves non-present**; #940). A process root starts
+with these private entries absent; the first Ring 3 access triggers a #PF,
+allocates a zero-filled frame and maps it with `USER|WRITABLE|NX`.
 
-The window is identity-mapped with `USER_ACCESSIBLE|WRITABLE`, so `memory::init()`
-marks the whole range as used in the buddy bitmap (like the user and process-heap
+The virtual window shares physical addresses reserved in the buddy bitmap, so
+`memory::init()` marks the whole range as used (like the user and process-heap
 windows, #939). Kernel page tables, slab objects and stacks therefore never land
-on frames that Ring 3 can rewrite. Tests: `memory_mmap_window_reserved` and
-`memory_mmap_split_tables_outside_window`.
+on frames that Ring 3 can rewrite. Tests:
+`memory_mmap_window_reserved`, `memory_mmap_split_tables_outside_window` and
+`mmap_anon_fault_allocates_zeroed_private_frame_and_unmaps`.
 
 ```rust
 pub struct MmapRegion {
