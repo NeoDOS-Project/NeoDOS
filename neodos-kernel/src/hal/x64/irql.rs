@@ -185,3 +185,83 @@ where
     unsafe { lower_irql(old_irql) };
     result
 }
+
+// ── IfMutex: IF-safe spinlock for early-boot-capable VMM locks ─────────
+
+/// Spinlock that disables interrupts (IF) while held and restores the
+/// previous IF state on release.  Unlike [`IrqMutex`] it does not touch
+/// per-CPU GS state, so it is usable during early boot and from page-fault
+/// handlers.  All VMM metadata locks (`ROOTS`, `SPLIT_LOCK`, `PENDING_FREES`,
+/// `SECTION_MANAGER`, `PAGE_TABLE_LOCK`) use this so timer/device/APC
+/// interrupts can never re-enter a lock held on the same CPU (#943 C3).
+pub struct IfMutex<T> {
+    inner: spin::Mutex<T>,
+}
+
+pub struct IfMutexGuard<'a, T: 'a + ?Sized> {
+    lock: Option<spin::MutexGuard<'a, T, spin::relax::Spin>>,
+    restore_if: bool,
+}
+
+impl<T> IfMutex<T> {
+    pub const fn new(val: T) -> Self {
+        IfMutex {
+            inner: spin::Mutex::new(val),
+        }
+    }
+
+    #[inline]
+    pub fn lock(&self) -> IfMutexGuard<'_, T> {
+        let was_enabled = (unsafe { crate::hal::raw::raw_read_rflags() } & 0x200) != 0;
+        if was_enabled {
+            disable_interrupts();
+        }
+        let lock = self.inner.lock();
+        IfMutexGuard {
+            lock: Some(lock),
+            restore_if: was_enabled,
+        }
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<IfMutexGuard<'_, T>> {
+        let was_enabled = (unsafe { crate::hal::raw::raw_read_rflags() } & 0x200) != 0;
+        if was_enabled {
+            disable_interrupts();
+        }
+        match self.inner.try_lock() {
+            Some(lock) => Some(IfMutexGuard {
+                lock: Some(lock),
+                restore_if: was_enabled,
+            }),
+            None => {
+                if was_enabled {
+                    enable_interrupts();
+                }
+                None
+            }
+        }
+    }
+}
+
+impl<'a, T: ?Sized> core::ops::Deref for IfMutexGuard<'a, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.lock.as_ref().expect("IfMutexGuard released")
+    }
+}
+
+impl<'a, T: ?Sized> core::ops::DerefMut for IfMutexGuard<'a, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.lock.as_mut().expect("IfMutexGuard released")
+    }
+}
+
+impl<'a, T: ?Sized> Drop for IfMutexGuard<'a, T> {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        if self.restore_if {
+            enable_interrupts();
+        }
+    }
+}

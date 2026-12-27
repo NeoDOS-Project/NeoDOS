@@ -253,6 +253,38 @@ pub fn verify_boot_destinations() -> bool {
     true
 }
 
+/// Route an ISA IRQ line (resolved through the MADT overrides) to the BSP
+/// with NMI delivery mode so a hung CPU with IF=0 still receives it (#997).
+/// Returns false when the IOAPIC is not active or the pin is out of range.
+pub fn route_nmi_irq(irq: u8) -> bool {
+    if !is_active() {
+        return false;
+    }
+    let (_, gsi_base) = match crate::timers::hpet::find_ioapic() {
+        Some(v) => v,
+        None => return false,
+    };
+    let overrides = crate::timers::hpet::get_isa_overrides();
+    let gsi = resolve_gsi(irq, &overrides);
+    if gsi < gsi_base {
+        return false;
+    }
+    let pin = (gsi - gsi_base) as u8;
+    let max_pin = IOAPIC_MAX_PIN.load(Ordering::Relaxed) as u8;
+    if pin > max_pin {
+        return false;
+    }
+    let dest = crate::arch::x64::cpu_local::apic_id(0).unwrap_or(0) as u8;
+    // Delivery mode NMI (0b100); physical destination; edge triggered;
+    // unmasked. Vector bits are ignored for NMI delivery.
+    let entry: u64 = (4u64 << 8)
+        | IOAPIC_IRQ_PHYSICAL
+        | ((dest as u64) << 56);
+    ioapic_write_redir(pin, entry);
+    kinfo!(LogSubsys::Ioapic, "IRQ{} → GSI{} pin{} routed as NMI to APIC {}", irq, gsi, pin, dest);
+    true
+}
+
 /// Route a PCIe MSI/MSI-X vector directly through the I/O APIC.
 /// This is used when a device does not support MSI/MSI-X.
 /// Returns the allocated vector number.
