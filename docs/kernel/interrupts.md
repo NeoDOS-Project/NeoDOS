@@ -197,7 +197,23 @@ File: `src/arch/x64/ipi.rs`. Inter-processor interrupts via Local APIC ICR.
 pub fn tlb_shootdown(start: u64, end: u64, target_mask: u64);
 ```
 
-Uses shared `TlbShootdownPayload` with atomic ack counter. Target CPUs execute `invlpg` per page (`start` to `end` with page stride), then decrement the counter. Sender spins until counter reaches zero.
+Each logical CPU owns a `TlbShootdownPayload` slot (`start`, `end`,
+`target_mask`, generation `seq`, and `ack_seq[CPU]`). The sender publishes the
+page range under an odd/even seqlock generation, sends `IPI_TLB_SHOOTDOWN` to
+the target mask, and waits for each target CPU's own `ack_seq` to reach that
+generation. Target CPUs execute `invlpg` per page and ACK only the generation
+whose range they read; a late ACK from an earlier request can never satisfy a
+newer one. A timeout returns `Err(())` and the caller quarantines frames until a
+later successful invalidate rather than freeing them silently.
+
+### Online CPU Accounting
+
+`init_smp_with_ids()` waits for `AP_READY_COUNT` to reach the number of enabled
+APs advertised by the MADT (or at least one when the MADT is unavailable), with
+a bounded timeout so a missing AP does not hang boot. Each AP calls
+`cpu_local::mark_cpu_online()` only after its GDT/IDT/PML4/idle/APIC setup is
+complete; `CPU_COUNT`/`TOTAL_CPUS` update monotonically (`fetch_max`), so late
+APs are still included in the IPI and shootdown masks built from `cpu_count()`.
 
 ### Call Function
 
