@@ -65,7 +65,25 @@ fn spawn_and_wait(path: &str, as_user: bool) -> Result<u32, i64> {
         attrs |= 1u64 << 32;
     }
     let fd = syscall::sys_ob_create(path, 1, None, attrs)?;
+    // Preserve the boot-test probe scheduling (spawn tests overlap as before).
     let _ = syscall::sys_ob_wait(fd);
+    let _ = syscall::sys_close(fd);
+    Ok(0)
+}
+
+/// Spawn the interactive shell and block until it actually exits.
+///
+/// Plain `sys_ob_wait` leaves R8=1 in the syscall frame, which the kernel
+/// interprets as a 1 ms timeout and wakes NeoInit while the shell is still
+/// running, causing a respawn storm under the splash hand-off. Passing an
+/// explicit timeout_ms=0 blocks until exit.
+fn spawn_and_wait_shell(path: &str, as_user: bool) -> Result<u32, i64> {
+    let mut attrs = 0xFFu64 | (0xFFu64 << 8) | (0xFFu64 << 16);
+    if as_user {
+        attrs |= 1u64 << 32;
+    }
+    let fd = syscall::sys_ob_create(path, 1, None, attrs)?;
+    let _ = syscall::sys_ob_wait_timeout(fd, 0);
     let _ = syscall::sys_close(fd);
     Ok(0)
 }
@@ -300,11 +318,14 @@ pub extern "C" fn _start() -> ! {
         if enable_vt != 0 {
             set_vt(0);
         }
-        match spawn_and_wait(ob_path, true) {
+        match spawn_and_wait_shell(ob_path, true) {
             Ok(_pid) => {
                 write_str(b"[neoinit] shell exited, respawning...\r\n");
             }
             Err(e) => {
+                // No interactive UI will appear; reveal the console so the
+                // failure diagnostics are visible instead of a stuck splash.
+                libneodos::console::dismiss_boot_splash();
                 write_str(b"[neoinit] spawn FAILED: errno ");
                 let mut eb = [0u8; 10];
                 let mut i = 9;

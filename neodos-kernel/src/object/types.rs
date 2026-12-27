@@ -333,6 +333,10 @@ pub enum ObSetInfoClass {
     /// `u8 op` (0 create, 1 delete), `u8 type`, `u8 force`, `u8 pad`,
     /// `u32 disk`, `u32 partition`, `u64 size_sectors`. Admin/SYSTEM only.
     StoragePartition = 70,
+    /// Dismiss the bootloader splash and reveal the interactive console.
+    /// Empty payload; target `\Global\Info\VtInfo`. Used by NeoShell,
+    /// NeoLogon and future NeoUI once the interactive UI is ready.
+    DismissBootSplash = 71,
 }
 
 // ═══════════════════════════════════════════════════════════════════════

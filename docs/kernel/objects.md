@@ -518,6 +518,7 @@ Supports 45 set classes:
 | 49 | SetHostname | Set system hostname (REG_SZ) — any Ob object, admin only |
 | 50 | DateTime | Set the system (RTC) clock from a `SysDateTime` (7 bytes) — `\Global\Info\DateTime` only, admin only |
 | 51 | SetForegroundProcess | Mark the target Process as the caller VT's foreground process (Ctrl+C target) — used by NeoShell |
+| 71 | DismissBootSplash | Dismiss the boot splash and reveal the interactive console (empty payload; target `\Global\Info\VtInfo`) — NeoShell/NeoLogon/NeoUI |
 
 ### ob_enum (RAX=44)
 

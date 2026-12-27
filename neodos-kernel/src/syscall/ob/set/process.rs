@@ -9,6 +9,7 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::ProcessTerminate as u32
         || info_class == ObSetInfoClass::SetForegroundProcess as u32
         || info_class == ObSetInfoClass::SetProcessVt as u32
+        || info_class == ObSetInfoClass::DismissBootSplash as u32
 }
 
 /// Dispatch the `process` info classes.
@@ -156,6 +157,18 @@ pub(super) fn dispatch(
                 let mut lock = s.lock();
                 if let Some(ep) = lock.current_eprocess_mut() { ep.vt_num = new_vt; }
             });
+            0
+        }
+        _ if info_class == ObSetInfoClass::DismissBootSplash as u32 => {
+            if entry.object_id == 0 { return err_to_u64(SyscallError::Inval); }
+            let obj = match crate::object::ob_lookup(entry.object_id) {
+                Some(o) => o,
+                None => return err_to_u64(SyscallError::BadF),
+            };
+            if obj.obj_type != crate::object::ObType::Key || obj.native_id != 11 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            crate::console::dismiss_boot_splash();
             0
         }
         _ => err_to_u64(SyscallError::Inval),

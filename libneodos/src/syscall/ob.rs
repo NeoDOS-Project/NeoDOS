@@ -235,6 +235,9 @@ pub enum ObSetInfoClass {
     /// `u8 op` (0 create, 1 delete), `u8 type`, `u8 force`, `u8 pad`,
     /// `u32 disk`, `u32 partition`, `u64 size_sectors`.
     StoragePartition = 70,
+    /// Dismiss the bootloader splash and reveal the interactive console.
+    /// Empty payload; target `\Global\Info\VtInfo`.
+    DismissBootSplash = 71,
 }
 
 /// Backward-compatible constants for `ObSetInfoClass`.
@@ -250,6 +253,7 @@ pub mod ob_set_info_class {
     pub const WRITE_CONTENT: ObSetInfoClass = ObSetInfoClass::WriteContent;
     pub const SET_CWD: ObSetInfoClass = ObSetInfoClass::SetCwd;
     pub const SET_FOREGROUND: ObSetInfoClass = ObSetInfoClass::SetForegroundProcess;
+    pub const DISMISS_BOOT_SPLASH: ObSetInfoClass = ObSetInfoClass::DismissBootSplash;
     pub const SET_VOLUME_LABEL: ObSetInfoClass = ObSetInfoClass::SetVolumeLabel;
     pub const TIMER_START: ObSetInfoClass = ObSetInfoClass::TimerStart;
     pub const TIMER_CANCEL: ObSetInfoClass = ObSetInfoClass::TimerCancel;

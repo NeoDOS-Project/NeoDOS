@@ -11,7 +11,8 @@ UEFI firmware (OVMF for QEMU) parses the GPT, finds the ESP (FAT32), and loads
 1. **Initialize UEFI services** — call `uefi::helpers::init()`, set up logging
 2. **Initialize GOP** — open `GraphicsOutput` protocol via `GetProtocol` (shared
    open; avoids crash on ThinkPad X270). Enumerate all GOP handles if first
-   handle fails. Extract framebuffer address, width, height, stride
+   handle fails. Extract framebuffer address, width, height, stride, pixel
+   format (32-bpp RGB/BGR only) and validate `stride * height * 4 <= size`
 3. **Load kernel ELF** — read `\EFI\NeoDOS\kernel.elf` from ESP via
    `SimpleFileSystem`. Parse ELF header: locate PT_LOAD segments, compute
    address range, allocate pages via `AllocateType::Address` (fallback to
@@ -20,9 +21,16 @@ UEFI firmware (OVMF for QEMU) parses the GPT, finds the ESP (FAT32), and loads
    pages via `AllocateType::AnyPages`, copy image into allocated memory
 5. **Locate ACPI RSDP** — scan UEFI configuration tables for ACPI 2.0 GUID
    (preferred), fallback to ACPI 1.0 GUID
-6. **ExitBootServices** — 2-second stall, then `exit_boot_services()` captures
+6. **Boot config + graphical splash** — read optional `\EFI\NeoDOS\boot.cfg`
+   (`VERBOSE=0/1`, `SPLASH=1/0`). In normal mode render the embedded
+   320×212 BGRX NeoDOS logo (`neodos-bootloader/assets/neodos-boot-logo.bgrx`)
+   through GOP `BLT_VIDEO_FILL` + `BLT_BUFFER_TO_VIDEO`, centred dynamically on
+   the active resolution, and set `FramebufferInfo.flags` bit 0
+   (`FB_FLAG_SPLASH_ACTIVE`). Unsupported/small resolutions, GOP failures or
+   verbose mode skip the splash and keep the graphical console path
+7. **ExitBootServices** — 2-second stall, then `exit_boot_services()` captures
    the final UEFI memory map (buffer leaked via `core::mem::forget`)
-7. **Jump to kernel** — `cli`, transmute entry point to
+8. **Jump to kernel** — `cli`, transmute entry point to
    `extern "sysv64" fn(&BootInfo) -> !`, call with BootInfo reference
 
 ### BootInfo Struct
@@ -32,7 +40,7 @@ UEFI firmware (OVMF for QEMU) parses the GPT, finds the ESP (FAT32), and loads
 pub struct BootInfo {
     pub magic: u32,                    // 0x4E444F53 ("NDOS")
     pub version: u32,                  // bootloader version code
-    pub fb_info: FramebufferInfo,      // base_address, size, width, height, stride, bpp, format
+    pub fb_info: FramebufferInfo,      // base_address, size, width, height, stride, bpp, format, flags
     pub memory_map_addr: u64,          // physical address of UEFI memory map
     pub memory_map_size: u64,          // total size in bytes
     pub memory_map_desc_size: u64,     // size of each descriptor
@@ -42,6 +50,38 @@ pub struct BootInfo {
     pub acpi_rsdp_addr: u64,           // ACPI RSDP (0 if not found)
 }
 ```
+
+## Graphical Boot Splash Lifecycle
+
+The splash is rendered only by the UEFI bootloader; the kernel never draws
+the logo or duplicates the renderer. `FramebufferInfo.flags` bit 0
+(`FB_FLAG_SPLASH_ACTIVE`) carries the hand-off in the existing reserved bytes
+(BootInfo size and offsets are unchanged).
+
+1. **Bootloader** renders the logo centred on pure black over the full screen
+   via GOP BLT and sets the splash flag. The asset is embedded with
+   `include_bytes!`; there is no image decoder or direct framebuffer format
+   assumption (GOP converts the `BltPixel` buffer to the active mode).
+2. **Kernel phase 1** (`graphics::init`) sees the flag and skips the initial
+   black clear. While the splash is active, `graphics::with_renderer` returns
+   `None`, cursor blink/VT redraws are suppressed, and `console` output only
+   updates serial logging (and harmless state); no boot text is painted over
+   the logo. Serial diagnostics remain complete.
+3. **Interactive UI hand-off** — before printing its first prompt, NeoShell,
+   NeoLogon (and future NeoUI) calls `libneodos::console::dismiss_boot_splash()`,
+   which sends `ObSetInfoClass::DismissBootSplash = 71` (empty payload) to
+   `\Global\Info\VtInfo`. The kernel clears the screen, resets console state
+   and all VT shadow buffers, and re-enables console rendering. NeoInit calls
+   the same helper on shell-spawn failure so the error is visible.
+4. **Panics and critical boot failures** reveal diagnostics immediately:
+   the panic handler resets console state and clears the splash with a
+   non-blocking `try_lock`, and fatal boot paths (`storage`, `superblock`,
+   `filesystem mount`, `user slot`, `NeoInit spawn`) dismiss the splash before
+   printing the error on both serial and screen.
+5. **Verbose boot** — creating `\EFI\NeoDOS\boot.cfg` with `VERBOSE=1` (or
+   `SPLASH=0`) skips the splash so the kernel draws the full verbose graphical
+   console. Without GOP or with a resolution smaller than 320×212 the splash
+   is skipped gracefully and boot continues on the normal console/serial path.
 
 ## Kernel Boot Phases
 
@@ -94,6 +134,35 @@ Sequence from `src/boot/mod.rs` `init()`:
 The GPT is parsed by `drivers/gpt.rs` which searches for both partition types
 on the primary block device. The ESP is always partition 1; the NeoDOS FS is
 partition 2.
+
+### Splash Validation Screenshots
+
+Captured with QEMU/KVM (`neodev run` / `neodev test --resolution`, SMP4):
+
+| Case | Screenshot |
+| ------ | ------------ |
+| Normal boot, 1280×800 | ![Boot splash at 1280x800](screenshots/boot-splash-1280x800.png) |
+| Normal boot, 1024×768 (EDID mode) | ![Boot splash at 1024x768](screenshots/boot-splash-1024x768.png) |
+| Console hand-off after `DismissBootSplash` | ![Interactive console after splash](screenshots/boot-console-transition-1280x800.png) |
+| Verbose boot (`boot.cfg` `VERBOSE=1`) | ![Verbose graphical boot](screenshots/boot-verbose-1280x800.png) |
+| Panic reveal during splash | ![Panic diagnostics over the splash](screenshots/boot-panic-visibility-1280x800.png) |
+
+### Boot Configuration (`\EFI\NeoDOS\boot.cfg`)
+
+The optional ESP text file selects the pre-kernel display mode:
+
+```ini
+# Normal boot (default when the file is absent): centred splash, quiet graphics
+VERBOSE=0
+SPLASH=1
+
+# Verbose console boot: skip the splash and show kernel boot output graphically
+# VERBOSE=1
+# SPLASH=0
+```
+
+`VERBOSE=1` or `SPLASH=0` disables the splash. Invalid values or unknown keys
+are ignored; serial diagnostics are always emitted in both modes.
 
 ## Boot ABI
 

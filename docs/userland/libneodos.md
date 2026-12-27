@@ -177,7 +177,13 @@ pub fn progress_finish(id: i32);
 pub fn spinner_begin(title: &str);
 pub fn spinner_update();
 pub fn spinner_finish();
+pub fn dismiss_boot_splash();
 ```
+
+`dismiss_boot_splash()` sends `ObSetInfoClass::DismissBootSplash` to
+`\Global\Info\VtInfo` so the kernel clears the graphical boot splash and
+reveals the interactive console. Interactive UIs (NeoShell, NeoLogon, future
+NeoUI) call it once before their first prompt; repeated calls are no-ops.
 
 The console module is lazy-loaded via `sys_loadlib` on first use from `console.nxl` (NXL slot 2). All history and completion callbacks are provided by the NXL.
 

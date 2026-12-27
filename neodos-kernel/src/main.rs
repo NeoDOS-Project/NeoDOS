@@ -119,6 +119,10 @@ pub unsafe extern "sysv64" fn rust_start(boot_info: &BootInfo) -> ! {
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     hal::disable_interrupts();
+    // Reveal diagnostics immediately: clear any boot splash and re-enable the
+    // graphical console before printing the panic banner (serial dumps are
+    // unaffected and remain lock-free).
+    crate::console::reveal_boot_splash_for_panic();
 
     let class = crate::panic_classification::current_panic_class();
     // Lock-free first report: capture the panic even if the regular logger

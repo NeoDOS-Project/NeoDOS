@@ -3,13 +3,20 @@
 
 extern crate alloc;
 
+mod boot_config;
+mod splash;
+
 use uefi::prelude::*;
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::media::file::{File, FileAttribute, FileMode};
 use uefi::proto::media::fs::SimpleFileSystem;
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
-use uefi::boot::{MemoryType, AllocateType};
+use uefi::boot::{MemoryType, AllocateType, ScopedProtocol};
 use uefi::mem::memory_map::MemoryMap;
+
+/// `FramebufferInfo.flags` bit: the bootloader drew the splash and the kernel
+/// must preserve it until the interactive UI dismisses it.
+pub const FB_FLAG_SPLASH_ACTIVE: u8 = 1 << 0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -23,7 +30,10 @@ pub struct FramebufferInfo {
     pub bpp: u8,
     /// 0 = RGBX/RGB reserved, 1 = BGRX/BGR reserved.
     pub format: u8,
-    pub _reserved: [u8; 6],
+    /// Boot hand-off flags (bit0 = splash active); layout-compatible with the
+    /// former `_reserved` bytes so the BootInfo ABI size is unchanged.
+    pub flags: u8,
+    pub _reserved: [u8; 5],
 }
 
 const BOOTINFO_MAGIC: u32 = 0x4E444F53; // "NDOS" in ASCII
@@ -53,14 +63,20 @@ fn efi_main() -> Status {
 
     // 1. Get GOP Framebuffer
     log::info!("[+] Initializing GOP...");
-    let fb_info = match init_gop() {
-        Some(fb) => {
+    let (mut fb_info, mut gop) = match init_gop() {
+        Some((fb, gop)) => {
             log::info!("[✓] Graphics: {}x{} @ 0x{:x}", fb.width, fb.height, fb.base_address);
-            fb
+            (fb, Some(gop))
         }
         None => {
             log::warn!("[!] GOP unavailable, continuing without framebuffer");
-            FramebufferInfo { base_address: 0, size: 0, width: 800, height: 600, stride: 800, bpp: 0, format: 0, _reserved: [0; 6] }
+            (
+                FramebufferInfo {
+                    base_address: 0, size: 0, width: 800, height: 600, stride: 800,
+                    bpp: 0, format: 0, flags: 0, _reserved: [0; 5],
+                },
+                None,
+            )
         }
     };
 
@@ -118,6 +134,29 @@ fn efi_main() -> Status {
     // 4. Find ACPI RSDP from UEFI configuration table before ExitBootServices.
     log::info!("[+] Locating ACPI RSDP...");
     let acpi_rsdp_addr = find_acpi_rsdp();
+
+    // 4.5. Optional splash / verbose mode. The pure text `boot.cfg` on the ESP
+    // selects verbose console boot; the default normal boot renders the
+    // embedded NeoDOS logo through GOP BLT and leaves a flag for the kernel to
+    // preserve it until userland dismisses it.
+    let boot_cfg = load_boot_config();
+    if boot_cfg.splash_enabled() {
+        if let Some(gop) = gop.as_mut() {
+            let _ = splash::render(gop, &mut fb_info);
+        }
+    } else {
+        log::info!("[+] Verbose/splash-off boot configured; using graphical console");
+    }
+
+    // Keep the GOP protocol open as before (forget instead of Drop after
+    // ExitBootServices). Logging is silenced only when the splash is on screen
+    // so UEFI ConOut cannot overwrite the logo.
+    if let Some(gop) = gop.take() {
+        core::mem::forget(gop);
+    }
+    if (fb_info.flags & FB_FLAG_SPLASH_ACTIVE) != 0 {
+        log::set_max_level(log::LevelFilter::Off);
+    }
 
     // 5. Exit boot services and capture the final UEFI memory map.
     //
@@ -191,8 +230,26 @@ fn extract_fb_from_gop(gop: &mut GraphicsOutput) -> Option<FramebufferInfo> {
         stride,
         bpp: 32,
         format,
-        _reserved: [0; 6],
+        flags: 0,
+        _reserved: [0; 5],
     })
+}
+
+/// Load the optional ESP boot configuration (`\EFI\NeoDOS\boot.cfg`). Missing
+/// or malformed files fall back to normal splash boot.
+fn load_boot_config() -> boot_config::BootConfig {
+    match load_esp_file(uefi::cstr16!("EFI\\NeoDOS\\boot.cfg")) {
+        Ok(bytes) => {
+            let cfg = boot_config::parse(&bytes);
+            log::info!(
+                "[+] boot.cfg: VERBOSE={} SPLASH={}",
+                if cfg.verbose { 1 } else { 0 },
+                if cfg.splash { 1 } else { 0 }
+            );
+            cfg
+        }
+        Err(_) => boot_config::BootConfig::default(),
+    }
 }
 
 /// Try to initialise the UEFI Graphics Output Protocol.
@@ -203,36 +260,34 @@ fn extract_fb_from_gop(gop: &mut GraphicsOutput) -> Option<FramebufferInfo> {
 ///
 /// Also tries `find_handles` to enumerate ALL GOP handles.
 /// Returns `None` when no usable GOP could be obtained.
-fn init_gop() -> Option<FramebufferInfo> {
+fn init_gop() -> Option<(FramebufferInfo, ScopedProtocol<GraphicsOutput>)> {
     let image_handle = uefi::boot::image_handle();
     let gop_handle = uefi::boot::get_handle_for_protocol::<GraphicsOutput>().ok()?;
 
     // Helper: try a single handle with GetProtocol (safe, shared open).
-    let try_get_protocol = |handle| -> Option<FramebufferInfo> {
-        if let Ok(mut s) = unsafe {
+    let try_get_protocol = |handle| -> Option<(FramebufferInfo, ScopedProtocol<GraphicsOutput>)> {
+        let mut s = unsafe {
             uefi::boot::open_protocol::<GraphicsOutput>(
                 uefi::boot::OpenProtocolParams { handle, agent: image_handle, controller: None },
                 uefi::boot::OpenProtocolAttributes::GetProtocol,
             )
-        } {
-            let fb = extract_fb_from_gop(&mut s);
-            core::mem::forget(s);
-            return fb;
         }
-        None
+        .ok()?;
+        let fb = extract_fb_from_gop(&mut s)?;
+        Some((fb, s))
     };
 
     // Try the first handle.
-    if let Some(fb) = try_get_protocol(gop_handle) {
-        return Some(fb);
+    if let Some(found) = try_get_protocol(gop_handle) {
+        return Some(found);
     }
 
     // Fallback: enumerate ALL GOP handles via find_handles.
     log::warn!("[!] GetProtocol on first handle failed, trying all handles...");
     if let Ok(handles) = uefi::boot::find_handles::<GraphicsOutput>() {
         for handle in &handles {
-            if let Some(fb) = try_get_protocol(*handle) {
-                return Some(fb);
+            if let Some(found) = try_get_protocol(*handle) {
+                return Some(found);
             }
         }
     }

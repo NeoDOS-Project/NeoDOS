@@ -204,7 +204,7 @@ fn scroll() {
         let visible_rows = fb_height_pixels / row_h;
         if visible_rows < 2 { return; }
         let rows_total = visible_rows * row_h;
-        let bg = current_bg_rgb();
+        let bg = r.pack_color(current_bg_rgb());
 
         unsafe {
             core::ptr::copy(
@@ -214,7 +214,7 @@ fn scroll() {
             );
 
             let last = fb.add((rows_total - row_h) * stride);
-            // Fill new blank row with background color
+            // Fill new blank row with the format-correct background word.
             crate::hal::raw::raw_rep_stosd(last, row_h * stride, bg);
         }
     });
@@ -228,6 +228,10 @@ pub fn print_str(s: &str) {
 }
 
 pub fn draw_cursor(visible: bool) {
+    // Never paint the cursor over the boot splash.
+    if crate::graphics::splash_active() {
+        return;
+    }
     // Cursor blinking is driven from the BSP timer IRQ (`cursor_timer_tick`).
     // INV-3: an IRQ handler MUST NOT block on a spinlock that non-IRQ context
     // can hold with interrupts enabled. If the timer interrupts a thread inside
@@ -293,6 +297,34 @@ pub fn clear_screen() {
             r.clear(current_bg_rgb());
         }
     });
+}
+
+/// Dismiss the bootloader splash and hand the display to the interactive
+/// console. Called from userland (NeoShell/NeoLogon/future NeoUI) through
+/// `ObSetInfoClass::DismissBootSplash`, and from critical boot failures.
+/// Resets console state/shadows so verbose boot output kept on serial never
+/// appears over the logo; virtual terminals start clean afterwards.
+pub fn dismiss_boot_splash() -> bool {
+    if !crate::graphics::splash_active() {
+        return false;
+    }
+    ROW.store(0, Ordering::SeqCst);
+    COL.store(0, Ordering::SeqCst);
+    CURSOR_BLINK_ENABLED.store(false, Ordering::SeqCst);
+    CURSOR_VISIBLE.store(true, Ordering::SeqCst);
+    CURSOR_BLINK_COUNTER.store(0, Ordering::SeqCst);
+    ansi::reset_ansi_state();
+    crate::input::reset_vt_state();
+    crate::graphics::dismiss_splash()
+}
+
+/// Panic-path reveal: reset console state and clear the splash without
+/// blocking on the renderer lock, so the panic banner appears immediately.
+pub fn reveal_boot_splash_for_panic() {
+    ROW.store(0, Ordering::SeqCst);
+    COL.store(0, Ordering::SeqCst);
+    ansi::reset_ansi_state();
+    crate::graphics::reveal_for_panic();
 }
 
 fn console_width() -> usize {

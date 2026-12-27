@@ -691,8 +691,14 @@ unsafe extern "C" fn tlb_stress_read_worker(_arg: u64) {
     crate::arch::x64::vmm::install_root(root);
     let va_a = TLB_STRESS_VA_A.load(Ordering::Acquire);
     let va_b = TLB_STRESS_VA_B.load(Ordering::Acquire);
-    let a = core::ptr::read_volatile(va_a as *const u64);
-    let b = core::ptr::read_volatile(va_b as *const u64);
+    // These test mappings carry PTE_USER; SMAP is enabled on real CPUs/QEMU,
+    // so open an explicit STAC/CLAC window for the supervisor read.
+    let (a, b) = crate::hal::safe::with_user_access(|| unsafe {
+        (
+            core::ptr::read_volatile(va_a as *const u64),
+            core::ptr::read_volatile(va_b as *const u64),
+        )
+    });
     TLB_STRESS_READ_A.store(a, Ordering::Release);
     TLB_STRESS_READ_B.store(b, Ordering::Release);
 }

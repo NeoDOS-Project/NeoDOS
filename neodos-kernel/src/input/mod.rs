@@ -3,7 +3,7 @@ pub mod manager;
 pub mod kbd;
 
 pub use vt::VtInputQueue;
-pub use manager::{init, active_vt, switch_vt, push_byte, pop_byte_from_vt, vt_active_occupancy_for, request_shutdown};
+pub use manager::{init, reset_vt_state, active_vt, switch_vt, push_byte, pop_byte_from_vt, vt_active_occupancy_for, request_shutdown};
 pub type InputBuffer = VtInputQueue;
 
 // ── Tests ──────────────────────────────────────────────────────────
