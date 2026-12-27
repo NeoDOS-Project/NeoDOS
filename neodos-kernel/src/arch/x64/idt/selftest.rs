@@ -66,6 +66,29 @@ fn gate_software_ist(vector: usize) -> Result<u16, &'static str> {
     Ok((hw_ist - 1) as u16)
 }
 
+/// Read the 64-bit handler offset from a live IDT gate.
+fn gate_handler_offset(vector: usize) -> Result<u64, &'static str> {
+    let idtr = sidt();
+    let size = idtr.limit as usize + 1;
+    if size > IDT_MAX_SIZE || (vector + 1) * IDT_ENTRY_SIZE > size {
+        return Err("vector outside the IDT");
+    }
+    let entry = (idtr.base.as_u64() as *const u8).wrapping_add(vector * IDT_ENTRY_SIZE);
+    let b = unsafe {
+        (
+            entry.read_volatile(),
+            entry.add(1).read_volatile(),
+            entry.add(6).read_volatile(),
+            entry.add(7).read_volatile(),
+            entry.add(8).read_volatile(),
+            entry.add(9).read_volatile(),
+            entry.add(10).read_volatile(),
+            entry.add(11).read_volatile(),
+        )
+    };
+    Ok(u64::from_le_bytes([b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7]))
+}
+
 /// Overwrite only the 64-bit handler offset of a raw IDT gate, preserving
 /// selector, IST index and type/attributes.
 unsafe fn patch_gate_offset(entry: *mut u8, handler: u64) {
@@ -127,6 +150,36 @@ fn expect_delivery(vector: usize, label: &'static str) -> Result<(), &'static st
     Ok(())
 }
 
+/// Per-AP #DF IST self-test result (0 = ok, 1 = bad gate, 2 = bad TSS top,
+/// 3 = int $8 delivery failed).
+static AP_DF_RESULT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Run the #996 dynamic check on the CPU receiving this IPI call-function.
+unsafe extern "C" fn ap_df_ist_worker(_arg: u64) {
+    let code = match gate_software_ist(8) {
+        Ok(idx) if idx == gdt::DOUBLE_FAULT_IST_INDEX => {
+            let top = gdt::ist_stack_top(gdt::DOUBLE_FAULT_IST_INDEX);
+            if top == 0 || top % 16 != 0 {
+                2u64
+            } else if expect_delivery(8, "int $8 on AP did not reach probe").is_ok() {
+                0
+            } else {
+                3
+            }
+        }
+        _ => 1,
+    };
+    AP_DF_RESULT.store(code, Ordering::Release);
+}
+
+struct SchedModeGuard;
+impl Drop for SchedModeGuard {
+    fn drop(&mut self) {
+        crate::scheduler::SCHED_TEST_MODE.store(false, Ordering::Release);
+        x86_64::instructions::interrupts::disable();
+    }
+}
+
 pub fn register_tests() {
     // ── #996: #DF gate and TSS entry must reference the same IST slot ──
     test_case!("idt_df_ist_gate_matches_tss", {
@@ -135,12 +188,43 @@ pub fn register_tests() {
         let top = gdt::ist_stack_top(gdt::DOUBLE_FAULT_IST_INDEX);
         test_ne!(top, 0);
         test_eq!(top % 16, 0);
+        // The live #8 gate must point at the real double-fault handler; the
+        // probe test below swaps only the offset on a private copy of the IDT.
+        test_eq!(
+            gate_handler_offset(8)?,
+            super::double_fault_handler as usize as u64
+        );
     });
 
     // #996 regression: executing `int $8` must switch to the configured IST
     // and return through the probe handler instead of triple-faulting.
     test_case!("idt_int8_uses_df_ist", {
         expect_delivery(8, "int $8 did not reach the probe handler")?;
+    });
+
+    // #996: verify the same gate/TSS agreement and `int $8` delivery on every
+    // other online CPU (APs have their own TSS/IST stacks).
+    test_case!("idt_int8_uses_df_ist_on_all_online_cpus", {
+        let online = crate::arch::x64::cpu_local::online_mask();
+        let remotes = online & !1u64;
+        if remotes != 0 {
+            crate::scheduler::SCHED_TEST_MODE.store(true, Ordering::Release);
+            let _mode = SchedModeGuard;
+            x86_64::instructions::interrupts::enable();
+            let mut bits = remotes;
+            while bits != 0 {
+                let cpu = bits.trailing_zeros();
+                bits &= bits - 1;
+                AP_DF_RESULT.store(9, Ordering::Release);
+                let target = 1u64 << cpu;
+                let expected = crate::arch::x64::ipi::call_function_async_start(
+                    ap_df_ist_worker, 0, target,
+                ).map_err(|_| "call_function_async_start failed")?;
+                crate::arch::x64::ipi::call_function_async_wait(expected)
+                    .map_err(|_| "AP did not ack #DF IST test")?;
+                test_eq!(AP_DF_RESULT.load(Ordering::Acquire), 0);
+            }
+        }
     });
 
     // ── #999: NMI and #MC gates must also have a live IST stack ──

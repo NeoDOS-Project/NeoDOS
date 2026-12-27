@@ -607,6 +607,40 @@ pub fn register_crash_tests() {
          test_true!(pml4_0 != 0);
     });*/
 
+    test_case!("crash_dump_double_fault_cause", {
+        // #996: the #DF path must be able to produce a readable crash dump
+        // with CAUSE_DOUBLE_FAULT and the saved RIP/RSP/error code.
+        CRASH_DUMP_OCCURRED.store(false, Ordering::SeqCst);
+        let rip: u64 = 0x0000_0000_0040_1234;
+        let rsp: u64 = 0x0000_0000_1FFF_F000;
+        let err: u64 = 0;
+        dump_double_fault(rip, rsp, err);
+        test_true!(is_crash_dump_present());
+        if let Some(h) = read_dump_header() {
+            test_eq!(h.cause, CAUSE_DOUBLE_FAULT);
+            test_eq!(h.rip, rip);
+            test_eq!(h.rsp, rsp);
+            let p2 = unsafe {
+                core::ptr::read_unaligned(core::ptr::addr_of!(h.param) as *const u64)
+            };
+            test_eq!(p2, rip);
+            let p_err = unsafe {
+                core::ptr::read_unaligned(
+                    (core::ptr::addr_of!(h.param) as *const u64).add(2)
+                )
+            };
+            test_eq!(p_err, err);
+        } else {
+            test_true!(false);
+        }
+        // Reset the dump guard/area so later tests (or a real panic) can dump.
+        CRASH_DUMP_OCCURRED.store(false, Ordering::SeqCst);
+        unsafe {
+            core::ptr::write_bytes(crash_dump_area_ptr(), 0, CRASH_DUMP_HEADER_SIZE);
+        }
+        test_true!(!is_crash_dump_present());
+    });
+
     test_case!("crash_dump_no_recursion", {
         // Verify the recursion guard works
         test_true!(!CRASH_DUMP_OCCURRED.load(Ordering::SeqCst));
