@@ -345,11 +345,6 @@ pub unsafe fn raw_rep_stosd(base: *mut u32, count: usize, color: u32) {
 }
 
 #[inline]
-pub unsafe fn raw_debug_port_write(val: u8) {
-    asm!("out dx, al", in("dx") 0x80u16, in("al") val, options(preserves_flags, nostack));
-}
-
-#[inline]
 pub unsafe fn raw_gs_read_u64(offset: u32) -> u64 {
     let val: u64;
     asm!(

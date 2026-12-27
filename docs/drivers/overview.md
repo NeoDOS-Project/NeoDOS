@@ -319,3 +319,20 @@ Driver state is observable through the Object Manager
 | LOAD    | Load a .nem file                      |
 | UNLOAD  | Unload a running driver                |
 | RELOAD  | Hot-reload: Unload -> Load activate    |
+
+## NVMe/AHCI boot storage invariants
+
+- NVMe runs under the kernel 512-byte sector contract: `FLBAS` is read from
+  `Identify Namespace` byte 26, `LBADS` 9..=12 is validated, and 512-byte LBAs
+  are translated to device blocks (`read`/`write` with read-modify-write for
+  partial 4Kn blocks). CQ entries are consumed by phase (never matched only by
+  CID) and an I/O/admin timeout resets the controller and recreates queues.
+- The NVMe DMA bounce buffer is allocated per driver instance from the frame
+  allocator and released only by that instance's `Drop`.
+- `BootAhci` scans all 32 `HBA_PI` ports, reads `PxSIG` with the port engine
+  stopped, selects SATA ATA disks only (ATAPI is ignored), and encodes NCQ
+  `FPDMA QUEUED` sector counts in Features with the tag in Sector Count[7:3].
+- The framebuffer is validated as 32-bpp Rgb/Bgr whose `stride * height * 4`
+  fits `FramebufferInfo.size`; high physical apertures are identity-mapped UC-
+  in the kernel PDPT up to 68 GiB, otherwise graphics is disabled and the
+  serial console remains active.

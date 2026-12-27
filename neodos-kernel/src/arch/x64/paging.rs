@@ -629,9 +629,73 @@ pub fn paging_final() -> bool {
     PAGING_FINAL.load(core::sync::atomic::Ordering::Acquire)
 }
 
-// Extra PDPT + PDs for physical memory above 4 GiB (framebuffer, etc.)
-static mut PDPT_HIGH: AlignedPageTable = AlignedPageTable(PageTable::new());
-static mut PD_HIGH: [AlignedPageTable; 4] = [
+// Identity-mapped PD tables for physical memory above 4 GiB (4..68 GiB).
+// These are linked into the main kernel PDPT entries 4..68 so the framebuffer
+// physical address is also its virtual identity address (#1025).
+pub const HIGH_PDPT_BASE: usize = 4;
+pub const HIGH_PDPT_ENTRIES: usize = 64;
+pub const HIGH_PHYS_LIMIT: u64 = (HIGH_PDPT_BASE + HIGH_PDPT_ENTRIES) as u64 * (1u64 << 30);
+static mut PD_HIGH: [AlignedPageTable; HIGH_PDPT_ENTRIES] = [
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
+    AlignedPageTable(PageTable::new()),
     AlignedPageTable(PageTable::new()),
     AlignedPageTable(PageTable::new()),
     AlignedPageTable(PageTable::new()),
@@ -854,6 +918,24 @@ pub fn register_slot_tests() {
         }
         Ok(())
     });
+
+    crate::testing::register("framebuffer_high_range_plan_and_flags", || {
+        let flags = high_fb_flags();
+        crate::test_true!(flags.contains(PageTableFlags::PRESENT));
+        crate::test_true!(flags.contains(PageTableFlags::WRITABLE));
+        crate::test_true!(flags.contains(PageTableFlags::HUGE_PAGE));
+        crate::test_true!(flags.contains(PageTableFlags::NO_CACHE));
+        crate::test_eq!(high_range_plan(0x1_0000_0000, 0x1_0000_0000 + 0x20_0000), Some((0x1_0000_0000, 0x1_0000_0000 + 0x20_0000)));
+        crate::test_eq!(high_range_plan(0x2_0000_0000, 0x2_0000_0000 + 0x20_0000), Some((0x2_0000_0000, 0x2_0000_0000 + 0x20_0000)));
+        crate::test_eq!(high_range_plan(0x4_0000_0000, 0x4_0000_0000 + 0x20_0000), Some((0x4_0000_0000, 0x4_0000_0000 + 0x20_0000)));
+        crate::test_true!(high_range_plan(HIGH_PHYS_LIMIT, HIGH_PHYS_LIMIT + 0x20_0000).is_none());
+        crate::test_true!(high_range_plan(0x1_FFFF_FFF000, u64::MAX).is_none());
+        unsafe {
+            crate::test_true!(!configure_framebuffer(HIGH_PHYS_LIMIT, 0x20_0000));
+            crate::test_true!(!configure_framebuffer(0, 0));
+        }
+        Ok(())
+    });
 }
 
 /// Allocate a free user slot, returning its base addresses.
@@ -970,15 +1052,52 @@ pub static mut PD: [AlignedPageTable; 4] = [
 /// USER_BASE..USER_LIMIT is additionally marked USER_ACCESSIBLE so Ring 3 can
 /// read and write it.  All other pages stay kernel-only (no USER_ACCESSIBLE).
 
-/// Apply the framebuffer page attributes (UC-) and map >4 GiB ranges.
-/// Called by boot with the range from the graphics layer (arch must not import
-/// `graphics`, INV-1).
-pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) {
-    if fb_size == 0 { return; }
-    crate::hal::without_interrupts(|| {
-        if fb_start < 0x1_0000_0000 {
+/// Page flags for high (>4 GiB) framebuffer identity pages: UC-.
+pub fn high_fb_flags() -> PageTableFlags {
+    PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::HUGE_PAGE
+        | PageTableFlags::NO_CACHE
+}
+
+/// Validate and align the high physical range `[start, end)` to 2 MiB pages.
+/// Returns None when the range is empty, overflows, or exceeds the static
+/// identity-map window (4..68 GiB).
+fn high_range_plan(start: u64, end: u64) -> Option<(u64, u64)> {
+    if end <= 0x1_0000_0000 {
+        return Some((0, 0));
+    }
+    if end < start {
+        return None;
+    }
+    let start_high = start.max(0x1_0000_0000);
+    let start_aligned = start_high & !(HUGE_PAGE_SIZE - 1);
+    let end_aligned = end.checked_add(HUGE_PAGE_SIZE - 1)? & !(HUGE_PAGE_SIZE - 1);
+    if end_aligned == 0 || end_aligned > HIGH_PHYS_LIMIT {
+        return None;
+    }
+    Some((start_aligned, end_aligned))
+}
+
+/// Apply the framebuffer page attributes (UC-) and identity-map ranges above
+/// 4 GiB.  Returns false if the range cannot be mapped (caller must disable
+/// the framebuffer renderer and fall back to serial output).
+pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) -> bool {
+    if fb_size == 0 { return false; }
+    let end = match fb_start.checked_add(fb_size) {
+        Some(e) => e,
+        None => {
+            kwarn!(crate::log::LogSubsys::Memory,
+                "FB range overflow start=0x{:x} size=0x{:x}", fb_start, fb_size);
+            return false;
+        }
+    };
+    let mut ok = true;
+    let low_end = end.min(0x1_0000_0000);
+    if fb_start < low_end {
+        crate::hal::without_interrupts(|| {
             let start_idx = (fb_start / HUGE_PAGE_SIZE) as usize;
-            let end_idx = ((fb_start + fb_size - 1) / HUGE_PAGE_SIZE) as usize;
+            let end_idx = ((low_end - 1) / HUGE_PAGE_SIZE) as usize;
             for page_idx in start_idx..=end_idx.min(2047) {
                 let pd_idx = page_idx / 512;
                 let entry_idx = page_idx % 512;
@@ -990,18 +1109,21 @@ pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) {
             }
             ktrace!(crate::log::LogSubsys::Memory,
                 "FB 0x{:x}..0x{:x}: {} page(s) -> UC-",
-                fb_start, fb_start + fb_size, end_idx - start_idx + 1);
-        }
-    });
-    if fb_start + fb_size > 0x1_0000_0000 {
-        crate::hal::without_interrupts(|| {
-            map_phys_range_above_4g(
-                fb_start,
-                fb_start + fb_size,
-                PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::HUGE_PAGE,
-            );
+                fb_start, low_end, end_idx.saturating_sub(start_idx) + 1);
         });
     }
+    if end > 0x1_0000_0000 {
+        let mapped = crate::hal::without_interrupts(|| {
+            map_phys_range_above_4g(fb_start.max(0x1_0000_0000), end, high_fb_flags())
+        });
+        if !mapped {
+            kwarn!(crate::log::LogSubsys::Memory,
+                "FB high range 0x{:x}..0x{:x} cannot be mapped (limit 0x{:x}); disabling graphics",
+                fb_start.max(0x1_0000_0000), end, HIGH_PHYS_LIMIT);
+            ok = false;
+        }
+    }
+    ok
 }
 
 pub unsafe fn init_custom_page_tables() {
@@ -1053,29 +1175,32 @@ pub unsafe fn init_custom_page_tables() {
     protect_kernel_image();
 }
 
-/// Map a physical range above 4 GiB using PML4[1] → PDPT_HIGH → PD_HIGH.
-/// Range must be 2 MiB-aligned and within 4..8 GiB.
-unsafe fn map_phys_range_above_4g(start: u64, end: u64, flags: PageTableFlags) {
-    let dir_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
-    let pdpt_addr = PhysAddr::new(&PDPT_HIGH as *const _ as u64);
-    PML4.0[1].set_addr(pdpt_addr, dir_flags);
-
-    let start_aligned = start & !(HUGE_PAGE_SIZE - 1);
-    let end_aligned = (end + HUGE_PAGE_SIZE - 1) & !(HUGE_PAGE_SIZE - 1);
-
-    for addr in (start_aligned..end_aligned).step_by(HUGE_PAGE_SIZE as usize) {
-        // 4..8 GiB → PML4[1], PDPT entry = (addr-4GiB) / 1GiB
-        let _pml4_idx = 1;
-        let pdpt_idx = ((addr - 0x1_0000_0000) / (512 * HUGE_PAGE_SIZE)) as usize;
-        let pd_idx = ((addr - 0x1_0000_0000) / HUGE_PAGE_SIZE % 512) as usize;
-
-        if pdpt_idx < 4 {
-            // Link PDPT_HIGH[pdpt_idx] → PD_HIGH[pdpt_idx]
-            let pd_addr = PhysAddr::new(&PD_HIGH[pdpt_idx] as *const _ as u64);
-            PDPT_HIGH.0[pdpt_idx].set_addr(pd_addr, dir_flags);
-            PD_HIGH[pdpt_idx].0[pd_idx].set_addr(PhysAddr::new(addr), flags);
-        }
+/// Identity-map a physical range above 4 GiB into the main kernel PDPT
+/// (entries 4..68 -> PD_HIGH).  Returns false if the range exceeds the
+/// supported 4..68 GiB window.
+unsafe fn map_phys_range_above_4g(start: u64, end: u64, flags: PageTableFlags) -> bool {
+    let (start_aligned, end_aligned) = match high_range_plan(start, end) {
+        Some(v) => v,
+        None => return false,
+    };
+    if start_aligned >= end_aligned {
+        return true;
     }
+    let dir_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+    let mut addr = start_aligned;
+    while addr < end_aligned {
+        let pdpt_idx = (addr >> 30) as usize;
+        if pdpt_idx < HIGH_PDPT_BASE || pdpt_idx >= HIGH_PDPT_BASE + HIGH_PDPT_ENTRIES {
+            return false;
+        }
+        let high_idx = pdpt_idx - HIGH_PDPT_BASE;
+        let pd_addr = PhysAddr::new(&PD_HIGH[high_idx] as *const _ as u64);
+        PDPT.0[pdpt_idx].set_addr(pd_addr, dir_flags);
+        let pd_idx = ((addr >> 21) & 0x1FF) as usize;
+        PD_HIGH[high_idx].0[pd_idx].set_addr(PhysAddr::new(addr), flags);
+        addr += HUGE_PAGE_SIZE;
+    }
+    true
 }
 
 /// Returns true if the 2 MB huge page starting at `addr` overlaps the user window.

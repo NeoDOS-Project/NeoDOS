@@ -7,7 +7,7 @@ use uefi::prelude::*;
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::media::file::{File, FileAttribute, FileMode};
 use uefi::proto::media::fs::SimpleFileSystem;
-use uefi::proto::console::gop::GraphicsOutput;
+use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
 use uefi::boot::{MemoryType, AllocateType};
 use uefi::mem::memory_map::MemoryMap;
 
@@ -19,6 +19,11 @@ pub struct FramebufferInfo {
     pub width: usize,
     pub height: usize,
     pub stride: usize,
+    /// Bits per pixel (validated by the kernel renderer; 32 supported).
+    pub bpp: u8,
+    /// 0 = RGBX/RGB reserved, 1 = BGRX/BGR reserved.
+    pub format: u8,
+    pub _reserved: [u8; 6],
 }
 
 const BOOTINFO_MAGIC: u32 = 0x4E444F53; // "NDOS" in ASCII
@@ -55,7 +60,7 @@ fn efi_main() -> Status {
         }
         None => {
             log::warn!("[!] GOP unavailable, continuing without framebuffer");
-            FramebufferInfo { base_address: 0, size: 0, width: 800, height: 600, stride: 800 }
+            FramebufferInfo { base_address: 0, size: 0, width: 800, height: 600, stride: 800, bpp: 0, format: 0, _reserved: [0; 6] }
         }
     };
 
@@ -157,12 +162,36 @@ fn extract_fb_from_gop(gop: &mut GraphicsOutput) -> Option<FramebufferInfo> {
     if fb.size() == 0 || width == 0 || height == 0 {
         return None;
     }
+    // GOP guarantees 32-bit pixels for the Rgb/Bgr pixel formats; reject
+    // Bitmask/BltOnly and any layout whose row size overflows the mapped
+    // framebuffer so the kernel never writes out of bounds (#1024).
+    let format = match mode.pixel_format() {
+        PixelFormat::Rgb => 0u8,
+        PixelFormat::Bgr => 1u8,
+        _ => {
+            log::warn!("[!] GOP pixel format unsupported (24/16 bpp/bitmask); disabling framebuffer");
+            return None;
+        }
+    };
+    let stride = mode.stride();
+    if stride < width {
+        log::warn!("[!] GOP stride {} < width {}; disabling framebuffer", stride, width);
+        return None;
+    }
+    let needed = stride.checked_mul(height).and_then(|p| p.checked_mul(4))?;
+    if needed > fb.size() {
+        log::warn!("[!] GOP framebuffer too small: need {} bytes, have {}", needed, fb.size());
+        return None;
+    }
     Some(FramebufferInfo {
         base_address: fb.as_mut_ptr() as u64,
         size: fb.size(),
         width,
         height,
-        stride: mode.stride(),
+        stride,
+        bpp: 32,
+        format,
+        _reserved: [0; 6],
     })
 }
 

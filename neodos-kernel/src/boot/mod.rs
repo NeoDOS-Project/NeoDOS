@@ -392,7 +392,13 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     }
     crate::serial_println!("[PAGING] after init_custom_page_tables");
     if let Some((fb_start, fb_size)) = graphics::framebuffer_range() {
-        unsafe { arch::x64::paging::configure_framebuffer(fb_start, fb_size); }
+        let ok = unsafe { arch::x64::paging::configure_framebuffer(fb_start, fb_size) };
+        if !ok {
+            kwarn!(LogSubsys::Kernel,
+                "Framebuffer 0x{:x}+0x{:x} not mappable; continuing on serial console",
+                fb_start, fb_size);
+            graphics::disable();
+        }
     }
 
     // Split heap region huge pages into 4 KB PTs for demand paging
