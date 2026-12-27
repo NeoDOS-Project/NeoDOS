@@ -657,15 +657,21 @@ static EB_SMP_BUS: EventBus = EventBus::new();
 static EB_SMP_READY: AtomicU64 = AtomicU64::new(0);
 static EB_SMP_PUSHED: AtomicU64 = AtomicU64::new(0);
 static EB_SMP_HANDLED: AtomicU64 = AtomicU64::new(0);
+const EB_SMP_MAX_CPUS: usize = 16;
+const EB_SMP_LOOPS: u64 = 128;
+static EB_SMP_COUNTS: [AtomicU64; EB_SMP_MAX_CPUS * EB_SMP_LOOPS as usize] =
+    [const { AtomicU64::new(0) }; EB_SMP_MAX_CPUS * EB_SMP_LOOPS as usize];
 
 unsafe extern "C" fn eb_smp_worker(loops: u64) {
     while EB_SMP_READY.load(Ordering::Acquire) == 0 {
         unsafe { crate::hal::raw::raw_pause(); }
     }
+    let cpu = crate::arch::x64::cpu_local::this_cpu_id() as u64;
     let mut i = 0u64;
     while i < loops {
+        let id = cpu * EB_SMP_LOOPS + i;
         if EB_SMP_BUS
-            .push_event(EVENT_USER, SOURCE_KERNEL, 0, i, 0, EVENT_FLAG_NONE)
+            .push_event(EVENT_USER, SOURCE_KERNEL, 0, id, 0, EVENT_FLAG_NONE)
             .is_ok()
         {
             EB_SMP_PUSHED.fetch_add(1, Ordering::Relaxed);
@@ -676,8 +682,12 @@ unsafe extern "C" fn eb_smp_worker(loops: u64) {
     }
 }
 
-fn eb_smp_handler(_e: &Event) {
+fn eb_smp_handler(e: &Event) {
     EB_SMP_HANDLED.fetch_add(1, Ordering::Relaxed);
+    let idx = e.data0 as usize;
+    if idx < EB_SMP_COUNTS.len() {
+        EB_SMP_COUNTS[idx].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn tevent_smp_dispatch_serialized() -> Result<(), &'static str> {
@@ -698,11 +708,14 @@ fn tevent_smp_dispatch_serialized() -> Result<(), &'static str> {
     EB_SMP_READY.store(0, Ordering::Release);
     EB_SMP_PUSHED.store(0, Ordering::Relaxed);
     EB_SMP_HANDLED.store(0, Ordering::Relaxed);
+    for c in EB_SMP_COUNTS.iter() {
+        c.store(0, Ordering::Relaxed);
+    }
 
     let cpus = crate::arch::x64::cpu_local::cpu_count().max(1) as u64;
-    test_true!(cpus <= 16);
+    test_true!(cpus <= EB_SMP_MAX_CPUS as u64);
     let mask = (1u64 << cpus) - 1;
-    let loops = 128u64;
+    let loops = EB_SMP_LOOPS;
 
     crate::scheduler::SCHED_TEST_MODE.store(true, Ordering::Relaxed);
     let _reset = ModeReset;
@@ -724,6 +737,15 @@ fn tevent_smp_dispatch_serialized() -> Result<(), &'static str> {
     let handled = EB_SMP_HANDLED.load(Ordering::Relaxed);
     test_eq!(pushed, loops * cpus);
     test_eq!(handled, pushed);
+    // Every accepted event must be handled exactly once: count each unique
+    // per-CPU/iteration id and reject both duplicates and losses.
+    let total = (loops * cpus) as usize;
+    for idx in 0..total {
+        test_eq!(EB_SMP_COUNTS[idx].load(Ordering::Relaxed), 1);
+    }
+    for idx in total..EB_SMP_COUNTS.len() {
+        test_eq!(EB_SMP_COUNTS[idx].load(Ordering::Relaxed), 0);
+    }
     test_true!(EB_SMP_BUS.unregister_handler(eb_smp_handler));
     Ok(())
 }
