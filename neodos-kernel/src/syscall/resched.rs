@@ -188,12 +188,19 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
         kdebug!(LogSubsys::Syscall, "resched called from timer IRQ context!");
     }
 
-    let has_non_idle = crate::hal::without_interrupts(|| {
+    let (has_non_idle, current_terminated) = crate::hal::without_interrupts(|| {
         let scheduler = scheduler::current_scheduler().lock();
-        scheduler.has_non_idle_threads()
+        let tid = scheduler.current_tid_for_this_cpu();
+        let terminated = scheduler
+            .find_kthread(tid)
+            .is_some_and(|k| k.state == ThreadState::Terminated);
+        (scheduler.has_non_idle_threads(), terminated)
     });
 
-    if !has_non_idle {
+    // F-05 / #945 D945-7: a Terminated current thread must never iretq back to
+    // Ring 3 just because no other non-idle thread is currently Ready.  Continue
+    // into the reschedule path so it switches to idle and gets reaped.
+    if !has_non_idle && !current_terminated {
         return current_rsp;
     }
 

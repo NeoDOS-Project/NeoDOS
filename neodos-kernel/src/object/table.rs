@@ -452,5 +452,17 @@ pub fn ob_set_security(
     Ok(())
 }
 
+/// Re-evaluate the object's current DACL against `token` for `desired_access`.
+/// Used by operations that must honor both the handle's granted access and
+/// any later DACL change (#956).
+pub fn ob_check_access(
+    id: ObId,
+    token: &crate::security::token::Token,
+    desired_access: u32,
+) -> bool {
+    let sd = OB_SECURITY.lock().get(&id).cloned();
+    crate::security::access::se_access_check(token, sd.as_ref(), desired_access)
+}
+
 // ── Tests ──
 

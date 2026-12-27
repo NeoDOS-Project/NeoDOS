@@ -134,18 +134,20 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
                     // Atomically check-and-block: we hold the lock so the child
                     // cannot exit (modify thread_count) between check and block.
                     if let Some(k) = lock.current_kthread_mut() {
-                        crate::kwait::prepare_waiter(
-                            k,
-                            timeout_result,
-                            deadline,
-                        );
-                        if deadline != 0 {
-                            crate::kwait::register_deadline(reason.encode_magic(), deadline);
+                        if k.state != ThreadState::Terminated {
+                            crate::kwait::prepare_waiter(
+                                k,
+                                timeout_result,
+                                deadline,
+                            );
+                            if deadline != 0 {
+                                crate::kwait::register_deadline(reason.encode_magic(), deadline);
+                            }
+                            crate::scheduler::Scheduler::remove_from_run_queue(k);
+                            let magic = reason.encode_magic();
+                            k.state = ThreadState::Blocked { waiting_for: magic };
+                            k.waiting_for = Some(magic);
                         }
-                        crate::scheduler::Scheduler::remove_from_run_queue(k);
-                        let magic = reason.encode_magic();
-                        k.state = ThreadState::Blocked { waiting_for: magic };
-                        k.waiting_for = Some(magic);
                     }
                     crate::syscall::set_need_resched();
                 }

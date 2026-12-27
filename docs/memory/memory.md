@@ -338,7 +338,11 @@ cuando está publicado) y `ack_seq` por CPU objetivo; los shootdowns
 concurrentes no se pisan y un ACK tardío de una generación anterior no satisface
 la nueva. Las páginas se desmapean primero, se espera el ACK de todos los
 targets y **solo entonces** se devuelven al buddy; un timeout deja los frames en
-una cola `PENDING_FREES` para reintentar la invalidación. Un fallo de teardown
+una cola `PENDING_FREES` para reintentar la invalidación (el idle del BSP los
+reintenta periódicamente). La espera de ACKs rehabilita IF si el llamante lo tenía
+desactivado y lo restaura al volver, evitando deadlocks entre shootdowns
+concurrentes. Los locks de metadatos VMM son IRQ-safe y nunca se sostienen durante
+la espera del shootdown. Un fallo de teardown
 de root por raíz aún activa conserva el EPROCESS y reencola el zombie para
 reintentar; los roots de proceso no activos se destruyen solo tras comprobar
 que ninguna CPU los tiene instalados.

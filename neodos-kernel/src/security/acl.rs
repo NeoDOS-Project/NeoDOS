@@ -99,17 +99,8 @@ impl SecurityDescriptor {
         self.owner = Some(sid);
     }
 
-    pub fn set_group(&mut self, sid: Sid) {
-        self.group = Some(sid);
-    }
 
-    pub fn set_dacl(&mut self, dacl: Acl) {
-        self.dacl = Some(dacl);
-    }
 
-    pub fn set_sacl(&mut self, sacl: Acl) {
-        self.sacl = Some(sacl);
-    }
 }
 
 // ── Binary codec for on-disk security descriptors ──────────────────

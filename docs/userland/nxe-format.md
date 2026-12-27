@@ -291,6 +291,7 @@ Verification is policy-controlled by
 duplicates, broken note) are rejected under every policy.
 
 ```bash
+tools/nxesig keygen
 tools/nxesig sign   app.nxe --key <64-hex-seed>
 tools/nxesig verify app.nxe --key <64-hex-public-key>
 tools/nxesig info   app.nxe

@@ -65,6 +65,16 @@ pub fn set_info_allows_empty_payload(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::PowerShutdown as u32
         || info_class == ObSetInfoClass::PowerReboot as u32
         || info_class == ObSetInfoClass::FlushFile as u32
+        // Classes whose payload is optional/ignored (defaults documented in
+        // their handlers); an empty slice must reach the handler (#952).
+        || info_class == ObSetInfoClass::TimerStart as u32
+        || info_class == ObSetInfoClass::TimerCancel as u32
+        || info_class == ObSetInfoClass::SemaphoreRelease as u32
+        || info_class == ObSetInfoClass::SectionMapView as u32
+        || info_class == ObSetInfoClass::ServiceStart as u32
+        || info_class == ObSetInfoClass::ServiceStop as u32
+        || info_class == ObSetInfoClass::ServiceRestart as u32
+        || info_class == ObSetInfoClass::FsckRepair as u32
         // RegistryDeleteKey with an empty payload deletes the key itself.
         || info_class == ObSetInfoClass::RegistryDeleteKey as u32
 }
@@ -243,11 +253,60 @@ pub fn register_ob_set_tests() {
         // empty slice (#510).
         test_true!(set_info_allows_empty_payload(C::PowerShutdown as u32));
         test_true!(set_info_allows_empty_payload(C::PowerReboot as u32));
+        // #952: optional-payload classes must reach their handlers as well.
+        for c in [
+            C::TimerStart, C::TimerCancel, C::SemaphoreRelease,
+            C::SectionMapView, C::ServiceStart, C::ServiceStop,
+            C::ServiceRestart, C::FsckRepair,
+        ] {
+            test_true!(set_info_allows_empty_payload(c as u32));
+        }
         // Payload-carrying classes still require a non-empty, valid buffer.
+        test_true!(!set_info_allows_empty_payload(C::SectionUnmapView as u32));
+        test_true!(!set_info_allows_empty_payload(C::FileSeek as u32));
         test_true!(!set_info_allows_empty_payload(C::SocketSend as u32));
         test_true!(!set_info_allows_empty_payload(C::SocketConnect as u32));
         test_true!(!set_info_allows_empty_payload(C::SocketBind as u32));
         test_true!(!set_info_allows_empty_payload(C::SetNicIp as u32));
+    });
+
+    test_case!("socket_close_releases_handle_and_ob", {
+        use crate::handle::HandleEntry;
+        use crate::net::types::SocketType;
+        use crate::object::ObType;
+        // #1034: 300 open/close cycles must reuse the same fd slot and destroy
+        // the Ob object instead of leaking entries until the table is full.
+        for i in 0..300u32 {
+            let socket_id = crate::net::socket::socket_alloc(SocketType::Udp)
+                .ok_or("socket_alloc failed")?;
+            let name = alloc::format!("\\Socket\\__close_test_{}", i);
+            let ob_id = crate::object::ob_create_object(
+                ObType::Socket, &name, socket_id as u64, 0, None,
+            ).map_err(|_| "ob_create failed")?;
+            let (fd, entry) = {
+                let s = crate::scheduler::current_scheduler();
+                let mut lock = s.lock();
+                let ep = lock.find_eprocess_mut(0).ok_or("no boot eprocess")?;
+                let entry = HandleEntry::ob_object(ob_id, 0);
+                let fd = ep.handle_table.alloc_handle(entry).ok_or("fd table exhausted")?;
+                (fd, entry)
+            };
+            let rc = net::dispatch(
+                ObSetInfoClass::SocketClose as u32,
+                fd,
+                entry,
+                0,
+                0,
+            );
+            test_eq!(rc, 0);
+            {
+                let s = crate::scheduler::current_scheduler();
+                let lock = s.lock();
+                let ep = lock.find_eprocess(0).ok_or("no boot eprocess")?;
+                test_true!(!ep.handle_table.get(fd).is_open());
+            }
+            test_true!(crate::object::ob_lookup(ob_id).is_none());
+        }
     });
 
     test_case!("ob_set_datetime_accepts_valid", {

@@ -23,6 +23,15 @@ impl Scheduler {
         // Called on both normal exit and termination. Input is wired via a
         // boot-registered hook (scheduler must not depend on input).
         clear_foreground_hook(pid);
+        // A remote kill is not "exited" for waiters until the victim has left
+        // every CPU and the reaper finalizes it (#945 D945-4). Normal exits set
+        // thread_count=0 before notifying.
+        let dead = self.find_eprocess(pid).is_none_or(|ep| {
+            !ep.kill_pending && ep.thread_count == 0
+        });
+        if !dead {
+            return;
+        }
         // Legacy magic waitpid (0x8000_0000 | pid) — kept for compat, now u64
         let legacy_magic: u64 = (pid as u64) | 0x8000_0000;
         // KWait ChildExit magic — F-03 full-width

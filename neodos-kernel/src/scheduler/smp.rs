@@ -22,7 +22,9 @@ impl Scheduler {
         }
         let my_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as usize;
         for victim in 0..crate::arch::x64::cpu_local::MAX_CPUS {
-            if victim == my_cpu { continue; }
+            if victim == my_cpu || !crate::arch::x64::cpu_local::cpu_is_online(victim) {
+                continue;
+            }
             let stolen = unsafe { self.steal_and_migrate(victim, my_cpu) };
             if stolen > 0 {
                 // We stole at least one thread, pop from our queue

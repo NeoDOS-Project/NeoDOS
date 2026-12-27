@@ -174,14 +174,27 @@ pub fn init_ring3_frame(kernel_stack_top: u64, entry: u64, user_stack_top: u64) 
 }
 
 pub(crate) fn idle_task() -> ! {
+    // An AP becomes operational only once it reaches its idle context with
+    // KPRCB.current_thread/idle/TSS installed and interrupts enabled.  The
+    // online bitmap then exposes it to IPI/TLB masks; BSP is idempotent here.
+    let cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
+    crate::arch::x64::cpu_local::mark_cpu_online(cpu);
     loop {
         // The work queue and event bus are global and single-driver: only the
         // BSP idle thread may drain them. AP idle threads just halt (their
         // timer drives preemption). Running these on both CPUs corrupts the
         // shared queues (Phase 13 SMP).
+        // Safe point for deferred reclamation: zombies whose victim switched
+        // away on this or another CPU can be freed here on the idle stack
+        // even when no other runnable thread exists (#945 D945-5).
+        crate::scheduler::lifecycle::reap_zombies_from_idle();
         let is_bsp = crate::hal::safe::GsBase::read() == 0
             || unsafe { crate::arch::x64::cpu_local::this_cpu_id() == 0 };
         if is_bsp {
+            // Periodically retry quarantined frames whose TLB shootdown timed
+            // out (#943 C10); without this they would leak until the next
+            // unrelated shootdown.
+            crate::arch::x64::paging::retry_pending_tlb_frees();
             crate::hal::without_interrupts(|| {
                 crate::work_queue::WORK_QUEUE.process_high();
                 crate::work_queue::WORK_QUEUE.process_low();

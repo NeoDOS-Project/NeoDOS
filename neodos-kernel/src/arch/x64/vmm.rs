@@ -15,7 +15,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::hal::x64::irql::IfMutex;
 use x86_64::structures::paging::page_table::PageTableEntry;
 use x86_64::structures::paging::PageTableFlags;
 use x86_64::PhysAddr;
@@ -96,7 +96,12 @@ pub fn is_private_virt(virt: u64) -> bool {
 // ── Active root tracking ─────────────────────────────────────────────────
 
 static ACTIVE_ROOT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-static ROOTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static ROOTS: IfMutex<Vec<u64>> = IfMutex::new(Vec::new());
+
+/// Serializes page-table structural modifications and root teardown so two
+/// CPUs cannot race a shared PT/PDE allocation or walk a root while it is
+/// being destroyed (#943 C4/C6/C7).  Never held across a TLB shootdown.
+pub static PAGE_TABLE_LOCK: IfMutex<()> = IfMutex::new(());
 
 #[inline]
 pub fn current_cpu_index() -> usize {
@@ -152,7 +157,7 @@ pub fn is_root_active(root: u64) -> bool {
 /// Lock the root registry for a compound create/propagate operation.  Holding
 /// this guard across table cloning prevents `propagate_kernel_pde` from
 /// updating a root that is still being built (and from racing with free).
-pub fn lock_roots() -> spin::MutexGuard<'static, Vec<u64>, spin::Spin> {
+pub fn lock_roots() -> crate::hal::x64::irql::IfMutexGuard<'static, Vec<u64>> {
     ROOTS.lock()
 }
 
@@ -168,9 +173,6 @@ pub fn unregister_root(root: u64) {
     ROOTS.lock().retain(|r| *r != root);
 }
 
-pub fn registered_roots() -> Vec<u64> {
-    ROOTS.lock().clone()
-}
 
 pub fn root_is_registered(root: u64) -> bool {
     ROOTS.lock().contains(&(root & PTE_ADDR_MASK))
@@ -251,6 +253,7 @@ pub fn map_user_leaf_in_root(root: u64, virt: u64, phys: u64, flags: u64) -> Res
     if virt & (PAGE_4K - 1) != 0 {
         return Err(());
     }
+    let _ptl = PAGE_TABLE_LOCK.lock();
     let pml4 = root & PTE_ADDR_MASK;
     if pml4 == 0 || !valid_canonical(virt) {
         return Err(());
@@ -311,6 +314,7 @@ pub fn map_user_leaf_in_root(root: u64, virt: u64, phys: u64, flags: u64) -> Res
 
 /// Clear a leaf entry in `root` (does not free the frame).
 pub fn unmap_leaf_in_root(root: u64, virt: u64) -> Option<u64> {
+    let _ptl = PAGE_TABLE_LOCK.lock();
     let entry = walk_pte_in_root(root, virt)?;
     let old = unsafe { core::ptr::read_volatile(entry as *const PageTableEntry as *const u64) };
     if old & PTE_PRESENT == 0 {
@@ -325,6 +329,7 @@ pub fn unmap_leaf_in_root(root: u64, virt: u64) -> Option<u64> {
 
 /// Replace a leaf entry's flags while preserving its physical frame.
 pub fn update_leaf_flags_in_root(root: u64, virt: u64, flags: u64) -> bool {
+    let _ptl = PAGE_TABLE_LOCK.lock();
     let entry = match walk_pte_in_root(root, virt) {
         Some(e) => e,
         None => return false,

@@ -188,17 +188,21 @@ pub unsafe fn send_ipi_all_excl_self(vector: u8) {
 }
 
 /// Send an IPI to a bitmask of CPUs (by logical cpu_id).
-/// Iterates over set bits and sends targeted IPIs.
+/// Only operational CPUs from `ONLINE_MASK` receive IPIs; offline/absent APs
+/// are ignored instead of being treated as a contiguous range (#950).
 pub unsafe fn send_ipi_mask(mask: u64, vector: u8) {
-    let count = cpu_local::cpu_count() as usize;
-    for cpu in 0..count {
-        if (mask & (1u64 << cpu)) != 0 {
-            if let Some(kprcb) = cpu_local::kprcb_page(cpu) {
-                let apic_id = core::ptr::read_volatile(
-                    (kprcb + 4) as *const u32 // apic_id at offset 0x004
-                );
-                send_ipi(apic_id, vector);
-            }
+    let mut targets = mask & cpu_local::online_mask();
+    while targets != 0 {
+        let cpu = targets.trailing_zeros() as usize;
+        targets &= targets - 1;
+        if cpu >= cpu_local::MAX_CPUS {
+            continue;
+        }
+        if let Some(kprcb) = cpu_local::kprcb_page(cpu) {
+            let apic_id = core::ptr::read_volatile(
+                (kprcb + 4) as *const u32 // apic_id at offset 0x004
+            );
+            send_ipi(apic_id, vector);
         }
     }
 }
@@ -229,10 +233,12 @@ pub fn tlb_shootdown(start: u64, end: u64, target_mask: u64) -> Result<(), ()> {
         crate::hal::flush_tlb(page);
     }
 
-    // Build target mask excluding self.
-    let effective_mask = target_mask & !(1u64 << my_cpu);
+    // Build target mask from the online bitmap, excluding self.  Offline or
+    // never-initialized logical IDs must never wait for an ACK that cannot
+    // arrive.
+    let effective_mask = target_mask & cpu_local::online_mask() & !(1u64 << my_cpu);
     if effective_mask == 0 || start >= end {
-        return Ok(()); // Nothing else to do
+        return Ok(()); // Local invalidation already ran above
     }
 
     let slot = &TLB_SHOOTDOWN[my_cpu];
@@ -253,8 +259,19 @@ pub fn tlb_shootdown(start: u64, end: u64, target_mask: u64) -> Result<(), ()> {
     unsafe { send_ipi_mask(effective_mask, IPI_TLB_SHOOTDOWN); }
 
     // Wait for per-CPU ACKs of this exact generation with timeout.
+    // The wait runs with interrupts enabled even when the caller entered the
+    // kernel through a syscall with IF=0: otherwise two CPUs executing
+    // shootdowns concurrently would each hold their incoming
+    // IPI_TLB_SHOOTDOWN pending until timeout (#943 C2).  The caller's IF state
+    // is restored before returning.
+    let rflags = unsafe { crate::hal::raw::raw_read_rflags() };
+    let restore_cli = rflags & 0x200 == 0;
+    if restore_cli {
+        unsafe { crate::hal::raw::raw_sti(); }
+    }
     let mut attempts = 0u32;
     const MAX_ATTEMPTS: u32 = 20_000_000;
+    let mut result = Err(());
     loop {
         let mut remaining = effective_mask;
         let mut all_acked = true;
@@ -267,8 +284,8 @@ pub fn tlb_shootdown(start: u64, end: u64, target_mask: u64) -> Result<(), ()> {
             }
         }
         if all_acked {
-            slot.target_mask.store(0, Ordering::Release);
-            return Ok(());
+            result = Ok(());
+            break;
         }
         unsafe { crate::hal::raw::raw_pause(); }
         attempts += 1;
@@ -285,10 +302,15 @@ pub fn tlb_shootdown(start: u64, end: u64, target_mask: u64) -> Result<(), ()> {
             kwarn!(crate::log::LogSubsys::Memory,
                 "TLB shootdown timeout seq={} start=0x{:x} end=0x{:x} targets=0x{:x} acked=0x{:x}",
                 seq, start, end, effective_mask, acked);
-            slot.target_mask.store(0, Ordering::Release);
-            return Err(());
+            result = Err(());
+            break;
         }
     }
+    slot.target_mask.store(0, Ordering::Release);
+    if restore_cli {
+        unsafe { crate::hal::raw::raw_cli(); }
+    }
+    result
 }
 
 /// Handle IPI_TLB_SHOOTDOWN on the receiving CPU.
@@ -368,7 +390,7 @@ pub fn call_function_async_start(
 ) -> Result<u8, ()> {
     let my_cpu = unsafe { cpu_local::this_cpu_id() } as usize;
 
-    let effective_mask = target_mask & !(1u64 << my_cpu);
+    let effective_mask = target_mask & cpu_local::online_mask() & !(1u64 << my_cpu);
     if effective_mask == 0 {
         return Ok(0);
     }
@@ -406,16 +428,25 @@ pub fn call_function_async_wait(expected_acks: u8) -> Result<(), ()> {
     // Generous deadline: the remote callback may do serialized registry work
     // and diagnostic serial output on slow/emulated CPUs.
     const TIMEOUT_CYCLES: u64 = 30_000_000_000;
-    loop {
+    let rflags = unsafe { crate::hal::raw::raw_read_rflags() };
+    let restore_cli = rflags & 0x200 == 0;
+    if restore_cli {
+        unsafe { crate::hal::raw::raw_sti(); }
+    }
+    let result = loop {
         let acked = CALL_FUNCTION.ack_count.load(Ordering::SeqCst);
         if acked >= expected_acks {
-            return Ok(());
+            break Ok(());
         }
         unsafe { crate::hal::raw::raw_pause(); }
         if unsafe { crate::hal::raw::raw_read_tsc() }.wrapping_sub(start_tsc) >= TIMEOUT_CYCLES {
-            return Err(());
+            break Err(());
         }
+    };
+    if restore_cli {
+        unsafe { crate::hal::raw::raw_cli(); }
     }
+    result
 }
 
 /// Handle IPI_CALL_FUNCTION on the receiving CPU.
@@ -484,9 +515,9 @@ pub fn register_ipi_tests() {
 
     crate::testing::register("ipi_tlb_shootdown_concurrent_stress", || {
         use core::sync::atomic::Ordering;
-        let cpus = crate::arch::x64::cpu_local::cpu_count().max(1) as u64;
-        crate::test_true!(cpus <= 16);
-        let mask = (1u64 << cpus) - 1;
+        let mask = crate::arch::x64::cpu_local::online_mask();
+        let cpus = mask.count_ones() as u64;
+        crate::test_true!(cpus >= 1 && cpus <= 16);
         if cpus <= 1 {
             for iter in 0..16u64 {
                 let s = 0x1000 + iter * 0x4000;
@@ -494,10 +525,15 @@ pub fn register_ipi_tests() {
             }
             return Ok(());
         }
+        let remote_mask = {
+            let mut m = mask & !1u64;
+            1u64 << m.trailing_zeros()
+        };
+        let remote_cpu = remote_mask.trailing_zeros() as usize;
 
-        // Real mappings in a process root: CPU1 has the root installed and
-        // reads both VAs (populating its TLB), then the BSP remaps them and
-        // two concurrent, disjoint shootdowns must invalidate both.
+        // Real mappings in a process root: one remote CPU has the root
+        // installed and reads both VAs (populating its TLB), then the BSP
+        // remaps them and two concurrent disjoint shootdowns must invalidate both.
         let root = match crate::arch::x64::paging::create_address_space() {
             Some(r) => r,
             None => return Err("create_address_space failed"),
@@ -510,11 +546,10 @@ pub fn register_ipi_tests() {
             *slot = p;
             acquired += 1;
         }
-        let guard = TlbStressGuard { root, cpus, pages, acquired };
+        let guard = TlbStressGuard { root, remote_cpu, pages, acquired };
 
         crate::scheduler::SCHED_TEST_MODE.store(true, Ordering::Relaxed);
         x86_64::instructions::interrupts::enable();
-        let remote_mask = 1u64 << 1;
         let va_a = crate::arch::x64::paging::MMAP_BASE;
         let va_b = va_a + 0x1000;
         let map_flags = crate::arch::x64::vmm::PTE_WRITABLE | crate::arch::x64::vmm::PTE_USER;
@@ -575,15 +610,19 @@ pub fn register_ipi_tests() {
 
             // Both sender slots must carry every target ACK for their latest
             // generation and be deactivated afterwards.
-            for (sender, slot) in [(0usize, &TLB_SHOOTDOWN[0]), (1usize, &TLB_SHOOTDOWN[1])] {
+            for (sender, slot) in [
+                (0usize, &TLB_SHOOTDOWN[0]),
+                (remote_cpu, &TLB_SHOOTDOWN[remote_cpu]),
+            ] {
                 crate::test_eq!(slot.target_mask.load(Ordering::Acquire), 0);
                 let seq = slot.seq.load(Ordering::Acquire);
                 crate::test_true!(seq != 0 && (seq & 1) == 0);
                 let targets = mask & !(1u64 << sender);
-                for cpu in 0..(cpus as usize) {
-                    if targets & (1u64 << cpu) != 0 {
-                        crate::test_true!(slot.ack_seq[cpu].load(Ordering::Acquire) >= seq);
-                    }
+                let mut rem = targets;
+                while rem != 0 {
+                    let cpu = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    crate::test_true!(slot.ack_seq[cpu].load(Ordering::Acquire) >= seq);
                 }
             }
 
@@ -601,16 +640,20 @@ pub fn register_ipi_tests() {
 
 struct TlbStressGuard {
     root: u64,
-    cpus: u64,
+    remote_cpu: usize,
     pages: [*mut u8; 4],
     acquired: usize,
 }
 
 impl Drop for TlbStressGuard {
     fn drop(&mut self) {
-        if self.cpus > 1 && self.root != 0 {
+        if self.remote_cpu > 0 && self.root != 0 {
             x86_64::instructions::interrupts::enable();
-            let _ = call_function_all(tlb_stress_restore_root, 0, 1u64 << 1);
+            let _ = call_function_all(
+                tlb_stress_restore_root,
+                0,
+                1u64 << self.remote_cpu,
+            );
         }
         crate::scheduler::SCHED_TEST_MODE.store(false, core::sync::atomic::Ordering::Relaxed);
         x86_64::instructions::interrupts::disable();

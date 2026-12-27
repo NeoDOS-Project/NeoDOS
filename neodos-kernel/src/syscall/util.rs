@@ -58,7 +58,18 @@ fn user_byte_allowed(sched: &Scheduler, p: u64, write: bool) -> bool {
         let in_region = ep.mmap_regions.iter().any(|r| {
             r.base != 0 && p >= r.base && p < r.base + r.len
         });
-        return in_region && page_effective(p, write);
+        if in_region {
+            return page_effective(p, write);
+        }
+        // Section views live in the reserved upper half of the mmap window;
+        // accept them only when a live view of this exact root/pid covers p
+        // and the effective PTE permissions allow the access (#956).
+        if crate::object::section::view_allow_pointer(
+            ep.address_space.root, ep.pid, p,
+        ) {
+            return page_effective(p, write);
+        }
+        return false;
     }
 
     // User slot code+stack, args page, TEB and loaded NXL slots only exist in

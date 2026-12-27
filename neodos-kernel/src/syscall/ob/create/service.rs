@@ -16,8 +16,12 @@ pub(super) fn dispatch(
 ) -> u64 {
     match obj_type {
         crate::object::ObType::Service => {
-            // Creating a Service object from user-mode requires admin privileges
-            // Delegate to ServiceManager::register for the given path.
+            // Creating a Service object from user-mode requires admin
+            // privileges (#937): otherwise a regular user could register an
+            // executable service definition.
+            if !crate::syscall::is_current_admin() {
+                return err_to_u64(SyscallError::Perm);
+            }
             let ob_id = match crate::object::ob_create_object_path(
                 &path_str, obj_type, 0, None,
             ) {

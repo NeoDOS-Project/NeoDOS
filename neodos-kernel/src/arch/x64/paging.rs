@@ -50,17 +50,43 @@ pub fn map_kernel_page(phys: u64, virt: u64, flags: u64) -> i32 {
     if kroot == 0 {
         return -1;
     }
-    let pte = match vmm::walk_pte_in_root(kroot, virt) {
-        Some(pte) => pte,
-        None => return -1,
-    };
     let raw = hw_flags_from_hal(flags) & !(PTE_SW_OWNED | PTE_SW_SHARED);
-    pte.set_addr(PhysAddr::new(phys), PageTableFlags::from_bits_truncate(raw));
+    let old = {
+        let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+        let pte = match vmm::walk_pte_in_root(kroot, virt) {
+            Some(pte) => pte,
+            None => return -1,
+        };
+        let old = unsafe { core::ptr::read_volatile(pte as *const _ as *const u64) };
+        let new = (phys & PTE_ADDR_MASK) | raw;
+        if new == old {
+            return 0;
+        }
+        pte.set_addr(PhysAddr::new(phys), PageTableFlags::from_bits_truncate(raw));
+        old
+    };
     crate::hal::flush_tlb(virt);
-    if !vmm::registered_roots().is_empty() {
+    // Present -> present (or flag change) may have a cached translation on
+    // other CPUs.  Absent -> present needs no remote invalidation: hardware
+    // cannot have cached a valid translation for an absent leaf.
+    if old & PTE_PRESENT != 0 {
         let mask = build_tlb_target_mask();
         if mask != 0 {
-            let _ = crate::arch::x64::ipi::tlb_shootdown(virt, virt + PAGE_4K, mask);
+            if crate::arch::x64::ipi::tlb_shootdown(virt, virt + PAGE_4K, mask).is_err() {
+                // Roll back to the previous valid mapping so an error return
+                // never leaves a live frame half-mapped or frees a frame that
+                // remote CPUs could still reference (#943 C1).
+                let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+                if let Some(pte) = vmm::walk_pte_in_root(kroot, virt) {
+                    let ptr = pte as *const _ as *mut u64;
+                    unsafe { core::ptr::write_volatile(ptr, old); }
+                }
+                drop(_ptl);
+                crate::hal::flush_tlb(virt);
+                kwarn!(crate::log::LogSubsys::Memory,
+                    "map_kernel_page shootdown timeout virt=0x{:x}; rolled back", virt);
+                return -1;
+            }
         }
     }
     0
@@ -73,19 +99,35 @@ pub fn unmap_kernel_page(virt: u64) -> i32 {
     if kroot == 0 {
         return -1;
     }
-    let pte = match vmm::walk_pte_in_root(kroot, virt) {
-        Some(pte) => pte,
-        None => return -1,
+    let old = {
+        let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+        let pte = match vmm::walk_pte_in_root(kroot, virt) {
+            Some(pte) => pte,
+            None => return -1,
+        };
+        let old = unsafe { core::ptr::read_volatile(pte as *const _ as *const u64) };
+        if old & PTE_PRESENT == 0 {
+            return -1;
+        }
+        pte.set_unused();
+        old
     };
-    if pte.is_unused() {
-        return -1;
-    }
-    pte.set_unused();
     crate::hal::flush_tlb(virt);
-    if !vmm::registered_roots().is_empty() {
-        let mask = build_tlb_target_mask();
-        if mask != 0 {
-            let _ = crate::arch::x64::ipi::tlb_shootdown(virt, virt + PAGE_4K, mask);
+    let mask = build_tlb_target_mask();
+    if mask != 0 {
+        if crate::arch::x64::ipi::tlb_shootdown(virt, virt + PAGE_4K, mask).is_err() {
+            // A timed-out unmap must not report success: restore the valid
+            // mapping and leave the frame owned by its caller (#943 C1).
+            let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+            if let Some(pte) = vmm::walk_pte_in_root(kroot, virt) {
+                let ptr = pte as *const _ as *mut u64;
+                unsafe { core::ptr::write_volatile(ptr, old); }
+            }
+            drop(_ptl);
+            crate::hal::flush_tlb(virt);
+            kwarn!(crate::log::LogSubsys::Memory,
+                "unmap_kernel_page shootdown timeout virt=0x{:x}; restored", virt);
+            return -1;
         }
     }
     0
@@ -220,6 +262,10 @@ pub fn destroy_address_space(root: u64) -> bool {
     if root == 0 || root == kernel_pml4() {
         return false;
     }
+    // Serialize with unmap_owned_range_in_root/map_user_leaf_in_root so no CPU
+    // can be walking or modifying these page tables while they are freed
+    // (#943 C7).
+    let _ptl = vmm::PAGE_TABLE_LOCK.lock();
     if vmm::is_root_active(root) || vmm::active_root() == root {
         // A CPU still has this root installed: defer, never free live tables.
         return false;
@@ -279,27 +325,50 @@ pub fn release_owned_pages_in_root(root: u64, start: u64, end: u64) -> u32 {
     if root == 0 {
         return 0;
     }
-    let mut page = start & !(PAGE_4K - 1);
+    let start = start & !(PAGE_4K - 1);
     let end = (end.saturating_add(PAGE_4K - 1)) & !(PAGE_4K - 1);
-    let mut freed = 0u32;
-    while page < end {
-        if let Some(entry) = vmm::walk_pte_in_root(root, page) {
-            let raw = unsafe {
-                core::ptr::read_volatile(entry as *const _ as *const u64)
-            };
-            if raw & PTE_PRESENT != 0
-                && raw & PTE_SW_OWNED != 0
-                && raw & PTE_SW_SHARED == 0
-            {
-                entry.set_unused();
-                crate::hal::flush_tlb(page);
-                vmm::free_table(vmm::entry_addr(raw));
-                freed += 1;
+    let mut cleared: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    {
+        let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+        let mut page = start;
+        while page < end {
+            if let Some(entry) = vmm::walk_pte_in_root(root, page) {
+                let raw = unsafe {
+                    core::ptr::read_volatile(entry as *const _ as *const u64)
+                };
+                if raw & PTE_PRESENT != 0
+                    && raw & PTE_SW_OWNED != 0
+                    && raw & PTE_SW_SHARED == 0
+                {
+                    entry.set_unused();
+                    cleared.push((page, vmm::entry_addr(raw)));
+                }
             }
+            page += PAGE_4K;
         }
-        page += PAGE_4K;
     }
-    freed
+    if cleared.is_empty() {
+        return 0;
+    }
+    // Invalidate remote translations before returning frames to the buddy
+    // allocator; a timeout quarantines them instead of freeing (#943 C11).
+    let mask = build_tlb_target_mask();
+    let ok = crate::arch::x64::ipi::tlb_shootdown(start, end, mask).is_ok();
+    if !ok {
+        kwarn!(crate::log::LogSubsys::Memory,
+            "release_owned_pages_in_root shootdown timeout 0x{:x}..0x{:x}; {} frame(s) quarantined",
+            start, end, cleared.len());
+    }
+    let count = cleared.len() as u32;
+    for (page, phys) in cleared {
+        crate::hal::flush_tlb(page);
+        if ok {
+            vmm::free_table(phys);
+        } else {
+            defer_free_frame(page, page + PAGE_4K, phys);
+        }
+    }
+    count
 }
 
 /// Map a fresh, zeroed owned frame at `virt` in an explicit root.
@@ -387,6 +456,7 @@ pub fn set_teb_identity_in_root(root: u64, pid: u32, tid: u32) -> bool {
 /// Allocate and install a private TEB page at 0x7000 in `root`.
 pub fn setup_teb_in_root(root: u64, pid: u32, tid: u32) -> bool {
     const TEB_VADDR: u64 = 0x7000;
+    let _fault = FAULT_LOCK.lock();
     let existing = vmm::walk_pte_raw_in_root(root, TEB_VADDR).unwrap_or(0);
     if existing & PTE_PRESENT != 0 && existing & PTE_SW_OWNED != 0 {
         return true;
@@ -431,25 +501,20 @@ pub fn setup_teb_in_root(root: u64, pid: u32, tid: u32) -> bool {
 /// space (one CR3) with the user window mapped on every CPU, so all online
 /// CPUs are targeted. A spurious remote invalidation is harmless.
 #[inline]
-fn tlb_target_mask(my_cpu: usize, online_cpus: usize) -> u64 {
-    if online_cpus == 0 || my_cpu >= 64 {
+fn tlb_target_mask(my_cpu: usize, online: u64) -> u64 {
+    if online == 0 || my_cpu >= 64 {
         return 0;
     }
-    let online = if online_cpus >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << online_cpus) - 1
-    };
     online & !(1u64 << my_cpu)
 }
 
-/// Build a CPU bitmask of all CPUs that might have user pages cached in TLB.
-/// See [`tlb_target_mask`]: lock-free, because callers may already hold the
-/// scheduler lock.
+/// Build a CPU bitmask of all operational CPUs that might have user pages
+/// cached in TLB.  Built from `ONLINE_MASK` (not a contiguous count), so a
+/// missing middle CPU never shifts or invents target IDs; lock-free because
+/// callers may already hold the scheduler lock (#331/#950).
 fn build_tlb_target_mask() -> u64 {
     let my_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as usize;
-    let count = crate::arch::x64::cpu_local::cpu_count() as usize;
-    tlb_target_mask(my_cpu, count)
+    tlb_target_mask(my_cpu, crate::arch::x64::cpu_local::online_mask())
 }
 
 /// Frames whose TLB shootdown timed out: never returned to the buddy until a
@@ -460,8 +525,13 @@ struct PendingFree {
     phys: u64,
 }
 
-static PENDING_FREES: spin::Mutex<alloc::vec::Vec<PendingFree>> =
-    spin::Mutex::new(alloc::vec::Vec::new());
+static PENDING_FREES: crate::hal::x64::irql::IfMutex<alloc::vec::Vec<PendingFree>> =
+    crate::hal::x64::irql::IfMutex::new(alloc::vec::Vec::new());
+
+/// Serializes check-then-map for demand-paged user pages so two CPUs faulting
+/// on the same page cannot allocate two frames and overwrite one PTE (#943 C4).
+pub static FAULT_LOCK: crate::hal::x64::irql::IfMutex<()> =
+    crate::hal::x64::irql::IfMutex::new(());
 
 /// Number of frames currently quarantined after a failed shootdown.
 pub fn pending_free_count() -> usize {
@@ -474,6 +544,10 @@ fn defer_free_frame(start: u64, end: u64, phys: u64) {
 
 /// Retry quarantined shootdowns.  Called before allocating new shootdown work;
 /// only frees frames whose range now ACKs successfully.
+pub fn retry_pending_tlb_frees() {
+    retry_pending_frees();
+}
+
 fn retry_pending_frees() {
     let pending = {
         let mut guard = PENDING_FREES.lock();
@@ -485,8 +559,9 @@ fn retry_pending_frees() {
     let mask = build_tlb_target_mask();
     let mut keep = alloc::vec::Vec::new();
     for p in pending {
-        let ok = mask == 0
-            || crate::arch::x64::ipi::tlb_shootdown(p.start, p.end, mask).is_ok();
+        // `tlb_shootdown` always invalidates the local TLB even when there
+        // are no remote targets; never skip the call on `mask == 0` (#943 P0).
+        let ok = crate::arch::x64::ipi::tlb_shootdown(p.start, p.end, mask).is_ok();
         if ok {
             crate::hal::free_page(p.phys as *mut u8);
         } else {
@@ -502,21 +577,25 @@ fn retry_pending_frees() {
 /// Perform a cross-CPU TLB shootdown for a single page. Returns false on
 /// timeout; callers must keep the physical frame quarantined in that case.
 fn shootdown_single_page(page: u64) -> bool {
+    shootdown_single_page_with_mask(page, build_tlb_target_mask())
+}
+
+/// Same as [`shootdown_single_page`] with an explicit target mask.  The local
+/// invalidation always runs, even for mask 0 (single CPU / no remote targets).
+fn shootdown_single_page_with_mask(page: u64, mask: u64) -> bool {
     retry_pending_frees();
-    let mask = build_tlb_target_mask();
-    if mask == 0 {
-        return true;
-    }
     crate::arch::x64::ipi::tlb_shootdown(page, page + 4096, mask).is_ok()
 }
 
 /// Perform a cross-CPU TLB shootdown for a range of pages.
 fn shootdown_range(start: u64, end: u64) -> bool {
+    shootdown_range_with_mask(start, end, build_tlb_target_mask())
+}
+
+/// Range shootdown with an explicit target mask; local `invlpg` still runs
+/// when `mask == 0`, so no stale translation survives a single-CPU unmap/free.
+fn shootdown_range_with_mask(start: u64, end: u64, mask: u64) -> bool {
     retry_pending_frees();
-    let mask = build_tlb_target_mask();
-    if mask == 0 {
-        return true;
-    }
     crate::arch::x64::ipi::tlb_shootdown(start, end, mask).is_ok()
 }
 
@@ -1183,6 +1262,13 @@ pub fn mmap_alloc_page(virt: u64, writable: bool) -> Option<u64> {
     if !is_mmap_virtual_addr(virt) || virt & 0xFFF != 0 {
         return None;
     }
+    let _fault = FAULT_LOCK.lock();
+    // Another CPU may have populated the page while we were queued.
+    if let Some(raw) = vmm::walk_pte_raw_in_root(vmm::active_root(), virt) {
+        if raw & PTE_PRESENT != 0 && raw & PTE_USER != 0 {
+            return Some(vmm::entry_addr(raw));
+        }
+    }
     let phys = crate::hal::alloc_page();
     if phys.is_null() { return None; }
     let phys_u64 = phys as u64;
@@ -1232,36 +1318,53 @@ fn unmap_owned_range_in_root(root: u64, start: u64, end: u64) -> u32 {
         return 0;
     }
     let mut addr = start & !(PAGE_4K - 1);
-    let end = end & !(PAGE_4K - 1);
+    // Round the exclusive end UP so a non-page-aligned range also revokes the
+    // final partial page instead of silently leaving it mapped (#940/#943 C8).
+    let end = (end.saturating_add(PAGE_4K - 1)) & !(PAGE_4K - 1);
     let mut unmapped = 0u32;
     const CHUNK: usize = 64;
     let mut addrs = [0u64; CHUNK];
     let mut physes = [0u64; CHUNK];
+    let mut owned = [false; CHUNK];
 
     while addr < end {
         let chunk_start = addr;
         let mut n = 0usize;
-        while addr < end && n < CHUNK {
-            if let Some(entry) = vmm::walk_pte_in_root(root, addr) {
-                let raw = unsafe { core::ptr::read_volatile(entry as *const _ as *const u64) };
-                if raw & PTE_PRESENT != 0 && raw & PTE_SW_OWNED != 0 && raw & PTE_SW_SHARED == 0 {
-                    let phys = vmm::entry_addr(raw);
-                    entry.set_unused();
-                    addrs[n] = addr;
-                    physes[n] = phys;
-                    n += 1;
-                }
+        {
+            let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+            let is_kernel = root == (kernel_pml4() & PTE_ADDR_MASK);
+            if !is_kernel && !vmm::root_is_registered(root) {
+                break;
             }
-            addr += PAGE_4K;
+            while addr < end && n < CHUNK {
+                if let Some(entry) = vmm::walk_pte_in_root(root, addr) {
+                    let raw = unsafe { core::ptr::read_volatile(entry as *const _ as *const u64) };
+                    // Clear every present user leaf in this user range.  Owned
+                    // frames are freed only after successful shootdown; shared
+                    // frames (section views) are unmapped but stay owned by the
+                    // SectionManager (#956).
+                    if raw & PTE_PRESENT != 0 && raw & PTE_USER != 0 {
+                        let is_owned = raw & PTE_SW_OWNED != 0 && raw & PTE_SW_SHARED == 0;
+                        entry.set_unused();
+                        addrs[n] = addr;
+                        physes[n] = if is_owned { vmm::entry_addr(raw) } else { 0 };
+                        owned[n] = is_owned;
+                        n += 1;
+                    }
+                }
+                addr += PAGE_4K;
+            }
         }
         if n > 0 {
             let last = addrs[n - 1] + PAGE_4K;
             let ok = shootdown_range(chunk_start, last);
             for i in 0..n {
-                if ok {
-                    crate::hal::free_page(physes[i] as *mut u8);
-                } else {
-                    defer_free_frame(addrs[i], addrs[i] + PAGE_4K, physes[i]);
+                if owned[i] {
+                    if ok {
+                        crate::hal::free_page(physes[i] as *mut u8);
+                    } else {
+                        defer_free_frame(addrs[i], addrs[i] + PAGE_4K, physes[i]);
+                    }
                 }
             }
             unmapped += n as u32;
@@ -1326,7 +1429,7 @@ pub fn handle_mmap_page_fault(virt: u64, user: bool, write: bool) -> bool {
         return false;
     }
 
-    if region.flags & 1 != 0 {
+    let handled = if region.flags & 1 != 0 {
         // Anonymous: allocate zero-filled page
         match mmap_alloc_page(aligned, region.prot & 2 != 0) {
             Some(phys) => {
@@ -1338,7 +1441,27 @@ pub fn handle_mmap_page_fault(virt: u64, user: bool, write: bool) -> bool {
     } else {
         // File-backed: load the relevant block from disk
         load_file_mmap_page(aligned, &region)
+    };
+    if !handled {
+        return false;
     }
+    // TOCTOU guard (#943 C5): munmap may have removed the VMA while we were
+    // populating the page.  If so, revoke the just-installed mapping instead
+    // of leaving a stray PTE outside any VMA.
+    let still_mapped = crate::hal::without_interrupts(|| {
+        let s = crate::scheduler::current_scheduler();
+        let mut scheduler = s.lock();
+        scheduler.current_eprocess_mut().is_some_and(|ep| {
+            ep.mmap_regions
+                .iter()
+                .any(|r| aligned >= r.base && aligned < r.base + r.len)
+        })
+    });
+    if !still_mapped {
+        mmap_free_page(aligned);
+        return false;
+    }
+    true
 }
 
 /// File-backed mmap loader registered by the VFS layer at boot. Arch must not
@@ -1375,7 +1498,7 @@ fn load_file_mmap_page(virt: u64, region: &MmapRegion) -> bool {
 /// Process-private ranges (TEB/user window/heap/NXL/mmap) are split only in the
 /// active root.  Kernel-only ranges split the shared kernel PD and propagate
 /// the new shared PT pointer to every registered process root.
-static SPLIT_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+static SPLIT_LOCK: crate::hal::x64::irql::IfMutex<()> = crate::hal::x64::irql::IfMutex::new(());
 
 pub fn split_2mb_page(virt: u64) -> Result<(), ()> {
     let addr2m = virt & !(HUGE_PAGE_SIZE - 1);
@@ -1390,6 +1513,7 @@ fn split_private_2mb_page(addr2m: u64) -> Result<(), ()> {
     // Serialize PDE observation + PT allocation; without this two CPUs can
     // both see HUGE_PAGE and leak one of the new page tables.
     let _split = SPLIT_LOCK.lock();
+    let _ptl = vmm::PAGE_TABLE_LOCK.lock();
     let root = vmm::active_root();
     let pd = vmm::private_pd_for_2mb(root, addr2m).ok_or(())?;
     let idx = ((addr2m >> 21) & 0x1ff) as usize;
@@ -1432,6 +1556,7 @@ fn split_private_2mb_page(addr2m: u64) -> Result<(), ()> {
 
 fn split_kernel_2mb_page(addr2m: u64) -> Result<(), ()> {
     let _split = SPLIT_LOCK.lock();
+    let _ptl = vmm::PAGE_TABLE_LOCK.lock();
     let kroot = kernel_pml4();
     if kroot == 0 {
         return Err(());
@@ -1475,13 +1600,28 @@ fn split_kernel_2mb_page(addr2m: u64) -> Result<(), ()> {
     // Every process root that copied this 2 MB kernel PDE now points at the
     // same shared PT page.
     vmm::propagate_kernel_pde(addr2m, new_pde);
-    if !vmm::registered_roots().is_empty() {
-        let mask = build_tlb_target_mask();
-        if mask != 0 {
-            let _ = crate::arch::x64::ipi::tlb_shootdown(addr2m, addr2m + HUGE_PAGE_SIZE, mask);
+    drop(_ptl);
+    drop(_split);
+    crate::hal::flush_tlb(addr2m);
+    let mask = build_tlb_target_mask();
+    if mask != 0 {
+        if crate::arch::x64::ipi::tlb_shootdown(addr2m, addr2m + HUGE_PAGE_SIZE, mask).is_err() {
+            // Restore the original huge PDE; the split and huge mappings refer
+            // to the same physical frames, so returning Err after rollback is
+            // safe and the caller won't proceed on half-split tables (#943 C1).
+            let _split = SPLIT_LOCK.lock();
+            let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+            unsafe { vmm::write_raw(pd, pd_idx, pde); }
+            vmm::propagate_kernel_pde(addr2m, pde);
+            drop(_ptl);
+            drop(_split);
+            vmm::free_table(pt);
+            crate::hal::flush_tlb(addr2m);
+            kwarn!(crate::log::LogSubsys::Memory,
+                "split_kernel_2mb_page shootdown timeout @ 0x{:x}; rolled back", addr2m);
+            return Err(());
         }
     }
-    crate::hal::flush_tlb(addr2m);
     ktrace!(crate::log::LogSubsys::Memory, "Split kernel 2MB page @ 0x{:x}", addr2m);
     Ok(())
 }
@@ -1534,6 +1674,12 @@ pub fn init_heap_demand_paging() {
 pub fn heap_alloc_page(virt: u64) -> Option<u64> {
     if !is_heap_virtual_addr(virt) || virt & 0xFFF != 0 {
         return None;
+    }
+    let _fault = FAULT_LOCK.lock();
+    if let Some(raw) = vmm::walk_pte_raw_in_root(vmm::active_root(), virt) {
+        if raw & PTE_PRESENT != 0 && raw & PTE_USER != 0 {
+            return Some(vmm::entry_addr(raw));
+        }
     }
     let phys = crate::hal::alloc_page();
     if phys.is_null() { return None; }
@@ -1654,6 +1800,14 @@ pub fn handle_heap_page_fault(virt: u64, user: bool, write: bool) -> bool {
     }
     match heap_alloc_page(aligned) {
         Some(phys) => {
+            // TOCTOU guard (#943 C5): brk shrink may have lowered heap_break
+            // while we were populating this page.  Revoke the mapping if the
+            // range is no longer committed.
+            let (_, now_break) = crate::scheduler::current_process_heap_range();
+            if aligned >= now_break {
+                heap_free_page(aligned);
+                return false;
+            }
             kdebug!(crate::log::LogSubsys::Memory,
                 "Demand-alloc 4K @ 0x{:x} → phys 0x{:x} (write={})",
                 aligned, phys, write);
@@ -1668,15 +1822,32 @@ pub fn handle_heap_page_fault(virt: u64, user: bool, write: bool) -> bool {
 /// 2 MB huge page (the caller must split it first via `split_2mb_page`).
 /// Each 4 KB page gets `flags` (e.g. PRESENT|WRITABLE|NO_CACHE for MMIO).
 pub fn map_mmio_4k(virt: u64, phys: u64, size: u64, flags: PageTableFlags) -> bool {
-    for off in (0..size).step_by(PAGE_4K as usize) {
-        let v = virt + off;
-        let p = phys + off;
-        let pte = match crate::hal::walk_ptes_4k(v) {
-            Some(e) => e,
-            None => return false,
-        };
-        pte.set_addr(PhysAddr::new(p), flags);
+    if size == 0 {
+        return true;
+    }
+    {
+        let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+        for off in (0..size).step_by(PAGE_4K as usize) {
+            let v = virt + off;
+            let p = phys + off;
+            let pte = match crate::hal::walk_ptes_4k(v) {
+                Some(e) => e,
+                None => return false,
+            };
+            pte.set_addr(PhysAddr::new(p), flags);
+        }
+    }
+    let end = virt + ((size + PAGE_4K - 1) & !(PAGE_4K - 1));
+    for v in (virt..end).step_by(PAGE_4K as usize) {
         crate::hal::flush_tlb(v);
+    }
+    let mask = build_tlb_target_mask();
+    if mask != 0
+        && crate::arch::x64::ipi::tlb_shootdown(virt, end, mask).is_err()
+    {
+        kwarn!(crate::log::LogSubsys::Memory,
+            "map_mmio_4k shootdown timeout 0x{:x}..0x{:x}", virt, end);
+        return false;
     }
     true
 }
@@ -1690,6 +1861,31 @@ static SPLIT_TEST_READY: core::sync::atomic::AtomicU64 = core::sync::atomic::Ato
 static SPLIT_TEST_GO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static SPLIT_TEST_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static SPLIT_TEST_RESULT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+// Concurrent-fault test worker: both CPUs fault on the same mmap page of the
+// same shared process root at the same time (#943 C4).
+static FAULT_TEST_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FAULT_TEST_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FAULT_TEST_READY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FAULT_TEST_GO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FAULT_TEST_PHYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+unsafe extern "C" fn fault_test_worker(_arg: u64) {
+    use core::sync::atomic::Ordering;
+    let root = FAULT_TEST_ROOT.load(Ordering::Acquire);
+    let addr = FAULT_TEST_ADDR.load(Ordering::Acquire);
+    vmm::install_root(root);
+    FAULT_TEST_READY.store(1, Ordering::Release);
+    while FAULT_TEST_GO.load(Ordering::Acquire) == 0 {
+        unsafe { crate::hal::raw::raw_pause(); }
+    }
+    let phys = mmap_alloc_page(addr, true).unwrap_or(0);
+    FAULT_TEST_PHYS.store(phys, Ordering::Release);
+    let kroot = kernel_pml4();
+    if kroot != 0 {
+        vmm::install_root(kroot);
+    }
+}
 
 unsafe extern "C" fn split_test_worker(_arg: u64) {
     use core::sync::atomic::Ordering;
@@ -1719,16 +1915,20 @@ pub fn register_paging_tests() {
     });
 
     test_case!("tlb_target_mask_excludes_self", {
-        test_eq!(tlb_target_mask(0, 1), 0b0);
-        test_eq!(tlb_target_mask(0, 2), 0b10);
-        test_eq!(tlb_target_mask(1, 2), 0b01);
-        test_eq!(tlb_target_mask(0, 4), 0b1110);
-        test_eq!(tlb_target_mask(3, 4), 0b0111);
+        // Second argument is the online bitmap (contiguous normal case).
+        test_eq!(tlb_target_mask(0, 0b01), 0b0);
+        test_eq!(tlb_target_mask(0, 0b11), 0b10);
+        test_eq!(tlb_target_mask(1, 0b11), 0b01);
+        test_eq!(tlb_target_mask(0, 0b1111), 0b1110);
+        test_eq!(tlb_target_mask(3, 0b1111), 0b0111);
+        // Non-contiguous online set (e.g. CPU1 missing): only online id 2 targeted.
+        test_eq!(tlb_target_mask(0, 0b0101), 0b0100);
+        test_eq!(tlb_target_mask(2, 0b0101), 0b0001);
     });
 
     test_case!("tlb_target_mask_empty_on_up", {
         test_eq!(tlb_target_mask(0, 0), 0);
-        test_eq!(tlb_target_mask(0, 1), 0);
+        test_eq!(tlb_target_mask(0, 0b01), 0);
     });
 
     test_case!("tlb_target_mask_is_lock_free", {
@@ -1752,7 +1952,7 @@ pub fn register_paging_tests() {
         // calling it with the scheduler lock held must be trivial.
         let value = crate::hal::without_interrupts(|| {
             let guard = crate::scheduler::current_scheduler().lock();
-            let v = tlb_target_mask(0, 2);
+            let v = tlb_target_mask(0, 0b11);
             let _ = guard.current_tid;
             v
         });
@@ -1882,15 +2082,20 @@ pub fn register_paging_tests() {
         SPLIT_TEST_DONE.store(0, Ordering::Release);
         SPLIT_TEST_RESULT.store(0, Ordering::Release);
 
-        let cpus = crate::arch::x64::cpu_local::cpu_count().max(1) as u64;
-        test_true!(cpus <= 16);
+        let online = crate::arch::x64::cpu_local::online_mask();
+        let has_remote = (online & !1u64) != 0;
+        let remote_mask = if has_remote {
+            let m = online & !1u64;
+            1u64 << m.trailing_zeros()
+        } else {
+            0
+        };
         let before = crate::memory::stats().free_pages;
         crate::scheduler::SCHED_TEST_MODE.store(true, Ordering::Relaxed);
         x86_64::instructions::interrupts::enable();
-        let expected = if cpus > 1 {
-            let mask = 1u64 << 1; // one remote CPU, still targeting all shootdowns
+        let expected = if has_remote {
             let e = crate::arch::x64::ipi::call_function_async_start(
-                split_test_worker, 0, mask,
+                split_test_worker, 0, remote_mask,
             ).map_err(|_| "ipi start")?;
             while SPLIT_TEST_READY.load(Ordering::Acquire) == 0 {
                 unsafe { crate::hal::raw::raw_pause(); }
@@ -1901,7 +2106,7 @@ pub fn register_paging_tests() {
         };
         SPLIT_TEST_GO.store(1, Ordering::Release);
         let bsp_ok = split_2mb_page(addr).is_ok();
-        if cpus > 1 {
+        if has_remote {
             crate::arch::x64::ipi::call_function_async_wait(expected)
                 .map_err(|_| "ipi wait")?;
             test_eq!(SPLIT_TEST_DONE.load(Ordering::Acquire), 1);
@@ -1912,6 +2117,78 @@ pub fn register_paging_tests() {
         // Exactly one page-table frame allocated for the shared 2 MB split.
         test_eq!(before.saturating_sub(after), 1);
         test_true!(vmm::walk_pte_raw_in_root(root, addr).is_some());
+    });
+
+    test_case!("mmap_concurrent_fault_allocates_one_frame_smp", {
+        use core::sync::atomic::Ordering;
+        struct Guards { prev: u64, root: u64 }
+        impl Drop for Guards {
+            fn drop(&mut self) {
+                crate::scheduler::SCHED_TEST_MODE.store(false, Ordering::Relaxed);
+                x86_64::instructions::interrupts::disable();
+                vmm::install_root(self.prev);
+                let _ = destroy_address_space(self.root);
+            }
+        }
+        let online = crate::arch::x64::cpu_local::online_mask();
+        let remote_mask = online & !1u64;
+        if remote_mask == 0 {
+            return Ok::<(), &'static str>(());
+        }
+        let remote = 1u64 << remote_mask.trailing_zeros();
+        let prev = vmm::active_root();
+        let root = create_address_space().expect("root");
+        let _guards = Guards { prev, root };
+        vmm::install_root(root);
+        let addr = MMAP_BASE + 0x4000;
+        FAULT_TEST_ROOT.store(root, Ordering::Release);
+        FAULT_TEST_ADDR.store(addr, Ordering::Release);
+        FAULT_TEST_READY.store(0, Ordering::Release);
+        FAULT_TEST_GO.store(0, Ordering::Release);
+        FAULT_TEST_PHYS.store(0, Ordering::Release);
+        crate::scheduler::SCHED_TEST_MODE.store(true, Ordering::Relaxed);
+        x86_64::instructions::interrupts::enable();
+        let expected = crate::arch::x64::ipi::call_function_async_start(
+            fault_test_worker, 0, remote,
+        ).map_err(|_| "ipi start")?;
+        while FAULT_TEST_READY.load(Ordering::Acquire) == 0 {
+            unsafe { crate::hal::raw::raw_pause(); }
+        }
+        FAULT_TEST_GO.store(1, Ordering::Release);
+        let bsp_phys = mmap_alloc_page(addr, true).expect("bsp fault");
+        crate::arch::x64::ipi::call_function_async_wait(expected).map_err(|_| "ipi wait")?;
+        let remote_phys = FAULT_TEST_PHYS.load(Ordering::Acquire);
+        test_eq!(remote_phys, bsp_phys);
+        let raw = vmm::walk_pte_raw_in_root(root, addr).unwrap_or(0);
+        test_eq!(vmm::entry_addr(raw), bsp_phys);
+        test_true!(raw & PTE_PRESENT != 0);
+        // Only one owned frame exists for this PTE; a duplicate would leak.
+        // (The page is shared by the test root and reclaimed on destroy.)
+        Ok::<(), &'static str>(())
+    });
+
+    test_case!("tlb_local_invalidation_runs_with_zero_remote_mask", {
+        // #943 P0: range shootdown with an empty remote mask must still
+        // invalidate the calling CPU's TLB.  Cache a translation, unmap the
+        // PTE without flushing, then require the old translation to be gone.
+        let va = MMAP_BASE + 0x1F_F000;
+        let phys = mmap_alloc_page(va, true).expect("mmap_alloc_page");
+        let value = crate::hal::safe::with_user_access(|| unsafe {
+            (va as *mut u8).write_volatile(0x5A);
+            (va as *const u8).read_volatile()
+        });
+        test_eq!(value, 0x5A);
+        // Unmap the leaf without flushing to model unmap_owned_range_in_root.
+        {
+            let e = crate::hal::walk_ptes_4k(va).expect("leaf");
+            e.set_unused();
+        }
+        test_true!(shootdown_range_with_mask(va, va + PAGE_4K, 0));
+        let after = crate::hal::safe::with_user_access(|| {
+            crate::arch::x64::probe::probe_read_u8(va)
+        });
+        test_true!(after.is_none());
+        crate::hal::free_page(phys as *mut u8);
     });
 
     test_case!("address_space_destroy_refuses_active_root", {
@@ -2037,6 +2314,12 @@ pub fn register_paging_tests() {
         mmap_free_range(base, base + PAGE_4K);
         test_true!(vmm::walk_pte_raw_in_root(root, base)
             .map(|e| e & vmm::PTE_PRESENT != 0).unwrap_or(false) == false);
+        // The local TLB must really be invalidated: a stale translation would
+        // let this read succeed through the probe instead of faulting.
+        let stale = crate::hal::safe::with_user_access(|| {
+            crate::arch::x64::probe::probe_read_u8(base)
+        });
+        test_true!(stale.is_none());
 
         vmm::install_root(prev_root);
         unsafe {

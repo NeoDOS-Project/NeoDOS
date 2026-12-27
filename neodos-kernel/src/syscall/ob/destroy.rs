@@ -6,26 +6,26 @@ use crate::syscall::{current_handle_entry, err_to_u64, SyscallError};
 pub fn handler_ob_destroy(regs: crate::syscall::Registers) -> u64 {
     let fd = regs.rbx as u8;
 
-    let (object_id, obj_type, name, access) = crate::hal::without_interrupts(|| {
+    let (object_id, obj_type, name, access, native_id) = crate::hal::without_interrupts(|| {
         let s = scheduler::current_scheduler();
         let mut lock = s.lock();
         if let Some(ep) = lock.current_eprocess_mut() {
             let entry = ep.handle_table[fd as usize];
             if !entry.is_open() {
-                return (0, crate::object::ObType::Unknown, alloc::string::String::new(), 0);
+                return (0, crate::object::ObType::Unknown, alloc::string::String::new(), 0, 0);
             }
             let oid = entry.object_id;
             let ot = entry.obj_type().unwrap_or(crate::object::ObType::Unknown);
             if oid == 0 {
-                return (0, crate::object::ObType::Unknown, alloc::string::String::new(), 0);
+                return (0, crate::object::ObType::Unknown, alloc::string::String::new(), 0, 0);
             }
-            let obj_name = match crate::object::ob_lookup(oid) {
-                Some(o) => o.name_str().to_string(),
-                None => alloc::string::String::new(),
+            let (obj_name, native) = match crate::object::ob_lookup(oid) {
+                Some(o) => (o.name_str().to_string(), o.native_id),
+                None => (alloc::string::String::new(), 0),
             };
-            (oid, ot, obj_name, entry.access)
+            (oid, ot, obj_name, entry.access, native)
         } else {
-            (0, crate::object::ObType::Unknown, alloc::string::String::new(), 0)
+            (0, crate::object::ObType::Unknown, alloc::string::String::new(), 0, 0)
         }
     });
 
@@ -46,12 +46,19 @@ pub fn handler_ob_destroy(regs: crate::syscall::Registers) -> u64 {
             Err(err) => return err_to_u64(err),
         }
     } else if obj_type == crate::object::ObType::Driver {
-        let driver_name = if name.ends_with('\0') {
-            &name[..name.len() - 1]
-        } else {
-            &name
-        };
-        let _ = crate::syscall::unload_driver(driver_name, false);
+        // The Ob handle's native_id is the runtime driver id (the Ob name is
+        // "driver/<id>", not the driver's registered name) (#951).
+        if let Err(e) = crate::syscall::unload_driver_by_id(native_id as u32, false) {
+            let driver_name = if name.ends_with('\0') {
+                &name[..name.len() - 1]
+            } else {
+                &name
+            };
+            let _ = crate::syscall::unload_driver(driver_name, false);
+            if native_id != 0 && e == "Driver not found in runtime" {
+                // Keep compatibility with legacy objects named by driver name.
+            }
+        }
     }
 
     if name.starts_with("\\Global\\FileSystem\\") {

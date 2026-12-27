@@ -330,6 +330,27 @@ pub fn register_security_tests() {    sam::register_sam_tests();
         test_true!(se_access_check(&token, Some(&sd), ACCESS_WRITE));
     });
 
+    test_case!("se_access_check_partial_deny_and_split_allow", {
+        // #955: a partial Deny(WRITE) must block READ|WRITE; split Allow ACEs
+        // must accumulate to grant READ|WRITE.
+        let user = sid_builtin_user();
+        let mut acl = Acl::new();
+        acl.insert_ace_canonical(Ace::allow(sid_builtin_users(), ACCESS_READ | ACCESS_WRITE));
+        acl.insert_ace_canonical(Ace::deny(user, ACCESS_WRITE));
+        let sd = SecurityDescriptor::new().with_dacl(acl);
+        let token = Token::new_user();
+        test_true!(!se_access_check(&token, Some(&sd), ACCESS_READ | ACCESS_WRITE));
+        test_true!(!se_access_check(&token, Some(&sd), ACCESS_WRITE));
+        test_true!(se_access_check(&token, Some(&sd), ACCESS_READ));
+
+        let mut split = Acl::new();
+        split.insert_ace_canonical(Ace::allow(user, ACCESS_READ));
+        split.insert_ace_canonical(Ace::allow(user, ACCESS_WRITE));
+        let sd2 = SecurityDescriptor::new().with_dacl(split);
+        test_true!(se_access_check(&token, Some(&sd2), ACCESS_READ | ACCESS_WRITE));
+        test_true!(!se_access_check(&token, Some(&sd2), ACCESS_READ | ACCESS_WRITE | ACCESS_EXECUTE));
+    });
+
     test_case!("se_insert_ace_canonical", {
         let user = sid_builtin_user();
         let mut acl = Acl::new();
@@ -539,6 +560,19 @@ pub fn register_security_tests() {    sam::register_sam_tests();
         test_eq!(admin_token.sid, sid_builtin_administrator());
         test_true!(admin_token.is_in_group(&sid_builtin_users()));
         test_true!(admin_token.is_in_group(&sid_builtin_administrators()));
+    });
+
+    test_case!("token_impersonate_weights_caller_token", {
+        // #936: a normal user token must not be able to spawn into another
+        // user's active admin session; owner/admin/SE_IMPERSONATE may.
+        let user = Token::new_user();
+        let admin = Token::new_admin();
+        test_true!(!crate::security::token::token_may_impersonate_session(&user, 7, 4));
+        test_true!(crate::security::token::token_may_impersonate_session(&user, 4, 4));
+        test_true!(crate::security::token::token_may_impersonate_session(&admin, 7, 4));
+        let mut imp = Token::new_user();
+        imp.privileges |= crate::security::token::SE_IMPERSONATE_PRIVILEGE;
+        test_true!(crate::security::token::token_may_impersonate_session(&imp, 7, 4));
     });
 
 }

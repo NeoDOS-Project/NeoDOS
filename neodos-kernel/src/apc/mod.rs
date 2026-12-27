@@ -360,9 +360,11 @@ pub fn block_current_alertable() -> bool {
         let s = scheduler::current_scheduler();
         let mut lock = s.lock();
         if let Some(k) = lock.current_kthread_mut() {
-            scheduler::Scheduler::remove_from_run_queue(k);
-            k.state = scheduler::ThreadState::Blocked { waiting_for: APC_WAIT_MAGIC };
-            k.waiting_for = Some(APC_WAIT_MAGIC);
+            if k.state != scheduler::ThreadState::Terminated {
+                scheduler::Scheduler::remove_from_run_queue(k);
+                k.state = scheduler::ThreadState::Blocked { waiting_for: APC_WAIT_MAGIC };
+                k.waiting_for = Some(APC_WAIT_MAGIC);
+            }
         }
     }
     crate::scheduler::request_resched();

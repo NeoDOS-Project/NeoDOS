@@ -456,9 +456,15 @@ extern "x86-interrupt" fn debug_handler(frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
-    crate::trace_event!(TraceEvent::Panic, 1, 0, 0, 0);
     let rip = stack_frame.instruction_pointer.as_u64();
     let rsp = stack_frame.stack_pointer.as_u64();
+    // #997: HPET timer 1 routes its comparator through the IOAPIC as NMI.
+    // A healthy tick keeps last_pet fresh, so this only dumps/resets when the
+    // CPU is truly wedged; genuine NMIs still take the fatal path below.
+    if crate::watchdog::handle_watchdog_nmi(rip, rsp) {
+        return;
+    }
+    crate::trace_event!(TraceEvent::Panic, 1, 0, 0, 0);
     crate::raw_serial_println!("[FAULT] v=2 NMI rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
         rip, stack_frame.code_segment, rsp,
         unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
@@ -787,6 +793,12 @@ unsafe fn read_cs_from_stack(current_rsp: u64) -> u16 {
     ((current_rsp + 128) as *const u16).read()
 }
 
+/// Read the saved RIP from the timer interrupt frame built by
+/// `timer_handler_asm` (15 GPRs, then RIP at +120).
+pub(crate) fn timer_saved_rip(current_rsp: u64) -> u64 {
+    unsafe { ((current_rsp + 120) as *const u64).read() }
+}
+
 /// Return true if the interrupted context was Ring 3 (user mode),
 /// meaning it is safe to preempt and context-switch.
 unsafe fn is_user_mode_interrupt(current_rsp: u64) -> bool {
@@ -824,7 +836,16 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
     crate::trace_event!(TraceEvent::IrqTimerTick, current_tick, current_rsp, 0, 0);
 
     if is_bsp {
-        // A3.3: Watchdog pet + check on every timer tick
+        // A3.3: check the PREVIOUS pet before updating it; petting first made
+        // the same-tick check unreachable (#997).  When the independent
+        // HPET/NMI source is armed this also acts as a fallback for delayed
+        // ticks; the NMI handler covers a completely stalled IF=0 CPU.
+        if crate::watchdog::watchdog_check() {
+            crate::watchdog::watchdog_trigger_at(
+                crate::arch::x64::idt::timer_saved_rip(current_rsp),
+                current_rsp,
+            );
+        }
         crate::watchdog::watchdog_pet();
 
         // v0.46: Timer Object tick — decrement running timers
@@ -833,9 +854,6 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
         // a timed `sys_sleep_ex`/`sys_ob_wait` must wake even with no NIC, and
         // `try_lock` keeps the IRQ path non-blocking (INV-3 / rule 3.5.1).
         crate::kwait::deadline_tick_try(crate::hal::rdtsc());
-        if crate::watchdog::watchdog_check() {
-            crate::watchdog::watchdog_trigger();
-        }
 
         {
             use core::sync::atomic::Ordering;
@@ -1417,9 +1435,7 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
 /// IPI handler for per-CPU reschedule (vector 0xF0).
 /// Called when a remote CPU wakes a thread on this CPU.
 extern "x86-interrupt" fn ipi_reschedule_handler(_: InterruptStackFrame) {
-    unsafe {
-        crate::arch::x64::cpu_local::this_cpu_set_need_resched(true);
-    }
+    crate::scheduler::handle_resched_ipi();
     crate::hal::ack_irq(crate::arch::x64::ipi::IPI_RESCHEDULE);
 }
 

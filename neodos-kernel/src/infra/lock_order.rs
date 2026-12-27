@@ -50,22 +50,27 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// each other: the reaper drops the zombie lock before `recycle_terminated`
 /// takes the Ob locks, and drains the kstack quarantine before locking the
 /// queue. Their relative rank is therefore only a tie-breaker.
-pub const SCHEDULER: u8 = 12;
-pub const USER_MEMORY_LOCK: u8 = 11;
-pub const ZOMBIE_QUEUE: u8 = 10;
-pub const KSTACK_QUARANTINE: u8 = 9;
-pub const OB_TABLE: u8 = 8;
-pub const OB_NAMESPACE: u8 = 7;
-pub const VFS_NAMESPACE: u8 = 6;
+pub const SCHEDULER: u8 = 14;
+pub const USER_MEMORY_LOCK: u8 = 13;
+pub const ZOMBIE_QUEUE: u8 = 12;
+pub const KSTACK_QUARANTINE: u8 = 11;
+pub const OB_TABLE: u8 = 10;
+pub const OB_NAMESPACE: u8 = 9;
+pub const VFS_NAMESPACE: u8 = 8;
 /// One mounted filesystem (#83 phase 1). Acquired under `VFS_NAMESPACE` when a caller
 /// already holds the namespace, or standalone through `with_drive`.
-pub const DRIVE: u8 = 5;
+pub const DRIVE: u8 = 7;
 /// The `MountManager` (drive mount points). Acquired under `VFS_NAMESPACE`.
-pub const MOUNT_MANAGER: u8 = 4;
+pub const MOUNT_MANAGER: u8 = 6;
 /// Per-inode read/write lock (phase 3 of #83).
-pub const INODE: u8 = 3;
-pub const PAGE_CACHE: u8 = 2;
-pub const BLOCK_DEVICES: u8 = 1;
+pub const INODE: u8 = 5;
+pub const PAGE_CACHE: u8 = 4;
+pub const BLOCK_DEVICES: u8 = 3;
+/// Object-manager timer/semaphore leaf locks (#938/#957). They are taken
+/// under SCHEDULER/OB_TABLE during teardown but must never acquire SCHEDULER:
+/// wakeups run after dropping them.
+pub const TIMER_MANAGER: u8 = 2;
+pub const SEMAPHORE_MANAGER: u8 = 1;
 
 const SLOTS: usize = 16;
 
@@ -223,6 +228,31 @@ pub fn register_tests() {
             let _o = Guard::new(OB_TABLE);
         }
         test_eq!(violations(), 0);
+    });
+
+    test_case!("lock_order_timer_and_semaphore_leaves", {
+        // #938/#957: timer/semaphore managers are leaves below OB_TABLE and
+        // never take SCHEDULER while held. Taking one then SCHEDULER is an
+        // inversion and must be flagged; canonical descent stays clean.
+        VIOLATIONS.store(0, Ordering::Relaxed);
+        {
+            let _s = Guard::new(SCHEDULER);
+            let _t = Guard::new(TIMER_MANAGER);
+            let _m = Guard::new(SEMAPHORE_MANAGER);
+        }
+        test_eq!(violations(), 0);
+        VIOLATIONS.store(0, Ordering::Relaxed);
+        {
+            let _t = Guard::new(TIMER_MANAGER);
+            let _s = Guard::new(SCHEDULER);
+        }
+        test_true!(violations() >= 1);
+        VIOLATIONS.store(0, Ordering::Relaxed);
+        {
+            let _m = Guard::new(SEMAPHORE_MANAGER);
+            let _s = Guard::new(SCHEDULER);
+        }
+        test_true!(violations() >= 1);
     });
 
     test_case!("lock_order_detects_inode_then_drive", {

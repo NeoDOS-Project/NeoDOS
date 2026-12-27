@@ -268,6 +268,22 @@ pub(crate) fn unload_driver(name: &str, force: bool) -> Result<String, &'static 
     hook(name, force)
 }
 
+type DriverUnloadByIdFn = fn(u32, bool) -> Result<String, &'static str>;
+static DRIVER_UNLOAD_BY_ID_HOOK: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_driver_unload_by_id_hook(hook: DriverUnloadByIdFn) {
+    DRIVER_UNLOAD_BY_ID_HOOK.store(hook as usize as u64, Ordering::Release);
+}
+
+pub(crate) fn unload_driver_by_id(id: u32, force: bool) -> Result<String, &'static str> {
+    let raw = DRIVER_UNLOAD_BY_ID_HOOK.load(Ordering::Acquire) as usize;
+    if raw == 0 {
+        return Err("driver unload unavailable");
+    }
+    let hook: DriverUnloadByIdFn = unsafe { core::mem::transmute(raw) };
+    hook(id, force)
+}
+
 pub use crate::scheduler::NEED_RESCHED;
 pub static KEYBOARD_LAYOUT: AtomicU8 = AtomicU8::new(1);
 

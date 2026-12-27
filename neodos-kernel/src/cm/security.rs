@@ -35,6 +35,15 @@ pub const USER_ROOT: &str = "\\Registry\\User";
 pub const LOCALE_KEY: &str =
     "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Locale";
 
+/// Service definitions are executable boot configuration: a user write here
+/// would run arbitrary code as SYSTEM (#937).
+pub const SERVICES_KEY: &str =
+    "\\Registry\\Machine\\System\\CurrentControlSet\\Services";
+
+/// Executable configuration that maps library names to NXL paths.
+pub const LIBRARY_KEY: &str =
+    "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Library";
+
 lazy_static! {
     /// DACL of [`TRUST_STORE_KEY`]:
     /// * `Everyone` can read public anchors.
@@ -68,6 +77,53 @@ lazy_static! {
         dacl.insert_ace_canonical(Ace::allow(sid_builtin_administrators(), ACCESS_ALL));
         SecurityDescriptor::new().with_dacl(dacl)
     };
+
+    /// Executable system configuration (services + NXL library paths):
+    /// readable for diagnostics, writable only by administrators/SYSTEM (#937).
+    static ref SYSTEM_CONFIG_SD: SecurityDescriptor = {
+        let mut dacl = Acl::new();
+        dacl.insert_ace_canonical(Ace::allow(sid_world(), ACCESS_READ));
+        dacl.insert_ace_canonical(Ace::allow(sid_builtin_system(), ACCESS_ALL));
+        dacl.insert_ace_canonical(Ace::allow(sid_builtin_administrators(), ACCESS_ALL));
+        SecurityDescriptor::new().with_dacl(dacl)
+    };
+}
+
+fn path_is_descendant_of(path: &str, root: &str) -> bool {
+    let prefix = root.as_bytes();
+    let bytes = path.as_bytes();
+    if bytes.len() < prefix.len() || !bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return false;
+    }
+    bytes.len() == prefix.len() || bytes[prefix.len()] == b'\\'
+}
+
+/// True when `path` is the root, an ancestor, or a descendant of `root`
+/// (case-insensitive, component-boundary aware).
+fn path_contains_root(path: &str, root: &str) -> bool {
+    let root_b = root.as_bytes();
+    let bytes = path.as_bytes();
+    if bytes.len() <= root_b.len() {
+        return bytes.eq_ignore_ascii_case(&root_b[..bytes.len()])
+            && (bytes.len() == root_b.len() || root_b[bytes.len()] == b'\\');
+    }
+    path_is_descendant_of(path, root)
+}
+
+pub fn path_is_services(path: &str) -> bool {
+    path_is_descendant_of(path, SERVICES_KEY)
+}
+
+pub fn path_contains_services(path: &str) -> bool {
+    path_contains_root(path, SERVICES_KEY)
+}
+
+pub fn path_is_library(path: &str) -> bool {
+    path_is_descendant_of(path, LIBRARY_KEY)
+}
+
+pub fn path_contains_library(path: &str) -> bool {
+    path_contains_root(path, LIBRARY_KEY)
 }
 
 /// True when `path` is exactly the trust root or a descendant of it.
@@ -198,6 +254,9 @@ pub fn authorize_token(token: &Token, path: &str, access: u32) -> bool {
     if path_is_locale(path) {
         return se_access_check(token, Some(&LOCALE_SD), access);
     }
+    if path_is_services(path) || path_is_library(path) {
+        return se_access_check(token, Some(&SYSTEM_CONFIG_SD), access);
+    }
     true
 }
 
@@ -226,6 +285,9 @@ pub fn authorize_delete_token(token: &Token, path: &str) -> bool {
     }
     if path_contains_locale(path) {
         return se_access_check(token, Some(&LOCALE_SD), ACCESS_DELETE);
+    }
+    if path_contains_services(path) || path_contains_library(path) {
+        return se_access_check(token, Some(&SYSTEM_CONFIG_SD), ACCESS_DELETE);
     }
     true
 }

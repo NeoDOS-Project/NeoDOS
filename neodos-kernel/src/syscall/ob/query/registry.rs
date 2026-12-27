@@ -54,6 +54,12 @@ pub(super) fn dispatch(
             if entry.obj_type() != Some(crate::object::ObType::Key) {
                 return err_to_u64(SyscallError::Inval);
             }
+            // The 8-byte value header is written back to the same buffer
+            // before any data; reject undersized buffers instead of
+            // overwriting adjacent user bytes (#952).
+            if buf_size < 8 {
+                return err_to_u64(SyscallError::Inval);
+            }
             // Read value name from buf (null-terminated) via a fault-safe copy
             let mut kbuf = alloc::vec::Vec::with_capacity(buf_size);
             kbuf.resize(buf_size, 0u8);

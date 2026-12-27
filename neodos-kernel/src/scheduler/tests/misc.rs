@@ -182,7 +182,13 @@ pub fn register() {
 
         let killed = sched.kill_pid(42);
         let ep_kept = sched.find_eprocess(42).is_some();
-        let count_zero = sched.find_eprocess(42).map(|e| e.thread_count == 0).unwrap_or(false);
+        // Deferred kill: the exit is not published to waiters/services until
+        // the victim has left every CPU, so thread_count stays non-zero and
+        // kill_pending marks the deferred teardown.
+        let kill_deferred = sched
+            .find_eprocess(42)
+            .map(|e| e.kill_pending && e.thread_count != 0)
+            .unwrap_or(false);
         let root_kept = crate::arch::x64::vmm::root_is_registered(root);
         let thread_term = sched.find_kthread(5)
             .map(|k| k.state == ThreadState::Terminated)
@@ -196,7 +202,7 @@ pub fn register() {
 
         test_true!(killed);
         test_true!(ep_kept);
-        test_true!(count_zero);
+        test_true!(kill_deferred);
         test_true!(root_kept);
         test_true!(thread_term);
         test_true!(ep_gone);

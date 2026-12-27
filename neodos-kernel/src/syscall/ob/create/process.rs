@@ -43,6 +43,11 @@ pub(super) fn dispatch(
                 if !entry.is_open() {
                     return err_to_u64(SyscallError::BadF);
                 }
+                // Spawning into a session requires a handle granted write
+                // access by the session's DACL (#936).
+                if entry.access & crate::security::acl::ACCESS_WRITE == 0 {
+                    return err_to_u64(SyscallError::Perm);
+                }
                 let session_id = match crate::security::session::id_for_ob(entry.object_id) {
                     Some(id) => id,
                     None => return err_to_u64(SyscallError::Inval),
@@ -50,26 +55,20 @@ pub(super) fn dispatch(
                 let caller_pid = crate::hal::without_interrupts(|| {
                     crate::scheduler::current_scheduler().lock().current_pid()
                 });
+                let caller_token = crate::security::current_token();
                 let token = {
                     let mgr = crate::security::SESSIONS.lock();
                     match mgr.get(session_id) {
                         Some(s) if s.state == crate::security::session::SessionState::Active => {
                             // Using another process's session requires
-                            // SE_IMPERSONATE_PRIVILEGE; the login UI may use
-                            // the session it just created.
-                            let token = s.token.clone();
-                            let privileged = crate::syscall::is_current_admin()
-                                || s.owner_pid == caller_pid;
-                            match token {
-                                Some(t)
-                                    if privileged
-                                        || t.privileges
-                                            & crate::security::token::SE_IMPERSONATE_PRIVILEGE
-                                            != 0 =>
-                                {
-                                    Some(t)
-                                }
-                                _ => None,
+                            // SE_IMPERSONATE_PRIVILEGE on the CALLER token; the
+                            // login UI may use the session it just created.
+                            if crate::security::token::token_may_impersonate_session(
+                                &caller_token, caller_pid, s.owner_pid,
+                            ) {
+                                s.token.clone()
+                            } else {
+                                None
                             }
                         }
                         _ => None,

@@ -493,8 +493,41 @@ const _: () = assert!(OFFSET_EXIT_NOW as usize == core::mem::offset_of!(Kprcb, e
 /// APs read their own entry during startup.
 pub(crate) static mut KPRCB_PAGES: [u64; MAX_CPUS] = [0; MAX_CPUS];
 
-/// Number of CPUs currently online.
+/// Number of CPUs currently online/operational (popcount of ONLINE_MASK).
 static CPU_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Source of truth for operational CPUs: bit `cpu_id` is set only after that
+/// CPU completes GDT/IDT/PML4/idle/APIC setup (`mark_cpu_online`).  Bitmasks
+/// for IPI/TLB shootdowns and all per-CPU scans are built from this bitmap, so
+/// holes from absent or late APs cannot be mistaken for online CPUs.
+static ONLINE_MASK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Operational online-CPU bitmap.
+pub fn online_mask() -> u64 {
+    ONLINE_MASK.load(core::sync::atomic::Ordering::SeqCst)
+}
+
+/// True iff `cpu` has completed initialization and is operational.
+pub fn cpu_is_online(cpu: usize) -> bool {
+    cpu < MAX_CPUS && (online_mask() & (1u64 << cpu)) != 0
+}
+
+/// Highest logical CPU id + 1 currently online (0 when none).
+pub fn online_index_bound() -> u32 {
+    crate::arch::x64::smp::online_index_bound(online_mask())
+}
+
+/// Count of operational CPUs (popcount, independent of id holes).
+
+/// Pure popcount helper shared with tests.
+pub fn count_online(mask: u64) -> u32 {
+    mask.count_ones()
+}
+
+/// Pure highest-id+1 helper shared with tests.
+pub fn index_bound(mask: u64) -> u32 {
+    if mask == 0 { 0 } else { 64 - mask.leading_zeros() }
+}
 
 /// Initialize KPRCB pages for all potential CPUs.
 /// Called by BSP during boot (after heap is ready).
@@ -546,17 +579,27 @@ pub fn next_online_count(current: u32, cpu_id: u32) -> u32 {
     current.max(cpu_id.saturating_add(1))
 }
 
-/// Mark a CPU as online (monotonic, safe to call from the AP or BSP).
+/// Mark a CPU as online/operational (monotonic and idempotent, safe from AP or
+/// BSP).  Sets its bit in `ONLINE_MASK` and derives the count and logical id
+/// bound from the bitmap; out-of-order arrivals never shrink any counter.
 pub fn mark_cpu_online(cpu_id: u32) {
-    let next = cpu_id.saturating_add(1);
-    let previous = CPU_COUNT.fetch_max(next, core::sync::atomic::Ordering::SeqCst);
-    let now = previous.max(next);
-    crate::arch::x64::smp::note_cpu_online_count(now);
+    if cpu_id as usize >= MAX_CPUS {
+        return;
+    }
+    let bit = 1u64 << cpu_id;
+    let previous = ONLINE_MASK.fetch_or(bit, core::sync::atomic::Ordering::SeqCst);
+    if previous & bit == 0 {
+        // Increment only on the first online transition of this bit; deriving
+        // a store(load().count_ones()) would race with another AP and could
+        // shrink CPU_COUNT after a later bit became visible (#950 D950-1).
+        let count = CPU_COUNT.fetch_add(1, core::sync::atomic::Ordering::SeqCst) + 1;
+        crate::arch::x64::smp::note_cpu_online_count(count);
+    }
 }
 
-/// Get the number of CPUs currently online.
+/// Get the number of operational CPUs currently online.
 pub fn cpu_count() -> u32 {
-    CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed)
+    CPU_COUNT.load(core::sync::atomic::Ordering::SeqCst)
 }
 
 // ── GS-based per-CPU access ──────────────────────────────────────────────
