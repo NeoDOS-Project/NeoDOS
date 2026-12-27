@@ -347,6 +347,36 @@ de root por raíz aún activa conserva el EPROCESS y reencola el zombie para
 reintentar; los roots de proceso no activos se destruyen solo tras comprobar
 que ninguna CPU los tiene instalados.
 
+### Framebuffer mapping lifecycle (low + >4 GiB)
+
+Source: `configure_framebuffer` / `fb_mapping_plan` in
+`arch/x64/paging.rs`. The bootloader framebuffer is recorded with
+`graphics::early_init` under `SplashState::Inactive`; no pixel write or
+renderer access is allowed until the paging layer validates the range and
+`graphics::commit_mapping()` publishes it.
+
+- **Plan before write**: reject zero/overflowing ranges, ranges overlapping a
+  process-private 2 MiB page (low 2 MiB/TEB, user window, heap, NXL, mmap) and
+  >4 GiB ranges outside the 4..68 GiB identity window. Existing low PDE/PTE
+  mappings must be present identity entries without `USER_ACCESSIBLE`.
+- **Low (<4 GiB)**: set `PCD` (`NO_CACHE`, UC-) on the covering 2 MiB huge PDE or
+  on each 4 KiB leaf of an already-split PT; never change the mapped address.
+- **High (>=4 GiB)**: link `PDPT[4..68] = PD_HIGH[..]` and install 2 MiB identity
+  leaves with `PRESENT|WRITABLE|HUGE|NO_CACHE` (supervisor-only, no USER).
+- **Propagation**: low 2 MiB PDE edits in 0..2 GiB are propagated to the private
+  PD copy of every registered process root (`propagate_kernel_pde`); high PDPT
+  edits are propagated to every registered root (`propagate_kernel_pdpt`). New
+  roots clone the updated tables.
+- **TLB**: `PAGE_TABLE_LOCK` is dropped before the TLB shootdown. Local+remote
+  invalidation covers both the low and high ranges and requires ACKs from all
+  online CPUs (IPI 0xF1).
+- **Rollback/fallback**: verification failure or shootdown timeout restores the
+  old table entries (including process-root propagation), flushes locally and
+  returns `false`; boot then calls `graphics::disable()` and continues on serial.
+- **Panic safety**: `kernel_identity_range_mapped()` rejects private/unmapped
+  ranges before the crash path dereferences a suspected stack word or PML4
+  physical page.
+
 ## v0.57.0 baseline
 
 - Cada proceso tiene su propio `PML4` privado; `KERNEL_PML4` solo contiene el

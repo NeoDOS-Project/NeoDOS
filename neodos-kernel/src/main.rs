@@ -134,20 +134,43 @@ pub unsafe extern "sysv64" fn rust_start(boot_info_ptr: *const BootInfo) -> ! {
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     hal::disable_interrupts();
-    // Reveal diagnostics immediately: clear any boot splash and re-enable the
-    // graphical console before printing the panic banner (serial dumps are
-    // unaffected and remain lock-free).
+
+    let rsp = unsafe { crate::hal::raw::raw_read_rsp() };
+    if !crate::panic_classification::claim_panic_owner(rsp | 1) {
+        // Re-entrant panic (e.g. fault inside the panic path) or a concurrent
+        // panic on another CPU: never recurse into the dump/locks. Emit one
+        // lock-free line and park this CPU.
+        crate::raw_serial_println!(
+            "\n[PANIC] re-entrant/concurrent panic; owner=0x{:x} rsp={:#x}; halting this CPU",
+            crate::panic_classification::panic_owner(), rsp);
+        hal::halt();
+    }
+
+    // Switch to emergency mode before any graphics/serial work: normal console
+    // and SERIAL1 output are suppressed, and the panic path only uses the
+    // lock-free raw serial writer and try-locked best-effort framebuffer output.
+    crate::arch::x64::serial::enter_emergency_mode();
+    let class = crate::panic_classification::current_panic_class();
+
+    // Essential serial diagnostics first, before touching graphics or any lock.
+    crate::raw_serial_println!(
+        "\n[PANIC] class={} rsp={:#x} msg={}",
+        class.to_str(), rsp, info.message());
+    crate::raw_serial_println!("\r\n!!! KERNEL PANIC (CLASS: {}) !!!", class.to_str());
+    if let Some(location) = info.location() {
+        crate::raw_serial_println!("Location: {}:{}", location.file(), location.line());
+    }
+    crate::raw_serial_println!("Message: {}", info.message());
+
+    // Best-effort graphics: sets Emergency state and clears the splash only if
+    // the commit happened and RENDERER try_lock succeeds. Never blocks.
     crate::console::reveal_boot_splash_for_panic();
 
-    let class = crate::panic_classification::current_panic_class();
-    // Lock-free first report: capture the panic even if the regular logger
-    // deadlocks on the SERIAL1 spinlock.
-    crate::raw_serial_println!(
-        "[PANIC] class={} rsp={:#x} msg={}",
-        class.to_str(),
-        unsafe { crate::hal::raw::raw_read_rsp() },
-        info.message(),
-    );
+    // Safe approximate RIP from the return address on the stack (validated).
+    let rip = crate::crash::safe_stack_word(rsp).unwrap_or(0);
+    // Crash dump to serial + RAM buffer; serial path is lock-free.
+    crate::crash::dump_panic(rip, rsp);
+
     crate::scheduler::diag::dump_raw();
     crate::scheduler::diag::sys_dump_raw();
     crate::scheduler::diag::frame_dump_raw();
@@ -170,22 +193,19 @@ fn panic(info: &PanicInfo) -> ! {
         crate::scheduler::diag::vfs_waiter_word(),
         crate::scheduler::diag::vfs_wait_count());
     crate::raw_serial_println!("[CORRELATION] last_DOUBLE_RUNNING_seq={}", crate::scheduler::diag::dr_last_seq());
-    println!("\r\n!!! KERNEL PANIC (CLASS: {}) !!!", class.to_str());
 
-    // Capture approximate RIP from return address on stack, and RSP
-    let rsp: u64 = unsafe { crate::hal::raw::raw_read_rsp() };
-    let rip: u64 = unsafe { (rsp as *const u64).read() };
-
-    // Dump crash dump to serial + RAM buffer (must happen before any other output)
-    crate::crash::dump_panic(rip, rsp);
-
-    if let Some(location) = info.location() {
-        println!("Location: {}:{}", location.file(), location.line());
-    }
-    println!("Message: {}", info.message());
-
-    // Dump forensic info to serial (println may fail if framebuffer is corrupt)
+    // Forensic dump: lock-free raw serial, no allocation.
     crate::panic_classification::dump_forensic_info();
+
+    // Best-effort panic banner on the framebuffer (no alloc, try_lock only).
+    crate::console::emergency_print_args(format_args!(
+        "\r\n!!! KERNEL PANIC (CLASS: {}) !!!\r\n", class.to_str()));
+    if let Some(location) = info.location() {
+        crate::console::emergency_print_args(format_args!(
+            "Location: {}:{}\r\n", location.file(), location.line()));
+    }
+    crate::console::emergency_print_args(format_args!(
+        "Message: {}\r\n", info.message()));
 
     hal::halt();
 }

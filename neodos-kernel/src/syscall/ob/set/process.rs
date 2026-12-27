@@ -12,6 +12,34 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::DismissBootSplash as u32
 }
 
+/// Authorize an interactive VT operation on `\Global\Info\VtInfo`.
+///
+/// Three independent gates, matching the NT handle/DACL model:
+/// 1. target object must be the `Key` with `native_id == 11` (`VtInfo`);
+/// 2. the caller's handle must have been opened with `ACCESS_WRITE`;
+/// 3. the object's *current* DACL must still grant `ACCESS_WRITE` to the
+///    caller's token (revalidated with `ob_check_access`, never cached).
+pub(super) fn authorize_vt_info(
+    entry: &crate::handle::HandleEntry,
+    obj: &crate::object::ObObject,
+    token: &crate::security::token::Token,
+    desired_access: u32,
+) -> Result<(), SyscallError> {
+    if entry.object_id == 0 || obj.id != entry.object_id {
+        return Err(SyscallError::Inval);
+    }
+    if obj.obj_type != crate::object::ObType::Key || obj.native_id != 11 {
+        return Err(SyscallError::Inval);
+    }
+    if entry.access & desired_access != desired_access {
+        return Err(SyscallError::Acces);
+    }
+    if !crate::object::ob_check_access(entry.object_id, token, desired_access) {
+        return Err(SyscallError::Acces);
+    }
+    Ok(())
+}
+
 /// Dispatch the `process` info classes.
 pub(super) fn dispatch(
     info_class: u32,
@@ -142,8 +170,14 @@ pub(super) fn dispatch(
                 Some(o) => o,
                 None => return err_to_u64(SyscallError::BadF),
             };
-            if obj.obj_type != crate::object::ObType::Key || obj.native_id != 11 {
-                return err_to_u64(SyscallError::Inval);
+            let token = crate::security::current_token();
+            if let Err(e) = authorize_vt_info(
+                &entry,
+                &obj,
+                &token,
+                crate::security::acl::ACCESS_WRITE,
+            ) {
+                return err_to_u64(e);
             }
             if buf_size < 1 { return err_to_u64(SyscallError::Inval); }
             let mut vb = [0u8; 1];
@@ -165,12 +199,112 @@ pub(super) fn dispatch(
                 Some(o) => o,
                 None => return err_to_u64(SyscallError::BadF),
             };
-            if obj.obj_type != crate::object::ObType::Key || obj.native_id != 11 {
-                return err_to_u64(SyscallError::Inval);
+            let token = crate::security::current_token();
+            if let Err(e) = authorize_vt_info(
+                &entry,
+                &obj,
+                &token,
+                crate::security::acl::ACCESS_WRITE,
+            ) {
+                return err_to_u64(e);
             }
-            crate::console::dismiss_boot_splash();
+            // Idempotent: a repeated or concurrent request succeeds even when
+            // another caller already performed the transition.
+            let _ = crate::console::dismiss_boot_splash();
             0
         }
         _ => err_to_u64(SyscallError::Inval),
     }
+}
+
+pub(super) fn register_tests() {
+    use crate::test_case;
+    use crate::test_eq;
+
+    test_case!("vt_info_auth_requires_write_handle_and_dacl", {
+        let id = crate::object::ob_create_object(
+            crate::object::ObType::Key, "VtInfoAuthTest", 11, 0, None,
+        ).unwrap();
+        crate::object::ob_set_security(
+            id,
+            crate::security::access::descriptor_for_vt_info(),
+        ).unwrap();
+        let obj = crate::object::ob_lookup(id).unwrap();
+        let user = crate::security::token::Token::new_user();
+        let write_h = crate::handle::HandleEntry::ob_object(id, crate::security::acl::ACCESS_WRITE);
+        let read_h = crate::handle::HandleEntry::ob_object(id, crate::security::acl::ACCESS_READ);
+
+        // Authorized interactive user with a WRITE handle.
+        test_eq!(
+            authorize_vt_info(&write_h, &obj, &user, crate::security::acl::ACCESS_WRITE),
+            Ok(())
+        );
+        // Read-only handle is rejected even with a valid token.
+        test_eq!(
+            authorize_vt_info(&read_h, &obj, &user, crate::security::acl::ACCESS_WRITE),
+            Err(SyscallError::Acces)
+        );
+        // Non-interactive / unprivileged token cannot write.
+        let mut plain = crate::security::token::Token::new_user();
+        plain.groups.clear();
+        plain.session_id = 0;
+        test_eq!(
+            authorize_vt_info(&write_h, &obj, &plain, crate::security::acl::ACCESS_WRITE),
+            Err(SyscallError::Acces)
+        );
+        // Admin/SYSTEM bypass via the explicit descriptor.
+        let admin = crate::security::token::Token::new_admin();
+        test_eq!(
+            authorize_vt_info(&write_h, &obj, &admin, crate::security::acl::ACCESS_WRITE),
+            Ok(())
+        );
+        // Type/target mismatch is EINVAL even for an authorized caller.
+        let bad_target = crate::object::ob_create_object(
+            crate::object::ObType::Key, "VtInfoBadTarget", 10, 0, None,
+        ).unwrap();
+        let bad_target_obj = crate::object::ob_lookup(bad_target).unwrap();
+        let bad_target_h = crate::handle::HandleEntry::ob_object(
+            bad_target, crate::security::acl::ACCESS_WRITE,
+        );
+        test_eq!(
+            authorize_vt_info(&bad_target_h, &bad_target_obj, &admin, crate::security::acl::ACCESS_WRITE),
+            Err(SyscallError::Inval)
+        );
+        let bad_type = crate::object::ob_create_object(
+            crate::object::ObType::Event, "VtInfoBadType", 11, 0, None,
+        ).unwrap();
+        let bad_type_obj = crate::object::ob_lookup(bad_type).unwrap();
+        let bad_type_h = crate::handle::HandleEntry::ob_object(
+            bad_type, crate::security::acl::ACCESS_WRITE,
+        );
+        test_eq!(
+            authorize_vt_info(&bad_type_h, &bad_type_obj, &admin, crate::security::acl::ACCESS_WRITE),
+            Err(SyscallError::Inval)
+        );
+
+        // DACL is revalidated on every call: revoking write after the handle
+        // was opened must deny the operation.
+        let mut read_only = crate::security::acl::Acl::new();
+        read_only.insert_ace_canonical(crate::security::acl::Ace::allow(
+            crate::security::sid::sid_builtin_users(),
+            crate::security::acl::ACCESS_READ,
+        ));
+        crate::object::ob_set_security(
+            id,
+            crate::security::acl::SecurityDescriptor::new().with_dacl(read_only),
+        ).unwrap();
+        test_eq!(
+            authorize_vt_info(&write_h, &obj, &user, crate::security::acl::ACCESS_WRITE),
+            Err(SyscallError::Acces)
+        );
+        // Repeated checks stay deterministic.
+        test_eq!(
+            authorize_vt_info(&write_h, &obj, &user, crate::security::acl::ACCESS_WRITE),
+            Err(SyscallError::Acces)
+        );
+
+        let _ = crate::object::ob_destroy_object(id);
+        let _ = crate::object::ob_destroy_object(bad_target);
+        let _ = crate::object::ob_destroy_object(bad_type);
+    });
 }

@@ -1,4 +1,5 @@
 use x86_64::structures::paging::{PageTable, PageTableFlags};
+use x86_64::structures::paging::page_table::PageTableEntry;
 use x86_64::PhysAddr;
 use crate::scheduler::MmapRegion;
 use super::vmm::{self, PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_PWT, PTE_PCD, PTE_NX,
@@ -925,6 +926,7 @@ pub fn register_slot_tests() {
         crate::test_true!(flags.contains(PageTableFlags::WRITABLE));
         crate::test_true!(flags.contains(PageTableFlags::HUGE_PAGE));
         crate::test_true!(flags.contains(PageTableFlags::NO_CACHE));
+        crate::test_true!(!flags.contains(PageTableFlags::USER_ACCESSIBLE));
         crate::test_eq!(high_range_plan(0x1_0000_0000, 0x1_0000_0000 + 0x20_0000), Some((0x1_0000_0000, 0x1_0000_0000 + 0x20_0000)));
         crate::test_eq!(high_range_plan(0x2_0000_0000, 0x2_0000_0000 + 0x20_0000), Some((0x2_0000_0000, 0x2_0000_0000 + 0x20_0000)));
         crate::test_eq!(high_range_plan(0x4_0000_0000, 0x4_0000_0000 + 0x20_0000), Some((0x4_0000_0000, 0x4_0000_0000 + 0x20_0000)));
@@ -933,6 +935,117 @@ pub fn register_slot_tests() {
         unsafe {
             crate::test_true!(!configure_framebuffer(HIGH_PHYS_LIMIT, 0x20_0000));
             crate::test_true!(!configure_framebuffer(0, 0));
+        }
+        Ok(())
+    });
+
+    crate::testing::register("framebuffer_mapping_rejects_private_and_invalid", || {
+        // Empty/overflow/out-of-window and process-private virtual ranges must
+        // be rejected without touching page tables.
+        unsafe {
+            crate::test_true!(!configure_framebuffer(0, 0x20_0000));
+            crate::test_true!(!configure_framebuffer(0x1000, 0));
+            crate::test_true!(!configure_framebuffer(u64::MAX - 0x1000, 0x20_0000));
+            // Overlaps user window (0x400000..0x2400000).
+            crate::test_true!(!configure_framebuffer(USER_BASE, 0x20_0000));
+            // Overlaps per-process heap and mmap windows.
+            crate::test_true!(!configure_framebuffer(PROCESS_HEAP_BASE, 0x20_0000));
+            crate::test_true!(!configure_framebuffer(MMAP_BASE, 0x20_0000));
+            // High range beyond the 4..68 GiB identity window.
+            crate::test_true!(!configure_framebuffer(HIGH_PHYS_LIMIT, 0x20_0000));
+            crate::test_true!(!configure_framebuffer(0x10_0000_0000, 0x10_0000_0000));
+        }
+        crate::test_true!(fb_mapping_plan(0x0E00_0000, 0x20_0000).is_some());
+        crate::test_true!(fb_mapping_plan(0x1_0000_0000, 0x20_0000).is_some());
+        crate::test_true!(fb_mapping_plan(0x10_0000_0000, 0x20_0000).is_some());
+        crate::test_true!(!kernel_identity_range_mapped(USER_BASE, 0x1000));
+        crate::test_true!(kernel_identity_range_mapped(0x4000_0000, 0x1000));
+        Ok(())
+    });
+
+    crate::testing::register("framebuffer_configure_low_high_propagation_and_rollback", || {
+        unsafe {
+            // Low (<4 GiB) framebuffer in the 0..2 GiB PD0 range (224 MiB,
+            // non-private): UC- flag is set and propagated to the private PD
+            // copy of an existing process root. Save/restore its raw PDE.
+            let low_va: u64 = 0x0E00_0000;
+            let pd_idx = (low_va >> 30) as usize;
+            let entry_idx = ((low_va >> 21) & 0x1ff) as usize;
+            let low_ptr = &mut PD[pd_idx].0[entry_idx] as *mut PageTableEntry as *mut u64;
+            let old_low = core::ptr::read_volatile(low_ptr);
+            if old_low & vmm::PTE_PRESENT != 0
+                && old_low & vmm::PTE_HUGE != 0
+                && old_low & vmm::PTE_PCD == 0
+            {
+                let root_before = create_address_space().expect("test low root");
+                crate::test_true!(configure_framebuffer(low_va, HUGE_PAGE_SIZE));
+                let new_low = core::ptr::read_volatile(low_ptr);
+                crate::test_true!(new_low & vmm::PTE_PCD != 0);
+                crate::test_true!(new_low & vmm::PTE_USER == 0);
+                crate::test_true!(framebuffer_mapping_verified(low_va, HUGE_PAGE_SIZE));
+                // Existing process root's private PD entry was propagated.
+                let root_pd = vmm::private_pd_for_2mb(root_before, low_va).unwrap();
+                crate::test_eq!(
+                    vmm::read_raw(root_pd, entry_idx),
+                    new_low
+                );
+                // Idempotent re-apply.
+                crate::test_true!(configure_framebuffer(low_va, HUGE_PAGE_SIZE));
+                crate::test_true!(destroy_address_space(root_before));
+                // Restore original low PDE and flush; no roots remain.
+                let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+                core::ptr::write_volatile(low_ptr, old_low);
+                drop(_ptl);
+                crate::hal::flush_tlb(low_va);
+            }
+
+            // High (>4 GiB) framebuffer: identity-maps into PD_HIGH, verifies
+            // UC-/supervisor flags, and propagates the PDPT entry to existing
+            // and future process roots.
+            let high_va: u64 = 0x10_0000_0000; // 64 GiB
+            let pdpt_idx = (high_va >> 30) as usize;
+            let hi = pdpt_idx - HIGH_PDPT_BASE;
+            let leaf_idx = ((high_va >> 21) & 0x1ff) as usize;
+            let old_pdpt = core::ptr::read_volatile(
+                &PDPT.0[pdpt_idx] as *const PageTableEntry as *const u64);
+            let old_leaf = core::ptr::read_volatile(
+                &PD_HIGH[hi].0[leaf_idx] as *const PageTableEntry as *const u64);
+            if old_pdpt == 0 && old_leaf == 0 {
+                // Process root created BEFORE configure must be updated.
+                let root_before = create_address_space().expect("test root");
+                crate::test_true!(configure_framebuffer(high_va, HUGE_PAGE_SIZE));
+                crate::test_true!(framebuffer_mapping_verified(high_va, HUGE_PAGE_SIZE));
+                let expected_pdpt = vmm::make_entry(
+                    &PD_HIGH[hi] as *const _ as u64,
+                    vmm::PTE_PRESENT | vmm::PTE_WRITABLE,
+                );
+                let root_before_pdpt = vmm::entry_addr(vmm::read_raw(root_before, 0));
+                crate::test_eq!(
+                    vmm::read_raw(root_before_pdpt, pdpt_idx),
+                    expected_pdpt
+                );
+                // And a root created AFTER configure clones it too.
+                let root_after = create_address_space().expect("test root");
+                let root_after_pdpt = vmm::entry_addr(vmm::read_raw(root_after, 0));
+                crate::test_eq!(
+                    vmm::read_raw(root_after_pdpt, pdpt_idx),
+                    expected_pdpt
+                );
+                crate::test_true!(destroy_address_space(root_before));
+                crate::test_true!(destroy_address_space(root_after));
+
+                // Idempotent re-apply of an already valid mapping.
+                crate::test_true!(configure_framebuffer(high_va, HUGE_PAGE_SIZE));
+
+                // Restore the shared tables so later boot stages see them clean.
+                let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+                core::ptr::write_volatile(
+                    &mut PDPT.0[pdpt_idx] as *mut PageTableEntry as *mut u64, old_pdpt);
+                core::ptr::write_volatile(
+                    &mut PD_HIGH[hi].0[leaf_idx] as *mut PageTableEntry as *mut u64, old_leaf);
+                drop(_ptl);
+                crate::hal::flush_tlb(high_va);
+            }
         }
         Ok(())
     });
@@ -1079,51 +1192,478 @@ fn high_range_plan(start: u64, end: u64) -> Option<(u64, u64)> {
     Some((start_aligned, end_aligned))
 }
 
+#[derive(Clone, Copy)]
+struct FbMappingPlan {
+    /// Actual framebuffer sub-range below 4 GiB.
+    low: Option<(u64, u64)>,
+    /// 2 MiB-aligned identity-mapped sub-range above 4 GiB.
+    high: Option<(u64, u64)>,
+}
+
+/// Validate the framebuffer physical range before touching page tables.
+/// Rejects empty/overflowing ranges, the >4 GiB window limit, and any range
+/// that overlaps a process-private virtual window (where process roots replace
+/// the identity mapping and would hide the framebuffer).
+fn fb_mapping_plan(fb_start: u64, fb_size: u64) -> Option<FbMappingPlan> {
+    if fb_start == 0 || fb_size == 0 {
+        return None;
+    }
+    let end = fb_start.checked_add(fb_size)?;
+    let low = if fb_start < 0x1_0000_0000 {
+        let low_end = end.min(0x1_0000_0000);
+        let first = fb_start & !(HUGE_PAGE_SIZE - 1);
+        let last = (low_end - 1) & !(HUGE_PAGE_SIZE - 1);
+        let mut page = first;
+        loop {
+            if vmm::is_private_2mb_page(page) {
+                return None;
+            }
+            if page == last {
+                break;
+            }
+            page += HUGE_PAGE_SIZE;
+        }
+        Some((fb_start, low_end))
+    } else {
+        None
+    };
+    let high = if end > 0x1_0000_0000 {
+        let (hs, he) = high_range_plan(fb_start.max(0x1_0000_0000), end)?;
+        if he <= hs {
+            return None;
+        }
+        Some((hs, he))
+    } else {
+        None
+    };
+    if low.is_none() && high.is_none() {
+        return None;
+    }
+    Some(FbMappingPlan { low, high })
+}
+
+enum FbEdit {
+    /// A PTE/PDE/PD_HIGH leaf. `pde2m` is set when the edited entry is a
+    /// low-2GiB 2 MiB PDE that process roots keep a private copy of.
+    Leaf {
+        ptr: *mut u64,
+        old: u64,
+        new: u64,
+        pde2m: Option<(u64, u64)>,
+    },
+    /// A high PDPT entry linking the kernel PD_HIGH table.
+    Pdpt { idx: usize, old: u64, new: u64 },
+}
+
+fn push_fb_edit(edits: &mut alloc::vec::Vec<FbEdit>, edit: FbEdit) -> bool {
+    if edits.len() == edits.capacity() && edits.try_reserve(1).is_err() {
+        return false;
+    }
+    edits.push(edit);
+    true
+}
+
 /// Apply the framebuffer page attributes (UC-) and identity-map ranges above
 /// 4 GiB.  Returns false if the range cannot be mapped (caller must disable
 /// the framebuffer renderer and fall back to serial output).
+///
+/// All validation/planning happens before the first table write. Table locks
+/// are released before the cross-CPU TLB shootdown. If any step fails the
+/// table edits (and their propagation to process roots) are rolled back.
 pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) -> bool {
-    if fb_size == 0 { return false; }
-    let end = match fb_start.checked_add(fb_size) {
-        Some(e) => e,
-        None => {
-            kwarn!(crate::log::LogSubsys::Memory,
-                "FB range overflow start=0x{:x} size=0x{:x}", fb_start, fb_size);
-            return false;
-        }
+    let Some(plan) = fb_mapping_plan(fb_start, fb_size) else {
+        kwarn!(crate::log::LogSubsys::Memory,
+            "FB range 0x{:x}+0x{:x} rejected (invalid/private/out of window)",
+            fb_start, fb_size);
+        return false;
     };
-    let mut ok = true;
-    let low_end = end.min(0x1_0000_0000);
-    if fb_start < low_end {
-        crate::hal::without_interrupts(|| {
-            let start_idx = (fb_start / HUGE_PAGE_SIZE) as usize;
-            let end_idx = ((low_end - 1) / HUGE_PAGE_SIZE) as usize;
-            for page_idx in start_idx..=end_idx.min(2047) {
-                let pd_idx = page_idx / 512;
-                let entry_idx = page_idx % 512;
-                if pd_idx < 4 {
-                    let phys = PD[pd_idx].0[entry_idx].addr();
-                    let flags = PD[pd_idx].0[entry_idx].flags() | PageTableFlags::NO_CACHE;
-                    PD[pd_idx].0[entry_idx].set_addr(phys, flags);
+    let mut edits: alloc::vec::Vec<FbEdit> = alloc::vec::Vec::new();
+    {
+        let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+        // ── Validation/planning pass (no writes yet) ──
+        if let Some((low_start, low_end)) = plan.low {
+            let first_page = low_start & !(HUGE_PAGE_SIZE - 1);
+            let last_page = (low_end - 1) & !(HUGE_PAGE_SIZE - 1);
+            let mut page_addr = first_page;
+            loop {
+                let pd_idx = (page_addr >> 30) as usize;
+                if pd_idx >= 4 {
+                    return false;
+                }
+                let entry_idx = ((page_addr >> 21) & 0x1ff) as usize;
+                let pde_ptr = &mut PD[pd_idx].0[entry_idx] as *mut PageTableEntry as *mut u64;
+                let pde = core::ptr::read_volatile(pde_ptr);
+                if pde & vmm::PTE_PRESENT == 0 || pde & vmm::PTE_USER != 0 {
+                    return false;
+                }
+                if pde & vmm::PTE_HUGE != 0 {
+                    // Identity huge page expected; never change its address.
+                    if pde & vmm::PTE_ADDR_MASK != page_addr {
+                        return false;
+                    }
+                    let new_pde = pde | vmm::PTE_PCD;
+                    if new_pde != pde {
+                        let propagate = if page_addr < 0x8000_0000 {
+                            Some((page_addr, new_pde))
+                        } else {
+                            None
+                        };
+                        if !push_fb_edit(&mut edits, FbEdit::Leaf {
+                            ptr: pde_ptr, old: pde, new: new_pde, pde2m: propagate,
+                        }) {
+                            return false;
+                        }
+                    }
+                } else {
+                    let pt = vmm::entry_addr(pde);
+                    let start = low_start.max(page_addr);
+                    let end = low_end.min(page_addr + HUGE_PAGE_SIZE);
+                    let first_leaf = ((start - page_addr) / PAGE_4K) as u64;
+                    let last_leaf = ((end - 1 - page_addr) / PAGE_4K) as u64;
+                    for leaf in first_leaf..=last_leaf {
+                        let va = page_addr + leaf * PAGE_4K;
+                        let pte_ptr = (pt + leaf * 8) as *mut u64;
+                        let pte = core::ptr::read_volatile(pte_ptr);
+                        if pte & vmm::PTE_PRESENT == 0
+                            || pte & vmm::PTE_USER != 0
+                            || pte & vmm::PTE_HUGE != 0
+                            || pte & vmm::PTE_ADDR_MASK != va
+                        {
+                            return false;
+                        }
+                        let new_pte = pte | vmm::PTE_PCD;
+                        if new_pte != pte
+                            && !push_fb_edit(&mut edits, FbEdit::Leaf {
+                                ptr: pte_ptr, old: pte, new: new_pte, pde2m: None,
+                            })
+                        {
+                            return false;
+                        }
+                    }
+                }
+                if page_addr == last_page {
+                    break;
+                }
+                page_addr += HUGE_PAGE_SIZE;
+            }
+        }
+
+        if let Some((hs, he)) = plan.high {
+            let first_idx = (hs >> 30) as usize;
+            let last_idx = ((he - 1) >> 30) as usize;
+            for pdpt_idx in first_idx..=last_idx {
+                if pdpt_idx < HIGH_PDPT_BASE
+                    || pdpt_idx >= HIGH_PDPT_BASE + HIGH_PDPT_ENTRIES
+                {
+                    return false;
+                }
+                let hi = pdpt_idx - HIGH_PDPT_BASE;
+                let pd_addr = &PD_HIGH[hi] as *const _ as u64;
+                let pdpt_ptr = &mut PDPT.0[pdpt_idx] as *mut PageTableEntry as *mut u64;
+                let pdpt = core::ptr::read_volatile(pdpt_ptr);
+                if pdpt & vmm::PTE_PRESENT != 0 {
+                    if pdpt & vmm::PTE_HUGE != 0
+                        || pdpt & vmm::PTE_USER != 0
+                        || pdpt & vmm::PTE_ADDR_MASK != pd_addr
+                    {
+                        return false;
+                    }
+                } else {
+                    let new_pdpt = vmm::make_entry(pd_addr, vmm::PTE_PRESENT | vmm::PTE_WRITABLE);
+                    if !push_fb_edit(&mut edits, FbEdit::Pdpt {
+                        idx: pdpt_idx, old: pdpt, new: new_pdpt,
+                    }) {
+                        return false;
+                    }
+                }
+
+                let seg_start = hs.max((pdpt_idx as u64) << 30);
+                let seg_end = he.min(((pdpt_idx as u64) + 1) << 30);
+                let mut va = seg_start & !(HUGE_PAGE_SIZE - 1);
+                while va < seg_end {
+                    let pi = ((va >> 21) & 0x1ff) as usize;
+                    let leaf_ptr = &mut PD_HIGH[hi].0[pi] as *mut PageTableEntry as *mut u64;
+                    let leaf = core::ptr::read_volatile(leaf_ptr);
+                    let expected = vmm::make_entry(
+                        va,
+                        (PageTableFlags::PRESENT
+                            | PageTableFlags::WRITABLE
+                            | PageTableFlags::HUGE_PAGE
+                            | PageTableFlags::NO_CACHE).bits(),
+                    );
+                    if leaf & vmm::PTE_PRESENT != 0 {
+                        if leaf != expected {
+                            return false;
+                        }
+                    } else if !push_fb_edit(&mut edits, FbEdit::Leaf {
+                        ptr: leaf_ptr, old: leaf, new: expected, pde2m: None,
+                    }) {
+                        return false;
+                    }
+                    va += HUGE_PAGE_SIZE;
                 }
             }
-            ktrace!(crate::log::LogSubsys::Memory,
-                "FB 0x{:x}..0x{:x}: {} page(s) -> UC-",
-                fb_start, low_end, end_idx.saturating_sub(start_idx) + 1);
-        });
-    }
-    if end > 0x1_0000_0000 {
-        let mapped = crate::hal::without_interrupts(|| {
-            map_phys_range_above_4g(fb_start.max(0x1_0000_0000), end, high_fb_flags())
-        });
-        if !mapped {
-            kwarn!(crate::log::LogSubsys::Memory,
-                "FB high range 0x{:x}..0x{:x} cannot be mapped (limit 0x{:x}); disabling graphics",
-                fb_start.max(0x1_0000_0000), end, HIGH_PHYS_LIMIT);
-            ok = false;
+        }
+
+        // ── Apply pass ──
+        for edit in edits.iter() {
+            match edit {
+                FbEdit::Leaf { ptr, new, .. } => {
+                    core::ptr::write_volatile(*ptr, *new);
+                }
+                FbEdit::Pdpt { idx, new, .. } => {
+                    let ptr = &mut PDPT.0[*idx] as *mut PageTableEntry as *mut u64;
+                    core::ptr::write_volatile(ptr, *new);
+                }
+            }
+        }
+        // Propagate to process roots sharing/copying the kernel tables.
+        for edit in edits.iter() {
+            match edit {
+                FbEdit::Leaf { pde2m: Some((addr2m, raw)), .. } => {
+                    vmm::propagate_kernel_pde(*addr2m, *raw);
+                }
+                FbEdit::Pdpt { idx, new, .. } => {
+                    vmm::propagate_kernel_pdpt(*idx, *new);
+                }
+                _ => {}
+            }
+        }
+        if !framebuffer_mapping_verified_plan(&plan) {
+            // Restore before dropping the table lock.
+            for edit in edits.iter().rev() {
+                match edit {
+                    FbEdit::Leaf { ptr, old, .. } => {
+                        core::ptr::write_volatile(*ptr, *old);
+                    }
+                    FbEdit::Pdpt { idx, old, .. } => {
+                        let ptr = &mut PDPT.0[*idx] as *mut PageTableEntry as *mut u64;
+                        core::ptr::write_volatile(ptr, *old);
+                    }
+                }
+            }
+            for edit in edits.iter().rev() {
+                match edit {
+                    FbEdit::Leaf { pde2m: Some((addr2m, _)), old, .. } => {
+                        // Recompute old PDE raw from the stored old value.
+                        vmm::propagate_kernel_pde(*addr2m, *old);
+                    }
+                    FbEdit::Pdpt { idx, old, .. } => {
+                        vmm::propagate_kernel_pdpt(*idx, *old);
+                    }
+                    _ => {}
+                }
+            }
+            return false;
         }
     }
-    ok
+
+    // ── TLB invalidation after releasing table locks ──
+    let mask = build_tlb_target_mask();
+    let mut shootdown_ok = true;
+    if let Some((low_start, low_end)) = plan.low {
+        let start = low_start & !(PAGE_4K - 1);
+        let end = (low_end + PAGE_4K - 1) & !(PAGE_4K - 1);
+        if crate::arch::x64::ipi::tlb_shootdown(start, end, mask).is_err() {
+            shootdown_ok = false;
+        }
+    }
+    if let Some((hs, he)) = plan.high {
+        if crate::arch::x64::ipi::tlb_shootdown(hs, he, mask).is_err() {
+            shootdown_ok = false;
+        }
+    }
+
+    if !shootdown_ok {
+        kwarn!(crate::log::LogSubsys::Memory,
+            "FB mapping 0x{:x}+0x{:x}: TLB shootdown failed; rolling back",
+            fb_start, fb_size);
+        let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+        for edit in edits.iter().rev() {
+            match edit {
+                FbEdit::Leaf { ptr, old, .. } => {
+                    core::ptr::write_volatile(*ptr, *old);
+                }
+                FbEdit::Pdpt { idx, old, .. } => {
+                    let ptr = &mut PDPT.0[*idx] as *mut PageTableEntry as *mut u64;
+                    core::ptr::write_volatile(ptr, *old);
+                }
+            }
+        }
+        for edit in edits.iter().rev() {
+            match edit {
+                FbEdit::Leaf { pde2m: Some((addr2m, _)), old, .. } => {
+                    vmm::propagate_kernel_pde(*addr2m, *old);
+                }
+                FbEdit::Pdpt { idx, old, .. } => {
+                    vmm::propagate_kernel_pdpt(*idx, *old);
+                }
+                _ => {}
+            }
+        }
+        drop(_ptl);
+        flush_fb_plan_local(&plan);
+        return false;
+    }
+
+    ktrace!(crate::log::LogSubsys::Memory,
+        "FB mapping 0x{:x}+0x{:x} configured ({} table edit(s))",
+        fb_start, fb_size, edits.len());
+    true
+}
+
+/// Flush the local TLB for the ranges in `plan` (best-effort rollback path).
+fn flush_fb_plan_local(plan: &FbMappingPlan) {
+    if let Some((start, end)) = plan.low {
+        let s = start & !(PAGE_4K - 1);
+        let e = (end + PAGE_4K - 1) & !(PAGE_4K - 1);
+        let mut va = s;
+        while va < e {
+            crate::hal::flush_tlb(va);
+            va += PAGE_4K;
+        }
+    }
+    if let Some((start, end)) = plan.high {
+        let mut va = start;
+        while va < end {
+            crate::hal::flush_tlb(va);
+            va += PAGE_4K;
+        }
+    }
+}
+
+/// Verify that `fb_start+fb_size` is identity mapped UC- supervisor-only in
+/// the kernel tables (used by tests and as a post-apply sanity check).
+pub fn framebuffer_mapping_verified(fb_start: u64, fb_size: u64) -> bool {
+    match fb_mapping_plan(fb_start, fb_size) {
+        Some(plan) => framebuffer_mapping_verified_plan(&plan),
+        None => false,
+    }
+}
+
+fn framebuffer_mapping_verified_plan(plan: &FbMappingPlan) -> bool {
+    if let Some((low_start, low_end)) = plan.low {
+        let first_page = low_start & !(HUGE_PAGE_SIZE - 1);
+        let last_page = (low_end - 1) & !(HUGE_PAGE_SIZE - 1);
+        let mut page_addr = first_page;
+        loop {
+            let pd_idx = (page_addr >> 30) as usize;
+            if pd_idx >= 4 {
+                return false;
+            }
+            let entry_idx = ((page_addr >> 21) & 0x1ff) as usize;
+            let pde_ptr = unsafe {
+                &PD[pd_idx].0[entry_idx] as *const PageTableEntry as *const u64
+            };
+            let pde = unsafe { core::ptr::read_volatile(pde_ptr) };
+            if pde & vmm::PTE_PRESENT == 0
+                || pde & vmm::PTE_USER != 0
+                || pde & vmm::PTE_PCD == 0
+            {
+                return false;
+            }
+            if pde & vmm::PTE_HUGE != 0 {
+                if pde & vmm::PTE_ADDR_MASK != page_addr {
+                    return false;
+                }
+            } else {
+                let pt = vmm::entry_addr(pde);
+                let start = low_start.max(page_addr);
+                let end = low_end.min(page_addr + HUGE_PAGE_SIZE);
+                let first_leaf = ((start - page_addr) / PAGE_4K) as u64;
+                let last_leaf = ((end - 1 - page_addr) / PAGE_4K) as u64;
+                for leaf in first_leaf..=last_leaf {
+                    let va = page_addr + leaf * PAGE_4K;
+                    let pte = unsafe { core::ptr::read_volatile((pt + leaf * 8) as *const u64) };
+                    if pte & vmm::PTE_PRESENT == 0
+                        || pte & vmm::PTE_USER != 0
+                        || pte & vmm::PTE_PCD == 0
+                        || pte & vmm::PTE_ADDR_MASK != va
+                    {
+                        return false;
+                    }
+                }
+            }
+            if page_addr == last_page {
+                break;
+            }
+            page_addr += HUGE_PAGE_SIZE;
+        }
+    }
+    if let Some((hs, he)) = plan.high {
+        let first_idx = (hs >> 30) as usize;
+        let last_idx = ((he - 1) >> 30) as usize;
+        for pdpt_idx in first_idx..=last_idx {
+            if pdpt_idx < HIGH_PDPT_BASE
+                || pdpt_idx >= HIGH_PDPT_BASE + HIGH_PDPT_ENTRIES
+            {
+                return false;
+            }
+            let hi = pdpt_idx - HIGH_PDPT_BASE;
+            let pd_addr = unsafe { &PD_HIGH[hi] as *const _ as u64 };
+            let pdpt = unsafe {
+                core::ptr::read_volatile(&PDPT.0[pdpt_idx] as *const PageTableEntry as *const u64)
+            };
+            if pdpt & vmm::PTE_PRESENT == 0
+                || pdpt & vmm::PTE_HUGE != 0
+                || pdpt & vmm::PTE_USER != 0
+                || pdpt & vmm::PTE_ADDR_MASK != pd_addr
+            {
+                return false;
+            }
+            let seg_start = hs.max((pdpt_idx as u64) << 30);
+            let seg_end = he.min(((pdpt_idx as u64) + 1) << 30);
+            let mut va = seg_start & !(HUGE_PAGE_SIZE - 1);
+            while va < seg_end {
+                let pi = ((va >> 21) & 0x1ff) as usize;
+                let leaf_ptr = unsafe {
+                    &PD_HIGH[hi].0[pi] as *const PageTableEntry as *const u64
+                };
+                let leaf = unsafe { core::ptr::read_volatile(leaf_ptr) };
+                let expected = vmm::make_entry(
+                    va,
+                    (PageTableFlags::PRESENT
+                        | PageTableFlags::WRITABLE
+                        | PageTableFlags::HUGE_PAGE
+                        | PageTableFlags::NO_CACHE).bits(),
+                );
+                if leaf != expected {
+                    return false;
+                }
+                va += HUGE_PAGE_SIZE;
+            }
+        }
+    }
+    true
+}
+
+/// True when `[start, start+size)` lies in the non-private 0..4 GiB kernel
+/// identity map. Used by the panic/crash path before dereferencing a suspected
+/// stack pointer or PML4 physical page.
+pub fn kernel_identity_range_mapped(start: u64, size: u64) -> bool {
+    if size == 0 {
+        return false;
+    }
+    let end = match start.checked_add(size) {
+        Some(e) => e,
+        None => return false,
+    };
+    if start < 0x1000 || end > 0x1_0000_0000 {
+        return false;
+    }
+    let first = start & !(HUGE_PAGE_SIZE - 1);
+    let last = (end - 1) & !(HUGE_PAGE_SIZE - 1);
+    let mut page = first;
+    loop {
+        if vmm::is_private_2mb_page(page) {
+            return false;
+        }
+        if page == last {
+            break;
+        }
+        page += HUGE_PAGE_SIZE;
+    }
+    true
 }
 
 pub unsafe fn init_custom_page_tables() {
@@ -1173,34 +1713,6 @@ pub unsafe fn init_custom_page_tables() {
 
     // #650: make the kernel image W^X now that the tables are active.
     protect_kernel_image();
-}
-
-/// Identity-map a physical range above 4 GiB into the main kernel PDPT
-/// (entries 4..68 -> PD_HIGH).  Returns false if the range exceeds the
-/// supported 4..68 GiB window.
-unsafe fn map_phys_range_above_4g(start: u64, end: u64, flags: PageTableFlags) -> bool {
-    let (start_aligned, end_aligned) = match high_range_plan(start, end) {
-        Some(v) => v,
-        None => return false,
-    };
-    if start_aligned >= end_aligned {
-        return true;
-    }
-    let dir_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
-    let mut addr = start_aligned;
-    while addr < end_aligned {
-        let pdpt_idx = (addr >> 30) as usize;
-        if pdpt_idx < HIGH_PDPT_BASE || pdpt_idx >= HIGH_PDPT_BASE + HIGH_PDPT_ENTRIES {
-            return false;
-        }
-        let high_idx = pdpt_idx - HIGH_PDPT_BASE;
-        let pd_addr = PhysAddr::new(&PD_HIGH[high_idx] as *const _ as u64);
-        PDPT.0[pdpt_idx].set_addr(pd_addr, dir_flags);
-        let pd_idx = ((addr >> 21) & 0x1FF) as usize;
-        PD_HIGH[high_idx].0[pd_idx].set_addr(PhysAddr::new(addr), flags);
-        addr += HUGE_PAGE_SIZE;
-    }
-    true
 }
 
 /// Returns true if the 2 MB huge page starting at `addr` overlaps the user window.

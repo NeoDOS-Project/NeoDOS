@@ -56,6 +56,20 @@ impl fmt::Write for SerialPort {
 
 use spin::Mutex;
 use lazy_static::lazy_static;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Once set by the panic handler, normal serial output is suppressed so other
+/// CPUs cannot block on `SERIAL1` or tear the panic dump. Only the lock-free
+/// raw writer is allowed through.
+static SERIAL_EMERGENCY: AtomicBool = AtomicBool::new(false);
+
+pub fn enter_emergency_mode() {
+    SERIAL_EMERGENCY.store(true, Ordering::SeqCst);
+}
+
+pub fn emergency_mode() -> bool {
+    SERIAL_EMERGENCY.load(Ordering::SeqCst)
+}
 
 lazy_static! {
     pub static ref SERIAL1: Mutex<SerialPort> = Mutex::new(SerialPort::new(0x3F8));
@@ -67,9 +81,26 @@ pub fn init() {
     }
 }
 
+/// Lock-free `fmt::Write` adapter that writes straight to COM1. Used by
+/// crash/panic diagnostics and emergency paths; never touches `SERIAL1`.
+pub struct RawSerialWriter;
+
+impl fmt::Write for RawSerialWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let port = SerialPort::new(0x3F8);
+        for byte in s.bytes() {
+            port.send(byte);
+        }
+        Ok(())
+    }
+}
+
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     use core::fmt::Write;
+    if emergency_mode() {
+        return;
+    }
     // #376: `SERIAL1` is a non-IRQ-safe spin lock. Without disabling interrupts
     // a printing thread can be preempted mid-`write_fmt` while holding it; the
     // lock then stays held and *all* serial output on every CPU blocks (which

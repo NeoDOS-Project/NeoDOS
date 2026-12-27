@@ -65,7 +65,6 @@ fn vt_diag_record(op: u8, byte: u8, head: usize, tail: usize) {
 }
 
 pub fn vt_diag_dump() {
-    unsafe { core::arch::asm!("cli"); }
     crate::println!("[VT_DIAG] push={} pop={} drop={} max_occ={} capacity={} (usable={})",
         VT_PUSH_CNT.load(Ordering::Relaxed),
         VT_POP_CNT.load(Ordering::Relaxed),
@@ -114,7 +113,6 @@ pub fn vt_diag_dump() {
         for j in 0..npush { crate::serial_println!("[VT_DIAG] push_cpu={}", push_cpus[j]); }
         for j in 0..npop { crate::serial_println!("[VT_DIAG] pop_cpu={}", pop_cpus[j]); }
     }
-    unsafe { core::arch::asm!("sti"); }
 }
 
 /// Phase 9: lightweight counters for the periodic auto-dump.
@@ -247,6 +245,29 @@ pub fn register_tests() {
 
     test_case!("vt_count_at_least_2", {
         test_true!(VT_COUNT >= 2);
+    });
+
+    test_case!("vt_scroll_and_clear_shadow", {
+        use crate::input::manager::{
+            input_manager_mut, scroll_active_shadow, clear_active_shadow,
+        };
+        let vt = crate::input::active_vt();
+        if let Some(im) = input_manager_mut() {
+            im.vt_shadow[vt].chars[0][0] = b'A';
+            im.vt_shadow[vt].chars[1][0] = b'B';
+            im.vt_shadow[vt].chars[VT_CONSOLE_ROWS - 1][0] = b'Z';
+        }
+        scroll_active_shadow();
+        if let Some(im) = input_manager_mut() {
+            test_eq!(im.vt_shadow[vt].chars[0][0], b'B');
+            test_eq!(im.vt_shadow[vt].chars[VT_CONSOLE_ROWS - 2][0], b'Z');
+            test_eq!(im.vt_shadow[vt].chars[VT_CONSOLE_ROWS - 1][0], 0);
+        }
+        clear_active_shadow();
+        if let Some(im) = input_manager_mut() {
+            test_eq!(im.vt_shadow[vt].chars[0][0], 0);
+            test_eq!(im.vt_shadow[vt].chars[VT_CONSOLE_ROWS - 2][0], 0);
+        }
     });
 
     test_case!("vt_foreground_pid_set_clear", {

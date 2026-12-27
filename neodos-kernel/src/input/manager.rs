@@ -91,11 +91,16 @@ impl InputManager {
         if vt_num >= VT_COUNT || vt_num == self.active_vt() {
             return;
         }
-        let old_vt = self.active_vt();
-        self.vt_states[old_vt] = crate::console::save_state();
-        crate::console::restore_state(&self.vt_states[vt_num]);
-        self.active_vt.store(vt_num, Ordering::Release);
-        crate::console::redraw_from_shadow(&self.vt_shadow[vt_num]);
+        // Serialize the VT state transition with console writers and the
+        // splash dismiss hand-off. Called from deferred work, never directly
+        // from the keyboard IRQ.
+        crate::console::with_console_lock(|| {
+            let old_vt = self.active_vt();
+            self.vt_states[old_vt] = crate::console::save_state_unlocked();
+            crate::console::restore_state_unlocked(&self.vt_states[vt_num]);
+            self.active_vt.store(vt_num, Ordering::Release);
+            crate::console::redraw_from_shadow_unlocked(&self.vt_shadow[vt_num]);
+        });
     }
 
     pub fn push_byte(&self, byte: u8) -> Result<(), ()> {
@@ -153,6 +158,37 @@ pub fn reset_vt_state() {
             }
         }
     });
+}
+
+/// Clear the active VT's shadow buffer (console clear / ED 2).
+/// Caller must hold the console lock.
+pub fn clear_active_shadow() {
+    unsafe {
+        let vt = INPUT_MANAGER.active_vt();
+        if vt < VT_COUNT {
+            for row in INPUT_MANAGER.vt_shadow[vt].chars.iter_mut() {
+                for ch in row.iter_mut() {
+                    *ch = 0;
+                }
+            }
+        }
+    }
+}
+
+/// Scroll the active VT's shadow buffer up one row and blank the last row.
+/// Caller must hold the console lock.
+pub fn scroll_active_shadow() {
+    unsafe {
+        let vt = INPUT_MANAGER.active_vt();
+        if vt >= VT_COUNT {
+            return;
+        }
+        let chars = &mut INPUT_MANAGER.vt_shadow[vt].chars;
+        for row in 1..crate::input::vt::VT_CONSOLE_ROWS {
+            chars[row - 1] = chars[row];
+        }
+        chars[crate::input::vt::VT_CONSOLE_ROWS - 1].fill(0);
+    }
 }
 pub fn active_vt() -> usize { unsafe { INPUT_MANAGER.active_vt() } }
 pub fn switch_vt(vt: usize) { unsafe { INPUT_MANAGER.switch_vt(vt); } }

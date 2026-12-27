@@ -1,6 +1,6 @@
 use crate::security::sid::{
     sid_builtin_administrator, sid_builtin_administrators, sid_builtin_system,
-    sid_builtin_user, sid_builtin_users, Sid,
+    sid_builtin_user, sid_builtin_users, sid_interactive, Sid,
 };
 use crate::security::sam::SamEntry;
 use alloc::vec::Vec;
@@ -181,12 +181,12 @@ impl Token {
         }
     }
 
-    /// Ordinary user token, with the Users group populated.
+    /// Ordinary user token, with the Users and Interactive groups populated.
     pub fn new_user() -> Self {
         Token {
             sid: sid_builtin_user(),
             is_admin: false,
-            groups: alloc::vec![sid_builtin_users()],
+            groups: alloc::vec![sid_builtin_users(), sid_interactive()],
             privileges: SE_USER_PRIVILEGES,
             session_id: 1,
             integrity_level: IntegrityLevel::Medium,
@@ -195,14 +195,18 @@ impl Token {
     }
 
     /// Build a token from a SAM account. `session_id` is assigned by the
-    /// session/logon layer; phase 1 uses a fixed interactive session.
+    /// session/logon layer; interactive sessions carry the `Interactive`
+    /// group (`S-1-5-4`) so DACLs can target logged-on users explicitly.
     pub fn from_sam(entry: &SamEntry, session_id: u32) -> Self {
         let is_admin = entry.is_admin();
-        let groups = if is_admin {
+        let mut groups = if is_admin {
             alloc::vec![sid_builtin_users(), sid_builtin_administrators()]
         } else {
             alloc::vec![sid_builtin_users()]
         };
+        if session_id != 0 {
+            groups.push(sid_interactive());
+        }
         Token {
             sid: entry.sid,
             is_admin,

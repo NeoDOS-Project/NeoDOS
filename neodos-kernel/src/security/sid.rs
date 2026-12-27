@@ -145,6 +145,12 @@ pub fn sid_world() -> Sid {
     Sid::from_parts(1, &[0, 0, 0, 0, 0, 1], &[0])
 }
 
+/// `NT AUTHORITY\INTERACTIVE` (`S-1-5-4`): present on tokens with a live
+/// interactive logon session. Used for interactive desktop/console rights.
+pub fn sid_interactive() -> Sid {
+    Sid::from_parts(1, &[0, 0, 0, 0, 0, 5], &[4])
+}
+
 lazy_static::lazy_static! {
     /// `SeWellKnownSids` — canonical name → SID table (NT well-known SIDs).
     pub static ref WELL_KNOWN_SIDS: alloc::vec::Vec<(&'static str, Sid)> = alloc::vec![
@@ -154,6 +160,8 @@ lazy_static::lazy_static! {
         ("Guest", sid_builtin_guest()),
         ("Users", sid_builtin_users()),
         ("User", sid_builtin_user()),
+        ("INTERACTIVE", sid_interactive()),
+        ("Interactive", sid_interactive()),
         ("Everyone", sid_world()),
     ];
 }
