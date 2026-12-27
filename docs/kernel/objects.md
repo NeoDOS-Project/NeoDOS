@@ -489,7 +489,7 @@ Supports 45 set classes:
 | 14 | SectionUnmapView | Unmap Section view |
 | 15 | FileCreate | Create VFS file |
 | 16 | FileDelete | Delete VFS file |
-| 17 | SetProcessVt | Switch virtual terminal |
+| 17 | SetProcessVt | Switch virtual terminal (requires a WRITE handle on `\Global\Info\VtInfo` and a current DACL grant for the caller token) |
 | 18 | SocketConnect | Connect TCP socket |
 | 19 | SocketBind | Bind UDP/TCP socket |
 | 20 | SocketListen | Listen on TCP socket |
@@ -519,7 +519,7 @@ Supports 45 set classes:
 | 49 | SetHostname | Set system hostname (REG_SZ) — any Ob object, admin only |
 | 50 | DateTime | Set the system (RTC) clock from a `SysDateTime` (7 bytes) — `\Global\Info\DateTime` only, admin only |
 | 51 | SetForegroundProcess | Mark the target Process as the caller VT's foreground process (Ctrl+C target) — used by NeoShell |
-| 71 | DismissBootSplash | Dismiss the boot splash and reveal the interactive console (empty payload; target `\Global\Info\VtInfo`) — NeoShell/NeoLogon/NeoUI |
+| 71 | DismissBootSplash | Dismiss the boot splash and reveal the interactive console (empty payload; target `\Global\Info\VtInfo`; requires `ACCESS_WRITE` on the handle plus a current DACL grant — SYSTEM/Administrators full, interactive sessions write, Users read-only). Idempotent and safe under concurrent calls. — NeoShell/NeoLogon/NeoUI |
 
 ### ob_enum (RAX=44)
 

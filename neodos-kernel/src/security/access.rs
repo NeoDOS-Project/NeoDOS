@@ -320,6 +320,36 @@ pub fn descriptor_for_profile_root() -> SecurityDescriptor {
     sd
 }
 
+/// Descriptor for `\Global\Info\VtInfo`.
+///
+/// SYSTEM and Administrators have full control; interactive logon sessions
+/// (`Interactive`, `S-1-5-4`) may write (dismiss splash / set process VT);
+/// ordinary `Users` get read-only access. The DACL is explicit so the object
+/// is never governed by the old "absent descriptor => allow" path.
+pub fn descriptor_for_vt_info() -> SecurityDescriptor {
+    let mut dacl = Acl::new();
+    dacl.insert_ace_canonical(Ace::allow(
+        crate::security::sid::sid_builtin_system(),
+        super::acl::ACCESS_ALL,
+    ));
+    dacl.insert_ace_canonical(Ace::allow(
+        crate::security::sid::sid_builtin_administrators(),
+        super::acl::ACCESS_ALL,
+    ));
+    dacl.insert_ace_canonical(Ace::allow(
+        crate::security::sid::sid_interactive(),
+        super::acl::ACCESS_READ | super::acl::ACCESS_WRITE,
+    ));
+    dacl.insert_ace_canonical(Ace::allow(
+        crate::security::sid::sid_builtin_users(),
+        super::acl::ACCESS_READ,
+    ));
+    let mut sd = SecurityDescriptor::new().with_dacl(dacl);
+    sd.owner = Some(crate::security::sid::sid_builtin_system());
+    sd.group = Some(crate::security::sid::sid_builtin_administrators());
+    sd
+}
+
 /// Descriptor for a new child: inherit the parent DACL/group when present,
 /// otherwise use the normal new-file descriptor.
 pub fn child_descriptor(

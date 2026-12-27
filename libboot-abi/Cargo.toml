@@ -1,0 +1,9 @@
+[package]
+name = "libboot-abi"
+version = "0.1.0"
+edition = "2021"
+description = "Shared boot ABI types, validation and boot.cfg parser for NeoDOS"
+
+[lib]
+name = "libboot_abi"
+path = "src/lib.rs"

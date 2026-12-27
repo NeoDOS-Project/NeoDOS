@@ -251,6 +251,7 @@ fn execute_ansi_csi(cmd: u8) {
                     // Clear entire screen
                     ROW.store(0, Ordering::SeqCst);
                     COL.store(0, Ordering::SeqCst);
+                    crate::input::manager::clear_active_shadow();
                     crate::graphics::with_renderer(|r| {
                         if let Some(r) = r {
                             r.clear(current_bg_rgb());
@@ -299,6 +300,14 @@ fn execute_ansi_csi(cmd: u8) {
                     let start_col = if mode == 0 { COL.load(Ordering::SeqCst) } else { 0 };
                     let max_col = console_width();
                     let bg = current_bg_rgb();
+                    if let Some(im) = crate::input::manager::input_manager_mut() {
+                        let vt = im.active_vt();
+                        if row < crate::input::vt::VT_CONSOLE_ROWS {
+                            for c in start_col..max_col.min(crate::input::vt::VT_CONSOLE_COLS) {
+                                im.vt_shadow[vt].chars[row][c] = 0;
+                            }
+                        }
+                    }
                     for c in start_col..max_col {
                         let x = c * font::FONT_WIDTH;
                         let y = row * font::FONT_HEIGHT;

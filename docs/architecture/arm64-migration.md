@@ -282,9 +282,12 @@ argumentos; `BootInfo` llega en `rdi` por convención. En aarch64 hay que
 hacerlo explícito: `BootInfo` en `x0`, pila desde un símbolo del linker y
 estado de entrada documentado.
 
-`BootInfo` mide 104 bytes con align 8 y su layout es idéntico en LP64. Añadir
-un test de `size_of`/`offset_of` evita desincronizaciones con `FramebufferInfo`,
-que hoy está duplicado.
+`BootInfo` mide 120 bytes (boot ABI v2, align 8) y su layout es idéntico en
+LP64; incluye una cabecera estable de 16 bytes (`magic`, `abi_version`,
+`struct_size`, `release_version`). `BootInfo` y `FramebufferInfo` (48 bytes) ya
+no están duplicados: viven en `libboot-abi`, con aserciones compile-time de
+`size_of`/`offset_of` y tests host. El kernel incrusta el marcador
+`.neodos.boot` que el bootloader valida antes del salto.
 
 ### 7.6 NeoDev: versión y backend
 
@@ -445,7 +448,7 @@ de `v0.57 — Executive Manager`.
 - [ ] `readelf -n` de un `.nxe` arm muestra `NEM_ARCH=aarch64`.
 - [ ] `neoget` rechaza un `.nxp` de arquitectura distinta.
 - [ ] Un `PT_LOAD` solo-BSS queda a cero (test del bootloader).
-- [ ] `BootInfo` mantiene tamaño y offsets en ambas arquitecturas.
+- [ ] `BootInfo` mantiene tamaño y offsets en ambas arquitecturas (v2: 120 bytes; `FramebufferInfo`: 48 bytes; marcador `.neodos.boot` validado).
 - [ ] Ningún driver aarch64 depende de `bl` a más de 128 MB.
 
 ---

@@ -123,37 +123,37 @@ impl CrashTraceEvent {
     }
 }
 
-struct RawSerialWriter(*const crate::arch::x64::serial::SerialPort);
-
-impl Write for RawSerialWriter {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let port = unsafe { &*self.0 };
-        for &b in s.as_bytes() {
-            port.send(b);
-        }
-        Ok(())
-    }
-}
-
-fn with_serial_writer(f: impl FnOnce(&mut RawSerialWriter)) {
-    use crate::arch::x64::serial::SERIAL1;
-    if let Some(port) = SERIAL1.try_lock() {
-        let mut w = RawSerialWriter(&*port as *const _);
-        f(&mut w);
-    }
-}
-
-fn write_serial_raw(s: &str) {
-    with_serial_writer(|w| {
-        let _ = w.write_str(s);
-    });
+/// Crash/panic serial output bypasses `SERIAL1` entirely: the panic may have
+/// interrupted a CPU holding that spinlock, and losing the crash dump because
+/// `try_lock` failed is unacceptable. COM1 is written directly through the
+/// lock-free `RawSerialWriter`.
+pub(crate) fn write_serial_raw(s: &str) {
+    let mut w = crate::arch::x64::serial::RawSerialWriter;
+    let _ = w.write_str(s);
 }
 
 fn write_serial_fmt(args: core::fmt::Arguments) {
-    with_serial_writer(|w| {
-        let _ = w.write_fmt(args);
-    });
+    let mut w = crate::arch::x64::serial::RawSerialWriter;
+    let _ = w.write_fmt(args);
 }
+
+/// Safely read an 8-byte word from a suspected stack address. Rejects
+/// unaligned, out-of-range, page-straddling and process-private virtual
+/// addresses so a corrupt RSP/RBP can never trigger a nested #PF inside panic.
+pub fn safe_stack_word(addr: u64) -> Option<u64> {
+    if addr & 7 != 0 || addr < 0x1000 {
+        return None;
+    }
+    if (addr & (PAGE_4K - 1)) > PAGE_4K - 8 {
+        return None;
+    }
+    if !crate::arch::x64::paging::kernel_identity_range_mapped(addr, 8) {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_volatile(addr as *const u64) })
+}
+
+const PAGE_4K: u64 = 4096;
 
 pub fn crash_dump_area_ptr() -> *mut u8 {
     CRASH_DUMP_AREA_BASE as *mut u8
@@ -184,20 +184,24 @@ fn fill_header(header: &mut CrashDumpHeader, cause: u32, param: &[u64; 4],
 
     // Stack walk: capture return addresses from the stack
     // We read stack frames (RBP chains) for the first 32 entries
-    let mut stack_rip: u64;
     let stack_rbp: u64 = unsafe { crate::hal::raw::raw_read_rbp() };
     let mut rbp = stack_rbp;
     let mut depth = 0u32;
     for i in 0..32 {
-        if !(0x100000..=0x20000000).contains(&rbp) {
+        let next_rbp = match safe_stack_word(rbp) {
+            Some(v) => v,
+            None => break,
+        };
+        let stack_rip = match safe_stack_word(rbp.wrapping_add(8)) {
+            Some(v) => v,
+            None => break,
+        };
+        if next_rbp == rbp {
             break;
-        }
-        unsafe {
-            stack_rip = (rbp as *const u64).offset(1).read();
-            rbp = (rbp as *const u64).read();
         }
         header.stack_trace[i] = stack_rip;
         depth = (i + 1) as u32;
+        rbp = next_rbp;
     }
     header.stack_depth = depth;
 
@@ -224,7 +228,6 @@ fn fill_header(header: &mut CrashDumpHeader, cause: u32, param: &[u64; 4],
 
     // Control registers
     unsafe {
-        header.cr0 = crate::hal::read_cr3(); // we only get CR3 easily
         header.cr2 = crate::hal::read_cr2();
         header.cr3 = crate::hal::read_cr3();
         header.cr4 = crate::hal::raw::raw_read_cr4();
@@ -236,9 +239,14 @@ fn fill_header(header: &mut CrashDumpHeader, cause: u32, param: &[u64; 4],
         header.efer = crate::hal::raw::raw_read_msr(0xC0000080);
     }
 
-    // Scheduler snapshot
+    // Scheduler snapshot. Avoid touching GS-based per-CPU storage before GS is
+    // programmed (early-boot panic).
     unsafe {
-        header.cpu_id = crate::arch::x64::cpu_local::this_cpu_id() as u8;
+        header.cpu_id = if crate::hal::safe::GsBase::read() != 0 {
+            crate::arch::x64::cpu_local::this_cpu_id() as u8
+        } else {
+            0
+        };
     }
     let s = crate::scheduler::current_scheduler();
     if let Some(mut sched) = s.try_lock() {
@@ -249,12 +257,16 @@ fn fill_header(header: &mut CrashDumpHeader, cause: u32, param: &[u64; 4],
         }
     }
 
-    // PML4 copy
+    // PML4 copy. The PML4 physical page is only identity-accessible if it is
+    // not inside a process-private virtual range (which the active process root
+    // may leave unmapped). Never dereference an unsafe CR3 alias in panic.
     unsafe {
         let cr3_val = crate::hal::read_cr3() & !0xFFF;
-        let src = cr3_val as *const u64;
-        for i in 0..512 {
-            header.pml4[i] = src.add(i).read();
+        if crate::arch::x64::paging::kernel_identity_range_mapped(cr3_val, 4096) {
+            let src = cr3_val as *const u64;
+            for i in 0..512 {
+                header.pml4[i] = src.add(i).read();
+            }
         }
     }
 
@@ -649,5 +661,40 @@ pub fn register_crash_tests() {
         let old = CRASH_DUMP_OCCURRED.swap(true, Ordering::SeqCst);
         test_true!(old); // was already set
         CRASH_DUMP_OCCURRED.store(false, Ordering::SeqCst);
+    });
+
+    test_case!("crash_safe_stack_word_rejects_bad_addresses", {
+        test_eq!(safe_stack_word(0), None);
+        test_eq!(safe_stack_word(0x1003), None); // unaligned
+        test_eq!(safe_stack_word(0x1_0000_0000 - 4), None); // out of range
+        // Page-straddling read (offset 0xFFC).
+        test_eq!(safe_stack_word(0x0400_0FFC), None);
+        // Process-private virtual window (user window / heap / mmap).
+        test_eq!(safe_stack_word(crate::arch::x64::paging::USER_BASE), None);
+        test_eq!(safe_stack_word(crate::arch::x64::paging::PROCESS_HEAP_BASE), None);
+        test_eq!(safe_stack_word(crate::arch::x64::paging::MMAP_BASE), None);
+        // A real kernel stack/local variable is readable.
+        let local = 0x1122_3344_5566_7788u64;
+        let addr = &local as *const u64 as u64;
+        test_eq!(safe_stack_word(addr), Some(local));
+    });
+
+    test_case!("crash_dump_serial_does_not_take_serial_lock", {
+        // Hold SERIAL1 (simulating the interrupted owner) and verify the crash
+        // serial path still completes instead of deadlocking.
+        use crate::arch::x64::serial::SERIAL1;
+        let _guard = crate::hal::without_interrupts(|| SERIAL1.lock());
+        write_serial_raw("[CRASH_TEST_NO_LOCK]");
+        drop(_guard);
+    });
+
+    test_case!("panic_owner_guard_is_exclusive", {
+        crate::panic_classification::reset_panic_owner_for_test();
+        test_true!(crate::panic_classification::claim_panic_owner(0x1234));
+        test_true!(!crate::panic_classification::claim_panic_owner(0x5678));
+        test_eq!(crate::panic_classification::panic_owner(), 0x1234);
+        crate::panic_classification::reset_panic_owner_for_test();
+        test_true!(crate::panic_classification::claim_panic_owner(0x9ABC));
+        crate::panic_classification::reset_panic_owner_for_test();
     });
 }

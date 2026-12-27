@@ -4,7 +4,46 @@
 
 ## Unreleased
 
+### Boot
+
+- **Boot ABI v2 con cabecera validada y marcador ELF (#1139).** Nuevo crate
+  `no_std` compartido `libboot-abi` como única fuente de verdad de `BootInfo`
+  (120 bytes), `FramebufferInfo` (48 bytes), constantes y validación, con
+  aserciones compile-time y tests host. `BootInfo` empieza por `BootHeader`
+  (magic, `BOOT_ABI_VERSION = 2`, `struct_size`, release informativo); el kernel
+  valida la cabecera desde el puntero crudo antes de leer el resto y rechaza
+  layouts incompatibles con LEDs/serial; el bootloader valida el marcador
+  `.neodos.boot` del kernel antes del salto. `abi/kernel-abi.json` incluye
+  `abi.boot`.
+- **GOP robusto y fallback de handles (#1140).** `extract_fb_from_gop` valida
+  formato (`Rgb`/`Bgr`), dimensiones, `stride`, overflow, base y capacidad antes
+  de llamar a `frame_buffer()` (nunca en `BltOnly`); `find_handles` se ejecuta
+  aunque falle `get_handle_for_protocol`, manteniendo `GetProtocol`.
+- **`boot.cfg` acotado y splash con asignación fallible (#1145).** `boot.cfg`
+  opcional con límite de 4096 bytes, rechazo seguro de no regulares, lectura
+  acotada/asignación fallible y parser host-testeado en `libboot-abi` con
+  fallback a defaults; el buffer del logo usa `try_reserve_exact`.
+
 ### Kernel
+
+- **Framebuffer mapping lifecycle (#1141).** `configure_framebuffer` valida y
+  planifica rangos bajos y >4 GiB antes de escribir tablas, rechaza ventanas de
+  proceso/overflow, aplica UC- supervisor-only, propaga PDE/PDPT a raíces de
+  proceso, libera `PAGE_TABLE_LOCK` antes del TLB shootdown y hace rollback si
+  falla; el renderer queda bloqueado hasta `commit_mapping()`.
+- **Splash state machine (#1142).** Estados atómicos
+  `Inactive/Active/Dismissing/ConsoleReady/Emergency`, dismiss idempotente con
+  un único ganador bajo lock de consola IRQ-safe, reset sincronizado de
+  ANSI/cursor/ROW/COL/VT shadows, hotkeys de VT/diagnóstico diferidos a la work
+  queue, y shadows coherentes en scroll/erase.
+- **Autorización Ob de VtInfo (#1143).** SID `Interactive` (`S-1-5-4`) en tokens
+  con sesión !=0, DACL explícito de `\Global\Info\VtInfo`,
+  `DismissBootSplash`/`SetProcessVt` con `entry.access & ACCESS_WRITE` y
+  revalidación `ob_check_access` con el token llamante.
+- **Pánico/emergencia lock-free (#1144).** Owner único con guard de reentrada,
+  estado `Emergency`, serial esencial raw primero, crash/forensic dump sin
+  `SERIAL1`/alloc/`format!`, lecturas seguras de RSP/RBP/PML4 y gráficos
+  best-effort solo con `try_lock` sobre FB comprometido.
 
 - **`sys_ob_wait` timeout and wake correctness (#1138)**: deadlines are now
   tracked per waiter (`magic + tid`) so concurrent waits on the same
