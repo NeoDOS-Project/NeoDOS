@@ -116,9 +116,10 @@ spawn_kthread()          add_ring3_process()
        global priority scan
 ```
 
-**Kernel threads** (`spawn_kthread`) do NOT enqueue themselves. They enter the
-scheduling pool via the global priority scan, avoiding starvation of TID 1
-(the idle thread) during early boot.
+**Kernel threads** (`spawn_kthread_named`) are made `Ready` and enqueued in the
+run queue of the current CPU, just like Ring 3 threads, so they use the O(1)
+fast path. The boot thread (TID 0) is never enqueued; the global priority scan
+remains the fairness backstop for threads not present in a per-CPU queue.
 
 **Ring 3 threads** (`add_ring3_process`) DO enqueue themselves. This sends an
 IPI to the target CPU on SMP systems, notifying it of new work.
@@ -310,7 +311,7 @@ CPU, `IPI_RESCHEDULE` (vector 0xF0) is sent.
 | `add_thread_to_process` | Yes | Additional Ring 3 thread |
 | `wake_waiters` | Yes | Unblocked thread, may be on remote CPU |
 | `wake_blocked_on_magic` | Yes | KWait unblock, may be on remote CPU |
-| `spawn_kthread` | **No** | Kernel threads found by global scan |
+| `spawn_kthread_named` | Yes | Kernel thread becomes `Ready` via `make_thread_ready` and enters the current CPU's run queue; TID 0 is never enqueued and the global scan remains the fallback |
 | `on_timer_tick` (expiry) | Yes | Re-enqueued into the owning CPU's level |
 
 ---
@@ -358,7 +359,9 @@ Kernel threads are created with:
 
 - A **heap-allocated stack** (`Box<AlignedKStack>` of 16 KB, 16-byte aligned)
 - An EPROCESS marked as kernel (`Eprocess::new_kernel`)
-- State `Ready`, enqueued in `kthreads` table but **not** in the per-CPU run queue
+- State `Ready`, published through `make_thread_ready` and enqueued in the
+  per-CPU run queue like any other thread; the boot thread (TID 0) is never
+  enqueued, and the global priority scan remains the fairness fallback
 - Priority `PRIORITY_NORMAL` by default, overridable
 
 The kernel stack is freed when the Kthread is dropped (via `kill_pid` or

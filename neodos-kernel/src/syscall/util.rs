@@ -81,7 +81,7 @@ fn user_byte_allowed(sched: &Scheduler, p: u64, write: bool) -> bool {
     false
 }
 
-pub(crate) fn is_user_ptr_valid(ptr: u64, len: u64) -> bool {
+fn is_user_range_valid(ptr: u64, len: u64, write: bool) -> bool {
     if len == 0 {
         return ptr != 0;
     }
@@ -89,21 +89,37 @@ pub(crate) fn is_user_ptr_valid(ptr: u64, len: u64) -> bool {
         Some(e) => e,
         None => return false,
     };
+    let last = end - 1;
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
     let sched = crate::scheduler::current_scheduler().lock();
     let mut ok = true;
     let mut p = ptr;
     while p < end {
-        if !user_byte_allowed(&sched, p, false) {
+        if !user_byte_allowed(&sched, p, write) {
             ok = false;
             break;
         }
         let next_page = (p & !0xfff) + 0x1000;
         p = next_page.min(end);
     }
+    // Ownership boundaries (e.g. heap_break) can fall inside a page, so the
+    // page-start scan alone would accept a range that ends past the break.
+    if ok && !user_byte_allowed(&sched, last, write) {
+        ok = false;
+    }
     drop(sched);
     unsafe { crate::hal::irql::lower_irql(old_irql); }
     ok
+}
+
+pub(crate) fn is_user_ptr_valid(ptr: u64, len: u64) -> bool {
+    is_user_range_valid(ptr, len, false)
+}
+
+/// Same range check as [`is_user_ptr_valid`] but requires write permission.
+/// Use for output buffers before performing syscall side effects.
+pub(crate) fn is_user_ptr_writable(ptr: u64, len: u64) -> bool {
+    is_user_range_valid(ptr, len, true)
 }
 
 /// Is a single byte of user memory accessible by the current process? Must be

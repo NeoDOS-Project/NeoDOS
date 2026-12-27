@@ -149,9 +149,15 @@ pub fn is_root_active(root: u64) -> bool {
     false
 }
 
-pub fn register_root(root: u64) {
+/// Lock the root registry for a compound create/propagate operation.  Holding
+/// this guard across table cloning prevents `propagate_kernel_pde` from
+/// updating a root that is still being built (and from racing with free).
+pub fn lock_roots() -> spin::MutexGuard<'static, Vec<u64>, spin::Spin> {
+    ROOTS.lock()
+}
+
+pub fn register_root_locked(roots: &mut Vec<u64>, root: u64) {
     let root = root & PTE_ADDR_MASK;
-    let mut roots = ROOTS.lock();
     if !roots.contains(&root) {
         roots.push(root);
     }
@@ -393,9 +399,12 @@ pub fn private_pd_for_2mb(root: u64, addr2m: u64) -> Option<u64> {
 /// root.  Used when a kernel-only 2 MiB huge page is split into a shared PT.
 /// The kernel root itself is updated by the caller.
 pub fn propagate_kernel_pde(addr2m: u64, pde_raw: u64) {
-    let roots = registered_roots();
-    for root in roots {
-        if let Some(pd) = private_pd_for_2mb(root, addr2m) {
+    // Keep the registry lock while writing: destroy_address_space unregisters
+    // before freeing tables, so a root cannot be freed between the lookup and
+    // the raw write above it.
+    let roots = ROOTS.lock();
+    for root in roots.iter() {
+        if let Some(pd) = private_pd_for_2mb(*root, addr2m) {
             let idx = ((addr2m >> 21) & 0x1ff) as usize;
             unsafe { write_raw(pd, idx, pde_raw); }
         }

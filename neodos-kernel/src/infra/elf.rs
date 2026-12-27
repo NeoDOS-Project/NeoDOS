@@ -154,6 +154,8 @@ pub enum ElfLoadError {
     AddressSpaceViolation(i64),
     EntryNotInSegment,
     OutOfMemory,
+    /// A segment or a shared 4 KiB page would be writable and executable.
+    WxViolation,
     RelocationError(&'static str),
 }
 
@@ -341,13 +343,15 @@ fn apply_rela_relocations(
 
                 // SAFETY: validated segment map; target lies in the image.
                 if let Some(r) = root {
-                    let phys = root_virt_to_phys(r, target_addr)
-                        .ok_or(ElfLoadError::OutOfMemory)?;
-                    unsafe { core::ptr::write_unaligned(phys as *mut u64, value); }
+                    // A relocation may straddle a page boundary; translate and
+                    // copy chunk-by-chunk through the target root instead of
+                    // writing 8 bytes at the first byte's physical alias.
+                    let bytes = value.to_ne_bytes();
+                    copy_to_root(r, target_addr, bytes.as_ptr(), bytes.len())?;
                 } else {
                     unsafe {
                         let ptr = target_addr as *mut u64;
-                        core::ptr::write(ptr, value);
+                        core::ptr::write_unaligned(ptr, value);
                     }
                 }
             }
@@ -525,6 +529,33 @@ fn load_elf_impl(
             return Err(ElfLoadError::EntryNotInSegment);
         }
         kwarn!(LogSubsys::Elf, "entry 0x{:x} not contained in any PT_LOAD segment", entry);
+    }
+
+    // Strict page-granular W^X for explicit-root loads (NXE/NXL production):
+    // reject both a single RWX segment and separate W/X segments that would
+    // share a 4 KiB page after page alignment.  `load_elf` (scratch/test path)
+    // keeps the legacy permissive behavior for synthetic buffers.
+    if root.is_some() {
+        const PF_X: u32 = 1;
+        const PF_W: u32 = 2;
+        for seg in &segments {
+            if seg.memsz != 0 && seg.flags & PF_W != 0 && seg.flags & PF_X != 0 {
+                return Err(ElfLoadError::WxViolation);
+            }
+        }
+        for w in segments.iter().filter(|s| s.memsz != 0 && s.flags & PF_W != 0) {
+            let ws = w.vaddr & !(PAGE_4K - 1);
+            let we = (w.vaddr.saturating_add(w.memsz).saturating_add(PAGE_4K - 1))
+                & !(PAGE_4K - 1);
+            for x in segments.iter().filter(|s| s.memsz != 0 && s.flags & PF_X != 0) {
+                let xs = x.vaddr & !(PAGE_4K - 1);
+                let xe = (x.vaddr.saturating_add(x.memsz).saturating_add(PAGE_4K - 1))
+                    & !(PAGE_4K - 1);
+                if ws < xe && xs < we {
+                    return Err(ElfLoadError::WxViolation);
+                }
+            }
+        }
     }
 
     // ── Map segment pages in the explicit root before any copy ──
@@ -1256,5 +1287,96 @@ pub fn register_elf_tests() {
             scratch.0[12], scratch.0[13], scratch.0[14], scratch.0[15],
         ]);
         test_eq!(value, base.wrapping_add(0x1234));
+    });
+
+    test_case!("elf_root_rejects_wx_pages", {
+        use crate::arch::x64::paging::{create_address_space, destroy_address_space,
+            MAX_BIN_SIZE, USER_BASE};
+        // Single RWX segment.
+        let root = create_address_space().expect("root");
+        let raw = build_valid_elf(USER_BASE, USER_BASE, &[0x90u8; 16]);
+        let region = LoadRegion::new(USER_BASE, MAX_BIN_SIZE);
+        test_eq!(
+            load_elf_in_root(&raw, region, None, 0, root),
+            Err(ElfLoadError::WxViolation)
+        );
+        test_true!(destroy_address_space(root));
+
+        // Separate W and X segments sharing a 4 KiB page.
+        let root = create_address_space().expect("root");
+        let mut raw = build_elf_two_segments(
+            0, USER_BASE, &[0x90u8; 8], USER_BASE + 8, &[0x90u8; 8],
+        );
+        // p_flags: RX for segment 1, RW for segment 2.
+        raw[64 + 4..64 + 8].copy_from_slice(&5u32.to_ne_bytes());
+        raw[64 + 56 + 4..64 + 56 + 8].copy_from_slice(&6u32.to_ne_bytes());
+        let region = LoadRegion::new(USER_BASE, 0x1000);
+        test_eq!(
+            load_elf_in_root(&raw, region, None, 0, root),
+            Err(ElfLoadError::WxViolation)
+        );
+        test_true!(destroy_address_space(root));
+
+        // Once the segments live on separate pages, the same load succeeds.
+        let root = create_address_space().expect("root");
+        let mut raw = build_elf_two_segments(
+            0, USER_BASE, &[0x90u8; 8], USER_BASE + 0x1000, &[0x90u8; 8],
+        );
+        raw[64 + 4..64 + 8].copy_from_slice(&5u32.to_ne_bytes());
+        raw[64 + 56 + 4..64 + 56 + 8].copy_from_slice(&6u32.to_ne_bytes());
+        let region = LoadRegion::new(USER_BASE, 0x2000);
+        test_true!(load_elf_in_root(&raw, region, None, 0, root).is_ok());
+        test_true!(destroy_address_space(root));
+    });
+
+    test_case!("elf_root_copy_handles_page_boundary", {
+        use crate::arch::x64::vmm;
+        use crate::arch::x64::paging::{create_address_space, destroy_address_space,
+            map_user_page_in_root, PAGE_4K, USER_BASE};
+        let root = create_address_space().expect("root");
+        let p1 = vmm::alloc_zero_table().expect("frame 1");
+        let mut extras = alloc::vec::Vec::new();
+        let mut q = vmm::alloc_zero_table().expect("frame q");
+        while q == p1 + PAGE_4K && extras.len() < 16 {
+            extras.push(q);
+            q = vmm::alloc_zero_table().expect("frame q");
+        }
+        if q == p1 + PAGE_4K {
+            // Extremely unlikely on a fragmented buddy; skip rather than test
+            // an adjacent pair that would mask the bug.
+            vmm::free_table(p1);
+            vmm::free_table(q);
+            for f in extras { vmm::free_table(f); }
+            destroy_address_space(root);
+            return Ok(());
+        }
+        unsafe {
+            core::ptr::write_bytes(p1 as *mut u8, 0xCC, PAGE_4K as usize);
+            core::ptr::write_bytes(q as *mut u8, 0xCC, PAGE_4K as usize);
+            for f in &extras {
+                core::ptr::write_bytes(*f as *mut u8, 0xCC, PAGE_4K as usize);
+            }
+        }
+        assert!(map_user_page_in_root(root, p1, USER_BASE, 0x6, true, false).is_ok());
+        assert!(map_user_page_in_root(root, q, USER_BASE + PAGE_4K, 0x6, true, false).is_ok());
+        let value: u64 = 0x1122_3344_5566_7788;
+        let bytes = value.to_ne_bytes();
+        // Relocation straddling the last 4 bytes of page 1 + first 4 of page 2.
+        assert!(copy_to_root(root, USER_BASE + PAGE_4K - 4, bytes.as_ptr(), 8).is_ok());
+        unsafe {
+            let tail = core::slice::from_raw_parts((p1 + PAGE_4K - 4) as *const u8, 4);
+            let head = core::slice::from_raw_parts(q as *const u8, 5);
+            for i in 0..4 {
+                test_eq!(tail[i], bytes[i]);
+                test_eq!(head[i], bytes[4 + i]);
+            }
+            test_eq!(head[4], 0xCC);
+        }
+        for f in extras {
+            let intact = (f + PAGE_4K - 1) as *const u8;
+            test_eq!(unsafe { *intact }, 0xCC);
+            vmm::free_table(f);
+        }
+        test_true!(destroy_address_space(root));
     });
 }

@@ -173,14 +173,17 @@ pub fn register() {
     });
 
     test_case!("mmap_window_exhaustion", {
-        use crate::arch::x64::paging::{MMAP_BASE, MMAP_TOTAL_SIZE};
+        use crate::arch::x64::paging::{MMAP_BASE, MMAP_USER_SIZE, SECTION_VIEW_BASE};
         let mut ep = Eprocess::new_ring3(99, 0, 2, "\\", 0x10000000, 0);
-        test_eq!(ep.mmap_add(region(MMAP_TOTAL_SIZE)).unwrap(), MMAP_BASE);
+        test_eq!(ep.mmap_add(region(MMAP_USER_SIZE)).unwrap(), MMAP_BASE);
         test_true!(ep.mmap_add(region(0x1000)).is_none());
-        // One page over the window is rejected outright.
+        // One page over the user half (into the section-view half) is rejected.
         let mut ep2 = Eprocess::new_ring3(100, 0, 2, "\\", 0x10000000, 0);
-        test_true!(ep2.mmap_add(region(MMAP_TOTAL_SIZE + 0x1000)).is_none());
+        test_true!(ep2.mmap_add(region(MMAP_USER_SIZE + 0x1000)).is_none());
         test_eq!(ep2.mmap_regions.len(), 0);
+        let mut upper = region(0x1000);
+        upper.base = SECTION_VIEW_BASE;
+        test_true!(ep2.mmap_add(upper).is_none());
     });
 
     test_case!("mmap_user_ptr_rejects_null", {

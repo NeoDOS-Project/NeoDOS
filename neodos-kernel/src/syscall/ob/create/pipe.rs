@@ -3,7 +3,7 @@
 use crate::syscall::{err_to_u64, SyscallError, copy_to_user};
 use crate::scheduler;
 use crate::syscall::ob_err_to_syscall;
-use crate::syscall::util::is_user_ptr_valid;
+use crate::syscall::util::is_user_ptr_writable;
 
 pub(super) fn handles(obj_type: crate::object::ObType) -> bool {
     obj_type == crate::object::ObType::Pipe
@@ -18,7 +18,7 @@ pub(super) fn dispatch(
 ) -> u64 {
     match obj_type {
         crate::object::ObType::Pipe => {
-            if fds_out == 0 || !is_user_ptr_valid(fds_out, 16) {
+            if fds_out == 0 || !is_user_ptr_writable(fds_out, 16) {
                 return err_to_u64(SyscallError::Fault);
             }
             let ob_id = match crate::object::ob_create_object_path(

@@ -1002,6 +1002,37 @@ pub fn register_free_bad_tests() {
         unsafe { alloc::alloc::dealloc(p, l8) };
         test_eq!(unsafe { audit_free_probe(p, l8) }, Some(FreeBadKind::AlreadyFree));
     });
+
+    test_case!("n476_free_bad_cross_cpu_slab_cache", {
+        use crate::slab::{audit_free_probe, FreeBadKind};
+        use crate::arch::x64::cpu_local;
+        let l8 = Layout::from_size_align(8, 8).unwrap();
+        let p = unsafe { alloc::alloc::alloc(l8) };
+        test_true!(!p.is_null());
+        // Inject p into CPU1's hot cache for the 8-byte size class, then probe
+        // as if a migrated thread freed it a second time on CPU0.
+        let page = cpu_local::kprcb_page(1);
+        if let Some(page) = page {
+            let cache_base = page + cpu_local::OFFSET_SLAB_CACHES as u64;
+            let count_ptr = (cache_base + 0x108) as *mut u16;
+            let slot0_ptr = (cache_base + 0x008) as *mut u64;
+            let saved_count = unsafe { core::ptr::read_volatile(count_ptr) };
+            let saved_slot0 = unsafe { core::ptr::read_volatile(slot0_ptr) };
+            unsafe {
+                core::ptr::write_volatile(slot0_ptr, p as u64);
+                core::ptr::write_volatile(count_ptr, 1u16);
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            }
+            let found = unsafe { audit_free_probe(p, l8) };
+            unsafe {
+                core::ptr::write_volatile(count_ptr, saved_count);
+                core::ptr::write_volatile(slot0_ptr, saved_slot0);
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            }
+            test_eq!(found, Some(FreeBadKind::AlreadyFree));
+        }
+        unsafe { alloc::alloc::dealloc(p, l8) };
+    });
 }
 
 

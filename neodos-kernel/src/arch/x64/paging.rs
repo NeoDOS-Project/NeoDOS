@@ -125,6 +125,12 @@ pub fn create_address_space() -> Option<u64> {
         None => { vmm::free_table(pd0); vmm::free_table(pdpt); vmm::free_table(root); return None; }
     };
 
+    // Serialize table cloning with kernel-PDE propagation.  If another CPU
+    // splits a kernel 2 MiB page while we copy, it either updates the kernel
+    // root before this lock (so we clone the split entry) or blocks in
+    // propagate_kernel_pde until the root is registered and then updates it.
+    let mut roots = vmm::lock_roots();
+
     // Copy shared upper-level kernel entries (PML4[1..], including high MMIO).
     unsafe {
         for i in 1..512usize {
@@ -202,7 +208,7 @@ pub fn create_address_space() -> Option<u64> {
         vmm::write_raw(pd0, 0, vmm::make_entry(low_pt, low_pde_flags));
     }
 
-    vmm::register_root(root);
+    vmm::register_root_locked(&mut *roots, root);
     Some(root)
 }
 
@@ -265,6 +271,37 @@ pub fn destroy_address_space(root: u64) -> bool {
     true
 }
 
+/// Unmap and free every owned leaf in `[start, end)` of an explicit root.
+/// Used to roll back an unpublished/failed kernel template slot; it must not
+/// be used for a root that is still installed (use scheduled teardown).
+pub fn release_owned_pages_in_root(root: u64, start: u64, end: u64) -> u32 {
+    let root = root & PTE_ADDR_MASK;
+    if root == 0 {
+        return 0;
+    }
+    let mut page = start & !(PAGE_4K - 1);
+    let end = (end.saturating_add(PAGE_4K - 1)) & !(PAGE_4K - 1);
+    let mut freed = 0u32;
+    while page < end {
+        if let Some(entry) = vmm::walk_pte_in_root(root, page) {
+            let raw = unsafe {
+                core::ptr::read_volatile(entry as *const _ as *const u64)
+            };
+            if raw & PTE_PRESENT != 0
+                && raw & PTE_SW_OWNED != 0
+                && raw & PTE_SW_SHARED == 0
+            {
+                entry.set_unused();
+                crate::hal::flush_tlb(page);
+                vmm::free_table(vmm::entry_addr(raw));
+                freed += 1;
+            }
+        }
+        page += PAGE_4K;
+    }
+    freed
+}
+
 /// Map a fresh, zeroed owned frame at `virt` in an explicit root.
 pub fn map_fresh_user_page_in_root(root: u64, virt: u64, flags: u64) -> Option<u64> {
     let phys = crate::hal::alloc_page();
@@ -287,21 +324,25 @@ pub fn protect_user_page_in_root(root: u64, virt: u64, writable: bool, executabl
     if writable {
         flags |= PTE_WRITABLE;
     }
-    if !executable && crate::arch::x64::features::nx_enabled() {
+    // Defense in depth: a writable page is never executable.  Explicit-root
+    // ELF/NXL loading rejects mixed W/X pages before reaching this helper.
+    if (!executable || writable) && crate::arch::x64::features::nx_enabled() {
         flags |= PTE_NX;
     }
     vmm::update_leaf_flags_in_root(root, virt, flags)
 }
 
-/// Map and zero a process's user stack (`USER_STACK_SIZE`) in `root`, leaving
-/// a one-page guard hole immediately below it.
+/// Map and zero a process's user stack (`USER_STACK_SIZE`, minus the guard
+/// page) in `root`, leaving a one-page non-present guard hole at its base.
+/// The guard sits immediately after the slot's code region and catches stack
+/// overflow before it reaches code/data or the neighbouring slot range.
 pub fn map_user_stack_in_root(root: u64, stack_top: u64) -> bool {
     if stack_top < USER_STACK_SIZE || stack_top & (PAGE_4K - 1) != 0 {
         return false;
     }
     let start = stack_top - USER_STACK_SIZE;
     let nx = if crate::arch::x64::features::nx_enabled() { 1u64 << 63 } else { 0 };
-    let mut page = start;
+    let mut page = start + PAGE_4K; // guard page at `start` stays unmapped
     while page < stack_top {
         if map_fresh_user_page_in_root(root, page, 0x6 | nx).is_none() {
             return false;
@@ -532,8 +573,12 @@ pub const USER_LIMIT: u64 = 0x0240_0000; // 36 MB (32 MB window, v0.40)
 /// crossed it and the loader silently truncated the image (#755).
 pub const MAX_BIN_SIZE: u64 = 1024 * 1024;  // 1 MB per user binary (#470)
 pub const USER_STACK_SIZE: u64 = 256 * 1024; // 256 KB (#470)
-pub const USER_SLOT_SIZE: u64 = MAX_BIN_SIZE + USER_STACK_SIZE; // 576 KB
-pub const USER_SLOT_COUNT: u64 = (USER_LIMIT - USER_BASE) / USER_SLOT_SIZE; // 58
+pub const USER_SLOT_SIZE: u64 = MAX_BIN_SIZE + USER_STACK_SIZE; // 1.25 MB
+pub const USER_SLOT_COUNT: u64 = (USER_LIMIT - USER_BASE) / USER_SLOT_SIZE; // 25
+/// Slot 0 covers `USER_BASE..USER_BASE+USER_SLOT_SIZE`, which contains the
+/// legacy arguments page at 0x41F000.  Never assign it to a process so ELF
+/// code/data cannot overlap (or be made read-only under) that ABI buffer.
+pub const USER_SLOT_FIRST_ALLOC: usize = 1;
 
 pub struct UserSlot {
     pub code_base: u64,
@@ -675,7 +720,10 @@ pub fn used_heap_slots() -> usize {
 /// `free_user_slot`). Diagnostic and regression surface for slot leaks.
 pub fn used_user_slots() -> usize {
     use core::sync::atomic::Ordering;
-    SLOT_USED[..USER_SLOT_COUNT as usize].iter().filter(|s| s.load(Ordering::Relaxed)).count()
+    SLOT_USED[USER_SLOT_FIRST_ALLOC..USER_SLOT_COUNT as usize]
+        .iter()
+        .filter(|s| s.load(Ordering::Relaxed))
+        .count()
 }
 
 /// Code base (load address) of user slot `slot_idx`.
@@ -716,6 +764,17 @@ pub fn register_slot_tests() {
         crate::test_eq!(claim_first_free(&used2), None);
         Ok(())
     });
+
+    crate::testing::register("paging_user_slot_zero_reserved", || {
+        // Slot 0 contains the legacy 0x41F000 args page and must never be
+        // assigned to a process image.
+        if let Some(slot) = alloc_user_slot() {
+            let reserved_ok = slot.slot_idx as usize >= USER_SLOT_FIRST_ALLOC;
+            free_user_slot(slot.slot_idx);
+            crate::test_true!(reserved_ok);
+        }
+        Ok(())
+    });
 }
 
 /// Allocate a free user slot, returning its base addresses.
@@ -723,9 +782,11 @@ pub fn register_slot_tests() {
 /// Returns `None` if all slots are in use.
 pub fn alloc_user_slot() -> Option<UserSlot> {
     let count = USER_SLOT_COUNT as usize;
+    let first = USER_SLOT_FIRST_ALLOC;
+    let slots = &SLOT_USED[first..count];
 
-    // Count free slots first
-    let free_count = SLOT_USED[..count]
+    // Count free slots first (slot 0 is reserved for the legacy args page).
+    let free_count = slots
         .iter()
         .filter(|s| !s.load(core::sync::atomic::Ordering::Relaxed))
         .count();
@@ -734,30 +795,26 @@ pub fn alloc_user_slot() -> Option<UserSlot> {
     }
 
     // Pick a random free slot: use RDRAND if available, fallback to sequential
-    let mut target_idx: usize = 0;
+    let mut target_rel: usize = 0;
     if free_count == 1 {
         // Only one free slot — find it directly
-        unsafe {
-            for (i, s) in SLOT_USED.iter().enumerate().take(count) {
-                if !s.load(core::sync::atomic::Ordering::Relaxed) {
-                    target_idx = i;
-                    break;
-                }
+        for (i, s) in slots.iter().enumerate() {
+            if !s.load(core::sync::atomic::Ordering::Relaxed) {
+                target_rel = i;
+                break;
             }
         }
     } else if let Some(r) = crate::hal::rdrand() {
         // Random offset within the free slots
         let pick = (r as usize) % free_count;
         let mut seen = 0;
-        unsafe {
-            for (i, s) in SLOT_USED.iter().enumerate().take(count) {
-                if !s.load(core::sync::atomic::Ordering::Relaxed) {
-                    if seen == pick {
-                        target_idx = i;
-                        break;
-                    }
-                    seen += 1;
+        for (i, s) in slots.iter().enumerate() {
+            if !s.load(core::sync::atomic::Ordering::Relaxed) {
+                if seen == pick {
+                    target_rel = i;
+                    break;
                 }
+                seen += 1;
             }
         }
     } else {
@@ -765,29 +822,28 @@ pub fn alloc_user_slot() -> Option<UserSlot> {
         let tsc = unsafe { crate::hal::raw::raw_read_tsc() };
         let pick = (tsc as usize) % free_count;
         let mut seen = 0;
-        unsafe {
-            for (i, s) in SLOT_USED.iter().enumerate().take(count) {
-                if !s.load(core::sync::atomic::Ordering::Relaxed) {
-                    if seen == pick {
-                        target_idx = i;
-                        break;
-                    }
-                    seen += 1;
+        for (i, s) in slots.iter().enumerate() {
+            if !s.load(core::sync::atomic::Ordering::Relaxed) {
+                if seen == pick {
+                    target_rel = i;
+                    break;
                 }
+                seen += 1;
             }
         }
     }
 
     // #477: claim the picked slot atomically; on contention fall back to the
     // first free slot (never hand out a slot another CPU already claimed).
-    let claimed = if claim_at(&SLOT_USED[..count], target_idx) {
-        target_idx
+    let claimed_rel = if claim_at(slots, target_rel) {
+        target_rel
     } else {
-        match claim_first_free(&SLOT_USED[..count]) {
+        match claim_first_free(slots) {
             Some(i) => i,
             None => return None,
         }
     };
+    let claimed = first + claimed_rel;
     SLOT_ALLOCATED[claimed].store(true, core::sync::atomic::Ordering::Relaxed);
     SLOT_OWNER[claimed].store(crate::scheduler::current_pid(), core::sync::atomic::Ordering::Relaxed);
     Some(UserSlot {
@@ -801,7 +857,7 @@ pub fn alloc_user_slot() -> Option<UserSlot> {
 pub fn free_user_slot(slot_idx: u8) {
     use core::sync::atomic::Ordering;
     let idx = slot_idx as usize;
-    if idx < USER_SLOT_COUNT as usize {
+    if idx >= USER_SLOT_FIRST_ALLOC && idx < USER_SLOT_COUNT as usize {
         let allocated = SLOT_ALLOCATED[idx].load(Ordering::Relaxed);
         let was_used = SLOT_USED[idx].swap(false, Ordering::AcqRel);
         if allocated && !was_used {
@@ -1080,6 +1136,12 @@ pub const PAGE_4K: u64 = 4096;
 
 pub const MMAP_BASE: u64 = 0x2000_0000;
 pub const MMAP_TOTAL_SIZE: u64 = 0x200_0000; // 32 MB
+/// Lower half of the mmap window: ordinary anonymous/file VMAs.  The upper
+/// half is reserved for section views so section mappings and process VMAs can
+/// never alias in the same address space.
+pub const MMAP_USER_SIZE: u64 = 0x100_0000; // 16 MB
+pub const SECTION_VIEW_BASE: u64 = MMAP_BASE + MMAP_USER_SIZE;
+pub const SECTION_VIEW_SIZE: u64 = MMAP_TOTAL_SIZE - MMAP_USER_SIZE;
 
 /// Check if a virtual address falls within the mmap region.
 pub fn is_mmap_virtual_addr(virt: u64) -> bool {
@@ -1157,13 +1219,20 @@ pub fn mmap_free_page(virt: u64) {
     }
 }
 
-/// Unmap an owned range in the active root in bounded chunks.  Each chunk is
+/// Unmap an owned range in an explicit root in bounded chunks.  Each chunk is
 /// unmapped first, then a single shootdown is performed, and only after a
 /// successful ACK are its frames returned to the buddy allocator.
-fn unmap_owned_range(start: u64, end: u64) -> u32 {
-    let root = vmm::active_root();
+fn unmap_owned_range_in_root(root: u64, start: u64, end: u64) -> u32 {
+    let root = root & PTE_ADDR_MASK;
+    if root == 0 {
+        return 0;
+    }
+    // Never touch a root that has already been destroyed/unregistered.
+    if root != (kernel_pml4() & PTE_ADDR_MASK) && !vmm::root_is_registered(root) {
+        return 0;
+    }
     let mut addr = start & !(PAGE_4K - 1);
-    let end = end.min(end & !(PAGE_4K - 1));
+    let end = end & !(PAGE_4K - 1);
     let mut unmapped = 0u32;
     const CHUNK: usize = 64;
     let mut addrs = [0u64; CHUNK];
@@ -1201,11 +1270,22 @@ fn unmap_owned_range(start: u64, end: u64) -> u32 {
     unmapped
 }
 
-/// Free all mmap pages in the range `[start, end)`.
-pub fn mmap_free_range(start: u64, end: u64) {
+fn unmap_owned_range(start: u64, end: u64) -> u32 {
+    unmap_owned_range_in_root(vmm::active_root(), start, end)
+}
+
+/// Unmap and free owned mmap pages in an explicit owner root.  Used by section
+/// views so teardown acts on the creator's address space, never on whichever
+/// process happens to be current.
+pub fn unmap_mmap_range_in_root(root: u64, start: u64, end: u64) -> u32 {
     let s = start.max(MMAP_BASE);
     let e = end.min(MMAP_BASE + MMAP_TOTAL_SIZE);
-    let _ = unmap_owned_range(s, e);
+    unmap_owned_range_in_root(root, s, e)
+}
+
+/// Free all mmap pages in the range `[start, end)` in the active root.
+pub fn mmap_free_range(start: u64, end: u64) {
+    let _ = unmap_mmap_range_in_root(vmm::active_root(), start, end);
 }
 
 /// Handle a page fault for on-demand mmap page allocation (anonymous + file-backed).
@@ -1295,6 +1375,8 @@ fn load_file_mmap_page(virt: u64, region: &MmapRegion) -> bool {
 /// Process-private ranges (TEB/user window/heap/NXL/mmap) are split only in the
 /// active root.  Kernel-only ranges split the shared kernel PD and propagate
 /// the new shared PT pointer to every registered process root.
+static SPLIT_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
 pub fn split_2mb_page(virt: u64) -> Result<(), ()> {
     let addr2m = virt & !(HUGE_PAGE_SIZE - 1);
     if vmm::is_private_virt(addr2m) {
@@ -1305,6 +1387,9 @@ pub fn split_2mb_page(virt: u64) -> Result<(), ()> {
 }
 
 fn split_private_2mb_page(addr2m: u64) -> Result<(), ()> {
+    // Serialize PDE observation + PT allocation; without this two CPUs can
+    // both see HUGE_PAGE and leak one of the new page tables.
+    let _split = SPLIT_LOCK.lock();
     let root = vmm::active_root();
     let pd = vmm::private_pd_for_2mb(root, addr2m).ok_or(())?;
     let idx = ((addr2m >> 21) & 0x1ff) as usize;
@@ -1338,6 +1423,7 @@ fn split_private_2mb_page(addr2m: u64) -> Result<(), ()> {
 }
 
 fn split_kernel_2mb_page(addr2m: u64) -> Result<(), ()> {
+    let _split = SPLIT_LOCK.lock();
     let kroot = kernel_pml4();
     if kroot == 0 {
         return Err(());
@@ -1589,6 +1675,31 @@ pub fn map_mmio_4k(virt: u64, phys: u64, size: u64, flags: PageTableFlags) -> bo
 
 // ── Tests ────────────────────────────────────────────────────────────────
 
+// SMP split serialization test worker (shared explicit process root).
+static SPLIT_TEST_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SPLIT_TEST_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SPLIT_TEST_READY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SPLIT_TEST_GO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SPLIT_TEST_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SPLIT_TEST_RESULT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+unsafe extern "C" fn split_test_worker(_arg: u64) {
+    use core::sync::atomic::Ordering;
+    let root = SPLIT_TEST_ROOT.load(Ordering::Acquire);
+    vmm::install_root(root);
+    SPLIT_TEST_READY.store(1, Ordering::Release);
+    while SPLIT_TEST_GO.load(Ordering::Acquire) == 0 {
+        unsafe { crate::hal::raw::raw_pause(); }
+    }
+    let r = split_2mb_page(SPLIT_TEST_ADDR.load(Ordering::Acquire));
+    SPLIT_TEST_RESULT.store(if r.is_ok() { 1 } else { 0 }, Ordering::Release);
+    SPLIT_TEST_DONE.store(1, Ordering::Release);
+    let kroot = kernel_pml4();
+    if kroot != 0 {
+        vmm::install_root(kroot);
+    }
+}
+
 /// Regression tests for #331: the TLB target mask must never re-acquire the
 /// scheduler lock from within the process-exit page-free path.
 pub fn register_paging_tests() {
@@ -1678,6 +1789,45 @@ pub fn register_paging_tests() {
             .map(|e| e & PTE_PRESENT != 0).unwrap_or(false) == false);
         test_true!(vmm::walk_pte_raw_in_root(root, MMAP_BASE)
             .map(|e| e & PTE_PRESENT != 0).unwrap_or(false) == false);
+        // The shared kernel root itself must not expose the NXL template,
+        // low TEB page or user window to Ring 3.
+        let kroot = kernel_pml4();
+        test_true!(vmm::effective_user_access(kroot, NXL_REGION_BASE).is_none());
+        test_true!(vmm::effective_user_access(kroot, 0x7000).is_none());
+        test_true!(vmm::effective_user_access(kroot, USER_BASE).is_none());
+        test_true!(destroy_address_space(root));
+    });
+
+    test_case!("address_space_stack_has_guard_and_wx_pages", {
+        let root = create_address_space().expect("root");
+        let top = USER_BASE + 0x20_0000;
+        test_true!(map_user_stack_in_root(root, top));
+        let stack_start = top - USER_STACK_SIZE;
+        // First page below the stack is an unmapped guard hole.
+        test_true!(vmm::effective_user_access(root, stack_start).is_none());
+        // The rest of the stack is mapped RW and NX (W^X).
+        let (sflags, _) = vmm::effective_user_access(root, stack_start + PAGE_4K).unwrap();
+        test_true!(sflags & PTE_USER != 0);
+        test_true!(sflags & PTE_WRITABLE != 0);
+        if crate::arch::x64::features::nx_enabled() {
+            test_true!(sflags & PTE_NX != 0);
+        }
+        // Data-only pages stay writable and NX regardless of the requested
+        // executable bit being false; executable pages keep NX clear.
+        let page = USER_BASE + 0x1000;
+        test_true!(map_fresh_user_page_in_root(root, page, 0x6).is_some());
+        test_true!(protect_user_page_in_root(root, page, true, false));
+        let (wflags, _) = vmm::effective_user_access(root, page).unwrap();
+        test_true!(wflags & PTE_WRITABLE != 0);
+        if crate::arch::x64::features::nx_enabled() {
+            test_true!(wflags & PTE_NX != 0);
+        }
+        test_true!(protect_user_page_in_root(root, page, false, true));
+        let (xflags, _) = vmm::effective_user_access(root, page).unwrap();
+        test_true!(xflags & PTE_WRITABLE == 0);
+        if crate::arch::x64::features::nx_enabled() {
+            test_true!(xflags & PTE_NX == 0);
+        }
         test_true!(destroy_address_space(root));
     });
 
@@ -1695,6 +1845,65 @@ pub fn register_paging_tests() {
         let after = crate::memory::stats().free_pages;
         // Small SMP noise tolerance; leaking one root costs dozens of frames.
         test_true!(after + 16 >= before);
+    });
+
+    test_case!("split_2mb_page_serialized_smp", {
+        use core::sync::atomic::Ordering;
+        struct Guards {
+            prev: u64,
+            root: u64,
+        }
+        impl Drop for Guards {
+            fn drop(&mut self) {
+                crate::scheduler::SCHED_TEST_MODE.store(false, Ordering::Relaxed);
+                x86_64::instructions::interrupts::disable();
+                vmm::install_root(self.prev);
+                let _ = destroy_address_space(self.root);
+            }
+        }
+        let prev = vmm::active_root();
+        let root = create_address_space().expect("root");
+        let _guards = Guards { prev, root };
+        vmm::install_root(root);
+
+        let addr = MMAP_BASE;
+        SPLIT_TEST_ROOT.store(root, Ordering::Release);
+        SPLIT_TEST_ADDR.store(addr, Ordering::Release);
+        SPLIT_TEST_READY.store(0, Ordering::Release);
+        SPLIT_TEST_GO.store(0, Ordering::Release);
+        SPLIT_TEST_DONE.store(0, Ordering::Release);
+        SPLIT_TEST_RESULT.store(0, Ordering::Release);
+
+        let cpus = crate::arch::x64::cpu_local::cpu_count().max(1) as u64;
+        test_true!(cpus <= 16);
+        let before = crate::memory::stats().free_pages;
+        crate::scheduler::SCHED_TEST_MODE.store(true, Ordering::Relaxed);
+        x86_64::instructions::interrupts::enable();
+        let expected = if cpus > 1 {
+            let mask = 1u64 << 1; // one remote CPU, still targeting all shootdowns
+            let e = crate::arch::x64::ipi::call_function_async_start(
+                split_test_worker, 0, mask,
+            ).map_err(|_| "ipi start")?;
+            while SPLIT_TEST_READY.load(Ordering::Acquire) == 0 {
+                unsafe { crate::hal::raw::raw_pause(); }
+            }
+            e
+        } else {
+            0
+        };
+        SPLIT_TEST_GO.store(1, Ordering::Release);
+        let bsp_ok = split_2mb_page(addr).is_ok();
+        if cpus > 1 {
+            crate::arch::x64::ipi::call_function_async_wait(expected)
+                .map_err(|_| "ipi wait")?;
+            test_eq!(SPLIT_TEST_DONE.load(Ordering::Acquire), 1);
+            test_eq!(SPLIT_TEST_RESULT.load(Ordering::Acquire), 1);
+        }
+        test_true!(bsp_ok);
+        let after = crate::memory::stats().free_pages;
+        // Exactly one page-table frame allocated for the shared 2 MB split.
+        test_eq!(before.saturating_sub(after), 1);
+        test_true!(vmm::walk_pte_raw_in_root(root, addr).is_some());
     });
 
     test_case!("address_space_destroy_refuses_active_root", {
@@ -1726,6 +1935,7 @@ pub fn register_paging_tests() {
         test_true!(!handle_heap_page_fault(foreign, true, true));       // other slot
         test_true!(handle_heap_page_fault(base, true, true));           // own break
         vmm::install_root(kernel_pml4());
+        heap_slot_reset(0);
         unsafe {
             let s = crate::scheduler::current_scheduler();
             let mut lock = s.lock();

@@ -117,6 +117,40 @@ pub fn register_sync_tests() {
         test_eq!(ok_foreign, false);
     });
 
+    test_case!("stress_syscall_ptr_checks_last_byte_past_break", {
+        let (ok_in, ok_edge, bad_past) = with_test_user_root(|_root| {
+            use crate::arch::x64::paging::USER_BASE;
+            let saved = crate::hal::without_interrupts(|| {
+                let s = crate::scheduler::current_scheduler();
+                let mut lock = s.lock();
+                let ep = lock.find_eprocess_mut(0).expect("boot eprocess");
+                let saved = (ep.heap_base, ep.heap_break, ep.user_slot);
+                ep.heap_base = USER_BASE;
+                ep.heap_break = USER_BASE + 0x800;
+                // Keep the boot slot from authorizing the same VA as user-slot
+                // memory; this probe is about the heap break boundary.
+                ep.user_slot = None;
+                saved
+            });
+            let ok_in = super::super::is_user_ptr_valid(USER_BASE, 0x800);
+            let ok_edge = super::super::is_user_ptr_valid(USER_BASE + 0x7FF, 1);
+            let bad_past = super::super::is_user_ptr_valid(USER_BASE + 0x7FC, 8);
+            crate::hal::without_interrupts(|| {
+                let s = crate::scheduler::current_scheduler();
+                let mut lock = s.lock();
+                if let Some(ep) = lock.find_eprocess_mut(0) {
+                    ep.heap_base = saved.0;
+                    ep.heap_break = saved.1;
+                    ep.user_slot = saved.2;
+                }
+            });
+            (ok_in, ok_edge, bad_past)
+        });
+        test_true!(ok_in);
+        test_true!(ok_edge);
+        test_eq!(bad_past, false);
+    });
+
     // ── AUDIT-36: neoinit_shell_spawn_smoke — spawn infrastructure ──
 
     test_case!("neoinit_shell_spawn_smoke", {

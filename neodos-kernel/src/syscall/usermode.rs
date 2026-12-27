@@ -286,6 +286,12 @@ pub fn spawn_usermode(
     address_space: crate::memory::address_space::AddressSpace,
 ) -> Result<u32, &'static str> {
     let root = address_space.root;
+    // Map the core NXL gateway before publishing the initial thread.  If this
+    // fails, the caller destroys the whole root and no half-initialized process
+    // becomes runnable.
+    if root != 0 && !crate::nxl::map_core_into_process_root(root) {
+        return Err("NoMem: core NXL mapping failed");
+    }
     // F-DEV-02: zombie queue backpressure — bounded queue without loss. If storm
     // fills queue, try synchronous reclaim before allocating resources; if still
     // backpressured (all zombies still running), fail spawn with NoMem instead
@@ -375,9 +381,6 @@ pub fn spawn_usermode(
             });
             if root != 0 && tid != 0 {
                 crate::arch::x64::paging::set_teb_identity_in_root(root, pid, tid);
-                if !crate::nxl::map_core_into_process_root(root) {
-                    crate::serial_println!("[SPAWN] pid={} failed to map core NXL", pid);
-                }
             }
             // Success: heap slot is now owned by the new Eprocess, do not free.
             crate::serial_println!("[SPAWN] pid={} heap_base=0x{:x} slot={} OK", pid, heap_base, slot_idx);

@@ -95,7 +95,7 @@ on overlap detection. `init_default()` defines the canonical layout:
 | crash_dump   | 0xF000000 | 16 MB    | Panic-time crash dump region    |
 | user_heap    | 0x10000000| 32 MB    | Per-process heap (2 MB x16)     |
 | nxl_region   | 0x1E000000| 2 MB     | NXL user libraries              |
-| mmap_region  | 0x20000000| 32 MB    | Anonymous + file-backed mmap    |
+| mmap_region  | 0x20000000| 32 MB    | 16 MB mmap + 16 MB section views |
 | driver_iso   | 0x30000000| 16 MB    | Isolated NEM driver slots       |
 
 `validate_layout_consistency()` asserts boot-time invariants: no overlap between
@@ -123,7 +123,14 @@ Las páginas de usuario llevan bits software `PTE_SW_OWNED` / `PTE_SW_SHARED`:
 el teardown de la raíz libera ownership y omite las páginas inmutables de NXL
 compartidas. El heap y el mmap validan `heap_base..heap_break` / VMA y las
 copias de syscalls recorren todos los niveles (`PRESENT` + `USER` + `WRITE` para
-escrituras) antes de copiar.
+escrituras) antes de copiar, incluyendo el último byte del rango para no cruzar
+límites de ownership dentro de una misma página. El slot 0 queda reservado
+para la página legacy de argumentos `0x41F000`; los slots 1..24 son asignables.
+Las páginas de pila dejan una página de guarda no presente en su base.
+
+Las páginas no ejecutables (pila, TEB, heap, mmap y datos) llevan NX. Los
+scripts de enlazador alinean los segmentos R/RX/RW a 4 KiB y el loader rechaza
+cualquier página `W+X` (`ElfLoadError::WxViolation`), garantizando W^X estricto.
 
 ### SMEP/SMAP/NX y auditoría de `USER_ACCESSIBLE` (#639)
 
@@ -267,7 +274,8 @@ sys_exit -> heap_free_range(heap_base, heap_base + PROCESS_HEAP_SIZE)
 
 ## mmap (Lazy)
 
-Region: `0x20000000..0x22000000` (32 MB), initially split into 4 KB page table
+Region: `0x20000000..0x22000000` (32 MB: `0x20000000..0x21000000` para VMAs
+normales y `0x21000000..0x22000000` para vistas de sección), initially split into 4 KB page table
 entries by `init_mmap_demand_paging()`.
 
 The window is identity-mapped with `USER_ACCESSIBLE|WRITABLE`, so `memory::init()`
@@ -288,7 +296,7 @@ pub struct MmapRegion {
 }
 ```
 
-- `sys_mmap(RAX=11)` -- registers the VMA and assigns its base; no physical
+- `sys_mmap(RAX=11)` -- registers the VMA in the lower 16 MB and assigns its base; no physical
   pages allocated. The scheduler picks the first free page in the window
   (`Eprocess::mmap_add`), rounds `len` to a page and returns `ENOMEM` when the
   window is exhausted or the range overlaps (#763).
@@ -312,9 +320,12 @@ is reached while scheduler locks may be held, so querying the scheduler there
 would self-deadlock the CPU (see
 `docs/investigation/smp331-exit-tlb-shootdown-self-deadlock.md`). Cada CPU
 emisora tiene su propio payload (`TLB_SHOOTDOWN[cpu]`) con `start`, `end`,
-`target_mask` y `ack_mask` por CPU; los shootdowns concurrentes no se pisan y
-cada ACK identifica a su CPU. Las páginas se desmapean primero, se espera el
-ACK de todos los targets y **solo entonces** se devuelven al buddy; un timeout
-deja los frames en una cola `PENDING_FREES` para reintentar la invalidación.
-Los roots de proceso no activos se destruyen solo tras comprobar que ninguna CPU
-los tiene instalados.
+`target_mask`, un `seq` seqlock (impar mientras se actualiza el rango, par
+cuando está publicado) y `ack_seq` por CPU objetivo; los shootdowns
+concurrentes no se pisan y un ACK tardío de una generación anterior no satisface
+la nueva. Las páginas se desmapean primero, se espera el ACK de todos los
+targets y **solo entonces** se devuelven al buddy; un timeout deja los frames en
+una cola `PENDING_FREES` para reintentar la invalidación. Un fallo de teardown
+de root por raíz aún activa conserva el EPROCESS y reencola el zombie para
+reintentar; los roots de proceso no activos se destruyen solo tras comprobar
+que ninguna CPU los tiene instalados.

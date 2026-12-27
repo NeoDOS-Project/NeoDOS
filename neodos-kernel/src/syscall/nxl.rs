@@ -199,14 +199,86 @@ fn root_write_u64_checked(root: u64, virt: u64, value: u64) -> bool {
         None => return false,
     };
     let need = crate::arch::x64::vmm::PTE_PRESENT
-        | crate::arch::x64::vmm::PTE_USER
-        | crate::arch::x64::vmm::PTE_WRITABLE;
-    if raw & need != need {
+        | crate::arch::x64::vmm::PTE_WRITABLE
+        | crate::arch::x64::vmm::PTE_SW_OWNED;
+    if raw & need != need
+        || raw & crate::arch::x64::vmm::PTE_SW_SHARED != 0
+    {
+        return false;
+    }
+    // The kernel template root keeps its pages supervisor-only; process roots
+    // must still expose the import slot to Ring 3.
+    let kroot = crate::arch::x64::paging::kernel_pml4() & crate::arch::x64::vmm::PTE_ADDR_MASK;
+    if root & crate::arch::x64::vmm::PTE_ADDR_MASK != kroot
+        && raw & crate::arch::x64::vmm::PTE_USER == 0
+    {
         return false;
     }
     let phys = crate::arch::x64::vmm::entry_addr(raw) + (virt & 0xfff);
     unsafe { core::ptr::write_unaligned(phys as *mut u64, value); }
     true
+}
+
+/// Remove USER_ACCESSIBLE from every leaf (and the PDE) of a kernel-template
+/// NXL slot.  The template lives in `KERNEL_PML4` for convenience, but must
+/// never be reachable from Ring 3; process roots receive their own USER PTEs.
+fn strip_kernel_template_user(root: u64, start: u64, end: u64) {
+    use crate::arch::x64::vmm;
+    let block = start & !(paging::HUGE_PAGE_SIZE - 1);
+    if let Some(pd) = vmm::private_pd_for_2mb(root, block) {
+        let idx = ((block >> 21) & 0x1ff) as usize;
+        let pde = unsafe { vmm::read_raw(pd, idx) };
+        if vmm::entry_present(pde) && pde & vmm::PTE_HUGE == 0 {
+            unsafe { vmm::write_raw(pd, idx, pde & !vmm::PTE_USER); }
+        }
+    }
+    let mut page = start & !(paging::PAGE_4K - 1);
+    let end = (end.saturating_add(paging::PAGE_4K - 1)) & !(paging::PAGE_4K - 1);
+    while page < end {
+        if let Some(entry) = vmm::walk_pte_in_root(root, page) {
+            let raw = unsafe {
+                core::ptr::read_volatile(entry as *const _ as *const u64)
+            };
+            if raw & vmm::PTE_PRESENT != 0 && raw & vmm::PTE_USER != 0 {
+                // Clear only the USER bit, preserving the frame/address.
+                let leaf_ptr = entry as *const _ as *mut u64;
+                unsafe { core::ptr::write_volatile(leaf_ptr, raw & !vmm::PTE_USER); }
+                crate::hal::flush_tlb(page);
+            }
+        }
+        page += paging::PAGE_4K;
+    }
+}
+
+/// Roll back an unpublished/failed NXL template slot: free its owned frames,
+/// withdraw its resolved symbols and release the registry reservation.
+fn release_failed_template_slot(
+    slot_idx: usize,
+    slot_base: u64,
+    segments: Option<&[SegmentInfo]>,
+) {
+    let kroot = paging::kernel_pml4();
+    paging::release_owned_pages_in_root(
+        kroot,
+        slot_base,
+        slot_base + NXL_SLOT_SIZE,
+    );
+    if let Some(segs) = segments {
+        let mut reg = NXL_SYMBOLS.lock();
+        reg.retain(|(_, addr)| !nxl_image_contains(segs, *addr, 1));
+    }
+    {
+        let mut modules = NXL_MODULES.lock();
+        if let Some(slot) = modules.get_mut(slot_idx) {
+            *slot = None;
+        }
+    }
+    {
+        let mut registry = NXL_REGISTRY.lock();
+        if let Some(slot) = registry.get_mut(slot_idx) {
+            slot.loaded = false;
+        }
+    }
 }
 
 /// Root-aware import resolver: validates targets against the image segments
@@ -264,7 +336,7 @@ fn map_nxl_slot_into_root(root: u64, slot_idx: usize, visiting: &mut u32) -> boo
     if root == kroot {
         return true;
     }
-    let (export_addr, first_vaddr, module) = {
+    let (export_addr, module) = {
         let reg = NXL_REGISTRY.lock();
         let Some(slot) = reg.get(slot_idx) else { return false; };
         if !slot.loaded { return false; }
@@ -273,17 +345,8 @@ fn map_nxl_slot_into_root(root: u64, slot_idx: usize, visiting: &mut u32) -> boo
             Some(m) => m.clone(),
             None => return false,
         };
-        let first_vaddr = module.segments.iter().map(|s| s.vaddr).min().unwrap_or(base);
-        (base, first_vaddr, module)
+        (base, module)
     };
-    // Already mapped in this process? (the first image page is present USER).
-    if let Some(raw) = crate::arch::x64::vmm::walk_pte_raw_in_root(root, first_vaddr & !0xfff) {
-        if raw & crate::arch::x64::vmm::PTE_PRESENT != 0
-            && raw & crate::arch::x64::vmm::PTE_USER != 0
-        {
-            return true;
-        }
-    }
     if *visiting & (1u32 << slot_idx) != 0 {
         return true; // cycle: already being mapped in this traversal
     }
@@ -321,7 +384,7 @@ fn map_nxl_slot_into_root(root: u64, slot_idx: usize, visiting: &mut u32) -> boo
                 }
             };
             let template_phys = crate::arch::x64::vmm::entry_addr(template);
-            let nx = if !executable && crate::arch::x64::features::nx_enabled() {
+            let nx = if (!executable || writable) && crate::arch::x64::features::nx_enabled() {
                 1u64 << 63
             } else { 0 };
             if writable {
@@ -494,12 +557,13 @@ fn nxl_load_global(path: &str) -> Option<u64> {
     let kroot = paging::kernel_pml4();
     let region = crate::elf::LoadRegion::new(base, NXL_SLOT_SIZE);
     let result = match crate::elf::load_elf_in_root(data, region, None, 0, kroot) {
-        Ok(r) => r,
+        Ok(r) => {
+            strip_kernel_template_user(kroot, base, base + NXL_SLOT_SIZE);
+            r
+        }
         Err(e) => {
             kerror!(LogSubsys::Nxl, "ELF load failed: {:?}", e);
-            // Release the reserved slot on failure
-            let mut registry = NXL_REGISTRY.lock();
-            registry[slot_idx].loaded = false;
+            release_failed_template_slot(slot_idx, base, None);
             return None;
         }
     };
@@ -509,8 +573,7 @@ fn nxl_load_global(path: &str) -> Option<u64> {
     let abi_version = root_read_u32(kroot, base).unwrap_or(0);
     if abi_version == 0 {
         kerror!(LogSubsys::Nxl, "'{}' export table version is 0 (unset), refusing", path);
-        let mut registry = NXL_REGISTRY.lock();
-        registry[slot_idx].loaded = false;
+        release_failed_template_slot(slot_idx, base, None);
         return None;
     }
     kinfo!(LogSubsys::Nxl, "'{}' ABI version {}", path, abi_version);
@@ -973,11 +1036,13 @@ fn nxl_load_pie(data: &[u8], image_size: usize, path: &str) -> Option<u64> {
     let kroot = paging::kernel_pml4();
     let region = crate::elf::LoadRegion::new(base, NXL_SLOT_SIZE);
     let result = match crate::elf::load_elf_in_root(data, region, None, load_offset, kroot) {
-        Ok(r) => r,
+        Ok(r) => {
+            strip_kernel_template_user(kroot, base, base + NXL_SLOT_SIZE);
+            r
+        }
         Err(e) => {
             kerror!(LogSubsys::Nxl, "PIE ELF load failed for '{}': {:?}", path, e);
-            let mut registry = NXL_REGISTRY.lock();
-            registry[slot_idx].loaded = false;
+            release_failed_template_slot(slot_idx, base, None);
             return None;
         }
     };
@@ -986,19 +1051,12 @@ fn nxl_load_pie(data: &[u8], image_size: usize, path: &str) -> Option<u64> {
     // B2: publish exports and resolve imports in the global template.
     if let Err(e) = register_nxl_symbols(data, load_offset, &result.segments) {
         kerror!(LogSubsys::Nxl, "PIE '{}' export validation failed: {}", path, e);
-        let mut registry = NXL_REGISTRY.lock();
-        registry[slot_idx].loaded = false;
+        release_failed_template_slot(slot_idx, base, None);
         return None;
     }
     if let Err(e) = resolve_nxl_imports_in_root(data, load_offset, &result.segments, kroot) {
         kerror!(LogSubsys::Nxl, "PIE '{}' import validation failed: {}", path, e);
-        // Withdraw the exports published by this image before freeing the slot.
-        {
-            let mut reg = NXL_SYMBOLS.lock();
-            reg.retain(|(_, addr)| !nxl_image_contains(&result.segments, *addr, 1));
-        }
-        let mut registry = NXL_REGISTRY.lock();
-        registry[slot_idx].loaded = false;
+        release_failed_template_slot(slot_idx, base, Some(&result.segments));
         return None;
     }
 
@@ -1017,8 +1075,7 @@ fn nxl_load_pie(data: &[u8], image_size: usize, path: &str) -> Option<u64> {
     let abi_version = root_read_u32(kroot, export_addr).unwrap_or(0);
     if abi_version == 0 {
         kerror!(LogSubsys::Nxl, "PIE '{}' export table version is 0 (unset), refusing", path);
-        let mut registry = NXL_REGISTRY.lock();
-        registry[slot_idx].loaded = false;
+        release_failed_template_slot(slot_idx, base, Some(&result.segments));
         return None;
     }
     kinfo!(LogSubsys::Nxl, "PIE '{}' ABI version {}", path, abi_version);

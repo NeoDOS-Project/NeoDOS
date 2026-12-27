@@ -154,6 +154,7 @@ pub fn init() -> bool {
     // serial). All other IRQs stay masked to prevent spurious interrupts
     // from reaching unconfigured IDT vectors.
     let overrides = crate::timers::hpet::get_isa_overrides();
+    let bsp_apic = crate::arch::x64::cpu_local::apic_id(0).unwrap_or(0) as u8;
     for irq in 0..16u8 {
         let has_handler = irq == 0 || irq == 1 || irq == 4 || irq == 12;
         let gsi = resolve_gsi(irq, &overrides);
@@ -164,7 +165,8 @@ pub fn init() -> bool {
             let vector = 32 + irq;
             let entry: u64 = vector as u64
                 | IOAPIC_IRQ_DELIVERY_FIXED
-                | IOAPIC_IRQ_PHYSICAL;
+                | IOAPIC_IRQ_PHYSICAL
+                | ((bsp_apic as u64) << 56);
 
             let iso_flags = override_flags(irq, &overrides);
             let entry = if iso_flags & 0x2 != 0 {
@@ -218,6 +220,37 @@ pub fn unmask_irq(irq: u8) {
         let entry = ioapic_read_redir(irq);
         ioapic_write_redir(irq, entry & !IOAPIC_IRQ_MASKED);
     }
+}
+
+/// Boot check: every routed ISA IRQ must target the real BSP APIC ID (not a
+/// hard-coded 0) and carry its expected vector.
+pub fn verify_boot_destinations() -> bool {
+    if !is_active() {
+        return true;
+    }
+    let (_, gsi_base) = match crate::timers::hpet::find_ioapic() {
+        Some(v) => v,
+        None => return false,
+    };
+    let expected = crate::arch::x64::cpu_local::apic_id(0).unwrap_or(0) as u8;
+    let max_pin = IOAPIC_MAX_PIN.load(Ordering::Relaxed) as u8;
+    let overrides = crate::timers::hpet::get_isa_overrides();
+    for irq in [0u8, 1, 4, 12] {
+        let gsi = resolve_gsi(irq, &overrides);
+        if gsi < gsi_base { continue; }
+        let pin = (gsi - gsi_base) as u8;
+        if pin > max_pin { continue; }
+        let entry = ioapic_read_redir(pin);
+        let dest = ((entry >> 56) & 0xFF) as u8;
+        let vector = (entry & 0xFF) as u8;
+        if dest != expected || vector != 32 + irq {
+            kerror!(LogSubsys::Ioapic,
+                "boot route mismatch IRQ{} pin{} vector={} dest={} expected_dest={} expected_vec={}",
+                irq, pin, vector, dest, expected, 32 + irq);
+            return false;
+        }
+    }
+    true
 }
 
 /// Route a PCIe MSI/MSI-X vector directly through the I/O APIC.
@@ -350,6 +383,25 @@ pub fn register_tests() {
             let slave_mask = crate::hal::inb(0xA1);
             test_eq!(master_mask, 0xFF);
             test_eq!(slave_mask, 0xFF);
+        }
+    });
+
+    test_case!("ioapic_boot_routes_use_bsp_apic_id", {
+        if is_active() {
+            test_true!(verify_boot_destinations());
+            let expected = crate::arch::x64::cpu_local::apic_id(0).unwrap_or(0) as u8;
+            if let Some((_, gsi_base)) = crate::timers::hpet::find_ioapic() {
+                let overrides = crate::timers::hpet::get_isa_overrides();
+                let gsi = resolve_gsi(0, &overrides);
+                if gsi >= gsi_base {
+                    let pin = (gsi - gsi_base) as u8;
+                    if pin <= IOAPIC_MAX_PIN.load(core::sync::atomic::Ordering::Relaxed) as u8 {
+                        let entry = read_redir_entry(pin);
+                        test_eq!(((entry >> 56) & 0xFF) as u8, expected);
+                        test_eq!((entry & 0xFF) as u8, 32);
+                    }
+                }
+            }
         }
     });
 }

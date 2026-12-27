@@ -176,7 +176,7 @@ and boot continues.
 | User window | 0x400000 | 36 MB | User processes (code+stack) |
 | User heap | 0x10000000 | 32 MB | Per-process (demand paged) |
 | NXL region | 0x1E000000 | 2 MB | Shared libraries |
-| mmap region | 0x20000000 | 32 MB | Per-process mmap |
+| mmap region | 0x20000000 | 32 MB | Lower 16 MB per-process VMAs; upper 16 MB section views |
 | Driver isolation | 0x30000000 | 16 MB | NEM drivers (per-slot) |
 
 **Rule 3.2.1**: All regions MUST be registered in `MemoryLayout` at boot. Overlap detection
@@ -232,8 +232,10 @@ decrement refcount, files closed, devices detached).
 
 **Rule 4.3.1**: Code/stack is loaded at the process slot (`USER_BASE + n * USER_SLOT_SIZE`) or
 at ELF-specified `p_vaddr` shifted by the slot base (PIE/ET_DYN). Each slot is
-`MAX_BIN_SIZE` (1 MiB) of code plus `USER_STACK_SIZE` (256 KiB) of stack; the whole
-window `USER_BASE..USER_LIMIT` is `0x400000..0x2400000`.
+`MAX_BIN_SIZE` (1 MiB) of code plus `USER_STACK_SIZE` (256 KiB) of stack, with a
+non-present guard page at the stack base (usable stack is `USER_STACK_SIZE - 4 KiB`); the whole
+window `USER_BASE..USER_LIMIT` is `0x400000..0x2400000`. Slot 0 is reserved for the
+legacy `0x41F000` arguments page and is never handed to a process; slots 1..24 are allocatable.
 **Rule 4.3.1a**: `elf::load_elf` MUST receive a `LoadRegion` and MUST reject the image before
 copying a byte when a `PT_LOAD` leaves the region, overlaps another segment, has
 `vaddr == 0`/overflows, or declares `filesz > memsz`. `R_X86_64_RELATIVE` targets MUST fall
@@ -252,18 +254,30 @@ All owned user frames and private page-table pages are returned to the buddy all
 to boot) MUST install the incoming thread's process root, or `KERNEL_PML4` for kernel/idle
 threads, before any APC or user memory access. Each CPU records the root actually installed.
 **Rule 4.3.6**: ELF/NXE loading MUST populate the target root explicitly (`load_elf_in_root`),
-apply page-granular W^X permissions, reserve a guard page below the stack and roll back the
-entire root on failure. `USER_SLOT`, heap, mmap, TEB and argument pages are private mappings.
-**Rule 4.3.7**: TLB shootdowns MUST be per-sender/generation-safe (no shared overwritten
-payload), ACK per target CPU, and frames MUST NOT return to the buddy allocator until the
-shootdown succeeds. A timeout quarantines the frames for retry.
+apply page permissions with NX on non-executable pages, reserve a guard page below the stack and
+roll back the entire root on failure. Relocations crossing a page boundary MUST translate/copy
+through both target pages (never a direct 8-byte write via the first physical alias).
+`USER_SLOT`, heap, mmap, TEB and argument pages are private mappings. Explicit-root loads MUST
+reject RWX segments and any 4 KiB page shared by W and X segments (`WxViolation`); the NXE/NXL
+linker scripts keep R/RX/RW segments page-separated, and stack/TEB/heap/mmap/data pages are NX.
+**Rule 4.3.7**: TLB shootdowns MUST be per-sender/generation-safe (a seqlock `seq` and
+per-target `ack_seq`; a late ACK from an old generation never satisfies the new one), ACK per
+target CPU, and frames MUST NOT return to the buddy allocator until the shootdown succeeds. A
+timeout quarantines the frames for retry. Root creation/destruction and kernel-PDE propagation
+MUST be serialized by the root registry lock; failed teardown MUST retain the EPROCESS and retry.
 **Rule 4.3.8**: NXL libraries map immutable pages shared read-only into each process root;
 writable segments (GOT, initialized data/BSS) are private initialized copies per process, and
-the dependency closure is mapped before returning exports. Data such as console state is never
-shared mutably between processes.
+the dependency closure is mapped before returning exports. Kernel templates live supervisor-only
+in `KERNEL_PML4` (no `PTE_USER`), and a failed template load releases its owned frames, symbols
+and registry slot. Data such as console state is never shared mutably between processes.
 **Rule 4.3.9**: Syscall user-memory copies MUST validate ownership and effective permissions
 (`PRESENT` + `USER_ACCESSIBLE` at every level, `WRITABLE` for writes) for every page of the
-range before copying, under `SCHEDULER -> USER_MEMORY_LOCK` and with SMAP allow-windows.
+range including the final byte before copying, under `SCHEDULER -> USER_MEMORY_LOCK` and with
+SMAP allow-windows. Output buffers are validated writable before side effects.
+**Rule 4.3.10**: Section views (`SectionManager`) MUST record `owner_pid` and owning physical
+`root`, live in `SECTION_VIEW_BASE..+SECTION_VIEW_SIZE` (separate from ordinary VMAs), unmap only
+through that explicit root (never the currently active root), reject unmapping by a different
+owner/root, and drop their metadata before `destroy_address_space` frees the root.
 
 ---
 
@@ -530,7 +544,8 @@ struct Event {
 - **Normal** (64 slots) — system events, keyboard, disk
 
 **Rule 9.2.2**: High queue is drained first. Normal queue is drained only when high is empty.
-**Rule 9.2.3**: Both queues are lock-free SPSC ring buffers. Push from IRQ context is safe.
+**Rule 9.2.3**: Queue ring/head/tail mutations are protected by `queue_lock` with local
+interrupts masked, so pushes from IRQ context and concurrent SMP producers/consumers are safe.
 **Rule 9.2.4**: If a queue is full, `push_event` returns `Err(())` (backpressure). The
 producer MUST handle this.
 
@@ -544,8 +559,9 @@ producer MUST handle this.
 
 **Rule 9.3.2**: No driver callback is executed in IRQ context. All callbacks run in
 kernel thread context (syscall return or idle loop).
-**Rule 9.3.3**: Recursive dispatch is forbidden. If `dispatch_pending` is called while
-dispatch is already in progress, it MUST return immediately.
+**Rule 9.3.3**: Dispatch is serialized across CPUs (`dispatch_lock`), and recursive dispatch is
+forbidden: if `dispatch_pending`/`dispatch_one` is called on the CPU that owns `dispatch_owner`,
+it MUST return immediately (0/false) instead of deadlocking.
 
 ### 9.4 Subscription
 

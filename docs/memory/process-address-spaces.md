@@ -49,23 +49,34 @@ Antes de esta migración el kernel usaba un único espacio de direcciones:
 ### Creación, NXE, pila y TEB
 
 - `create_process_from_ob_path` y el arranque de NeoInit crean una raíz nueva,
-  mapean la pila `USER_STACK_SIZE` con página de guarda inferior, la página
-  heredada de argumentos `0x41F000` y el TEB privado, y cargan el ELF con
-  `elf::load_elf_in_root`.
+  mapean la pila `USER_STACK_SIZE - PAGE_4K` (dejando una página de guarda no
+  presente en la base de la pila), la página heredada de argumentos `0x41F000`
+  y el TEB privado, y cargan el ELF con `elf::load_elf_in_root`.
+- El slot 0 de usuario (`USER_BASE..USER_BASE+USER_SLOT_SIZE`) queda reservado:
+  contiene la página legacy de argumentos `0x41F000` y nunca se asigna a una
+  imagen. Quedan 24 slots asignables (1..24) de los 25 que caben en la ventana.
 - `load_elf_in_root` valida todos los `PT_LOAD` y el `LoadRegion` antes de
   mapear/copiar, traduce cada VA al frame físico destino, aplica relocaciones
-  dentro de segmentos validados y fija permisos finales por página (union de
-  `PF_W`/`PF_X` con NX cuando corresponde).
+  dentro de segmentos validados (copiando por chunks si cruzan una página) y
+  fija permisos finales por página con NX en toda página no ejecutable.
+- Los scripts de enlazador de NXE (`libneodos/user.ld`) y NXL (`lib*-nxl/*.ld`)
+  alinean a 4 KiB los límites de segmentos R, RX y RW. El loader explícito
+  (`load_elf_in_root`) rechaza con `ElfLoadError::WxViolation` un segmento RWX
+  o dos segmentos W/X que compartan página; los artefactos reconstruidos y el
+  fixture NXL no tienen ninguna página `W+X`.
 - Un fallo de carga destruye la raíz completa y devuelve todos los frames; el
   fallback de arranque NeoInit -> NeoShell usa una raíz nueva y un buffer
   dimensionado por el tamaño real del inodo (#977).
-- El hilo inicial se crea suspendido; la raíz y el TEB se publican antes de
-  activarlo.
+- El hilo inicial se crea suspendido; la raíz, el TEB y `fs.nxl` se publican
+  antes de activarlo. Si mapear el NXL núcleo falla, el spawn falla y la raíz
+  se destruye.
 
 ### NXL
 
 - El catálogo global conserva la plantilla cargada una vez en la raíz maestra
-  (kernel) y sus símbolos/segmentos.
+  (kernel) y sus símbolos/segmentos. Las hojas de la plantilla se dejan solo
+  supervisores (sin `PTE_USER`) y el PDE del bloque NXL tampoco es accesible
+  desde Ring 3.
 - Al cargar una librería en un proceso se instancia en su raíz:
   - segmentos inmutables: se comparten los frames de la plantilla como solo
     lectura, con `PTE_SW_SHARED`;
@@ -73,6 +84,12 @@ Antes de esta migración el kernel usaba un único espacio de direcciones:
     proceso, con `PTE_SW_OWNED`;
   - se mapea la clausura de dependencias antes de resolver imports y se
     parchean las relocaciones en las páginas privadas del proceso.
+- Un fallo de carga de plantilla (ELF inválido, versión 0, error de símbolos o
+  imports) libera frames propios del slot, retira símbolos publicados, limpia
+  `NXL_MODULES` y vuelve a marcar el slot como libre.
+- `map_nxl_slot_into_root` es idempotente por páginas: si un intento falla a
+  medias, el siguiente completa las páginas que falten y vuelve a parchear los
+  imports, en lugar de asumir que la primera página basta.
 - `fs.nxl` se mapea en cada proceso nuevo; `sys_loadlib` resuelve y mapea la
   librería en la raíz activa. El estado mutable (por ejemplo el estado de
   consola) ya no se comparte entre procesos.
@@ -89,10 +106,15 @@ Antes de esta migración el kernel usaba un único espacio de direcciones:
 - `hal::write_cr3` registra la raíz realmente instalada por CPU
   (`vmm::ACTIVE_ROOT`), separada de la publicación lógica del scheduler.
 - El cambio de raíz ocurre antes de despachar APCs de syscall.
-- `free_eprocess_resources` destruye la raíz de forma idempotente; `kill_pid`
-  no libera recursos mientras la víctima ejecuta en otra CPU, y el tick puede
-  desalojar hilos `Terminated`, dejando el reciclado al reaper zombi cuando
-  ninguna CPU usa la raíz.
+- `free_eprocess_resources` destruye la raíz de forma idempotente y devuelve
+  `false` si alguna CPU aún la tiene instalada; en ese caso el EPROCESS/threads
+  se conservan y el zombie se reencola para reintentar (no se filtran handles ni
+  frames). `kill_pid` no libera recursos mientras la víctima ejecuta en otra
+  CPU, y el tick puede desalojar hilos `Terminated`, dejando el reciclado al
+  reaper zombi cuando ninguna CPU usa la raíz.
+- La creación de raíces y `propagate_kernel_pde` se serializan con el lock del
+  registro de roots, de modo que una raíz en construcción no pierde una
+  actualización de PDE kernel ni una raíz destruida recibe escrituras tardías.
 
 ### Heap, mmap, syscalls e invalidación TLB
 
@@ -101,19 +123,35 @@ Antes de esta migración el kernel usaba un único espacio de direcciones:
 - `sys_brk`, `mmap`, `munmap`, secciones y fallos de página operan sobre la
   raíz activa; `mmap_free_range` / `heap_free_range` desmapean primero, hacen
   shootdown y después liberan.
+- La ventana mmap se divide en mitades: `0x20000000..0x21000000` para VMAs
+  normales (`MMAP_USER_SIZE`) y `0x21000000..0x22000000` para vistas de sección
+  (`SECTION_VIEW_BASE`). Cada `SectionView` guarda `owner_pid` y `root`; el
+  desmapeo de secciones usa `unmap_mmap_range_in_root(root, ...)` explícitamente
+  (aunque esté activa otra raíz), `unmap_view` exige dueño/raíz y
+  `drop_views_for_root` elimina metadatos antes de destruir la raíz del proceso.
+- `EventBus` serializa `dispatch_pending`/`dispatch_one` entre CPUs con
+  `dispatch_lock` y detecta dispatch recursivo por CPU (devuelve 0/false);
+  `push_event`/`pop` usan `queue_lock` con interrupciones locales enmascaradas,
+  haciendo seguros los pushes desde IRQ y los productores/consumidores SMP.
 - Las copias de syscalls validan, por página y por byte, ownership y permisos
   efectivos de todos los niveles (`PRESENT|USER`, `WRITABLE` para escritura)
   antes de copiar; un fallo no deja escritura parcial.
 - TLB shootdown rediseñado por CPU emisora: cada slot tiene `start`, `end`,
-  `target_mask`, `ack_mask`; el receptor ACKea por bit de CPU. Un timeout no se
-  ignora: el frame se encola en `PENDING_FREES` y no vuelve al buddy hasta que
-  un shootdown posterior confirme la invalidación. Durante la validación SMP se
-  corrigieron dos bloqueos previos del camino de IPI: el campo destino del ICR
-  usaba el desplazamiento incorrecto (los IPIs dirigidos llegaban al APIC 0) y
+  `target_mask`, `seq` (seqlock: impar mientras se actualiza el rango, par
+  cuando está publicado) y `ack_seq` por CPU objetivo. Un ACK tardío de una
+  generación anterior nunca satisface la nueva. Un timeout no se ignora: el
+  frame se encola en `PENDING_FREES` y no vuelve al buddy hasta que un shootdown
+  posterior confirme la invalidación. Durante la validación SMP se corrigieron
+  dos bloqueos previos del camino de IPI: el campo destino del ICR usaba el
+  desplazamiento incorrecto (los IPIs dirigidos llegaban al APIC 0) y
   `raw_gs_write_u8`/`u16` escribían 32 bits, pisando `run_queue.active_bitmap`
   al fijar `need_resched` en un AP.
 - La destrucción de una raíz comprueba que ninguna CPU la tenga activa; además
   el cambio a `KERNEL_PML4` invalida la TLB local antes de liberar tablas.
+- Las copias de syscalls también validan el último byte del rango, porque un
+  límite de ownership (`heap_break`) puede caer dentro de una página.
+- `is_user_ptr_writable` se usa para buffers de salida (p. ej. `pipe`) antes de
+  crear handles, evitando efectos laterales si el buffer es solo lectura.
 
 ## Fases de migración
 
@@ -149,15 +187,37 @@ Tests añadidos en el kernel (todos en `neodev test`):
   y de otro slot.
 - `neodos04_copy_checks_every_page_and_write_permission`: copia entre páginas
   RW/RO, permisos efectivos y ausencia de escritura parcial.
+- `address_space_stack_has_guard_and_wx_pages`: página de guarda no presente,
+  pila RW+NX y página de datos NX.
+- `paging_user_slot_zero_reserved`: el asignador nunca entrega el slot 0.
+- `stress_syscall_ptr_checks_last_byte_past_break`: el último byte del rango no
+  puede cruzar `heap_break` dentro de la misma página.
+- `elf_root_copy_handles_page_boundary`: copia/relocalización que cruza dos
+  páginas físicas no contiguas escribe en ambas, no en un alias adyacente.
+- `elf_root_rejects_wx_pages`: rechaza segmentos RWX y páginas compartidas por
+  segmentos W y X; acepta cuando están separados por página.
+- `section_view_bound_to_owner_root`,
+  `section_view_unmaps_in_owner_root` y `section_drop_views_for_root`:
+  propiedad PID/raíz, desmapeo explícito en la raíz dueña y limpieza al salir.
+- `event_smp_dispatch_serialized`: stress SMP de push+dispatch concurrentes sin
+  eventos perdidos ni duplicados.
 - `stress_syscall_ptr_validation` y copias `neodos04_*` sobre raíz privada real.
 
 Resultados ejecutados con VirtualBox y la suite completa del repositorio:
 
 | Configuración | Kernel tests | Command tests | Shell tests |
 | --------------- | ------------ | ------------- | ----------- |
-| SMP1 (`cpus=1`) | 1377 passed | passed | passed |
-| SMP2 (`cpus=2`) | 1377 passed | passed | passed |
-| SMP4 (`cpus=4`) | 1377 passed | passed | passed |
+| SMP1 (`cpus=1`) | 1386 passed | passed | passed |
+| SMP2 (`cpus=2`) | 1386 passed | passed | passed |
+| SMP4 (`cpus=4`) | 1386 passed | passed | passed |
+
+Issues resueltas en la revisión:
+[#1128](https://github.com/NeoDOS-Project/NeoDOS/issues/1128) W^X estricto con
+segmentos ELF/NXL separados por página;
+[#1129](https://github.com/NeoDOS-Project/NeoDOS/issues/1129) vistas de sección
+ligadas a PID/raíz propietaria;
+[#1130](https://github.com/NeoDOS-Project/NeoDOS/issues/1130) serialización de
+`EventBus` entre CPUs. Tests: 1386 kernel + command + shell en SMP1/SMP2/SMP4.
 
 El arranque con 1/2/4 CPUs también valida la instalación de raíces en los APs y
 el cambio de contexto a procesos Ring 3 bajo carga concurrente.

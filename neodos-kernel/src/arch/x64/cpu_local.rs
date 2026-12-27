@@ -1095,6 +1095,32 @@ pub unsafe fn this_cpu_slab_cache_contains(cache_idx: usize, ptr: *mut u8) -> bo
     false
 }
 
+/// Is `ptr` in the hot cache of ANY online/allocated CPU?  Used by the slab
+/// FREE_BAD audit to catch a double free migrated to another CPU: the object
+/// may sit in that CPU's hot cache without being in the page free list.
+pub unsafe fn any_cpu_slab_cache_contains(cache_idx: usize, ptr: *mut u8) -> Option<u32> {
+    if cache_idx >= NUM_SLAB_CACHES {
+        return None;
+    }
+    for cpu in 0..MAX_CPUS {
+        let page = crate::arch::x64::cpu_local::KPRCB_PAGES[cpu];
+        if page == 0 {
+            continue;
+        }
+        let count_addr = (page + slab_free_count_offset(cache_idx) as u64) as *const u16;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let count = core::ptr::read_volatile(count_addr) as usize;
+        let n = count.min(SLAB_BATCH_SIZE_USIZE);
+        for i in 0..n {
+            let elem_addr = (page + slab_free_list_elem_offset(cache_idx, i) as u64) as *const u64;
+            if core::ptr::read_volatile(elem_addr) == ptr as u64 {
+                return Some(cpu as u32);
+            }
+        }
+    }
+    None
+}
+
 /// Get the per-CPU slab cache `head` pointer for a given cache index.
 #[inline(always)]
 pub unsafe fn this_cpu_slab_head(cache_idx: usize) -> *mut u8 {

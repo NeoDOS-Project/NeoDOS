@@ -1822,6 +1822,94 @@ fn run_storage_probe() -> u32 {
     0
 }
 
+/// #945: SMP remote-termination probe.
+///
+/// `SMPKILL` creates a Ring-3 victim (`cmdtest KILLSPIN`) that spins without
+/// syscalls, yields until the child is scheduled (ObWait activates it), then
+/// terminates it through `ObSetInfo(ProcessTerminate)` and verifies that the
+/// process object signals completion. Works on SMP>=2 (victim can run on a
+/// different CPU); on 1 CPU it still exercises the non-running kill path.
+const SMP_KILL_ARG: &[u8] = b"SMPKILL";
+const KILL_SPIN_ARG: &[u8] = b"KILLSPIN";
+
+fn run_kill_spin_victim() -> u32 {
+    write_str(b"[KILLSPIN] victim running pid=");
+    write_i64(syscall::sys_getpid() as i64);
+    write_str(b"\r\n");
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn run_smp_kill_probe() -> u32 {
+    write_str(b"[SMPKILL] start\r\n");
+    const VICTIM_PATH: &str = "\\Global\\FileSystem\\C:\\Programs\\cmdtest.nxe";
+    let attrs = 0xFFu64 | (0xFFu64 << 8) | (0xFFu64 << 16);
+    libneodos::args::write_args(KILL_SPIN_ARG);
+    let fd = match syscall::sys_ob_create(
+        VICTIM_PATH,
+        syscall::ob_type::PROCESS,
+        None,
+        attrs,
+    ) {
+        Ok(fd) => fd,
+        Err(e) => {
+            libneodos::args::write_args(b"");
+            write_str(b"[SMPKILL] FAIL create error ");
+            write_i64(e);
+            write_str(b"\r\n");
+            return 1;
+        }
+    };
+    libneodos::args::write_args(b"");
+    // ObWait is the hand-off that activates the suspended child. The timeout
+    // must expire while the victim keeps spinning in Ring 3.
+    match syscall::sys_ob_wait_timeout(fd, 50) {
+        Err(e) if e == syscall::ETIMEDOUT => {}
+        Err(e) => {
+            write_str(b"[SMPKILL] FAIL activation wait error ");
+            write_i64(e);
+            write_str(b"\r\n");
+            let _ = syscall::sys_close(fd);
+            return 1;
+        }
+        Ok(()) => {
+            write_str(b"[SMPKILL] FAIL victim exited before terminate\r\n");
+            let _ = syscall::sys_close(fd);
+            return 1;
+        }
+    }
+    // Give the scheduler a chance to run the victim on another CPU.
+    for _ in 0..4 {
+        syscall::sys_yield();
+    }
+    if let Err(e) = syscall::sys_ob_set_info(
+        fd,
+        syscall::ObSetInfoClass::ProcessTerminate,
+        &[],
+    ) {
+        write_str(b"[SMPKILL] FAIL ProcessTerminate error ");
+        write_i64(e);
+        write_str(b"\r\n");
+        let _ = syscall::sys_close(fd);
+        return 1;
+    }
+    match syscall::sys_ob_wait_timeout(fd, 2000) {
+        Ok(()) => {
+            let _ = syscall::sys_close(fd);
+            write_str(b"[SMPKILL] PASS remote Ring-3 victim terminated\r\n");
+            0
+        }
+        Err(e) => {
+            write_str(b"[SMPKILL] FAIL victim did not finish: ");
+            write_i64(e);
+            write_str(b"\r\n");
+            let _ = syscall::sys_close(fd);
+            1
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
@@ -1833,6 +1921,12 @@ pub extern "C" fn _start() -> ! {
 
     // AUDIT-001 / #809: dedicated E2E mode (see NeoInit's NEMAUTH spawns).
     let raw_args = libneodos::args::read_args();
+    if libneodos::args::trim_ascii(&raw_args) == SMP_KILL_ARG {
+        syscall::sys_exit(run_smp_kill_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == KILL_SPIN_ARG {
+        syscall::sys_exit(run_kill_spin_victim());
+    }
     if libneodos::args::trim_ascii(&raw_args) == NEM_AUTH_ARG {
         syscall::sys_exit(run_nem_auth_probe());
     }
