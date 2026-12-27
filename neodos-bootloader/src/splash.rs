@@ -9,7 +9,7 @@
 use alloc::vec::Vec;
 use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput};
 
-use crate::{FramebufferInfo, FB_FLAG_SPLASH_ACTIVE};
+use libboot_abi::{FramebufferInfo, FB_FLAG_SPLASH_ACTIVE};
 
 pub const LOGO_WIDTH: usize = 320;
 pub const LOGO_HEIGHT: usize = 212;
@@ -48,7 +48,16 @@ pub fn render(gop: &mut GraphicsOutput, fb_info: &mut FramebufferInfo) -> bool {
         return false;
     };
 
-    let mut pixels: Vec<BltPixel> = Vec::with_capacity(LOGO_WIDTH * LOGO_HEIGHT);
+    // Fallible allocation: the splash is optional, so OOM must degrade to the
+    // normal graphical console instead of aborting the bootloader.
+    let mut pixels: Vec<BltPixel> = Vec::new();
+    if pixels
+        .try_reserve_exact(LOGO_WIDTH * LOGO_HEIGHT)
+        .is_err()
+    {
+        log::warn!("[!] Boot splash: cannot allocate logo buffer; using console boot");
+        return false;
+    }
     for px in LOGO_BGRX.chunks_exact(4) {
         // Asset layout: B, G, R, X. BltPixel::new takes (r, g, b).
         pixels.push(BltPixel::new(px[2], px[1], px[0]));

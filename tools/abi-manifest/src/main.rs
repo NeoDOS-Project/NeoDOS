@@ -8,6 +8,7 @@
 //! - Ob types and info classes: `neodos-kernel/src/object/types.rs`
 //! - NEM ABI: `neodos-kernel/src/drivers/nem/format.rs`
 //! - syscall ABI version: `libneodos/src/export.rs`
+//! - boot ABI: `libboot-abi/src/lib.rs`
 //! - kernel version: `neodos-kernel/Cargo.toml`
 //!
 //! Usage:
@@ -97,6 +98,7 @@ fn generate(root: &Path) -> Result<String, String> {
     let types_src = read(root, "neodos-kernel/src/object/types.rs")?;
     let nem_src = read(root, "neodos-kernel/src/drivers/nem/format.rs")?;
     let export_src = read(root, "libneodos/src/export.rs")?;
+    let boot_abi_src = read(root, "libboot-abi/src/lib.rs")?;
     let kernel_cargo = read(root, "neodos-kernel/Cargo.toml")?;
 
     let mut syscalls = parse_syscalls(&syscall_src)?;
@@ -111,6 +113,11 @@ fn generate(root: &Path) -> Result<String, String> {
     let nem_target = parse_u16_const(&nem_src, "ABI_TARGET")?;
     let nem_max = parse_u16_const(&nem_src, "ABI_MAX_VALID")?;
     let nem_format = parse_u32_const(&nem_src, "NEM_VERSION_3")?;
+    let boot_abi_version = parse_u32_const(&boot_abi_src, "BOOT_ABI_VERSION")?;
+    let boot_abi_magic = parse_u32_const(&boot_abi_src, "BOOTINFO_MAGIC")?;
+    let boot_struct_size = parse_u32_const(&boot_abi_src, "BOOTINFO_STRUCT_SIZE")?;
+    let boot_fb_size = parse_u32_const(&boot_abi_src, "FRAMEBUFFER_INFO_SIZE")?;
+    let boot_marker_section = parse_str_const(&boot_abi_src, "KERNEL_BOOT_MARKER_SECTION")?;
     let kernel_version = parse_package_version(&kernel_cargo)?;
 
     let mut out = String::new();
@@ -128,7 +135,17 @@ fn generate(root: &Path) -> Result<String, String> {
     out.push_str(&format!("      \"target\": {nem_target},\n"));
     out.push_str(&format!("      \"max\": {nem_max}\n"));
     out.push_str("    },\n");
-    out.push_str(&format!("    \"nem_format\": {nem_format}\n"));
+    out.push_str(&format!("    \"nem_format\": {nem_format},\n"));
+    out.push_str("    \"boot\": {\n");
+    out.push_str(&format!("      \"version\": {boot_abi_version},\n"));
+    out.push_str(&format!("      \"magic\": {boot_abi_magic},\n"));
+    out.push_str(&format!("      \"struct_size\": {boot_struct_size},\n"));
+    out.push_str(&format!("      \"framebuffer_size\": {boot_fb_size},\n"));
+    out.push_str(&format!(
+        "      \"marker_section\": \"{}\"\n",
+        escape(&boot_marker_section)
+    ));
+    out.push_str("    }\n");
     out.push_str("  },\n");
     out.push_str("  \"counts\": {\n");
     out.push_str(&format!("    \"syscalls\": {},\n", syscalls.len()));
@@ -311,9 +328,29 @@ fn parse_u32_const(src: &str, name: &str) -> Result<u32, String> {
         .next()
         .ok_or_else(|| format!("constant {name} has no value"))?
         .trim();
-    value
-        .parse::<u32>()
-        .map_err(|e| format!("constant {name} is not a u32: {e}"))
+    let raw = value.replace('_', "");
+    let parsed = if let Some(hex) = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16)
+    } else {
+        raw.parse::<u32>()
+    };
+    parsed.map_err(|e| format!("constant {name} is not a u32: {e}"))
+}
+
+fn parse_str_const(src: &str, name: &str) -> Result<String, String> {
+    let marker = format!("{name}: &str = \"");
+    let start = src
+        .find(&marker)
+        .ok_or_else(|| format!("constant {name} not found"))?
+        + marker.len();
+    let value = src[start..]
+        .split('"')
+        .next()
+        .ok_or_else(|| format!("constant {name} has no value"))?;
+    Ok(value.to_string())
 }
 
 fn parse_u16_const(src: &str, name: &str) -> Result<u16, String> {
@@ -396,5 +433,15 @@ pub enum ObType {
         let src = "pub const ABI_VERSION: u32 = 8;\npub const ABI_MIN_VALID: u16 = 1;";
         assert_eq!(parse_u32_const(src, "ABI_VERSION").unwrap(), 8);
         assert_eq!(parse_u16_const(src, "ABI_MIN_VALID").unwrap(), 1);
+    }
+
+    #[test]
+    fn parses_hex_and_string_constants() {
+        let src = "pub const BOOTINFO_MAGIC: u32 = 0x4E44_4F53;\npub const KERNEL_BOOT_MARKER_SECTION: &str = \".neodos.boot\";";
+        assert_eq!(parse_u32_const(src, "BOOTINFO_MAGIC").unwrap(), 0x4E44_4F53);
+        assert_eq!(
+            parse_str_const(src, "KERNEL_BOOT_MARKER_SECTION").unwrap(),
+            ".neodos.boot"
+        );
     }
 }
