@@ -137,9 +137,13 @@ pub fn register_tests() {
         test_true!(fb.is_valid());
     });
 
+    #[repr(align(64))]
+    struct TestFb([u32; 32]);
+    static mut TEST_FB: TestFb = TestFb([0; 32]);
+
     test_case!("framebuffer_put_pixel_edge_and_invalid_no_oob", {
-        let frame = crate::memory::allocate_frame().expect("frame");
-        unsafe { core::ptr::write_bytes(frame as *mut u8, 0, 4096); }
+        let frame = unsafe { core::ptr::addr_of_mut!(TEST_FB.0) as u64 };
+        unsafe { core::ptr::write_bytes(frame as *mut u8, 0, 128); }
         // Valid 32-bpp surface: pixel (7,1) is the last u32 of 64 bytes.
         let fb = FramebufferInfo {
             base_address: frame, size: 64, width: 8, height: 2, stride: 8,
@@ -168,7 +172,6 @@ pub fn register_tests() {
         bad_r.clear(0x12345678);
         let after_clear = unsafe { core::ptr::read_volatile(canary_addr) };
         test_eq!(after_clear, 0xDEADBEEF);
-        crate::memory::free_frame(frame);
     });
 }
 
