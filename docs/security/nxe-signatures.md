@@ -160,11 +160,14 @@ retroactively invalidate a running process, only future loads.
 # Build the NXE normally (no metadata note is required)
 neodev build --image
 
-# Sign in place with the default development key
-tools/nxesig sign C:\path\app.nxe
+# Generate a fresh release seed (OS randomness, never the public dev seed)
+tools/nxesig keygen
 
 # Sign with a release seed (64 hex chars) and keep the original
 tools/nxesig sign app.nxe --key "$NXE_SEED" --output app.signed.nxe
+
+# Local development only: explicitly opt into the public development seed
+tools/nxesig sign C:\path\app.nxe --dev-key
 
 # Verify with one or more public keys
 tools/nxesig verify app.nxe --key <hex-pubkey>
@@ -172,9 +175,15 @@ tools/nxesig verify app.nxe --key <hex-pubkey>
 # Inspect the note and tags
 tools/nxesig info app.nxe
 
-# Derive the public key from a seed
+# Derive the public key from a known seed
 tools/nxesig keygen --seed "$NXE_SEED"
 ```
+
+`sign` requires an explicit key (`--key`, `--key-file`, or `--dev-key`); it
+never falls back to the development seed silently. The 64-byte signature hole
+must lie outside every `PT_LOAD` file range, otherwise verification rejects the
+image as structurally malformed (`SignatureInsideLoad`) even under `off`/`warn`
+policy. Provisioning the public development key under `NxeKeys` logs a warning.
 
 `sign` appends the note when it is missing or rewrites the existing
 `.note.neodos` section header, then writes the 64 signature bytes. The input

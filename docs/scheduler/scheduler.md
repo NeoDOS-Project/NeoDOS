@@ -122,7 +122,11 @@ fast path. The boot thread (TID 0) is never enqueued; the global priority scan
 remains the fairness backstop for threads not present in a per-CPU queue.
 
 **Ring 3 threads** (`add_ring3_process`) DO enqueue themselves. This sends an
-IPI to the target CPU on SMP systems, notifying it of new work.
+`IPI_RESCHEDULE` to the target CPU on SMP systems. The IPI handler marks the
+CPU for reschedule and, when the target is running its idle thread, publishes
+the idle thread `Ready` with a zero slice so the next timer tick (<=1 ms)
+takes the idle-preemption path instead of waiting for the 10-tick idle slice
+to expire.
 
 ---
 
@@ -147,7 +151,7 @@ pub const IDLE_TIME_SLICE: u16 = 10;   // idle thread: brief CPU then yield
 
 ### `schedule()`
 
-1. Increment `schedule_count` (for idle boost backstop)
+1. Increment `schedule_count` (diagnostic counter; the backstops are the global priority scan and aging — there is no periodic forced-idle rule)
 2. **Run queue**: `try_dequeue_local()` → O(1) bitmap pick from this CPU's
    priority sub-queues, gated by `highest_ready_priority()` (#382)
 3. **Work stealing**: `try_work_steal()` → steal from a remote CPU priority queue

@@ -263,8 +263,20 @@ linker scripts keep R/RX/RW segments page-separated, and stack/TEB/heap/mmap/dat
 **Rule 4.3.7**: TLB shootdowns MUST be per-sender/generation-safe (a seqlock `seq` and
 per-target `ack_seq`; a late ACK from an old generation never satisfies the new one), ACK per
 target CPU, and frames MUST NOT return to the buddy allocator until the shootdown succeeds. A
-timeout quarantines the frames for retry. Root creation/destruction and kernel-PDE propagation
-MUST be serialized by the root registry lock; failed teardown MUST retain the EPROCESS and retry.
+timeout quarantines the frames for retry; the BSP idle loop retries quarantined shootdowns
+periodically. The shootdown wait re-enables interrupts when it was entered with IF=0 so
+concurrent shootdowns cannot deadlock on undelivered IPIs, and restores IF before returning.
+The VMM metadata locks (`ROOTS`, `PAGE_TABLE_LOCK`, `SPLIT_LOCK`, `PENDING_FREES`,
+`SECTION_MANAGER`, `FAULT_LOCK`) MUST be IRQ-safe (IF saved/restored on acquire/release) and
+MUST NOT be held across a shootdown wait. Root creation/destruction, explicit-root walks and
+kernel-PDE propagation MUST be serialized by `PAGE_TABLE_LOCK` (and the root registry lock);
+failed teardown MUST retain the EPROCESS and retry. Demand-paging population (heap, mmap,
+TEB, file-backed mmap) MUST re-check the existing PTE under `FAULT_LOCK` and revalidate the
+VMA/heap range after mapping so concurrent faults or munmap/brk cannot duplicate or leak a
+frame. Present->present kernel remaps and unmaps MUST propagate shootdown failure (roll back
+for `map_kernel_page`/`unmap_kernel_page`/`split_kernel_2mb_page`, quarantine frames for
+`release_owned_pages_in_root`), and local invalidation MUST only run when the target root is
+the active root.
 **Rule 4.3.8**: NXL libraries map immutable pages shared read-only into each process root;
 writable segments (GOT, initialized data/BSS) are private initialized copies per process, and
 the dependency closure is mapped before returning exports. Kernel templates live supervisor-only
@@ -274,10 +286,16 @@ and registry slot. Data such as console state is never shared mutably between pr
 (`PRESENT` + `USER_ACCESSIBLE` at every level, `WRITABLE` for writes) for every page of the
 range including the final byte before copying, under `SCHEDULER -> USER_MEMORY_LOCK` and with
 SMAP allow-windows. Output buffers are validated writable before side effects.
-**Rule 4.3.10**: Section views (`SectionManager`) MUST record `owner_pid` and owning physical
-`root`, live in `SECTION_VIEW_BASE..+SECTION_VIEW_SIZE` (separate from ordinary VMAs), unmap only
-through that explicit root (never the currently active root), reject unmapping by a different
-owner/root, and drop their metadata before `destroy_address_space` frees the root.
+**Rule 4.3.10**: Section objects MUST own their shared backing frames (one allocation shared by
+every view, mapped with `PTE_SW_SHARED`, freed once when the section is destroyed); views use
+the section's `prot` (`WRITABLE` only for read/write sections) and reuse freed VA holes in
+`SECTION_VIEW_BASE..+SECTION_VIEW_SIZE` rather than a monotonic cursor. Section objects carry a
+creator/admin DACL and `SectionMapView`/`SectionUnmapView` MUST enforce both the handle's
+granted access and the live DACL (RW maps require write). Each view records `owner_pid` and the
+owning physical `root`, unmaps only through that explicit root (never the currently active
+root), rejects unmapping by a different owner/root, and drops its metadata before
+`destroy_address_space` frees the root. A sentinel id prevents a failed create from freeing a
+live section slot 0.
 
 ---
 
