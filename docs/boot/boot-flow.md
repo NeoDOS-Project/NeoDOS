@@ -32,7 +32,7 @@ UEFI firmware (OVMF for QEMU) parses the GPT, finds the ESP (FAT32), and loads
 pub struct BootInfo {
     pub magic: u32,                    // 0x4E444F53 ("NDOS")
     pub version: u32,                  // bootloader version code
-    pub fb_info: FramebufferInfo,      // base_address, size, width, height, stride
+    pub fb_info: FramebufferInfo,      // base_address, size, width, height, stride, bpp, format
     pub memory_map_addr: u64,          // physical address of UEFI memory map
     pub memory_map_size: u64,          // total size in bytes
     pub memory_map_desc_size: u64,     // size of each descriptor

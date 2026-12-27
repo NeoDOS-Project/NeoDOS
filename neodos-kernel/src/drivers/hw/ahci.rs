@@ -11,9 +11,10 @@ use crate::log::LogSubsys;
 /// Saved AHCI port info so we can reclaim the port after NEM AHCI driver overrides it.
 /// Stores (abar, port, clb, fb) — the DMA buffer addresses needed to restore the port.
 static BOOT_AHCI_PORTS: spin::Mutex<[Option<(u64, usize, u32, u32)>; MAX_PORTS]> =
-    spin::Mutex::new([None, None]);
+    spin::Mutex::new([None; MAX_PORTS]);
 
-const MAX_PORTS: usize = 2;
+/// AHCI implements up to 32 ports (HBA_PI bits 0..31); scan them all (#1020).
+const MAX_PORTS: usize = 32;
 const MAX_CMD_SLOTS: usize = 32;
 const MAX_PRD_ENTRIES: usize = 8;
 const DMA_BUF_SIZE: usize = 4096;
@@ -380,23 +381,73 @@ impl BootAhci {
         }
     }
 
-    /// First active ATA/ATAPI port, optionally skipping the boot port.
+    /// Read PxSIG with the port command engine stopped (AHCI spec: PxSIG is
+    /// only valid while PxCMD.ST=0).  Restores the previous PxCMD state for
+    /// ports that were running before the probe.  (#1020)
+    fn read_port_signature(abar: u64, port: usize) -> u32 {
+        let cmd = port_read32(abar, port, PORT_CMD);
+        let was_running = (cmd & (CMD_ST | CMD_FRE)) != 0;
+        if was_running {
+            port_write32(abar, port, PORT_CMD, cmd & !(CMD_ST | CMD_FRE));
+            for _ in 0..10_000 {
+                let c = port_read32(abar, port, PORT_CMD);
+                if (c & (CMD_CR | CMD_FR)) == 0 { break; }
+                core::hint::spin_loop();
+            }
+        }
+        let sig = port_read32(abar, port, PORT_SIG);
+        if was_running {
+            port_write32(abar, port, PORT_CMD, cmd);
+        }
+        sig
+    }
+
+    /// First active SATA ATA port (ATAPI devices are deliberately ignored
+    /// because the boot block-device path only implements ATA DMA), optionally
+    /// skipping a port already claimed by the boot stub.  Scans all 32
+    /// possible ports from HBA_PI (#1020).
     fn active_port(abar: u64, skip: Option<usize>) -> Option<usize> {
         let pi = mmio_read32(abar, HBA_PI);
         for p in 0..MAX_PORTS {
-            if skip == Some(p) || (pi & (1 << p)) == 0 {
+            if skip == Some(p) || (pi & (1u32 << p)) == 0 {
                 continue;
             }
             let ssts = port_read32(abar, p, PORT_SSTS);
             if (ssts & 0x0F) != 0x03 {
                 continue;
             }
-            let sig = port_read32(abar, p, PORT_SIG);
-            if sig == SATA_SIG_ATA || sig == SATA_SIG_ATAPI {
+            let sig = Self::read_port_signature(abar, p);
+            // Prefer real SATA disks; an ATAPI CD-ROM in an earlier port must
+            // never shadow the disk (dma_xfer only supports ATA).
+            if sig == SATA_SIG_ATA {
                 return Some(p);
             }
         }
         None
+    }
+
+    fn build_ncq_cfis(lba: u64, count: u8, tag: u8, is_write: bool) -> Result<[u8; 64], ()> {
+        if count == 0 || count > 8 || tag >= NCQ_MAX_TAGS as u8 {
+            return Err(());
+        }
+        let mut cfis = [0u8; 64];
+        cfis[0] = 0x27;
+        cfis[1] = 0x80;
+        cfis[2] = if is_write { ATA_CMD_WRITE_FPDMA_QUEUED } else { ATA_CMD_READ_FPDMA_QUEUED };
+        cfis[4] = (lba & 0xFF) as u8;
+        cfis[5] = ((lba >> 8) & 0xFF) as u8;
+        cfis[6] = ((lba >> 16) & 0xFF) as u8;
+        cfis[7] = 0x40; // LBA mode
+        cfis[8] = ((lba >> 24) & 0xFF) as u8;
+        cfis[9] = ((lba >> 32) & 0xFF) as u8;
+        cfis[10] = ((lba >> 40) & 0xFF) as u8;
+        // ACS-4 FPDMA QUEUED: Features (byte 3, exp byte 11) carries the
+        // sector count; Sector Count (byte 12) bits [7:3] carry the NCQ tag.
+        cfis[3] = count;
+        cfis[11] = 0;
+        cfis[12] = tag << 3;
+        cfis[13] = 0;
+        Ok(cfis)
     }
 
     /// Bring up one port and return a block device for it. Buffers are
@@ -496,7 +547,7 @@ impl BootAhci {
     /// broken after `reclaim_ahci_port` (#1118).
     pub fn boot_ports() -> [Option<usize>; MAX_PORTS] {
         let ports = BOOT_AHCI_PORTS.lock();
-        [ports[0].map(|p| p.1), ports[1].map(|p| p.1)]
+        core::array::from_fn(|i| ports[i].map(|p| p.1))
     }
 
     /// Reclaim the AHCI port after a NEM AHCI driver overrides PORT_CLB/PORT_FB.
@@ -804,6 +855,13 @@ impl BootAhci {
         }
 
         let batch_size = cmds.len().min(NCQ_MAX_TAGS);
+        // Validate all commands before programming the engine (#1023): count
+        // 1..=8 sectors fits the 4 KiB per-tag DMA buffer, and buf must exist.
+        for &(_, count, buf, _) in cmds.iter().take(batch_size) {
+            if count == 0 || count > 8 || buf.is_null() {
+                return 0;
+            }
+        }
         let port = self.port;
         let abar = self.abar;
         let mut ci_mask: u32 = 0;
@@ -820,26 +878,10 @@ impl BootAhci {
                 let ncq_ct = &mut *self.ncq_cmd_tables.add(tag as usize);
                 let ncq_ct_inner = &mut ncq_ct.0;
 
-                ncq_ct_inner.cfis = [0; 64];
-                ncq_ct_inner.cfis[0] = 0x27;
-                ncq_ct_inner.cfis[1] = 0x80; // C=1 (command FIS)
-                if is_write {
-                    ncq_ct_inner.cfis[2] = ATA_CMD_WRITE_FPDMA_QUEUED;
-                } else {
-                    ncq_ct_inner.cfis[2] = ATA_CMD_READ_FPDMA_QUEUED;
-                }
-                ncq_ct_inner.cfis[4] = (abs_lba & 0xFF) as u8;
-                ncq_ct_inner.cfis[5] = ((abs_lba >> 8) & 0xFF) as u8;
-                ncq_ct_inner.cfis[6] = ((abs_lba >> 16) & 0xFF) as u8;
-                ncq_ct_inner.cfis[7] = 0x40; // LBA bit
-                ncq_ct_inner.cfis[8] = ((abs_lba >> 24) & 0xFF) as u8;
-                ncq_ct_inner.cfis[9] = ((abs_lba >> 32) & 0xFF) as u8;
-                ncq_ct_inner.cfis[10] = ((abs_lba >> 40) & 0xFF) as u8;
-                // NCQ tag in sector count register bits [4:0], FUA in bit 7
-                ncq_ct_inner.cfis[12] = tag << 3;
-                ncq_ct_inner.cfis[13] = 0; // sector count exp
-                // NCQ auxiliary: features_exp = tag >> 3 (for tags > 7)
-                ncq_ct_inner.cfis[3] = tag >> 3;
+                ncq_ct_inner.cfis = match Self::build_ncq_cfis(abs_lba, count, tag, is_write) {
+                    Ok(cfis) => cfis,
+                    Err(_) => return 0,
+                };
 
                 // Per-slot DMA buffer
                 let slot_dma = self.ncq_dma_bufs.add(NCQ_SLOT_BUF_SIZE * tag as usize);
@@ -1100,5 +1142,65 @@ pub fn register_tests() {
         // More than the 4 KiB bounce buffer is rejected.
         test_true!(validated_xfer_len(9, 4608).is_err());
         test_eq!(validated_xfer_len(2, 1024).unwrap(), 1024);
+    });
+
+    #[repr(align(4096))]
+    struct FakeAhci([u8; 0x2000]);
+    static mut FAKE_AHCI: FakeAhci = FakeAhci([0; 0x2000]);
+
+    fn fake_reset() -> u64 {
+        let base = unsafe { core::ptr::addr_of_mut!(FAKE_AHCI.0) as u64 };
+        unsafe { core::ptr::write_bytes(base as *mut u8, 0, 0x2000); }
+        base
+    }
+    fn fake_wr(base: u64, off: u64, val: u32) {
+        unsafe { core::ptr::write_volatile((base + off) as *mut u32, val); }
+    }
+    fn fake_port(base: u64, port: usize, reg: u64, val: u32) {
+        fake_wr(base, PORT_REG_BASE + (port as u64) * PORT_STRIDE + reg, val);
+    }
+
+    test_case!("ahci_probe_skips_atapi_and_scans_all_ports", {
+        let base = fake_reset();
+        // Ports 0 (ATAPI), 2 (ATA) and 31 (ATA) implemented.
+        fake_wr(base, HBA_PI, (1 << 0) | (1 << 2) | (1 << 31));
+        for p in [0usize, 2, 31] {
+            fake_port(base, p, PORT_SSTS, 0x03); // DET=3 link up
+        }
+        fake_port(base, 0, PORT_SIG, SATA_SIG_ATAPI);
+        fake_port(base, 2, PORT_SIG, SATA_SIG_ATA);
+        fake_port(base, 31, PORT_SIG, SATA_SIG_ATA);
+        // Port 2 runs before probe; read_port_signature must stop and restore.
+        fake_port(base, 2, PORT_CMD, CMD_ST | CMD_FRE);
+        test_eq!(BootAhci::active_port(base, None), Some(2));
+        test_eq!(port_read32(base, 2, PORT_CMD), CMD_ST | CMD_FRE);
+        // Skipping the boot port finds the disk in port 31 (>=2).
+        test_eq!(BootAhci::active_port(base, Some(2)), Some(31));
+        // ATAPI alone yields None (never select an unusable device).
+        fake_port(base, 31, PORT_SIG, SATA_SIG_ATAPI);
+        test_eq!(BootAhci::active_port(base, Some(2)), None);
+        // Offline port is ignored even if its signature looks like ATA.
+        fake_port(base, 31, PORT_SSTS, 0);
+    });
+
+    test_case!("ahci_ncq_fis_encodes_count_and_tag", {
+        let cfis = BootAhci::build_ncq_cfis(0x11_2233_4455, 8, 5, false).unwrap();
+        test_eq!(cfis[2], ATA_CMD_READ_FPDMA_QUEUED);
+        test_eq!(cfis[3], 8);
+        test_eq!(cfis[11], 0);
+        test_eq!(cfis[12], 5 << 3);
+        test_eq!(cfis[13], 0);
+        test_eq!(cfis[4], 0x55);
+        test_eq!(cfis[5], 0x44);
+        test_eq!(cfis[6], 0x33);
+        test_eq!(cfis[8], 0x22);
+        test_eq!(cfis[9], 0x11);
+        let wr = BootAhci::build_ncq_cfis(0, 1, 31, true).unwrap();
+        test_eq!(wr[2], ATA_CMD_WRITE_FPDMA_QUEUED);
+        test_eq!(wr[3], 1);
+        test_eq!(wr[12], 31 << 3);
+        test_true!(BootAhci::build_ncq_cfis(0, 0, 0, false).is_err());
+        test_true!(BootAhci::build_ncq_cfis(0, 9, 0, false).is_err());
+        test_true!(BootAhci::build_ncq_cfis(0, 1, 32, false).is_err());
     });
 }
