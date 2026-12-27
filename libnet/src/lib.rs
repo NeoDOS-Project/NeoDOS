@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use libneodos::loadlib;
 
 const EXPORT_TABLE_OFFSET: u64 = 0x00;
+pub const NET_ABI_VERSION: u32 = 1;
 
 static NET_BASE: AtomicU64 = AtomicU64::new(0);
 
@@ -63,20 +64,32 @@ pub struct NetAbiTable {
     _reserved: [u64; 3],
 }
 
+fn table_at(base: u64) -> Option<&'static NetAbiTable> {
+    let table = unsafe { &*((base + EXPORT_TABLE_OFFSET) as *const NetAbiTable) };
+    if table.version == NET_ABI_VERSION {
+        Some(table)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn get_table() -> Option<&'static NetAbiTable> {
     let base = NET_BASE.load(Ordering::Relaxed);
     if base != 0 {
-        return Some(unsafe { &*((base + EXPORT_TABLE_OFFSET) as *const NetAbiTable) });
+        return table_at(base);
     }
     // Path from the Registry (KnownDlls-style) with fallback (libneodos::nxl).
     let mut pbuf = [0u8; 260];
     let n = libneodos::nxl::library_path("net", &mut pbuf)?;
     let path = core::str::from_utf8(&pbuf[..n]).ok()?;
     match loadlib(path) {
-        Ok(base) => {
-            NET_BASE.store(base, Ordering::Relaxed);
-            Some(unsafe { &*((base + EXPORT_TABLE_OFFSET) as *const NetAbiTable) })
-        }
+        Ok(base) => match table_at(base) {
+            Some(table) => {
+                NET_BASE.store(base, Ordering::Relaxed);
+                Some(table)
+            }
+            None => None,
+        },
         Err(_) => None,
     }
 }

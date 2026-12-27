@@ -451,6 +451,13 @@ pub(super) fn handler_cm_delete_key(regs: Registers) -> u64 {
 pub(super) fn handler_cm_flush_key(regs: Registers) -> u64 {
     let fd = regs.rbx as u8;
 
+    // A hive flush persists every dirty key in the hive (including Services);
+    // non-admin callers must not be able to force persistence of changes they
+    // would not otherwise be authorized to make (#937).
+    if !crate::syscall::is_current_admin() {
+        return err_to_u64(SyscallError::Perm);
+    }
+
     let entry = current_handle_entry(fd);
     if !entry.is_open() {
         return err_to_u64(SyscallError::BadF);

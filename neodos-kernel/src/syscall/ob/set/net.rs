@@ -48,7 +48,7 @@ fn is_network_info_handle(entry: crate::handle::HandleEntry) -> bool {
 /// Dispatch the `net` info classes.
 pub(super) fn dispatch(
     info_class: u32,
-    _fd: u8,
+    fd: u8,
     entry: crate::handle::HandleEntry,
     buf_ptr: u64,
     buf_size: usize,
@@ -176,6 +176,18 @@ pub(super) fn dispatch(
             crate::net::socket::socket_close(socket_id);
             crate::net::socket::socket_free(socket_id);
             let _ = crate::object::namespace::ob_remove_object(obj.name_str());
+            // Closing the socket must also close the caller's handle entry and
+            // drop its Ob reference; otherwise every accepted connection leaks
+            // an fd and the 255-entry handle table saturates (#1034).
+            crate::hal::without_interrupts(|| {
+                let s = crate::scheduler::current_scheduler();
+                let mut lock = s.lock();
+                if let Some(ep) = lock.current_eprocess_mut() {
+                    if ep.handle_table.get(fd).object_id == entry.object_id {
+                        ep.handle_table[fd as usize].close();
+                    }
+                }
+            });
             0
         }
         // ── RegistryCreateKey (23): create a subkey (name in buf) ──

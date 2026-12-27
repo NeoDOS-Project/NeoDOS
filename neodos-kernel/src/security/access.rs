@@ -44,24 +44,29 @@ fn trustee_matches(ace_sid: &Sid, token_sid: &Sid, groups: &[Sid]) -> bool {
 /// full access (also handled by the caller).
 fn check_dacl(dacl: &Acl, token_sid: &Sid, groups: &[Sid], desired_access: u32) -> bool {
     // ── Phase 1: check all Deny ACEs first ──
+    // A Deny ACE matching ANY requested bit denies the whole request (NT
+    // deny-first semantics); requiring it to cover all bits let a partial
+    // Deny(WRITE) be bypassed by requesting READ|WRITE (#955).
     for ace in &dacl.aces {
         if ace.ace_type == ACE_TYPE_ACCESS_DENIED
             && trustee_matches(&ace.sid, token_sid, groups)
-            && (ace.access_mask & desired_access) == desired_access
+            && (ace.access_mask & desired_access) != 0
         {
             return false;
         }
     }
-    // ── Phase 2: check all Allow ACEs ──
+    // ── Phase 2: accumulate all matching Allow ACEs ──
+    // Separate Allow(READ) + Allow(WRITE) ACEs must combine to grant
+    // READ|WRITE (#955).
+    let mut granted = 0u32;
     for ace in &dacl.aces {
         if ace.ace_type == ACE_TYPE_ACCESS_ALLOWED
             && trustee_matches(&ace.sid, token_sid, groups)
-            && (ace.access_mask & desired_access) == desired_access
         {
-            return true;
+            granted |= ace.access_mask;
         }
     }
-    false
+    (granted & desired_access) == desired_access
 }
 
 /// Full access check against a token (primary SID + group SIDs).

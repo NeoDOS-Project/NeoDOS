@@ -12,10 +12,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use libneodos::loadlib;
 
 const EXPORT_TABLE_OFFSET: u64 = 0x00;
+pub const MATH_ABI_VERSION: u32 = 4;
 
 static MATH_BASE: AtomicU64 = AtomicU64::new(0);
 
-/// Mirrors `MathAbiTable` from `libmath-nxl` (version 2).
+/// Mirrors `MathAbiTable` from `libmath-nxl` (version 4).
 #[repr(C)]
 pub struct MathAbiTable {
     pub version: u32,
@@ -48,20 +49,32 @@ pub struct MathAbiTable {
     pub _reserved: [u64; 4],
 }
 
+fn table_at(base: u64) -> Option<&'static MathAbiTable> {
+    let table = unsafe { &*((base + EXPORT_TABLE_OFFSET) as *const MathAbiTable) };
+    if table.version == MATH_ABI_VERSION {
+        Some(table)
+    } else {
+        None
+    }
+}
+
 fn get_table() -> Option<&'static MathAbiTable> {
     let base = MATH_BASE.load(Ordering::Relaxed);
     if base != 0 {
-        return Some(unsafe { &*((base + EXPORT_TABLE_OFFSET) as *const MathAbiTable) });
+        return table_at(base);
     }
     // Path from the Registry (KnownDlls-style) with fallback (libneodos::nxl).
     let mut pbuf = [0u8; 260];
     let n = libneodos::nxl::library_path("math", &mut pbuf)?;
     let path = core::str::from_utf8(&pbuf[..n]).ok()?;
     match loadlib(path) {
-        Ok(base) => {
-            MATH_BASE.store(base, Ordering::Relaxed);
-            Some(unsafe { &*((base + EXPORT_TABLE_OFFSET) as *const MathAbiTable) })
-        }
+        Ok(base) => match table_at(base) {
+            Some(table) => {
+                MATH_BASE.store(base, Ordering::Relaxed);
+                Some(table)
+            }
+            None => None,
+        },
         Err(_) => None,
     }
 }

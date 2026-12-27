@@ -74,5 +74,11 @@ const _: () = {
 
 /// Get a reference to the DLL export table
 pub fn get_table() -> &'static AbiTable {
-    unsafe { &*((NXL_BASE + EXPORT_TABLE_OFFSET) as *const AbiTable) }
+    let table = unsafe { &*((NXL_BASE + EXPORT_TABLE_OFFSET) as *const AbiTable) };
+    // Fail closed on a layout/version mismatch: calling through a v7/v9
+    // layout as v8 would jump to the wrong function pointers (#1035).
+    if table.version != ABI_VERSION {
+        unsafe { core::arch::asm!("ud2", options(noreturn)); }
+    }
+    table
 }

@@ -380,6 +380,10 @@ pub(super) fn dispatch(
             if entry.access & crate::security::acl::ACCESS_READ == 0 {
                 return err_to_u64(SyscallError::Acces);
             }
+            // FileSeek payload is 8-byte offset + 1-byte whence.
+            if buf_size < 9 {
+                return err_to_u64(SyscallError::Inval);
+            }
             let mut payload = [0u8; 9];
             if copy_from_user(&mut payload, buf_ptr).is_err() {
                 return err_to_u64(SyscallError::Fault);
