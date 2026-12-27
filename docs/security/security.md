@@ -399,7 +399,7 @@ Combined: `SE_ADMIN_PRIVILEGES = 0xFFFF` (all 12 bits set). `SE_USER_PRIVILEGES 
 
 ## Tests
 
-36 tests covering:
+Kernel tests cover:
 
 - SID format/parse, builtin construction, equality, **well-known SIDs**
   (`SYSTEM`, `Administrator`, `Guest`, `Users`)
@@ -412,3 +412,20 @@ Combined: `SE_ADMIN_PRIVILEGES = 0xFFFF` (all 12 bits set). `SE_USER_PRIVILEGES 
 - SAM database: create, add/remove user, find by username/SID, flags, parse
   roundtrip, magic/truncation validation, max entries, **built-in accounts**
   (`Administrator`/`Guest`/`SYSTEM`) and the global `SAM_DB`
+
+## v0.57.0 hardening baseline
+
+- DACL NT-correct: cualquier Deny parcial bloquea el acceso solicitado y varios
+  Allow se acumulan; los grupos y `Everyone` participan en la evaluación.
+- `Session` y `Section` tienen DACL propia; `ObCreate(Process)` evalúa
+  `SE_IMPERSONATE_PRIVILEGE` sobre el token llamante y exige `ACCESS_WRITE` en
+  el handle de sesión. Las secciones comparten frames con `PTE_SW_SHARED` y
+  respetan `PROT_READ`/`PROT_WRITE`.
+- `Services` y `Control\Library` están protegidos (lectura pública, mutación,
+  borrado y ancestros admin/SYSTEM); `CmFlushKey` y `ObCreate(Service)` exigen
+  administrador.
+- Clientes NXL validan la versión exacta del export table (fail-closed) y
+  `verify_with_keys` rechaza huecos de firma NXE dentro de un `PT_LOAD`.
+- `nxesig` no usa la semilla de desarrollo implícitamente; `keygen` sin
+  argumentos toma entropía de `/dev/urandom` y el kernel avisa si `NxeKeys`
+  contiene la clave de desarrollo.

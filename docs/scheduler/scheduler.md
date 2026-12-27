@@ -599,3 +599,16 @@ Current kernel tests cover:
 - Aging boost after starvation
 - Thread state transitions
 - New process creation and cleanup
+
+## v0.57.0 baseline
+
+- `ONLINE_MASK` es la fuente de verdad operativa (no un contador contiguo):
+  máscaras IPI/TLB, work stealing y scans usan el bitmap.
+- `kill_pid` difiere recursos, notificaciones a waiters y Service Manager hasta
+  que la víctima deja todas las CPUs (`Eprocess.kill_pending`); el reaper corre
+  también desde el idle del BSP.
+- `TIMER_MANAGER` y `SEMAPHORE_MANAGER` liberan sus locks antes de tocar
+  `SCHEDULER` (`tick_collect`/`release_prepare` + `kwait_wake[_n]`) y están
+  cubiertos por `lock_order`.
+- `IPI_RESCHEDULE` marca `need_resched` y publica el idle `Ready` con slice 0
+  para que el siguiente tick lo preemplace; el watchdog NMI no depende del tick.

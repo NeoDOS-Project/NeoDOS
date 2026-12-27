@@ -1044,7 +1044,7 @@ verified by source inspection and tracked as a gap (see
 Before any commit, verify:
 
 - [ ] `neodev check-deps` passes (T1)
-- [ ] `neodev test` passes (all 1,042 kernel tests + user-mode tests)
+- [ ] `neodev test` passes (full kernel test suite + command/shell tests, SMP1/SMP2/SMP4)
 - [ ] `cargo build` in `neodos-kernel/` compiles without warnings
 - [ ] No new `use` statements that create forbidden dependencies (INV-1)
 - [ ] No new heap allocation in IRQ handlers (INV-2)

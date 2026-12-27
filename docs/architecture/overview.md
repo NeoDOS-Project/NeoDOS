@@ -8,6 +8,14 @@ This document describes the *current* NeoDOS boot/runtime architecture as implem
 >
 > Este documento describe el estado actual. El documento de visión describe hacia dónde vamos.
 
+## v0.57.0 — Kernel Foundation
+
+Esta release consolida el aislamiento por proceso (PML4/CR3 privados), el modelo
+de memoria virtual y TLB, el scheduler SMP (bitmap online, terminación remota
+diferida, locks de timer/semáforo sin inversión), el endurecimiento de ACL/
+sesiones/secciones, el ciclo de vida NEM y el watchdog NMI independiente del
+tick. La ABI pública se mantiene en v8 y NEM sin cambios incompatibles.
+
 ## Boot Flow
 
 ```text
@@ -39,7 +47,7 @@ NeoDOS Kernel (x86_64-unknown-none)
    - SMP: INIT-SIPI-SIPI + per-CPU KPRCB + IPI infrastructure (PHASE 2.8 + 2.9)
    - I/O APIC: detect from MADT, disable PIC, route ISA IRQs 0/1/4/12 (PHASE 2.91)
    - enable interrupts (STI)
-   - custom page tables (4 GiB identity map + user window + demand-paging heap/mmap split)
+   - custom kernel page tables (4 GiB supervisor identity map, demand-paging heap/mmap split) + per-process PML4 roots installed on context switch
    - heap/mmap demand-paging split (PHASE 6 / PHASE 3): 16×2 MB huge pages → 4 KB PTEs
    - TEB page mapping at 0x7000 USER_ACCESSIBLE for SEH (PHASE 6.1)
    - PCIe ECAM init: read MCFG → map MMIO as UC- → activate ECAM (PIO fallback) (PHASE 2.3)
@@ -60,9 +68,9 @@ NeoDOS Kernel (x86_64-unknown-none)
    - Service Manager init (PHASE 3.882): load service definitions from Registry, create \Service\ namespace, resolve dependencies
    - Power Manager runtime init (PHASE 3.883): load plans and policies from Registry
    - ABI validation + ABI freeze check (PHASE 3.9)
-   - Kernel self-tests (1,080 tests) + netpump kernel-thread spawn + benchmarks (PHASE 4)
+   - Kernel self-tests + netpump kernel-thread spawn + benchmarks (PHASE 4)
    - Auto-start services (PHASE 4): start System/Auto services in dependency order
-   - Ring 3 shell via NeoInit PID 1 (neoshell.nxe, 1,080 kernel tests + user commands)
+   - Ring 3 shell via NeoInit PID 1 (neoshell.nxe, kernel self-tests + user commands)
 ```
 
 ## Disco único GPT
@@ -555,7 +563,7 @@ Beyond the NEM driver framework, the kernel includes integrated hardware drivers
 
 ### 11. Test Coverage
 
-The kernel testing framework includes **1,080 tests** (200+ test_case! macros) with suites dedicated to the driver architecture:
+The kernel testing framework includes the `test_case!` suite with dedicated coverage for the driver architecture:
 
 | Suite | Tests | Description |
 | ------- | ------- | ------------- |
@@ -587,7 +595,7 @@ The kernel testing framework includes **1,080 tests** (200+ test_case! macros) w
 | Security | 23 | NT6 Security: SID format, Token (groups/privileges/session_id), ACL allow/deny, SeAccessCheck, admin bypass, SAM database (parse/serialize, 64 entries) |
 | URN | 15 | NT5.5 Unified Resource Namespace: parse schemes, resolve file/device, Ob frontend (OB-025) |
 
-Tests run automatically at boot. The kernel runs 1,080 tests (200+ test_case! registrations). After boot, NeoInit spawns its user-mode test binaries when enabled via the registry (`userbin/neoinit/src/main.rs`), including the network test `C:\System\Tools\dhcptest.nxe`. Additional boot stress testing via `scripts/stress_boot.sh`.
+Tests run automatically at boot. The kernel runs its `test_case!` suite. After boot, NeoInit spawns its user-mode test binaries when enabled via the registry (`userbin/neoinit/src/main.rs`), including the network test `C:\System\Tools\dhcptest.nxe`. Additional boot stress testing via `scripts/stress_boot.sh`.
 
 ---
 

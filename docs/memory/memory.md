@@ -346,3 +346,16 @@ la espera del shootdown. Un fallo de teardown
 de root por raíz aún activa conserva el EPROCESS y reencola el zombie para
 reintentar; los roots de proceso no activos se destruyen solo tras comprobar
 que ninguna CPU los tiene instalados.
+
+## v0.57.0 baseline
+
+- Cada proceso tiene su propio `PML4` privado; `KERNEL_PML4` solo contiene el
+  mapa supervisor compartido y nunca ejecuta Ring 3.
+- `PAGE_TABLE_LOCK` serializa creación/destrucción de raíces, splits y
+  modificación de PTEs; `FAULT_LOCK` serializa population de páginas de demanda
+  y la revalidación de VMA/brk evita mapeos huérfanos tras `munmap`/`brk`.
+- Los timeouts de shootdown cuarentenan frames en `PENDING_FREES`, reintentados
+  desde el idle del BSP; los locks VMM son `IfMutex` y no se sostienen durante
+  la espera de ACKs.
+- Las secciones comparten backing con `PTE_SW_SHARED` y liberan cada frame una
+  sola vez al destruir la sección.
