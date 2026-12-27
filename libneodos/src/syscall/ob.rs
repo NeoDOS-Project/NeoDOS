@@ -106,6 +106,10 @@ pub enum ObInfoClass {
     StoragePartitions = 59,
     StorageVolumes = 60,
     StorageMounts = 61,
+    // 62 is reserved for a process exit-code query (not yet defined).
+    /// Boot splash state on `\Global\Info\VtInfo`: 1 byte, 1 = splash active,
+    /// 0 = dismissed/not shown (+#1146).
+    BootSplash = 63,
 }
 
 pub mod ob_type {
@@ -797,13 +801,14 @@ pub fn sys_ob_enum(dir_fd: u8, entries: &mut [ObEnumEntry]) -> Result<usize, i64
     ret(r).map(|v| v as usize)
 }
 
-/// sys_ob_wait (RAX=65): wait on an Ob object (process, thread).
-/// Waits for the object to be signaled (e.g. process exit).
-/// Returns 0 on success, negative on error.
+/// sys_ob_wait (RAX=45): wait on an Ob object (process, thread).
+/// Waits indefinitely for the object to be signaled (e.g. process/thread
+/// exit). Passes `timeout_ms = 0` explicitly in `R8`; returns 0 on success,
+/// negative on error.
 pub fn sys_ob_wait(fd: u8) -> Result<(), i64> {
     let handles = [fd as u64];
     let fd_ptr = handles.as_ptr() as u64;
-    let r = unsafe { ob_syscall_3!(45, 1u64, fd_ptr, 0u64) };
+    let r = unsafe { ob_syscall_4!(45, 1u64, fd_ptr, 0u64, 0u64) };
     if r < 0 { Err(r) } else { Ok(()) }
 }
 

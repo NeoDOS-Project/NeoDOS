@@ -15,6 +15,7 @@ language = "es-ES"
 "err.command.not.found" = 1010
 "err.exec.failed" = 1011
 "err.shell.failed" = 1012
+"err.wait.failed" = 1013
 
 [strings]
 "msg.usage" = "uso: neologon [runas] [/USER:<cuenta>] [comando [args...]]\r\n"
@@ -29,3 +30,4 @@ language = "es-ES"
 "err.command.not.found" = "runas: comando no encontrado\r\n"
 "err.exec.failed" = "runas: no se pudo ejecutar el comando\r\n"
 "err.shell.failed" = "neologon: no se pudo iniciar el shell\r\n"
+"err.wait.failed" = "neologon: error esperando al proceso hijo\r\n"

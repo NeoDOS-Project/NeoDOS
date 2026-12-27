@@ -23,6 +23,7 @@ const IDS_NO_PROGRAMS_DIR: u32 = libneodos::i18n::key_id("corehelp.no.programs.d
 const IDS_CREATE_PROGRAMS_DIR: u32 = libneodos::i18n::key_id("corehelp.create.programs.dir");
 const IDS_ERROR_READING_DIR: u32 = libneodos::i18n::key_id("corehelp.error.reading.dir");
 const IDS_CMD_NOT_FOUND: u32 = libneodos::i18n::key_id("corehelp.cmd.not.found");
+const IDS_WAIT_ERROR: u32 = libneodos::i18n::key_id("corehelp.wait.error");
 const IDS_HELP_USAGE: u32 = libneodos::i18n::key_id("corehelp.help.usage");
 const IDS_USAGE_DESC1: u32 = libneodos::i18n::key_id("corehelp.usage.desc1");
 const IDS_USAGE_DESC2: u32 = libneodos::i18n::key_id("corehelp.usage.desc2");
@@ -359,8 +360,11 @@ fn cmd_show_detail(cmd_name: &str) {
                         }
                     }
                     let _ = syscall::sys_close(read_fd);
-                    let _ = syscall::sys_ob_wait(proc_fd);
+                    let wait_res = syscall::sys_ob_wait(proc_fd);
                     let _ = syscall::sys_close(proc_fd);
+                    if wait_res.is_err() {
+                        write_err(tr_id!(IDS_WAIT_ERROR).as_bytes());
+                    }
                     write_str(b"\r\n");
                     return;
                 }

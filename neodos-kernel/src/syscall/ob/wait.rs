@@ -102,59 +102,83 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
     };
     // A timed-out wait must report a distinct status, not a spurious success.
     let timeout_result = err_to_u64(SyscallError::Timeout);
-    // OB-046 fix: cleanup_terminated_process is now handled by handler_exit
-    // via work queue. We only clean up here if the child died before we block.
-    // The check-and-block must be atomic to avoid a race where the child exits
-    // between the check and the block (leaving the parent blocked forever).
+    let magic = reason.encode_magic();
+
+    // Process and Thread waits need an atomic check-and-block so an object
+    // that becomes signaled (or is already terminated) between the readiness
+    // check and the block can never leave the waiter sleeping forever.
     if obj.obj_type == crate::object::ObType::Process {
         let pid = obj.native_id as u32;
-        if pid > 0 {
-            crate::hal::without_interrupts(|| {
-                let s = crate::scheduler::current_scheduler();
-                let mut lock = s.lock();
-                    let already_dead = lock.find_eprocess(pid).is_none_or(|ep| ep.thread_count == 0);
-                    if already_dead {
-                    drop(lock);
-                    crate::scheduler::cleanup_terminated_process(pid);
-                } else {
-                    // ObCreate leaves new processes Suspended until their
-                    // inherited handles are installed. ObWait is the
-                    // hand-off point: activate the child before blocking
-                    // the parent, otherwise the child is never schedulable.
-                    let activated = lock.activate_suspended_process(pid);
-                    if activated {
-                        kdebug!(LogSubsys::Object, "activated child pid={} before blocking parent pid={}",
-                            pid, lock.current_pid());
-                    }
-                    // NOTE: the foreground process is *not* inferred from the
-                    // wait. `neoinit` also waits on `neoshell`, so doing so made
-                    // Ctrl+C at a fresh prompt kill the shell. The interactive
-                    // shell declares its foreground command explicitly with
-                    // `ObSetInfoClass::SetForegroundProcess`.
-                    // Atomically check-and-block: we hold the lock so the child
-                    // cannot exit (modify thread_count) between check and block.
-                    if let Some(k) = lock.current_kthread_mut() {
-                        if k.state != ThreadState::Terminated {
-                            crate::kwait::prepare_waiter(
-                                k,
-                                timeout_result,
-                                deadline,
-                            );
-                            if deadline != 0 {
-                                crate::kwait::register_deadline(reason.encode_magic(), deadline);
-                            }
-                            crate::scheduler::Scheduler::remove_from_run_queue(k);
-                            let magic = reason.encode_magic();
-                            k.state = ThreadState::Blocked { waiting_for: magic };
-                            k.waiting_for = Some(magic);
-                        }
-                    }
-                    crate::syscall::set_need_resched();
-                }
-            });
-            return 0;
+        if pid == 0 {
+            return err_to_u64(SyscallError::Inval);
         }
+        crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            let dead = lock
+                .find_eprocess(pid)
+                .is_none_or(|ep| ep.thread_count == 0);
+            if dead {
+                drop(lock);
+                crate::scheduler::cleanup_terminated_process(pid);
+                return;
+            }
+            // ObCreate leaves new processes Suspended until their inherited
+            // handles are installed. ObWait is the hand-off point: activate
+            // the child before blocking the parent.
+            let activated = lock.activate_suspended_process(pid);
+            if activated {
+                kdebug!(LogSubsys::Object, "activated child pid={} before blocking parent pid={}",
+                    pid, lock.current_pid());
+            }
+            // NOTE: the foreground process is *not* inferred from the wait.
+            // `neoinit` also waits on `neoshell`, so doing so made Ctrl+C at a
+            // fresh prompt kill the shell. The interactive shell declares its
+            // foreground command explicitly with
+            // `ObSetInfoClass::SetForegroundProcess`.
+            // Atomically check-and-block: we hold the lock so the child cannot
+            // exit (modify thread_count) between check and block.
+            if let Some(k) = lock.current_kthread_mut() {
+                if k.state != ThreadState::Terminated {
+                    crate::kwait::prepare_waiter(k, timeout_result, deadline);
+                    crate::kwait::arm_waiter_deadline(magic, k.tid, deadline);
+                    crate::scheduler::Scheduler::remove_from_run_queue(k);
+                    k.state = ThreadState::Blocked { waiting_for: magic };
+                    k.waiting_for = Some(magic);
+                }
+            }
+            crate::syscall::set_need_resched();
+        });
+        return 0;
     }
+
+    if obj.obj_type == crate::object::ObType::Thread {
+        let tid = obj.native_id as u32;
+        crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            // A thread that already exited (removed or Terminated) is signaled
+            // immediately; never block forever on a join that already happened.
+            let already_dead = lock
+                .find_kthread(tid)
+                .is_none_or(|k| k.state == ThreadState::Terminated);
+            if already_dead {
+                return;
+            }
+            if let Some(k) = lock.current_kthread_mut() {
+                if k.state != ThreadState::Terminated {
+                    crate::kwait::prepare_waiter(k, timeout_result, deadline);
+                    crate::kwait::arm_waiter_deadline(magic, k.tid, deadline);
+                    crate::scheduler::Scheduler::remove_from_run_queue(k);
+                    k.state = ThreadState::Blocked { waiting_for: magic };
+                    k.waiting_for = Some(magic);
+                }
+            }
+            crate::syscall::set_need_resched();
+        });
+        return 0;
+    }
+
     // Arm a finite timeout for ANY object wait (socket, event, pipe, ...), not
     // just sockets: an event wait without a deadline blocks forever, which
     // stalled the network applier's notification fallback (#364).
@@ -173,3 +197,274 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
 // OB-066: ObDestroy — RAX=66
 // ═══════════════════════════════════════════════════════════════════════
 
+
+
+// ═══════════════════════════════════════════════════════════════════════
+// Tests — #1138 wait semantics
+// ═══════════════════════════════════════════════════════════════════════
+
+pub fn register_ob_wait_tests() {
+    use crate::object::{ob_create_object, ob_destroy_object, ObType};
+    use crate::handle::HandleEntry;
+    use crate::syscall::{Registers, err_to_u64, SyscallError};
+    use crate::{test_case, test_eq, test_true};
+
+    const TEST_FD: u8 = 15;
+
+    /// Install a temporary user root with one page at USER_BASE, a temporary
+    /// handle at TEST_FD, and the 8-byte handle array at USER_BASE.
+    fn with_wait_fixture<R>(
+        entry: HandleEntry,
+        fd_value: u8,
+        f: impl FnOnce(u64) -> R,
+    ) -> R {
+        use crate::arch::x64::{paging, vmm};
+        let root = paging::create_address_space().expect("create test root");
+        paging::map_fresh_user_page_in_root(root, paging::USER_BASE, 0x6)
+            .expect("map test page");
+        let (saved_root, saved_handle) = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            let ep = lock.find_eprocess_mut(0).expect("boot eprocess");
+            let saved_root = (
+                ep.address_space.root,
+                ep.user_slot,
+                ep.heap_base,
+                ep.heap_break,
+            );
+            ep.address_space.root = root;
+            ep.user_slot = Some(0);
+            ep.heap_base = 0;
+            ep.heap_break = 0;
+            let saved_handle = ep.handle_table.get(TEST_FD);
+            ep.handle_table.set(TEST_FD, entry);
+            (saved_root, saved_handle)
+        });
+        vmm::install_root(root);
+        let _ = crate::syscall::copy_to_user(paging::USER_BASE, &[fd_value]);
+        let r = f(paging::USER_BASE);
+        vmm::install_root(paging::kernel_pml4());
+        crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            if let Some(ep) = lock.find_eprocess_mut(0) {
+                ep.handle_table.set(TEST_FD, saved_handle);
+                ep.address_space.root = saved_root.0;
+                ep.user_slot = saved_root.1;
+                ep.heap_base = saved_root.2;
+                ep.heap_break = saved_root.3;
+            }
+        });
+        assert!(paging::destroy_address_space(root));
+        r
+    }
+
+    fn restore_boot_thread(orig: (crate::scheduler::ThreadState, Option<u64>)) {
+        crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            if let Some(k) = lock.find_kthread_mut(0) {
+                crate::scheduler::Scheduler::remove_from_run_queue(k);
+                k.state = orig.0;
+                k.waiting_for = orig.1;
+                k.timed_out.store(false, core::sync::atomic::Ordering::Relaxed);
+                k.wait_timeout_result.store(
+                    crate::scheduler::WAIT_RESULT_NONE,
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        });
+    }
+
+    fn boot_thread_state() -> (crate::scheduler::ThreadState, Option<u64>) {
+        crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let lock = s.lock();
+            let k = lock.find_kthread(0).expect("boot kthread");
+            (k.state, k.waiting_for)
+        })
+    }
+
+    test_case!("ob_wait_rejects_invalid_args", {
+        let regs = |count, ptr, ty| Registers::new(45, count, ptr, ty, 0, 0);
+        test_eq!(handler_ob_wait(regs(0, 1, 0)), err_to_u64(SyscallError::Inval));
+        test_eq!(handler_ob_wait(regs(1, 0, 0)), err_to_u64(SyscallError::Inval));
+        test_eq!(handler_ob_wait(regs(2, 1, 0)), err_to_u64(SyscallError::NoSys));
+        test_eq!(handler_ob_wait(regs(1, 1, 3)), err_to_u64(SyscallError::Inval));
+        // Non-null but unmapped user pointer: fault-safe read fails.
+        test_eq!(handler_ob_wait(regs(1, 0x1000, 0)), err_to_u64(SyscallError::Fault));
+    });
+
+    test_case!("ob_wait_closed_handle_is_ebadf", {
+        let r = with_wait_fixture(HandleEntry::closed(), TEST_FD, |ptr| {
+            handler_ob_wait(Registers::new(45, 1, ptr, 0, 0, 0))
+        });
+        test_eq!(r, err_to_u64(SyscallError::BadF));
+    });
+
+    test_case!("ob_wait_invalid_object_handle_is_ebadf", {
+        let r = with_wait_fixture(
+            HandleEntry::ob_object(0x00FF_FFF0, 1),
+            TEST_FD,
+            |ptr| handler_ob_wait(Registers::new(45, 1, ptr, 0, 0, 0)),
+        );
+        test_eq!(r, err_to_u64(SyscallError::BadF));
+    });
+
+    test_case!("ob_wait_process_already_exited_returns_immediately", {
+        let id = ob_create_object(ObType::Process, "wait_exited", 0xFFFF_FE01, 0, None).unwrap();
+        let r = with_wait_fixture(
+            HandleEntry::ob_object(id, 1),
+            TEST_FD,
+            |ptr| handler_ob_wait(Registers::new(45, 1, ptr, 0, 0, 0)),
+        );
+        test_eq!(r, 0);
+        // An already-dead process must not publish the caller as Blocked.
+        let (state, _) = boot_thread_state();
+        test_eq!(state, crate::scheduler::ThreadState::Running);
+        let _ = ob_destroy_object(id);
+    });
+
+    test_case!("ob_wait_thread_already_terminated_returns_immediately", {
+        let id = ob_create_object(ObType::Thread, "wait_dead_thread", 0xFFFF_FE02, 0, None).unwrap();
+        let r = with_wait_fixture(
+            HandleEntry::ob_object(id, 1),
+            TEST_FD,
+            |ptr| handler_ob_wait(Registers::new(45, 1, ptr, 0, 0, 0)),
+        );
+        test_eq!(r, 0);
+        let (state, _) = boot_thread_state();
+        test_eq!(state, crate::scheduler::ThreadState::Running);
+        let _ = ob_destroy_object(id);
+    });
+
+    test_case!("ob_wait_timeout_arms_deadline_and_reports_timeout", {
+        use crate::kwait::{self, WaitReason, pending_deadlines};
+        let orig = boot_thread_state();
+        let id = ob_create_object(ObType::Event, "wait_timeout_evt", 0x5151, 0, None).unwrap();
+        let before = pending_deadlines();
+        let r = with_wait_fixture(
+            HandleEntry::ob_object(id, 1),
+            TEST_FD,
+            |ptr| handler_ob_wait(Registers::new(45, 1, ptr, 0, 50, 0)),
+        );
+        test_eq!(r, 0);
+        let magic = WaitReason::Event { event_type: 0x5151 }.encode_magic();
+        let (state, waiting) = boot_thread_state();
+        test_eq!(state, crate::scheduler::ThreadState::Blocked { waiting_for: magic });
+        test_eq!(waiting, Some(magic));
+        test_eq!(pending_deadlines(), before + 1);
+        // Expire the armed deadline and verify the staged -ETIMEDOUT result.
+        let far = crate::hal::rdtsc().saturating_add(1_000_000_000_000_000);
+        test_true!(kwait::deadline_tick(far) >= 1);
+        test_eq!(pending_deadlines(), before);
+        let (timed_out, staged, state_after) = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let lock = s.lock();
+            let k = lock.find_kthread(0).unwrap();
+            (
+                k.timed_out.load(core::sync::atomic::Ordering::Relaxed),
+                k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed),
+                k.state,
+            )
+        });
+        test_true!(timed_out);
+        test_eq!(staged, err_to_u64(SyscallError::Timeout));
+        test_eq!(state_after, crate::scheduler::ThreadState::Ready);
+        kwait::cancel_deadline(magic);
+        restore_boot_thread(orig);
+        let _ = ob_destroy_object(id);
+    });
+
+    test_case!("ob_wait_process_wake_after_block_clears_deadline", {
+        use crate::kwait::{WaitReason, pending_deadlines};
+        let orig = boot_thread_state();
+        let pid = 0xFFFF_FE03u32;
+        let slot = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            let slot = lock.alloc_eprocess_slot().unwrap();
+            let mut ep = crate::scheduler::Eprocess::new_kernel(pid);
+            ep.thread_count = 1;
+            lock.put_eprocess(slot, ep);
+            slot
+        });
+        let id = ob_create_object(ObType::Process, "wait_live", pid as u64, 0, None).unwrap();
+        let before = pending_deadlines();
+        let r = with_wait_fixture(
+            HandleEntry::ob_object(id, 1),
+            TEST_FD,
+            |ptr| handler_ob_wait(Registers::new(45, 1, ptr, 0, 1000, 0)),
+        );
+        test_eq!(r, 0);
+        let magic = WaitReason::ChildExit { pid }.encode_magic();
+        let (state, _) = boot_thread_state();
+        test_eq!(state, crate::scheduler::ThreadState::Blocked { waiting_for: magic });
+        test_eq!(pending_deadlines(), before + 1);
+        // Simulate child exit: real wake must clear timed_out and the deadline.
+        crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            if let Some(ep) = lock.find_eprocess_mut(pid) {
+                ep.thread_count = 0;
+            }
+            lock.wake_waiters(pid);
+        });
+        let (state_after, waiting_after, timed_out) = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let lock = s.lock();
+            let k = lock.find_kthread(0).unwrap();
+            (
+                k.state,
+                k.waiting_for,
+                k.timed_out.load(core::sync::atomic::Ordering::Relaxed),
+            )
+        });
+        test_eq!(state_after, crate::scheduler::ThreadState::Ready);
+        test_eq!(waiting_after, None);
+        test_true!(!timed_out);
+        test_eq!(pending_deadlines(), before);
+        restore_boot_thread(orig);
+        crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            lock.clear_eprocess_slot(slot);
+        });
+        let _ = ob_destroy_object(id);
+    });
+
+    test_case!("ob_wait_thread_join_wake_after_block_clears_deadline", {
+        use crate::kwait::{WaitReason, pending_deadlines};
+        let orig = boot_thread_state();
+        let tid = 0u32; // boot thread exists and is live for the pre-check
+        let id = ob_create_object(ObType::Thread, "wait_live_thread", tid as u64, 0, None).unwrap();
+        let before = pending_deadlines();
+        let r = with_wait_fixture(
+            HandleEntry::ob_object(id, 1),
+            TEST_FD,
+            |ptr| handler_ob_wait(Registers::new(45, 1, ptr, 0, 1000, 0)),
+        );
+        test_eq!(r, 0);
+        let magic = WaitReason::ThreadJoin { tid }.encode_magic();
+        let (state, _) = boot_thread_state();
+        test_eq!(state, crate::scheduler::ThreadState::Blocked { waiting_for: magic });
+        test_eq!(pending_deadlines(), before + 1);
+        crate::scheduler::wake_thread_joiner(tid);
+        let (state_after, waiting_after, timed_out) = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let lock = s.lock();
+            let k = lock.find_kthread(0).unwrap();
+            (
+                k.state,
+                k.waiting_for,
+                k.timed_out.load(core::sync::atomic::Ordering::Relaxed),
+            )
+        });
+        test_eq!(state_after, crate::scheduler::ThreadState::Ready);
+        test_eq!(waiting_after, None);
+        test_true!(!timed_out);
+        test_eq!(pending_deadlines(), before);
+        restore_boot_thread(orig);
+        let _ = ob_destroy_object(id);
+    });
+}

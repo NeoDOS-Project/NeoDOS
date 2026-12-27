@@ -59,33 +59,99 @@ fn read_reg_dword(key_fd: u8, name: &str) -> Option<u32> {
     Some(u32::from_le_bytes([reg_buf[8], reg_buf[9], reg_buf[10], reg_buf[11]]))
 }
 
-fn spawn_and_wait(path: &str, as_user: bool) -> Result<u32, i64> {
-    let mut attrs = 0xFFu64 | (0xFFu64 << 8) | (0xFFu64 << 16);
-    if as_user {
-        attrs |= 1u64 << 32;
+/// Write `(errno N)` in decimal for diagnostics.
+fn write_errno(e: i64) {
+    let mut eb = [0u8; 10];
+    let mut i = 9usize;
+    let mut v = (-e) as usize;
+    if v == 0 {
+        eb[i] = b'0';
+    } else {
+        while v > 0 {
+            eb[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if i == 0 { break; }
+            i -= 1;
+        }
     }
-    let fd = syscall::sys_ob_create(path, 1, None, attrs)?;
-    // Preserve the boot-test probe scheduling (spawn tests overlap as before).
-    let _ = syscall::sys_ob_wait(fd);
-    let _ = syscall::sys_close(fd);
-    Ok(0)
+    write_str(&eb[i..=9]);
 }
 
-/// Spawn the interactive shell and block until it actually exits.
-///
-/// Plain `sys_ob_wait` leaves R8=1 in the syscall frame, which the kernel
-/// interprets as a 1 ms timeout and wakes NeoInit while the shell is still
-/// running, causing a respawn storm under the splash hand-off. Passing an
-/// explicit timeout_ms=0 blocks until exit.
-fn spawn_and_wait_shell(path: &str, as_user: bool) -> Result<u32, i64> {
+fn child_attrs(as_user: bool) -> u64 {
     let mut attrs = 0xFFu64 | (0xFFu64 << 8) | (0xFFu64 << 16);
     if as_user {
         attrs |= 1u64 << 32;
     }
-    let fd = syscall::sys_ob_create(path, 1, None, attrs)?;
-    let _ = syscall::sys_ob_wait_timeout(fd, 0);
+    attrs
+}
+
+/// Spawn a boot-test probe and wait indefinitely for it to finish.
+/// Propagates create and wait failures (never ignores them).
+fn spawn_and_wait(path: &str, as_user: bool) -> Result<(), i64> {
+    let fd = syscall::sys_ob_create(path, 1, None, child_attrs(as_user))?;
+    let wait_res = syscall::sys_ob_wait_timeout(fd, 0);
     let _ = syscall::sys_close(fd);
-    Ok(0)
+    wait_res
+}
+
+// Explicit interactive-UI readiness contract (#1146):
+// - A spawned UI signals readiness by calling DismissBootSplash.
+// - NeoInit polls BootSplash with short bounded wait slices while the splash is
+//   active; it never delays a boot where the splash is inactive.
+// - If the UI exits before dismissing, NeoInit dismisses once so the console
+//   is visible for the respawn.
+// - If the UI never dismisses within the bounded deadline, NeoInit dismisses as
+//   a fallback but keeps supervising the live child until it exits.
+const SHELL_SPLASH_SLICE_MS: u64 = 100;
+const SHELL_SPLASH_FALLBACK_MS: u64 = 8_000;
+
+enum ShellError {
+    Spawn(i64),
+    Wait(i64),
+}
+
+/// Wait for the interactive shell, applying the readiness/splash fallback.
+fn supervise_shell(fd: u8) -> Result<(), i64> {
+    if libneodos::console::boot_splash_active() == Some(true) {
+        let mut waited = 0u64;
+        loop {
+            match libneodos::console::boot_splash_active() {
+                Some(true) => {}
+                _ => break, // dismissed or query unavailable: normal hand-off
+            }
+            if waited >= SHELL_SPLASH_FALLBACK_MS {
+                libneodos::console::dismiss_boot_splash();
+                write_str(b"[neoinit] shell did not dismiss boot splash; fallback dismiss\r\n");
+                break;
+            }
+            let slice = SHELL_SPLASH_SLICE_MS.min(SHELL_SPLASH_FALLBACK_MS - waited);
+            match syscall::sys_ob_wait_timeout(fd, slice) {
+                Ok(()) => {
+                    // The shell exited before handing off the console.
+                    libneodos::console::dismiss_boot_splash();
+                    write_str(b"[neoinit] shell exited before dismissing boot splash\r\n");
+                    return Ok(());
+                }
+                Err(e) if e == syscall::ETIMEDOUT => {
+                    waited += slice;
+                }
+                Err(e) => {
+                    libneodos::console::dismiss_boot_splash();
+                    return Err(e);
+                }
+            }
+        }
+    }
+    // Hand-off complete (or no splash): wait indefinitely for the child exit.
+    syscall::sys_ob_wait_timeout(fd, 0)
+}
+
+fn spawn_and_supervise_shell(path: &str, as_user: bool) -> Result<(), ShellError> {
+    let fd = syscall::sys_ob_create(path, 1, None, child_attrs(as_user))
+        .map_err(ShellError::Spawn)?;
+    let res = supervise_shell(fd).map_err(ShellError::Wait);
+    let _ = syscall::sys_close(fd);
+    res
 }
 
 fn try_spawn_test_as(path: &str, tag: &str, as_user: bool) {
@@ -100,8 +166,15 @@ fn try_spawn_test_as(path: &str, tag: &str, as_user: bool) {
         Err(_) => return,
     };
     match spawn_and_wait(ob_path, as_user) {
-        Ok(_) => write_str(b"[neoinit] test completed: "),
-        Err(_) => write_str(b"[neoinit] test not found or failed: "),
+        Ok(()) => write_str(b"[neoinit] test completed: "),
+        Err(e) => {
+            write_str(b"[neoinit] test not found or failed: ");
+            write_str(tag.as_bytes());
+            write_str(b" (errno ");
+            write_errno(e);
+            write_str(b")\r\n");
+            return;
+        }
     }
     write_str(tag.as_bytes());
     write_str(b"\r\n");
@@ -286,6 +359,7 @@ pub extern "C" fn _start() -> ! {
         try_spawn_test("C:\\System\\Tools\\netcli.nxe", "NETCLI");
         try_spawn_test("C:\\System\\Tools\\netsrv.nxe", "NETSRV");
         try_spawn_test("C:\\System\\Tools\\stresscmd.nxe", "STRESSCMD");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "WAITTEST", false, b"WAITTEST");
         try_spawn_test("C:\\System\\Tools\\shtest.nxe", "SHTEST");
         }
 
@@ -311,6 +385,10 @@ pub extern "C" fn _start() -> ! {
 
     // ── Spawn loop ──
     write_str(b"[neoinit] entering spawn loop...\r\n");
+    const BACKOFF_MIN_MS: u64 = 100;
+    const BACKOFF_MAX_MS: u64 = 2_000;
+    const SHORT_SESSION_MS: u64 = 1_000;
+    let mut backoff = BACKOFF_MIN_MS;
     loop {
         write_str(b"[neoinit] ");
         write_str(tr_id!(IDS_SHELL_SPAWN).as_bytes());
@@ -318,26 +396,43 @@ pub extern "C" fn _start() -> ! {
         if enable_vt != 0 {
             set_vt(0);
         }
-        match spawn_and_wait_shell(ob_path, true) {
-            Ok(_pid) => {
+        let started = syscall::ob_uptime_ms().unwrap_or(0);
+        match spawn_and_supervise_shell(ob_path, true) {
+            Ok(()) => {
+                let ran = syscall::ob_uptime_ms()
+                    .unwrap_or(started)
+                    .saturating_sub(started);
                 write_str(b"[neoinit] shell exited, respawning...\r\n");
+                if ran < SHORT_SESSION_MS {
+                    if syscall::sys_sleep_ms(backoff).is_err() {
+                        for _ in 0..1024 { syscall::sys_yield(); }
+                    }
+                    backoff = (backoff * 2).min(BACKOFF_MAX_MS);
+                } else {
+                    backoff = BACKOFF_MIN_MS;
+                }
             }
-            Err(e) => {
+            Err(ShellError::Spawn(e)) => {
                 // No interactive UI will appear; reveal the console so the
                 // failure diagnostics are visible instead of a stuck splash.
                 libneodos::console::dismiss_boot_splash();
                 write_str(b"[neoinit] spawn FAILED: errno ");
-                let mut eb = [0u8; 10];
-                let mut i = 9;
-                let mut v = (-e) as usize;
-                while v > 0 {
-                    eb[i] = b'0' + (v % 10) as u8;
-                    v /= 10;
-                    if i == 0 { break; }
-                    i -= 1;
-                }
-                write_str(&eb[i..=9]);
+                write_errno(e);
                 write_str(b"\r\n");
+                if syscall::sys_sleep_ms(backoff).is_err() {
+                    for _ in 0..1024 { syscall::sys_yield(); }
+                }
+                backoff = (backoff * 2).min(BACKOFF_MAX_MS);
+            }
+            Err(ShellError::Wait(e)) => {
+                libneodos::console::dismiss_boot_splash();
+                write_str(b"[neoinit] shell wait FAILED: errno ");
+                write_errno(e);
+                write_str(b"\r\n");
+                if syscall::sys_sleep_ms(backoff).is_err() {
+                    for _ in 0..1024 { syscall::sys_yield(); }
+                }
+                backoff = (backoff * 2).min(BACKOFF_MAX_MS);
             }
         }
     }

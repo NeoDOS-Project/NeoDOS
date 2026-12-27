@@ -39,7 +39,9 @@ impl Scheduler {
         for k in self.kthreads.iter_mut().flatten() {
             if k.waiting_for == Some(legacy_magic) || k.waiting_for == Some(kwait_magic) {
                 if matches!(k.state, ThreadState::Blocked { .. }) {
+                    let magic = k.waiting_for.unwrap_or(kwait_magic);
                     k.waiting_for = None;
+                    crate::kwait::clear_waiter_timeout(k, magic);
                     Self::make_thread_ready(k);
                     #[cfg(feature = "forensic")]
                     {
@@ -58,6 +60,7 @@ impl Scheduler {
         for k in self.kthreads.iter_mut().flatten() {
             if k.waiting_for == Some(magic) && matches!(k.state, ThreadState::Blocked { .. }) {
                 k.waiting_for = None;
+                crate::kwait::clear_waiter_timeout(k, magic);
                 Self::make_thread_ready(k);
             }
         }

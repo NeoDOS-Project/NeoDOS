@@ -79,9 +79,7 @@ impl Transport for TcpTransport {
                     libnet_deadline::Poll::Closed
                 }
             },
-            |ms| {
-                let _ = syscall::sys_ob_wait_timeout(fd as u8, ms as u64);
-            },
+            |ms| wait_timeout(fd, ms),
         );
         if let Err(err) = result {
             conn.close();
@@ -135,9 +133,7 @@ impl Read for TcpConn {
                     Err(HttpError::Io)
                 }
             },
-            |ms| {
-                let _ = syscall::sys_ob_wait_timeout(fd as u8, ms as u64);
-            },
+            |ms| wait_timeout(fd, ms),
         )
     }
 }
@@ -160,9 +156,7 @@ impl Write for TcpConn {
                     Err(HttpError::Io)
                 }
             },
-            |ms| {
-                let _ = syscall::sys_ob_wait_write_timeout(fd as u8, ms as u64);
-            },
+            |ms| wait_write_timeout(fd, ms),
         )
     }
 }
@@ -170,6 +164,24 @@ impl Write for TcpConn {
 impl Close for TcpConn {
     fn close(self) {
         let _ = crate::socket_close(self.fd);
+    }
+}
+
+/// Block for a finite socket wait slice. A timeout expiry is expected and
+/// returns Ok so the deadline loop re-polls; a hard wait failure propagates.
+fn wait_timeout(fd: i32, ms: u32) -> Result<(), HttpError> {
+    match syscall::sys_ob_wait_timeout(fd as u8, ms as u64) {
+        Ok(()) => Ok(()),
+        Err(e) if e == syscall::ETIMEDOUT => Ok(()),
+        Err(_) => Err(HttpError::Io),
+    }
+}
+
+fn wait_write_timeout(fd: i32, ms: u32) -> Result<(), HttpError> {
+    match syscall::sys_ob_wait_write_timeout(fd as u8, ms as u64) {
+        Ok(()) => Ok(()),
+        Err(e) if e == syscall::ETIMEDOUT => Ok(()),
+        Err(_) => Err(HttpError::Io),
     }
 }
 

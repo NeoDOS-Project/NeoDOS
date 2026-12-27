@@ -36,6 +36,10 @@ fn magic_tag(magic: u64) -> u32 { (magic >> 32) as u32 }
 #[inline(always)]
 fn magic_id(magic: u64) -> u32 { (magic & 0xFFFF_FFFF) as u32 }
 
+/// Sentinel waiter id for legacy `register_deadline` callers/tests that are
+/// not tied to a concrete Kthread. Real waits always register their TID.
+const ANY_TID: u32 = u32::MAX;
+
 /// WaitReason encodes what a thread is waiting for.
 /// Variants MUST NOT be reordered or removed (ABI freeze v0.42).
 /// New variants may be appended.
@@ -172,10 +176,8 @@ pub fn kwait_block_with_deadline_status(
         // already inside the syscall. Never overwrite Terminated with Blocked
         // (or a later wake could revive it, #945 D945-1).
         if k.state != ThreadState::Terminated {
-            if armed {
-                register_deadline(magic, deadline_tsc);
-            }
             prepare_waiter(k, timeout_result, deadline_tsc);
+            arm_waiter_deadline(magic, k.tid, deadline_tsc);
             let before = k.state.to_u8();
             scheduler::Scheduler::remove_from_run_queue(k);
             k.state = ThreadState::Blocked { waiting_for: magic };
@@ -210,7 +212,10 @@ pub fn kwait_wake_n(reason: &WaitReason, max_waiters: u32) -> u32 {
         }
         if k.waiting_for == Some(magic) && matches!(k.state, ThreadState::Blocked { .. }) {
             k.waiting_for = None;
+            // A real wake supersedes this waiter's timeout; only cancel the
+            // woken waiter's deadline so other waiters keep theirs.
             k.timed_out.store(false, core::sync::atomic::Ordering::Relaxed);
+            cancel_deadline_for(magic, k.tid);
             scheduler::Scheduler::make_thread_ready(k);
             scheduler::request_resched();
             woken += 1;
@@ -218,9 +223,6 @@ pub fn kwait_wake_n(reason: &WaitReason, max_waiters: u32) -> u32 {
     }
     drop(scheduler);
     unsafe { irql::lower_irql(old_irql) };
-    if woken > 0 {
-        cancel_deadline(magic);
-    }
     woken
 }
 
@@ -251,13 +253,18 @@ pub fn kwait_wake(reason: &WaitReason) {
 
 /// Wake the waiters of `reason` because their finite deadline expired, marking
 /// them as timed out so the return hook can deliver the staged timeout value.
-fn kwait_wake_timed_out(reason: &WaitReason) {
+fn kwait_wake_timed_out(reason: &WaitReason, tid: Option<u32>) {
     let magic = reason.encode_magic();
     let old_irql = unsafe { irql::raise_irql(DISPATCH_LEVEL) };
     let mut scheduler = scheduler::current_scheduler().lock();
     for k in scheduler.kthreads.iter_mut().flatten() {
         if k.state == ThreadState::Terminated {
             continue;
+        }
+        if let Some(wanted) = tid {
+            if k.tid != wanted {
+                continue;
+            }
         }
         if k.waiting_for == Some(magic) && matches!(k.state, ThreadState::Blocked { .. }) {
             k.timed_out.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -270,38 +277,58 @@ fn kwait_wake_timed_out(reason: &WaitReason) {
     unsafe { irql::lower_irql(old_irql) };
 }
 
-/// Finite-timeout waiters: `(magic, deadline_tsc)`.
+/// Finite-timeout waiters: `(magic, waiter_tid, deadline_tsc)`.
 ///
-/// Serviced by the network pump (which runs continuously), not by the
-/// scheduler timer, so a timed socket wait is woken without changing core
-/// scheduler behaviour. The wake is a normal `kwait_wake`; the caller
-/// re-checks readiness afterwards (the timeout does not carry a distinct
-/// return code — see `docs/networking/stack.md`).
-static WAIT_DEADLINES: crate::scheduler::PreemptMutex<alloc::vec::Vec<(u64, u64)>> =
+/// Keyed per waiter (not only per wait magic) so two threads blocked on the
+/// same object with different deadlines cannot overwrite or cancel each
+/// other's timeout. Legacy `register_deadline` uses [`ANY_TID`].
+///
+/// Serviced by the scheduler timer tick and network pump. On expiry the
+/// corresponding waiter is marked `timed_out` and the return hook substitutes
+/// its staged timeout result (`-ETIMEDOUT` for `sys_ob_wait`).
+static WAIT_DEADLINES: crate::scheduler::PreemptMutex<alloc::vec::Vec<(u64, u32, u64)>> =
     crate::scheduler::PreemptMutex::new(alloc::vec::Vec::new());
 
-/// Register a finite deadline for a wait magic. `deadline_tsc` is an absolute
-/// TSC value (0 = never). Idempotent per magic: a re-registered wait replaces
-/// the previous deadline, so a stale timeout can never fire a later wait that
-/// reuses the same wait reason.
-pub fn register_deadline(magic: u64, deadline_tsc: u64) {
+/// Arm (or clear, when `deadline_tsc == 0`) the finite deadline for one
+/// specific waiter. Idempotent per `(magic, tid)` so a stale timeout can never
+/// fire a later wait of the same thread on the same object.
+pub fn arm_waiter_deadline(magic: u64, tid: u32, deadline_tsc: u64) {
     if deadline_tsc == 0 {
+        cancel_deadline_for(magic, tid);
         return;
     }
     let mut d = WAIT_DEADLINES.lock();
     for e in d.iter_mut() {
-        if e.0 == magic {
-            e.1 = deadline_tsc;
+        if e.0 == magic && e.1 == tid {
+            e.2 = deadline_tsc;
             return;
         }
     }
-    d.push((magic, deadline_tsc));
+    d.push((magic, tid, deadline_tsc));
 }
 
-/// Drop any finite deadline associated with `magic`. Called on normal readiness
-/// so an already-satisfied wait does not fire a timeout later.
+/// Register a finite deadline for a wait magic independent of a specific
+/// waiter. Kept for tests/diagnostics; real wait paths use
+/// [`arm_waiter_deadline`].
+pub fn register_deadline(magic: u64, deadline_tsc: u64) {
+    arm_waiter_deadline(magic, ANY_TID, deadline_tsc);
+}
+
+/// Drop any finite deadline associated with `magic` (all waiters).
 pub fn cancel_deadline(magic: u64) {
-    WAIT_DEADLINES.lock().retain(|(m, _)| *m != magic);
+    WAIT_DEADLINES.lock().retain(|(m, _, _)| *m != magic);
+}
+
+/// Drop the finite deadline of one specific waiter.
+pub fn cancel_deadline_for(magic: u64, tid: u32) {
+    WAIT_DEADLINES.lock().retain(|(m, t, _)| !(*m == magic && *t == tid));
+}
+
+/// Clear timeout state when a waiter is woken by real readiness (process
+/// exit, thread exit, pipe/socket/event) instead of by its deadline.
+pub fn clear_waiter_timeout(k: &mut Kthread, magic: u64) {
+    k.timed_out.store(false, core::sync::atomic::Ordering::Relaxed);
+    cancel_deadline_for(magic, k.tid);
 }
 
 /// Wake any waiters whose deadline has passed. Called from `net_tick` (and by
@@ -325,27 +352,32 @@ const DEADLINE_SWEEP_MAX: usize = 32;
 fn sweep(now: u64, try_only: bool) -> usize {
     let mut expired = 0usize;
     while expired < DEADLINE_SWEEP_MAX {
-        let magic = if try_only {
+        let entry = if try_only {
             let Some(mut d) = WAIT_DEADLINES.try_lock() else { break };
             take_expired(&mut *d, now)
         } else {
             let mut d = WAIT_DEADLINES.lock();
             take_expired(&mut *d, now)
         };
-        let Some(magic) = magic else { break };
+        let Some((magic, tid)) = entry else { break };
         expired += 1;
         if let Some(reason) = WaitReason::decode_magic(magic) {
-            kwait_wake_timed_out(&reason);
+            let waiter = if tid == ANY_TID { None } else { Some(tid) };
+            kwait_wake_timed_out(&reason, waiter);
         }
     }
     expired
 }
 
-fn take_expired(d: &mut alloc::vec::Vec<(u64, u64)>, now: u64) -> Option<u64> {
+fn take_expired(
+    d: &mut alloc::vec::Vec<(u64, u32, u64)>,
+    now: u64,
+) -> Option<(u64, u32)> {
     let idx = d
         .iter()
-        .position(|(_, dl)| now.wrapping_sub(*dl) < (1u64 << 63))?;
-    Some(d.swap_remove(idx).0)
+        .position(|(_, _, dl)| now.wrapping_sub(*dl) < (1u64 << 63))?;
+    let (magic, tid, _) = d.swap_remove(idx);
+    Some((magic, tid))
 }
 
 /// Number of registered finite deadlines (diagnostics/tests).
@@ -632,6 +664,49 @@ pub fn register_kwait_tests() {
         test_eq!(deadline_tick(10_001), 0);
         test_eq!(pending_deadlines(), before + 1);
         test_eq!(deadline_tick(1_000_000), 1);
+        test_eq!(pending_deadlines(), before);
+    });
+
+    test_case!("kwait_deadline_per_waiter_no_collision", {
+        let reason = WaitReason::SocketRead { socket_id: 42424 };
+        let magic = reason.encode_magic();
+        let before = pending_deadlines();
+        arm_waiter_deadline(magic, 101, 1000);
+        arm_waiter_deadline(magic, 102, 2000);
+        test_eq!(pending_deadlines(), before + 2);
+        // The earlier waiter times out; the later waiter keeps its deadline.
+        test_eq!(deadline_tick(1000), 1);
+        test_eq!(pending_deadlines(), before + 1);
+        test_eq!(deadline_tick(1999), 0);
+        test_eq!(deadline_tick(2000), 1);
+        test_eq!(pending_deadlines(), before);
+    });
+
+    test_case!("kwait_deadline_cancel_one_waiter_keeps_other", {
+        let reason = WaitReason::SocketRead { socket_id: 42425 };
+        let magic = reason.encode_magic();
+        let before = pending_deadlines();
+        arm_waiter_deadline(magic, 201, 1000);
+        arm_waiter_deadline(magic, 202, 2000);
+        test_eq!(pending_deadlines(), before + 2);
+        // Real wake of waiter 201 cancels only its own deadline.
+        cancel_deadline_for(magic, 201);
+        test_eq!(pending_deadlines(), before + 1);
+        test_eq!(deadline_tick(1000), 0);
+        test_eq!(deadline_tick(2000), 1);
+        test_eq!(pending_deadlines(), before);
+    });
+
+    test_case!("kwait_deadline_clear_on_unarmed_rewait", {
+        let reason = WaitReason::SocketRead { socket_id: 42426 };
+        let magic = reason.encode_magic();
+        let before = pending_deadlines();
+        arm_waiter_deadline(magic, 301, 1000);
+        test_eq!(pending_deadlines(), before + 1);
+        // Re-arming with deadline 0 (indefinite wait) must drop the old entry.
+        arm_waiter_deadline(magic, 301, 0);
+        test_eq!(pending_deadlines(), before);
+        test_eq!(deadline_tick(1000), 0);
         test_eq!(pending_deadlines(), before);
     });
 

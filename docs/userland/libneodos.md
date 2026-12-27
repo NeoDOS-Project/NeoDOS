@@ -178,12 +178,22 @@ pub fn spinner_begin(title: &str);
 pub fn spinner_update();
 pub fn spinner_finish();
 pub fn dismiss_boot_splash();
+pub fn boot_splash_active() -> Option<bool>;
 ```
 
 `dismiss_boot_splash()` sends `ObSetInfoClass::DismissBootSplash` to
 `\Global\Info\VtInfo` so the kernel clears the graphical boot splash and
 reveals the interactive console. Interactive UIs (NeoShell, NeoLogon, future
 NeoUI) call it once before their first prompt; repeated calls are no-ops.
+`boot_splash_active()` queries `ObInfoClass::BootSplash = 63` on the same
+object (`Some(true)` active, `Some(false)` dismissed/absent, `None` query error)
+and is used by NeoInit's bounded readiness supervision (#1146).
+
+`sys_ob_wait(fd)` passes `timeout_ms = 0` explicitly and blocks indefinitely
+until the object is signaled; `sys_ob_wait_timeout(fd, ms)` uses a finite
+deadline and returns `Err(ETIMEDOUT)` on expiry. All syscall asm wrappers write
+every argument register (including unused `R8`/`R9`/staging registers) before
+`int 0x80` so no stale value can become an unintended timeout (#1138).
 
 The console module is lazy-loaded via `sys_loadlib` on first use from `console.nxl` (NXL slot 2). All history and completion callbacks are provided by the NXL.
 

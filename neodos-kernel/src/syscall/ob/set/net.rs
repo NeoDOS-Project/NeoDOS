@@ -179,15 +179,10 @@ pub(super) fn dispatch(
             // Closing the socket must also close the caller's handle entry and
             // drop its Ob reference; otherwise every accepted connection leaks
             // an fd and the 255-entry handle table saturates (#1034).
-            crate::hal::without_interrupts(|| {
-                let s = crate::scheduler::current_scheduler();
-                let mut lock = s.lock();
-                if let Some(ep) = lock.current_eprocess_mut() {
-                    if ep.handle_table.get(fd).object_id == entry.object_id {
-                        ep.handle_table[fd as usize].close();
-                    }
-                }
-            });
+            let mut old = crate::syscall::take_current_handle_if_object(fd, entry.object_id);
+            if old.is_open() {
+                old.close();
+            }
             0
         }
         // ── RegistryCreateKey (23): create a subkey (name in buf) ──

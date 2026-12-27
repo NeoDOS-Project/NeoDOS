@@ -223,6 +223,12 @@ pub enum ObInfoClass {
     StorageVolumes = 60,
     /// Mount table projection (letter, fs type, device path).
     StorageMounts = 61,
+    // 62 is reserved for a process exit-code query (not yet defined).
+    /// Boot splash state on `\Global\Info\VtInfo` (Key native_id 11).
+    /// One output byte: 1 while the bootloader splash owns the framebuffer,
+    /// 0 once it has been dismissed (or was never shown). Read-only query;
+    /// requires a READ handle (#1146).
+    BootSplash = 63,
 }
 
 /// Info classes for sys_ob_set_info (RAX=43).

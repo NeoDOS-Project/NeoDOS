@@ -197,9 +197,12 @@ impl PipeManager {
         self.maybe_free_pipe(pipe_id);
     }
 
-    /// Drop one write-end reference.  The last writer raises write_closed and
-    /// wakes every blocked reader so they observe EOF (#948).
-    pub fn dec_write_ref(&self, pipe_id: u8) {
+    /// Drop one write-end reference without waking readers. Returns true when
+    /// the final writer closed the pipe. Callers that may already hold the
+    /// scheduler lock (for example process teardown) use this and perform the
+    /// wake through Scheduler::wake_blocked_on_magic while still under the
+    /// lock, avoiding a re-entrant scheduler lock (#1138 pipeline deadlock).
+    pub fn dec_write_ref_deferred(&self, pipe_id: u8) -> bool {
         let closed = self
             .with_pipe(pipe_id as usize, |pipe| {
                 if pipe.write_refs > 0 {
@@ -213,10 +216,16 @@ impl PipeManager {
                 }
             })
             .unwrap_or(false);
-        if closed {
+        self.maybe_free_pipe(pipe_id);
+        closed
+    }
+
+    /// Drop one write-end reference.  The last writer raises write_closed and
+    /// wakes every blocked reader so they observe EOF (#948).
+    pub fn dec_write_ref(&self, pipe_id: u8) {
+        if self.dec_write_ref_deferred(pipe_id) {
             wake_pipe_readers(pipe_id);
         }
-        self.maybe_free_pipe(pipe_id);
     }
 
     pub fn read(&self, pipe_id: u8, buf: &mut [u8]) -> Result<usize, ()> {

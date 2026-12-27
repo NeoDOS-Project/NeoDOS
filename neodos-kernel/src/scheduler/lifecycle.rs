@@ -421,7 +421,7 @@ pub fn quarantine_push_for_test() -> u64 {
 /// them (guards on `user_slot.take()`, `heap_base != 0`, empty mmap, closed
 /// handles). Used by `recycle_terminated` and `kill_pid` so resources are freed
 /// exactly once regardless of which path reclaims the process.
-fn free_eprocess_resources(eproc: &mut Eprocess) -> bool {
+fn free_eprocess_resources(eproc: &mut Eprocess, pipe_wakes: &mut Vec<u8>) -> bool {
     // Address-space teardown is centralized in the paging layer.  A private
     // root owns all user frames/TEB/stack/heap/mmap and page-table pages, so it
     // must be destroyed as a unit after the current CPU leaves it and only
@@ -478,8 +478,15 @@ fn free_eprocess_resources(eproc: &mut Eprocess) -> bool {
         if h.is_pipe_read() {
             crate::object::pipe::PIPE_MANAGER.dec_read_ref(h.native_id().unwrap_or(0) as u8);
         } else if h.is_pipe_write() {
-            crate::object::pipe::PIPE_MANAGER.dec_write_ref(h.native_id().unwrap_or(0) as u8);
-        } else if h.has_ob_object() {
+            let pipe_id = h.native_id().unwrap_or(0) as u8;
+            if crate::object::pipe::PIPE_MANAGER.dec_write_ref_deferred(pipe_id) {
+                pipe_wakes.push(pipe_id);
+            }
+        }
+        // Drop the handle's Ob reference for every object type, including
+        // pipes: otherwise the pipe object and its namespace entry leak and a
+        // later pipeline using the same name fails with AlreadyExists (#1138).
+        if h.has_ob_object() {
             let _ = crate::object::ob_close_object(h.object_id);
         }
         eproc.handle_table.set(i as u8, crate::handle::HandleEntry::closed());
@@ -890,6 +897,7 @@ impl Scheduler {
                     && matches!(k.state, ThreadState::Blocked { .. })
                 {
                     k.waiting_for = None;
+                    crate::kwait::clear_waiter_timeout(k, magic);
                     Self::make_thread_ready(k);
                 }
             }
@@ -941,10 +949,16 @@ impl Scheduler {
                 }
                 deferred_kill = true;
             } else {
+                let mut pipe_wakes = Vec::new();
                 let freed = match self.eprocesses[ep_idx].as_mut() {
-                    Some(eproc) => free_eprocess_resources(eproc),
+                    Some(eproc) => free_eprocess_resources(eproc, &mut pipe_wakes),
                     None => true,
                 };
+                for pipe_id in pipe_wakes {
+                    let magic = crate::kwait::WaitReason::PipeRead { pipe_id: pipe_id as u16 }.encode_magic();
+                    self.wake_blocked_on_magic(magic);
+                    crate::scheduler::request_resched();
+                }
                 if freed {
                     self.eprocesses[ep_idx] = None;
                 } else {
@@ -1090,10 +1104,16 @@ impl Scheduler {
             // already be done by terminate_current).  If a CPU still uses the
             // root, keep the whole EPROCESS/threads so the zombie queue retries
             // instead of leaking frames/handles or dropping the obligation.
+            let mut pipe_wakes = Vec::new();
             let freed = match self.eprocesses[ep_idx].as_mut() {
-                Some(ep) => free_eprocess_resources(ep),
+                Some(ep) => free_eprocess_resources(ep, &mut pipe_wakes),
                 None => true,
             };
+            for pipe_id in pipe_wakes {
+                let magic = crate::kwait::WaitReason::PipeRead { pipe_id: pipe_id as u16 }.encode_magic();
+                self.wake_blocked_on_magic(magic);
+                crate::scheduler::request_resched();
+            }
             if !freed {
                 return false;
             }
@@ -1169,6 +1189,7 @@ impl Scheduler {
         // CPU. Defer reclamation to a later schedule() on another stack.
         self.reap_pending.push(tid);
         let mut do_reap: Option<u32> = None;
+        let mut pipe_wakes: Vec<u8> = Vec::new();
         if let Some(ep) = self.find_eprocess_mut(pid) {
             ep.thread_count = ep.thread_count.saturating_sub(1);
             ep.exit_code = exit_code;
@@ -1176,12 +1197,13 @@ impl Scheduler {
                 // Free all external resources through the single idempotent
                 // teardown path (including the private address-space root).
                 // A false result leaves the EPROCESS for the zombie retry.
-                let _ = free_eprocess_resources(ep);
+                let _ = free_eprocess_resources(ep, &mut pipe_wakes);
                 // Wake ChildExit waiters
                 let ce_magic = crate::kwait::WaitReason::ChildExit { pid }.encode_magic();
                 for k in self.kthreads.iter_mut().flatten() {
                     if k.waiting_for == Some(ce_magic) && matches!(k.state, ThreadState::Blocked { .. }) {
                         k.waiting_for = None;
+                        crate::kwait::clear_waiter_timeout(k, ce_magic);
                         Self::make_thread_ready(k);
                     }
                 }
@@ -1192,11 +1214,17 @@ impl Scheduler {
                 do_reap = Some(pid);
             }
         }
+        for pipe_id in pipe_wakes {
+            let magic = crate::kwait::WaitReason::PipeRead { pipe_id: pipe_id as u16 }.encode_magic();
+            self.wake_blocked_on_magic(magic);
+            crate::scheduler::request_resched();
+        }
         // Wake ThreadJoin waiters for this tid
         let tj_magic = crate::kwait::WaitReason::ThreadJoin { tid }.encode_magic();
         for k in self.kthreads.iter_mut().flatten() {
             if k.waiting_for == Some(tj_magic) && matches!(k.state, ThreadState::Blocked { .. }) {
                 k.waiting_for = None;
+                crate::kwait::clear_waiter_timeout(k, tj_magic);
                 Self::make_thread_ready(k);
             }
         }

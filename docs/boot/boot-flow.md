@@ -67,12 +67,27 @@ the logo or duplicates the renderer. `FramebufferInfo.flags` bit 0
    `None`, cursor blink/VT redraws are suppressed, and `console` output only
    updates serial logging (and harmless state); no boot text is painted over
    the logo. Serial diagnostics remain complete.
-3. **Interactive UI hand-off** — before printing its first prompt, NeoShell,
-   NeoLogon (and future NeoUI) calls `libneodos::console::dismiss_boot_splash()`,
-   which sends `ObSetInfoClass::DismissBootSplash = 71` (empty payload) to
+3. **Interactive UI hand-off / readiness contract** — before printing its
+   first prompt, NeoShell, NeoLogon (and future NeoUI) calls
+   `libneodos::console::dismiss_boot_splash()`, which sends
+   `ObSetInfoClass::DismissBootSplash = 71` (empty payload) to
    `\Global\Info\VtInfo`. The kernel clears the screen, resets console state
-   and all VT shadow buffers, and re-enables console rendering. NeoInit calls
-   the same helper on shell-spawn failure so the error is visible.
+   and all VT shadow buffers, and re-enables console rendering. DismissBootSplash
+   is the explicit "UI ready" signal; no executable names are coupled in the
+   kernel (#1146).
+   - NeoInit queries splash state through `ObInfoClass::BootSplash = 63` (one
+     byte on `\Global\Info\VtInfo`, READ access) and polls only while the
+     splash is active, using bounded `sys_ob_wait_timeout` slices (100 ms).
+     An inactive splash skips polling entirely, so successful boots are not
+     delayed.
+   - If the spawned shell exits before dismissing, NeoInit dismisses once and
+     prints the accurate early-exit message. If the UI is still alive and has
+     not dismissed after a bounded deadline (8 s), NeoInit dismisses as a
+     fallback but keeps supervising the live child until it exits (never kills
+     it); custom/non-dismissing UIs therefore cannot leave the logo stuck.
+   - Spawn failures and short-lived child exits use bounded exponential backoff
+     (`sys_sleep_ms`, 100 ms → 2 s cap) to prevent respawn storms. NeoInit calls
+     `dismiss_boot_splash()` on spawn/wait failure so diagnostics are visible.
 4. **Panics and critical boot failures** reveal diagnostics immediately:
    the panic handler resets console state and clears the splash with a
    non-blocking `try_lock`, and fatal boot paths (`storage`, `superblock`,

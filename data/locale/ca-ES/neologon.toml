@@ -15,6 +15,7 @@ language = "ca-ES"
 "err.command.not.found" = 1010
 "err.exec.failed" = 1011
 "err.shell.failed" = 1012
+"err.wait.failed" = 1013
 
 [strings]
 "msg.usage" = "ús: neologon [runas] [/USER:<compte>] [ordre [args...]]\r\n"
@@ -29,3 +30,4 @@ language = "ca-ES"
 "err.command.not.found" = "runas: ordre no trobada\r\n"
 "err.exec.failed" = "runas: no s'ha pogut executar l'ordre\r\n"
 "err.shell.failed" = "neologon: no s'ha pogut iniciar el shell\r\n"
+"err.wait.failed" = "neologon: error esperant el procés fill\r\n"

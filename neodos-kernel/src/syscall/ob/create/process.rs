@@ -149,14 +149,31 @@ pub(super) fn dispatch(
             {
                 const ARGS_ADDR: u64 = 0x41F000;
                 let mut args_buf = [0u8; 256];
-                let copy_ok = if ARGS_ADDR >= crate::arch::x64::paging::USER_BASE
+                let mut copy_ok = false;
+                if ARGS_ADDR >= crate::arch::x64::paging::USER_BASE
                     && ARGS_ADDR.saturating_add(256) <= crate::arch::x64::paging::USER_LIMIT
                 {
-                    copy_from_user(&mut args_buf, ARGS_ADDR).is_ok()
-                } else { false };
+                    // copy_from_user uses a bounded spin on SCHEDULER and can
+                    // report EFAULT under heavy SMP contention even though the
+                    // parent page is valid. Retry briefly instead of silently
+                    // spawning the child with zeroed argv.
+                    for _ in 0..32 {
+                        if copy_from_user(&mut args_buf, ARGS_ADDR).is_ok() {
+                            copy_ok = true;
+                            break;
+                        }
+                        core::hint::spin_loop();
+                    }
+                }
+                if !copy_ok {
+                    crate::serial_println!(
+                        "[OB] WARN args copy_from_user failed for child_pid={} path={}",
+                        child_pid, path_str
+                    );
+                }
                 if copy_ok {
                     crate::hal::without_interrupts(|| {
-                        let s = crate::scheduler::current_scheduler();
+                        let s = scheduler::current_scheduler();
                         let mut lock = s.lock();
                         if let Some(ep) = lock.find_eprocess_mut(child_pid) {
                             ep.args.copy_from_slice(&args_buf);
@@ -165,16 +182,20 @@ pub(super) fn dispatch(
                 }
             }
 
-            if stdin_fd != 0xFF || stdout_fd != 0xFF || stderr_fd != 0xFF {
+            // Attach the child's standard streams. 0xFF means "inherit the
+            // parent's corresponding stream" (including redirected files or
+            // capture pipes), not "reset to the console sentinel"; otherwise a
+            // pipeline/redirection child would escape the shell's stdout.
+            {
                 let (parent_stdin_entry, parent_stdout_entry, parent_stderr_entry) = crate::hal::without_interrupts(|| {
                     let s = scheduler::current_scheduler();
                     let lock = s.lock();
                     let get_parent_entry = |fd: u8| -> Option<crate::handle::HandleEntry> {
                         lock.current_eprocess().map(|ep| ep.handle_table.get(fd))
                     };
-                    let sin = if stdin_fd != 0xFF { get_parent_entry(stdin_fd) } else { None };
-                    let sout = if stdout_fd != 0xFF { get_parent_entry(stdout_fd) } else { None };
-                    let serr = if stderr_fd != 0xFF { get_parent_entry(stderr_fd) } else { None };
+                    let sin = if stdin_fd != 0xFF { get_parent_entry(stdin_fd) } else { get_parent_entry(0) };
+                    let sout = if stdout_fd != 0xFF { get_parent_entry(stdout_fd) } else { get_parent_entry(1) };
+                    let serr = if stderr_fd != 0xFF { get_parent_entry(stderr_fd) } else { get_parent_entry(2) };
                     (sin, sout, serr)
                 });
                 crate::hal::without_interrupts(|| {

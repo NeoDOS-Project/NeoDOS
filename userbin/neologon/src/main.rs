@@ -31,6 +31,7 @@ const IDS_ERR_NOT_ADMIN: u32 = i18n::key_id("neologon.err.not.admin");
 const IDS_ERR_COMMAND_NOT_FOUND: u32 = i18n::key_id("neologon.err.command.not.found");
 const IDS_ERR_EXEC_FAILED: u32 = i18n::key_id("neologon.err.exec.failed");
 const IDS_ERR_SHELL_FAILED: u32 = i18n::key_id("neologon.err.shell.failed");
+const IDS_ERR_WAIT_FAILED: u32 = i18n::key_id("neologon.err.wait.failed");
 
 const SHELL_PATH: &[u8] = b"\\Global\\FileSystem\\C:\\NeoDOS\\System\\neoshell.nxe";
 const MAX_ATTEMPTS: u32 = 3;
@@ -320,9 +321,18 @@ pub extern "C" fn _start() -> ! {
         }
     };
 
-    let _ = syscall::sys_ob_wait(child);
+    // Keep the login session alive until the child (shell or command) exits,
+    // then always close/log off cleanly and propagate wait/session errors.
+    let wait_res = syscall::sys_ob_wait(child);
     let _ = syscall::sys_close(child);
-    let _ = syscall::ob_session_logoff(session_fd);
-    let _ = syscall::sys_close(session_fd);
+    let logoff_res = syscall::ob_session_logoff(session_fd);
+    let close_res = syscall::sys_close(session_fd);
+    if wait_res.is_err() {
+        write_str(tr_id!(IDS_ERR_WAIT_FAILED).as_bytes());
+        syscall::sys_exit(1);
+    }
+    if logoff_res.is_err() || close_res.is_err() {
+        syscall::sys_exit(1);
+    }
     syscall::sys_exit(0)
 }

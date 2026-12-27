@@ -281,6 +281,7 @@ Supports the following info classes:
 | 48 | Random | Fill the buffer from `\Device\Random` (kernel ChaCha20 DRBG). Returns the byte count; at most 4096 bytes per call (#712/M8). |
 | 49 | RandomCaps | `SysRandomCaps` (4 bytes: `hw_rdrand`, `hw_rdseed`, `pool_ready`, pad) — `\Device\Random`. Consumers that need a CSPRNG (TLS) fail closed unless a hardware source is reported (#712/M8). |
 | 50 | FileSecurity | `ObFileSecurity` (88 bytes: security_id, owner/group length, flags, owner/group SID bytes) for files/directories. Additive ABI extension; `security_id=0` reports the default descriptor (SYSTEM/Administrators). |
+| 63 | BootSplash | 1 byte on `\Global\Info\VtInfo` (Key `native_id = 11`): `1` while the bootloader splash is active, `0` when dismissed or never shown. Requires a handle opened with READ access (#1146). |
 
 ### SMP observability (CpuStats = 24, ThreadStats = 25)
 
@@ -539,17 +540,29 @@ pub struct ObEnumEntry {
 
 ### ob_wait (RAX=45)
 
-Wait on up to N handles, with wait type (`0`=ANY, `1`=ALL, `2`=writable) and
-timeout in ms.
+Wait on one handle (`count` must be `1`), with wait type (`0` = default/read,
+`2` = writable; other values are rejected) and timeout in ms (`0` =
+indefinite).
 
-- **Process**: signaled when child exits (exit code in native_id)
-- **Pipe**: signaled when data is available (pipe read end)
-- **Event**: signaled on `set` (manual-reset stays set until cleared)
-- **Timer**: signaled on expiry
-- **Thread**: signaled on termination (join)
-- **Semaphore**: signaled when count > 0
+- **Process**: signaled when the child exits; an already-exited process returns
+  immediately. ObWait is also the activation hand-off for a newly created
+  `Suspended` child.
+- **Pipe**: signaled when data is available (pipe read end).
+- **Event**: signaled on `set` (manual-reset stays set until cleared).
+- **Timer**: signaled on expiry.
+- **Thread**: signaled on termination (join); an already-terminated or absent
+  thread returns immediately (#1138).
+- **Semaphore**: signaled when count > 0.
 - **Socket**: Connect/Accept/Read by default; with type `2`, Write (TCP send
-  buffer has space). A timeout returns `0` without a distinct status.
+  buffer has space).
+
+Returns `0` when signaled, `-ETIMEDOUT` (`-17`) when a finite timeout expires,
+`-EBADF` for closed/invalid handles, and other negative errors for invalid
+arguments or unsupported object types. Finite deadlines are tracked per waiter
+(`magic + tid`) so concurrent waits on the same object do not collide; real
+readiness wakes clear the timeout state and deadline. The caller must pass an
+explicit `R8` value (0 for indefinite) — uninitialized argument registers are
+never inherited from userspace stubs (#1138).
 
 Non-blocking check: Pipe, Semaphore, and Timer perform an immediate check
 before entering the KWait block path. This prevents unnecessary context

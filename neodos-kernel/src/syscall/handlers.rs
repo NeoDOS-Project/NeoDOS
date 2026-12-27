@@ -284,13 +284,10 @@ pub(super) fn handler_dup2(regs: super::Registers) -> u64 {
 
 pub(super) fn handler_close(regs: super::Registers) -> u64 {
     let fd = regs.rbx as u8;
-    crate::hal::without_interrupts(|| {
-        let s = scheduler::current_scheduler();
-        let mut lock = s.lock();
-        if let Some(ep) = lock.current_eprocess_mut() {
-            ep.handle_table[fd as usize].close();
-        }
-    });
+    let mut entry = super::take_current_handle(fd);
+    if entry.is_open() {
+        entry.close();
+    }
     0
 }
 

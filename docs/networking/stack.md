@@ -201,9 +201,10 @@ network progress). The locks are statically initialized; there is no runtime
 acknowledged bytes, and both readers and writers when the peer sends FIN or the
 connection fails. A non-zero `ob_wait` timeout arms a TSC deadline serviced by
 the RX pump (`net_tick` → `kwait::deadline_tick`), which wakes the waiter when
-it expires. **The timeout wake carries no distinct status** (`ob_wait` returns
-0); the caller must re-check readiness. Indefinite waits (`timeout = 0`) are
-unchanged.
+it expires. A finite timeout returns `-ETIMEDOUT` (`-17`) from `sys_ob_wait`
+(#696/#1138); callers treat that as "not ready yet" and re-check readiness.
+Deadlines are tracked per waiter so concurrent socket waiters do not collide.
+Indefinite waits (`timeout = 0`) block until readiness or error.
 
 ### Send / receive return values
 

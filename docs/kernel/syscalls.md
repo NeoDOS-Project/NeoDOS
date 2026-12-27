@@ -347,8 +347,15 @@ Wait on one or more Ob objects to become signaled.
 - **Returns**: `0` when the object is signaled, `-ETIMEDOUT` (`-17`) when a
   finite timeout expires first, or another error code. `0` is never a timeout:
   callers that use a finite wait check for `ETIMEDOUT`.
-- **Timeout**: `R8 > 0` arms a KWait deadline serviced by the timer tick; the
-  blocked thread wakes with `-ETIMEDOUT`. `R8 = 0` waits indefinitely.
+- **Timeout**: `R8 > 0` arms a per-waiter KWait deadline serviced by the timer
+  tick; the blocked thread wakes with `-ETIMEDOUT`. `R8 = 0` waits
+  indefinitely. Deadlines are keyed by `(wait magic, waiter TID)`, so
+  concurrent waiters on the same Process/Thread/Socket keep independent
+  timeouts, and a real wake cancels the waiter's deadline and clears the
+  timeout flag. Closed/invalid handles return `-EBADF`; an already-signaled
+  Process/Thread returns immediately. Userspace wrappers explicitly write all
+  syscall argument registers (zeroing unused `R8`/`R9`/staging registers) so a
+  timeout can never be inherited accidentally (#1138).
 
 #### 46 — `sys_ob_destroy`
 
@@ -381,7 +388,8 @@ Filesystem snapshot operations: CREATE(0), RESTORE(1), LIST(2), PURGE(3).
 ### ObCreate(Process) identity flag
 
 `Syscall 41` accepts `attrs` low bytes for stdin/stdout/stderr (`0xFF` =
-inherit). Bit 32 (`1 << 32`) asks the kernel to spawn the process with the
+inherit the parent's current corresponding handle, including redirected files
+and pipes; an explicit fd copies that handle). Bit 32 (`1 << 32`) asks the kernel to spawn the process with the
 default unprivileged SAM account (`NeoDOS`); only an admin/SYSTEM caller may
 set it. Bit 33 (`1 << 33`) spawns with the active token of the session whose
 handle is passed in bits 40..47 (`attrs >> 40`), used by `neologon`/`runas`.
@@ -448,7 +456,11 @@ Boot splash hand-off: `ObSetInfoClass::DismissBootSplash = 71` (empty payload,
 target `\Global\Info\VtInfo`) clears the bootloader splash, resets console/VT
 state and reveals the interactive console. NeoShell, NeoLogon and future NeoUI
 call it through `libneodos::console::dismiss_boot_splash()` right before their
-first prompt; it is idempotent.
+first prompt; it is idempotent. `ObInfoClass::BootSplash = 63` on the same
+`\Global\Info\VtInfo` object (Key `native_id = 11`, READ handle required)
+returns one byte (`1` active, `0` dismissed/absent) so NeoInit can supervise UI
+readiness with bounded wait slices and dismiss as a fallback if a custom UI
+never hands off the console (#1146).
 
 Storage read model (#493/#494): query `\Global\Info\Storage` (Key
 `native_id = 14`) with `ObInfoClass::StorageDisks = 58`,

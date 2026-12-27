@@ -2,6 +2,62 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## Unreleased
+
+### Kernel
+
+- **`sys_ob_wait` timeout and wake correctness (#1138)**: deadlines are now
+  tracked per waiter (`magic + tid`) so concurrent waits on the same
+  Process/Thread/Socket cannot overwrite or cancel each other's timeout; real
+  readiness wakes (ChildExit, ThreadJoin, sockets, pipes, events) clear
+  `timed_out` and cancel the waiter's deadline, and re-waiting with `timeout=0`
+  drops any stale deadline. `ThreadJoin` returns immediately for an already
+  terminated/absent thread, Process waits keep the atomic check-and-block
+  hand-off, and invalid/closed handles return `EBADF`.
+- **Boot splash state query (#1146)**: additive `ObInfoClass::BootSplash = 63`
+  on `\Global\Info\VtInfo` returns one byte (`1` active / `0` dismissed) to
+  READ handles, allowing userland readiness supervision without kernel coupling
+  to executable names. ABI manifest and docs updated.
+- **Pipeline/process teardown hardening (#1138)**: pipe teardown from process
+  exit now defers the reader wake to the scheduler already holding the lock
+  (avoiding a re-entrant scheduler deadlock), drops every handle's Ob reference
+  (including pipes) so namespace entries are released for repeated pipelines,
+  `HandleTable::alloc_two_handles` grows a fresh post-stdio table correctly for
+  the first pipe pair, `ObCreate(Process)` `0xFF` stream entries inherit the
+  parent's current stdin/stdout/stderr (including redirected capture pipes),
+  and the spawn-time argv copy retries under SMP contention instead of silently
+  starting the child with empty args.
+
+### Userland
+
+- **Syscall register hardening (#1138)**: `libneodos` and `libneodos-nxl`
+  wrappers explicitly write/zero all syscall argument registers (unused
+  `RBX/RCX/RDX/R8/R9` and staging registers) before `int 0x80`; `sys_ob_wait`
+  and `nxl_sys_ob_wait` pass `timeout_ms = 0` explicitly. This fixes the
+  accidental 1 ms timeout caused by `R8 = 1` in `ob_syscall_3!`.
+- **NeoInit supervision (#1138/#1146)**: boot-test probes are waited to actual
+  completion with errors propagated and accurate completion messages. The shell
+  spawn loop implements explicit UI readiness: bounded 100 ms splash polling
+  via `BootSplash`, one-shot dismissal on early exit, bounded 8 s fallback
+  dismissal without killing the shell, and bounded exponential backoff on spawn
+  failures/short-lived exits.
+- **NeoShell (#1138)**: external commands are sequenced by their real wait;
+  `cd` mirrors the canonical path only after successful wait completion;
+  pipelines use the parsed pipe count (not the full 16-slot array), create
+  proper `\Pipe\pN` objects, close all parent pipe ends before waiting, wait
+  for all spawned children, close child handles, and report wait failures.
+- **NeoLogon (#1138)**: login session stays alive until the child exits, then
+  logs off/closes cleanly and propagates wait/session errors.
+- **Wait callers audit (#1138)**: `corehelp`, `neodisk`, `tcptest`, `netcli`,
+  `netsrv`, `netapplier` and `libnet`/`libnet-deadline` now use bounded waits
+  and propagate/report non-timeout wait failures instead of ignoring them;
+  `tcptest` no longer blocks indefinitely; the async VFS probe uses a bounded
+  sleep instead of a tight yield loop so it completes in single-vCPU runs.
+- Regression coverage: kernel wait-handler/deadline/BootSplash tests, KWait
+  per-waiter deadline tests, and a `cmdtest WAITTEST` boot probe covering
+  >1 ms indefinite waits, finite ETIMEDOUT, BootSplash query, shell sequencing,
+  `cd` commit/failure, pipeline wait/EOF cleanup and login session lifetime.
+
 ## v0.57.0 — 2026-12-27
 
 ### NeoDOS v0.57.0 — Kernel Foundation
