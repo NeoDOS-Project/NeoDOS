@@ -49,6 +49,8 @@ pub struct SegmentInfo {
 
 pub struct AddressSpace {
     pub loaded_segments: Vec<SegmentInfo>,
+    /// Physical PML4 root owned by this process (0 for kernel/synthetic epics).
+    pub root: u64,
 }
 
 #[allow(clippy::new_without_default)]
@@ -56,7 +58,20 @@ impl AddressSpace {
     pub fn new() -> Self {
         AddressSpace {
             loaded_segments: Vec::new(),
+            root: 0,
         }
+    }
+
+    /// True when this process owns a private page-table root.
+    #[inline]
+    pub fn has_private_root(&self) -> bool {
+        self.root != 0
+    }
+
+    /// Attach a freshly-created root to this process metadata object.
+    #[inline]
+    pub fn attach_root(&mut self, root: u64) {
+        self.root = root;
     }
 
     /// Validate a single segment range against protected regions and user window.

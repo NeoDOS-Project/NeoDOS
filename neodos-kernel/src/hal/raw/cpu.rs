@@ -94,7 +94,8 @@ pub unsafe fn raw_read_cr4() -> u64 {
 
 #[inline]
 pub unsafe fn raw_write_cr3(val: u64) {
-    asm!("mov cr3, {}", in(reg) val, options(nomem, nostack));
+    // Address translation can change the backing of subsequent memory accesses.
+    asm!("mov cr3, {}", in(reg) val, options(nostack));
 }
 
 #[inline]
@@ -418,8 +419,10 @@ pub unsafe fn raw_gs_write_u32(offset: u32, val: u32) {
 
 #[inline]
 pub unsafe fn raw_gs_write_u16(offset: u32, val: u16) {
+    // Exact-width store: a 32-bit store here would clobber adjacent KPRCB
+    // fields (e.g. need_resched/current_irql/run_queue.active_bitmap).
     asm!(
-        "mov gs:[{0}], {1:e}",
+        "mov word ptr gs:[{0}], {1:x}",
         in(reg) offset as u64,
         in(reg) val as u32,
         options(nostack, nomem)
@@ -428,10 +431,13 @@ pub unsafe fn raw_gs_write_u16(offset: u32, val: u16) {
 
 #[inline]
 pub unsafe fn raw_gs_write_u8(offset: u32, val: u8) {
+    // Exact-width store: writing a 32-bit register at e.g. OFFSET_NEED_RESCHED
+    // (0x015) would overwrite current_irql (0x016), pad (0x017) and the run
+    // queue's active_bitmap (0x018), corrupting per-CPU scheduler state.
     asm!(
-        "mov gs:[{0}], {1:e}",
+        "mov byte ptr gs:[{0}], {1}",
         in(reg) offset as u64,
-        in(reg) val as u32,
+        in(reg_byte) val,
         options(nostack, nomem)
     );
 }

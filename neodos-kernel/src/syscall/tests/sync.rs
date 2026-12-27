@@ -54,15 +54,67 @@ pub fn register_sync_tests() {
         }
     });
 
+    // Helper: install a temporary private process root with one user page at
+    // USER_BASE and expose it through the boot EPROCESS so copy_from_user /
+    // copy_to_user exercise the real per-process validation path.
+    fn with_test_user_root<R>(f: impl FnOnce(u64) -> R) -> R {
+        use crate::arch::x64::{paging, vmm};
+        let root = paging::create_address_space().expect("create test root");
+        // Executable test page so SMEP/SMAP probes can distinguish protection
+        // faults from NX faults.
+        paging::map_fresh_user_page_in_root(root, paging::USER_BASE, 0x6)
+            .expect("map test page");
+        let saved = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            let ep = lock.find_eprocess_mut(0).expect("boot eprocess");
+            let saved = (
+                ep.address_space.root,
+                ep.user_slot,
+                ep.heap_base,
+                ep.heap_break,
+            );
+            ep.address_space.root = root;
+            ep.user_slot = Some(0);
+            ep.heap_base = 0;
+            ep.heap_break = 0;
+            saved
+        });
+        vmm::install_root(root);
+        let r = f(root);
+        vmm::install_root(paging::kernel_pml4());
+        crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            if let Some(ep) = lock.find_eprocess_mut(0) {
+                ep.address_space.root = saved.0;
+                ep.user_slot = saved.1;
+                ep.heap_base = saved.2;
+                ep.heap_break = saved.3;
+            }
+        });
+        assert!(paging::destroy_address_space(root));
+        r
+    }
+
     test_case!("stress_syscall_ptr_validation", {
         let kernel_addr: u64 = 0x4000000;
         let valid = super::super::is_user_ptr_valid(kernel_addr, 10);
         test_eq!(valid, false);
         let valid2 = super::super::is_user_ptr_valid(kernel_addr, 1);
         test_eq!(valid2, false);
-        let user_addr: u64 = 0x400000;
-        let valid3 = super::super::is_user_ptr_valid(user_addr, 10);
-        test_eq!(valid3, true);
+        // No process/root installed: the user window is not implicitly valid.
+        test_eq!(super::super::is_user_ptr_valid(0x400000, 10), false);
+        let (ok_own, ok_foreign) = with_test_user_root(|_root| {
+            let user_addr: u64 = 0x400000;
+            (
+                super::super::is_user_ptr_valid(user_addr, 10),
+                // Another slot's address is not mapped in this root.
+                super::super::is_user_ptr_valid(0x500000, 10),
+            )
+        });
+        test_eq!(ok_own, true);
+        test_eq!(ok_foreign, false);
     });
 
     // ── AUDIT-36: neoinit_shell_spawn_smoke — spawn infrastructure ──
@@ -101,28 +153,76 @@ pub fn register_sync_tests() {
 
     test_case!("neodos04_copy_reads_user_window_atomically", {
         use super::super::{copy_from_user, copy_to_user};
-        // The USER window is identity-mapped PRESENT|USER, so a valid pointer
-        // reads/writes without faulting in Ring 0.
-        let mut buf = [0u8; 4];
-        test_true!(copy_from_user(&mut buf, crate::arch::x64::paging::USER_BASE).is_ok());
-        test_true!(copy_to_user(crate::arch::x64::paging::USER_BASE, &[1, 2, 3]).is_ok());
+        // Only pages mapped in the current process root are accessible.
+        let (read_ok, write_ok, neighbor_err) = with_test_user_root(|_root| {
+            let mut buf = [0u8; 4];
+            (
+                copy_from_user(&mut buf, crate::arch::x64::paging::USER_BASE).is_ok(),
+                copy_to_user(crate::arch::x64::paging::USER_BASE, &[1, 2, 3]).is_ok(),
+                // Unmapped neighbor fails closed instead of traversing a global window.
+                copy_from_user(&mut buf, crate::arch::x64::paging::USER_BASE + 0x1000).is_err(),
+            )
+        });
+        test_true!(read_ok);
+        test_true!(write_ok);
+        test_true!(neighbor_err);
     });
 
     test_case!("neodos04_user_copy_serializes_with_freers", {
         use super::super::{copy_from_user, copy_to_user};
         use crate::syscall::util::USER_MEMORY_LOCK;
-        // The brk/munmap page freers hold USER_MEMORY_LOCK while freeing. While
-        // it is held here (simulating a concurrent freer), a user copy must not
-        // proceed — it fails closed with EFAULT (retryable), never racing the
-        // free and never faulting in Ring 0 (NEODOS-04 / #634).
-        let guard = USER_MEMORY_LOCK.lock();
-        let mut buf = [0u8; 4];
-        test_true!(copy_from_user(&mut buf, crate::arch::x64::paging::USER_BASE).is_err());
-        test_true!(copy_to_user(crate::arch::x64::paging::USER_BASE, &buf).is_err());
-        drop(guard);
-        // Once the freer releases the lock, the same valid window succeeds.
-        let mut buf2 = [0u8; 4];
-        test_true!(copy_from_user(&mut buf2, crate::arch::x64::paging::USER_BASE).is_ok());
+        let (blocked_read, blocked_write, resumed_ok) = with_test_user_root(|_root| {
+            // The brk/munmap page freers hold USER_MEMORY_LOCK while freeing. While
+            // it is held here (simulating a concurrent freer), a user copy must not
+            // proceed — it fails closed with EFAULT (retryable), never racing the
+            // free and never faulting in Ring 0 (NEODOS-04 / #634).
+            let guard = USER_MEMORY_LOCK.lock();
+            let mut buf = [0u8; 4];
+            let br = copy_from_user(&mut buf, crate::arch::x64::paging::USER_BASE).is_err();
+            let bw = copy_to_user(crate::arch::x64::paging::USER_BASE, &buf).is_err();
+            drop(guard);
+            // Once the freer releases the lock, the same valid window succeeds.
+            let mut buf2 = [0u8; 4];
+            let ok = copy_from_user(&mut buf2, crate::arch::x64::paging::USER_BASE).is_ok();
+            (br, bw, ok)
+        });
+        test_true!(blocked_read);
+        test_true!(blocked_write);
+        test_true!(resumed_ok);
+    });
+
+    test_case!("neodos04_copy_checks_every_page_and_write_permission", {
+        use super::super::{copy_from_user, copy_to_user};
+        // Page 1 is RW, page 2 is RO.  Reads may cross; writes must validate
+        // all pages first and fail without touching page 1.
+        let (read_cross_ok, write_denied, unchanged) = with_test_user_root(|root| {
+            let nx = if crate::arch::x64::features::nx_enabled() { 1u64 << 63 } else { 0 };
+            let second = crate::arch::x64::paging::USER_BASE + 0x1000;
+            assert!(crate::arch::x64::paging::map_fresh_user_page_in_root(root, second, 0x6 | nx).is_some());
+            let base = crate::arch::x64::paging::USER_BASE;
+            let cross_start = base + 0xFFF;
+            unsafe {
+                // Fill through the SMAP allow-window, then protect page 2 RO.
+                crate::hal::safe::with_user_access(|| {
+                    *(base as *mut u8) = 0x11;
+                    *(cross_start as *mut u8) = 0x11;
+                    *(second as *mut u8) = 0x22;
+                });
+            }
+            assert!(crate::arch::x64::paging::protect_user_page_in_root(root, second, false, false));
+            let mut buf = [0u8; 2];
+            // Read crosses the page boundary (last byte RW page + first byte RO).
+            let read_ok = copy_from_user(&mut buf, cross_start).is_ok()
+                && buf == [0x11, 0x22];
+            let write_err = copy_to_user(cross_start, &[0xAA, 0xBB]).is_err();
+            let unchanged = crate::hal::safe::with_user_access(|| unsafe {
+                *(cross_start as *const u8) == 0x11
+            });
+            (read_ok, write_err, unchanged)
+        });
+        test_true!(read_cross_ok);
+        test_true!(write_denied);
+        test_true!(unchanged);
     });
 
     // ── NEODOS-09 (#639): CPU security features are CPUID-gated ──────────────
@@ -159,8 +259,11 @@ pub fn register_sync_tests() {
         // Only meaningful when the CPU exposes SMEP and the kernel enabled it:
         // without it the probe would actually execute the user page.
         if crate::arch::x64::features::smep_enabled() {
-            test_true!(probe_exec(USER_BASE).is_none());
-            let e = probe_last_error();
+            let (faulted, e) = with_test_user_root(|_root| {
+                let faulted = probe_exec(USER_BASE).is_none();
+                (faulted, probe_last_error())
+            });
+            test_true!(faulted);
             // The user page is present and executable (no NX), so an
             // instruction-fetch protection fault can only be SMEP.
             test_true!(e & PageFaultErrorCode::INSTRUCTION_FETCH.bits() != 0);
@@ -174,8 +277,11 @@ pub fn register_sync_tests() {
         use crate::arch::x64::paging::USER_BASE;
         use x86_64::structures::idt::PageFaultErrorCode;
         if crate::arch::x64::features::smap_enabled() {
-            test_true!(probe_read_u8(USER_BASE).is_none());
-            let e = probe_last_error();
+            let (faulted, e) = with_test_user_root(|_root| {
+                let faulted = probe_read_u8(USER_BASE).is_none();
+                (faulted, probe_last_error())
+            });
+            test_true!(faulted);
             // Present user page, supervisor read: SMAP raises a protection
             // fault on the data access (not an instruction fetch).
             test_true!(e & PageFaultErrorCode::PROTECTION_VIOLATION.bits() != 0);

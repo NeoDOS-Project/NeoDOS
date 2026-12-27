@@ -181,6 +181,15 @@ const MMAP_WINDOW: (u64, u64) = (
     crate::arch::x64::paging::MMAP_BASE + crate::arch::x64::paging::MMAP_TOTAL_SIZE,
 );
 
+/// NXL shared-library virtual window (mirrors `arch::x64::paging`).  The
+/// virtual range is never used as kernel memory; reserve its identity slots so
+/// the buddy allocator cannot place page tables/heap objects where a kernel
+/// identity leaf could alias a process mapping.
+const NXL_WINDOW: (u64, u64) = (
+    crate::arch::x64::paging::NXL_REGION_BASE,
+    crate::arch::x64::paging::NXL_REGION_BASE + crate::arch::x64::paging::NXL_REGION_SIZE,
+);
+
 #[inline]
 fn overlaps_window(start: u64, size: u64) -> bool {
     start < USER_WINDOW.1 && start + size > USER_WINDOW.0
@@ -458,6 +467,13 @@ pub fn init(boot_info: &crate::BootInfo) {
     // `init_mmap_demand_paging`; its frames must never back kernel page
     // tables, slab objects or stacks (writable from Ring 3 otherwise).
     buddy::mark_used_region(MMAP_WINDOW.0, MMAP_WINDOW.1 - MMAP_WINDOW.0);
+    // NXL virtual window: reserved for shared library mappings.
+    if NXL_WINDOW.0 < usable_max {
+        let end = NXL_WINDOW.1.min(usable_max);
+        if end > NXL_WINDOW.0 {
+            buddy::mark_used_region(NXL_WINDOW.0, end - NXL_WINDOW.0);
+        }
+    }
 
     // Firmware page tables and read-only (W^X) RAM are still live: keep them
     // out of the buddy allocator until the kernel installs its own tables.

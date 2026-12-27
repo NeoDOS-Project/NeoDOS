@@ -426,6 +426,25 @@ impl Scheduler {
         self.current_tid_checked("current_tid_for_this_cpu")
     }
 
+    /// Physical CR3 root for `pid`: the process's private root when it owns one,
+    /// otherwise the shared kernel root (idle/kernel threads).
+    pub fn address_space_root_for_pid(&self, pid: u32) -> u64 {
+        if pid == 0 {
+            return crate::arch::x64::paging::kernel_pml4();
+        }
+        self.find_eprocess(pid)
+            .map(|ep| ep.address_space.root)
+            .filter(|r| *r != 0)
+            .unwrap_or_else(crate::arch::x64::paging::kernel_pml4)
+    }
+
+    /// True when this process has a private address-space root.
+    pub fn eprocess_has_root(&self, pid: u32) -> bool {
+        self.find_eprocess(pid)
+            .map(|ep| ep.address_space.root != 0)
+            .unwrap_or(false)
+    }
+
     pub fn current_eprocess_mut(&mut self) -> Option<&mut Eprocess> {
         let tid = self.current_tid_checked("current_eprocess_mut");
         let pid = self.find_kthread(tid).map(|t| t.pid)?;

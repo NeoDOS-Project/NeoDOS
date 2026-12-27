@@ -1,37 +1,15 @@
 use core::sync::atomic::{fence, Ordering};
-use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::page_table::PageTableEntry;
-use x86_64::structures::paging::{PageTable, PageTableFlags};
+use x86_64::structures::paging::PageTableFlags;
 use x86_64::PhysAddr;
 
 pub const PAGE_SIZE: u64 = 4096;
 
 /// Walk the active x86_64 page tables to find the 4 KB PTE for `virt`.
-/// Returns `None` if the page is covered by a huge page (must be split first).
+/// Returns `None` if an intermediate table is absent, the address is noncanonical,
+/// or a huge page covers the address. The leaf itself may be absent.
 pub fn walk_ptes_4k(virt: u64) -> Option<&'static mut PageTableEntry> {
-    let (pml4_frame, _) = Cr3::read();
-    let pml4_base = pml4_frame.start_address().as_u64();
-
-    let pml4_idx = ((virt >> 39) & 0x1FF) as usize;
-    let pdpt_idx = ((virt >> 30) & 0x1FF) as usize;
-    let pd_idx   = ((virt >> 21) & 0x1FF) as usize;
-    let pt_idx   = ((virt >> 12) & 0x1FF) as usize;
-
-    unsafe {
-        let pml4 = &mut *(pml4_base as *mut PageTable);
-        let pdpt = &mut *(pml4[pml4_idx].addr().as_u64() as *mut PageTable);
-        let pd   = &mut *(pdpt[pdpt_idx].addr().as_u64() as *mut PageTable);
-
-        let pde = &pd[pd_idx];
-        if pde.flags().contains(PageTableFlags::HUGE_PAGE) {
-            return None;
-        }
-        if !pde.flags().contains(PageTableFlags::PRESENT) {
-            return None;
-        }
-        let pt = &mut *(pde.addr().as_u64() as *mut PageTable);
-        Some(&mut pt[pt_idx])
-    }
+    crate::arch::x64::vmm::walk_pte_in_root(crate::arch::x64::vmm::active_root(), virt)
 }
 
 #[no_mangle]
@@ -53,46 +31,24 @@ pub extern "C" fn free_page(ptr: *mut u8) {
 #[no_mangle]
 #[inline(never)]
 pub extern "C" fn map_page(phys: u64, virt: u64, flags: u64) -> i32 {
-    let pte = match walk_ptes_4k(virt) {
-        Some(pte) => pte,
-        None => return -1,
-    };
-    let mut pte_flags = PageTableFlags::PRESENT;
-    if flags & 0x2 != 0 {
-        pte_flags |= PageTableFlags::WRITABLE;
+    if crate::arch::x64::vmm::is_private_virt(virt) {
+        return crate::arch::x64::paging::map_user_page_active(phys, virt, flags);
     }
-    if flags & 0x4 != 0 {
-        pte_flags |= PageTableFlags::USER_ACCESSIBLE;
-    }
-    if flags & 0x8 != 0 {
-        pte_flags |= PageTableFlags::WRITE_THROUGH;
-    }
-    if flags & 0x10 != 0 {
-        pte_flags |= PageTableFlags::NO_CACHE;
-    }
-    // bit 63: NX (no-execute). Only valid when EFER.NXE is enabled; callers must
-    // gate on CPU support (see `arch::x64::features::nx_enabled`). NEODOS-09 / #639.
-    if flags & (1u64 << 63) != 0 {
-        pte_flags |= PageTableFlags::NO_EXECUTE;
-    }
-    pte.set_addr(PhysAddr::new(phys), pte_flags);
-    crate::hal::flush_tlb(virt);
-    0
+    crate::arch::x64::paging::map_kernel_page(phys, virt, flags)
 }
 
 #[no_mangle]
 #[inline(never)]
 pub extern "C" fn unmap_page(virt: u64) -> i32 {
-    let pte = match walk_ptes_4k(virt) {
-        Some(pte) => pte,
-        None => return -1,
-    };
-    if pte.is_unused() {
-        return -1;
+    if crate::arch::x64::vmm::is_private_virt(virt) {
+        let root = crate::arch::x64::vmm::active_root();
+        match crate::arch::x64::vmm::unmap_leaf_in_root(root, virt) {
+            Some(_) => { crate::hal::flush_tlb(virt); 0 }
+            None => -1,
+        }
+    } else {
+        crate::arch::x64::paging::unmap_kernel_page(virt)
     }
-    pte.set_unused();
-    crate::hal::flush_tlb(virt);
-    0
 }
 
 #[no_mangle]

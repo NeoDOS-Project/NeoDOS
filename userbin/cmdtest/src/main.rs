@@ -129,7 +129,6 @@ const NEM_LOAD_ARG: &[u8] = b"NEMLOAD";
 /// With the window reserved in the buddy allocator this cannot corrupt kernel
 /// page tables or heap objects; the guest must survive and see its pattern.
 const USERWIN_ARG: &[u8] = b"USERWIN";
-const USERWIN_START: u64 = 0x023F_C000; // USER_LIMIT (0x2400000) - 16 KiB
 
 /// Ring 3 probe for #816: creating through `/` or a drive-relative path must
 /// still authorize the parent directory.
@@ -718,9 +717,26 @@ fn run_privset_probe() -> u32 {
 
 fn run_user_window_probe() -> u32 {
     write_str(b"[USERWIN] start\r\n");
+    // Per-process address spaces no longer expose a global USER window.  The
+    // probe validates a private 16 KiB anonymous mapping instead (and unmaps
+    // it before exiting so address-space teardown is exercised too).
+    let len = 4u64 * 0x1000;
+    let base = match syscall::sys_mmap(
+        0,
+        len,
+        mem::PROT_READ | mem::PROT_WRITE,
+        mem::MAP_ANONYMOUS,
+        0,
+    ) {
+        Ok(b) if b != 0 => b,
+        _ => {
+            write_str(b"[USERWIN] FAIL could not mmap private window\r\n");
+            return 1;
+        }
+    };
     let mut ok = true;
     for page in 0..4u64 {
-        let addr = (USERWIN_START + page * 0x1000) as *mut u8;
+        let addr = (base + page * 0x1000) as *mut u8;
         unsafe {
             core::ptr::write_bytes(addr, 0xA5, 0x1000);
             let mut off = 0usize;
@@ -733,8 +749,9 @@ fn run_user_window_probe() -> u32 {
             }
         }
     }
+    let _ = syscall::sys_munmap(base, len);
     if ok {
-        write_str(b"[USERWIN] PASS wrote 16 KiB inside user window\r\n");
+        write_str(b"[USERWIN] PASS wrote 16 KiB inside private mapping\r\n");
         0
     } else {
         write_str(b"[USERWIN] FAIL pattern mismatch\r\n");

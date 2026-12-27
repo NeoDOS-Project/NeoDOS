@@ -102,24 +102,28 @@ on overlap detection. `init_default()` defines the canonical layout:
 any two reserved regions, all regions fit within detected physical memory, and
 critical regions (kernel_image, kernel_heap) are non-overlapping.
 
-### Ventana de usuario 4–36 MB (#761)
+### Ventana de usuario 4–36 MB (#761) y raíces por proceso
 
-`USER_BASE..USER_LIMIT` (0x0040_0000..0x0240_0000) is identity-mapped with
-`USER_ACCESSIBLE`; each process slot (code + stack) lives directly at its
-physical address. Because the kernel uses a single CR3, a frame allocated to the
-kernel inside that range would be readable and writable from Ring 3 — including
-page tables, which would allow arbitrary mappings.
+El kernel comparte un mapa de identidad **solo supervisor** en `KERNEL_PML4`
+(0..4 GiB con hojas de 2 MiB sin `USER_ACCESSIBLE`). Cada proceso Ring 3 posee
+una raíz PML4 privada (`Eprocess.address_space.root`) que clona únicamente los
+subárboles supervisor del kernel y crea tablas privadas para TEB, ventana de
+usuario, heap, NXL y mmap. El hardware instala esa raíz en cada cambio de
+contexto; nunca se ejecuta Ring 3 sobre `KERNEL_PML4`.
 
-At boot, `memory::init()` marks the whole window as used in the buddy bitmap and
-rebuilds the free lists, so `allocate_frame()`/`alloc_frames()` never return a
-frame there. The wrappers also keep a diagnostic counter and panic if the
-invariant is ever violated. The window remains reserved for user slots; it is
-not general-purpose memory.
+La ventana física `USER_BASE..USER_LIMIT` (y los rangos físicos de heap, mmap y
+NXL) siguen reservados en el buddy para que ninguna página del kernel pueda
+aliasarse en una dirección de usuario. La ventana global accesible desde Ring 3
+ya no existe: cada proceso solo traduce su propio slot, su TEB, su heap y sus
+regiones mmap/NXL. Un fallo de acceso fuera de su raíz no puede leer, escribir
+ni ejecutar memoria de otro proceso. Detalles, fases y reglas en
+[process address spaces](process-address-spaces.md).
 
-This closes the physical aliasing bug, but **not** process-to-process isolation:
-all slots are still mapped in the same address space and a process can read or
-write another process's slot. Per-process page tables remain tracked separately
-(the process-isolation work).
+Las páginas de usuario llevan bits software `PTE_SW_OWNED` / `PTE_SW_SHARED`:
+el teardown de la raíz libera ownership y omite las páginas inmutables de NXL
+compartidas. El heap y el mmap validan `heap_base..heap_break` / VMA y las
+copias de syscalls recorren todos los niveles (`PRESENT` + `USER` + `WRITE` para
+escrituras) antes de copiar.
 
 ### SMEP/SMAP/NX y auditoría de `USER_ACCESSIBLE` (#639)
 
@@ -295,16 +299,22 @@ pub struct MmapRegion {
 - File-backed faults: read from VFS (checking PageCache first) into a freshly
   allocated physical frame, then map USER_ACCESSIBLE
 
-`is_user_ptr_valid()` extends to cover both the user window (0x400000..0x2400000)
-and all registered mmap regions, ignoring base-0 entries. Process exit frees
-every mmap region.
+`is_user_ptr_valid()` y las copias de syscalls validan la raíz privada activa:
+ownership del slot/heap/mmap/TEB/NXL, `PRESENT|USER` en todos los niveles y
+`WRITABLE` para escrituras. `mmap` y `brk` operan sobre la raíz del proceso
+actual; el heap falla cerrado fuera de `heap_base..heap_break`. El teardown de
+la raíz libera todas las páginas propias y tablas privadas del proceso.
 
 Cross-CPU TLB shootdown: `shootdown_single_page()` / `shootdown_range()` builds a
 CPU bitmask of **all online CPUs except the caller** and sends IPI vector 0xF1.
 The mask builder (`build_tlb_target_mask()`) is deliberately **lock-free**: it
-is reached from `terminate_current()` / `recycle_terminated()` with the global
-`SCHEDULER` mutex already held, so querying the scheduler there would
-self-deadlock the CPU (see
-`docs/investigation/smp331-exit-tlb-shootdown-self-deadlock.md`). Because the
-kernel uses one shared address space (one CR3), every online CPU can cache a
-freed user page; spurious remote invalidations are harmless.
+is reached while scheduler locks may be held, so querying the scheduler there
+would self-deadlock the CPU (see
+`docs/investigation/smp331-exit-tlb-shootdown-self-deadlock.md`). Cada CPU
+emisora tiene su propio payload (`TLB_SHOOTDOWN[cpu]`) con `start`, `end`,
+`target_mask` y `ack_mask` por CPU; los shootdowns concurrentes no se pisan y
+cada ACK identifica a su CPU. Las páginas se desmapean primero, se espera el
+ACK de todos los targets y **solo entonces** se devuelven al buddy; un timeout
+deja los frames en una cola `PENDING_FREES` para reintentar la invalidación.
+Los roots de proceso no activos se destruyen solo tras comprobar que ninguna CPU
+los tiene instalados.

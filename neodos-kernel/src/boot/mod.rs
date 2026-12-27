@@ -812,79 +812,79 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     kinfo!(LogSubsys::Init, "allocated slot {} at code_base=0x{:x}",
         slot.slot_idx, slot.code_base);
 
-    let mut addr_space = memory::address_space::AddressSpace::new();
-    let (entry, loaded, boot_name) = {
-        let try_load = |path: &str, addr: &mut memory::address_space::AddressSpace| -> Option<u64> {
-            crate::serial_println!("[INIT_DEBUG] before resolve path: {}", path);
-            let mut bin_buf = alloc::vec![0u8; 65536];
-            let size = crate::globals::with_vfs(|vfs| {
-                crate::serial_println!("[INIT_DEBUG] before inode lookup for path: {}", path);
-                let resolve_res = vfs.resolve_path(path);
-                crate::serial_println!("[INIT_DEBUG] after inode lookup result: is_ok={}", resolve_res.is_ok());
-                if let Ok((drive_idx, node)) = resolve_res {
-                    crate::serial_println!("[INIT_DEBUG] after resolve path: drive={}, inode={}, mode=0x{:04x}, size={}", drive_idx, node.inode, node.mode, node.size);
-                    if (node.mode & fs::vfs::MODE_FILE) == 0 { return 0; }
-                    crate::serial_println!("[INIT_DEBUG] before file read");
-                    let size = vfs.read(drive_idx, node.inode, 0, &mut bin_buf).unwrap_or_default();
-                    crate::serial_println!("[INIT_DEBUG] after file read: read_bytes={}", size);
-                    kinfo!(
-                        LogSubsys::Init, "resolved '{}': inode={} size={} mode=0x{:04x} read={} bytes",
-                        path, node.inode, node.size, node.mode, size
-                    );
-                    size
-                } else {
-                    crate::serial_println!("[INIT_DEBUG] path not found: {}", path);
-                    kinfo!(LogSubsys::Init, "path not found: {}", path);
-                    0
+    let (entry, loaded, boot_name, mut addr_space, init_root) = {
+        let try_load = |path: &str| -> Option<(u64, memory::address_space::AddressSpace, u64)> {
+            let max = arch::x64::paging::MAX_BIN_SIZE as usize;
+            let loaded = crate::globals::with_vfs(|vfs| {
+                let (drive_idx, node) = vfs.resolve_path(path).ok()?;
+                if (node.mode & fs::vfs::MODE_FILE) == 0 { return None; }
+                if node.size as usize > max {
+                    crate::serial_println!(
+                        "[INIT] binary '{}' is {} bytes, over the {}-byte slot limit",
+                        path, node.size, max);
+                    return None;
                 }
+                // Never truncate: size the buffer from the inode itself (#977).
+                let mut bin_buf = alloc::vec![0u8; node.size as usize];
+                let n = vfs.read(drive_idx, node.inode, 0, &mut bin_buf).ok()?;
+                bin_buf.truncate(n);
+                Some(bin_buf)
             });
-            if size < 4 { return None; }
-            let data = &bin_buf[..size];
-
-            // #88: validate the NXE header/metadata before the ELF load.
+            let bin_buf = loaded?;
+            if bin_buf.len() < 4 { return None; }
+            let data = &bin_buf;
             if crate::nxe::validate_nxe_and_report(data, path).is_err() {
                 return None;
             }
-
-            // #89: the boot init image is an NXE too; verify it before mapping.
-            // Under `enforce` an unsigned NeoInit halts the boot on purpose.
             if let Err(reason) = crate::nxe_sign::check_image(data, path) {
                 kerror!(LogSubsys::Security, "boot NXE '{}' rejected: {}", path, reason.as_str());
                 return None;
             }
 
-            crate::serial_println!("[BOOT_PROGRESS] NEOINIT_ELF_OK");
-            crate::serial_println!("[INIT_DEBUG] before ELF parse");
-            if let Ok(r) = elf::load_elf(
+            // Fresh root per attempt: a late ELF failure must not poison the
+            // fallback image (#977).
+            let root = arch::x64::paging::create_address_space()?;
+            let ok_stack = arch::x64::paging::map_user_stack_in_root(root, slot.stack_top)
+                && arch::x64::paging::map_user_args_page_in_root(root)
+                && arch::x64::paging::setup_teb_in_root(root, 0, 0);
+            if !ok_stack {
+                arch::x64::paging::destroy_address_space(root);
+                return None;
+            }
+            let mut addr = memory::address_space::AddressSpace::new();
+            addr.attach_root(root);
+            match elf::load_elf_in_root(
                 data,
                 elf::LoadRegion::new(slot.code_base, arch::x64::paging::MAX_BIN_SIZE),
-                Some(addr),
+                Some(&mut addr),
                 slot.code_base,
+                root,
             ) {
-                crate::serial_println!("[INIT_DEBUG] after ELF parse: entry=0x{:x}", r.entry);
-                kinfo!(LogSubsys::Init, "ELF load OK: entry=0x{:x}", r.entry);
-                Some(r.entry)
-            } else {
-                crate::serial_println!("[INIT_DEBUG] ELF parse failed");
-                None
+                Ok(r) => {
+                    kinfo!(LogSubsys::Init, "ELF load OK: entry=0x{:x}", r.entry);
+                    Some((r.entry, addr, root))
+                }
+                Err(_) => {
+                    arch::x64::paging::destroy_address_space(root);
+                    None
+                }
             }
         };
 
-        // Primary: NeoInit.nxe. Fallback: try Neoshell.nxe directly.
-        let mut addr = memory::address_space::AddressSpace::new();
-        // Phase 14-A: track the human-readable name of the init binary actually
-        // loaded (primary NeoInit, fallback NeoShell).
+        // Primary: NeoInit.nxe. Fallback: try Neoshell.nxe directly with a
+        // clean address space.
         let mut boot_name: &str = "neoinit";
-        let entry = try_load("C:\\NeoDOS\\System\\neoinit.nxe", &mut addr)
-            .or_else(|| {
-                kinfo!(LogSubsys::Init, "NeoInit not found, trying NEOSHELL.NXE as fallback...");
-                boot_name = "neoshell";
-                try_load("C:\\NeoDOS\\System\\neoshell.nxe", &mut addr)
-            })
-            .unwrap_or(0);
-            let loaded = entry != 0;
-        if loaded { addr_space = addr; }
-        (entry, loaded, boot_name)
+        if let Some((entry, addr, root)) = try_load("C:\\NeoDOS\\System\\neoinit.nxe") {
+            (entry, true, boot_name, addr, root)
+        } else {
+            kinfo!(LogSubsys::Init, "NeoInit not found, trying NEOSHELL.NXE as fallback...");
+            boot_name = "neoshell";
+            if let Some((entry, addr, root)) = try_load("C:\\NeoDOS\\System\\neoshell.nxe") {
+                (entry, true, boot_name, addr, root)
+            } else {
+                (0, false, boot_name, memory::address_space::AddressSpace::new(), 0)
+            }
+        }
     };
 
     if !loaded {
@@ -896,10 +896,11 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     crate::serial_println!("[BOOT_PROGRESS] SPAWN_USERMODE");
     crate::serial_println!("[INIT_DEBUG] before process create");
     let pid = match usermode::spawn_usermode(
-        entry, slot.stack_top, slot.slot_idx, 2, "\\", 0, boot_name,
+        entry, slot.stack_top, slot.slot_idx, 2, "\\", 0, boot_name, addr_space,
     ) {
         Ok(pid) => pid,
         Err(e) => {
+            arch::x64::paging::destroy_address_space(init_root);
             kerror!(LogSubsys::Kernel, "Failed to spawn NeoInit: {:?}", e);
             kerror!(LogSubsys::Kernel, "Ring 3 init process required. Halting.");
             crate::hal::halt();
@@ -908,11 +909,6 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     crate::serial_println!("[INIT_DEBUG] after process create: pid={}", pid);
 
     crate::serial_println!("[BOOT_PROGRESS] NEOINIT_RING3");
-    hal::without_interrupts(|| {
-        if let Some(eproc) = scheduler::current_scheduler().lock().find_eprocess_mut(pid) {
-            eproc.address_space = addr_space;
-        }
-    });
 
         println!("[+] NeoInit PID {} entered at entry=0x{:x}", pid, entry);
         kinfo!(LogSubsys::Init, "[THREAD] NeoInit started (PID={})", pid);

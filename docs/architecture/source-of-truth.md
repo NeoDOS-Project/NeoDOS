@@ -183,8 +183,11 @@ and boot continues.
 MUST panic.
 **Rule 3.2.2**: The identity map covers 0..4 GiB. Any region added outside 4 GiB requires separate
 page table management.
-**Rule 3.2.3**: User-accessible PTEs must only be set in user heap, user window, NXL, mmap, and
-driver isolation regions.
+**Rule 3.2.3**: User-accessible PTEs may only exist in a process's private address-space root
+and only for that process's own TEB, code/stack slot, heap pages, mapped VMA pages and loaded
+NXL pages. The shared kernel root (`KERNEL_PML4`) maps the kernel and device regions
+supervisor-only; it is never used to execute Ring 3 code. Driver isolation is kernel-only.
+User leaves MUST NOT carry the global bit.
 
 ### 3.3 Syscall Handler Integrity
 
@@ -229,17 +232,38 @@ decrement refcount, files closed, devices detached).
 
 **Rule 4.3.1**: Code/stack is loaded at the process slot (`USER_BASE + n * USER_SLOT_SIZE`) or
 at ELF-specified `p_vaddr` shifted by the slot base (PIE/ET_DYN). Each slot is
-`MAX_BIN_SIZE` (512 KB) of code plus `USER_STACK_SIZE` (64 KB) of stack; the whole
+`MAX_BIN_SIZE` (1 MiB) of code plus `USER_STACK_SIZE` (256 KiB) of stack; the whole
 window `USER_BASE..USER_LIMIT` is `0x400000..0x2400000`.
 **Rule 4.3.1a**: `elf::load_elf` MUST receive a `LoadRegion` and MUST reject the image before
 copying a byte when a `PT_LOAD` leaves the region, overlaps another segment, has
 `vaddr == 0`/overflows, or declares `filesz > memsz`. `R_X86_64_RELATIVE` targets MUST fall
 inside an already-validated segment. `addr_space` is optional extra validation, never the
 reason a copy is safe.
-**Rule 4.3.2**: Heap grows from `PROCESS_HEAP_BASE` via demand paging. `sys_brk` adjusts the
-break but pages are allocated on first access (page fault).
-**Rule 4.3.3**: `heap_free_range` MUST be called on `sys_exit` to free all heap frames.
-**Rule 4.3.4**: `mmap_free_range` MUST be called on `sys_exit` to free all mmap frames.
+**Rule 4.3.2**: Heap grows from `PROCESS_HEAP_BASE` via demand paging in the current process's
+private root. `sys_brk` adjusts the break; `handle_heap_page_fault` MUST reject every fault
+outside the current process's `heap_base..heap_break` (including other heap slots).
+**Rule 4.3.3**: Process teardown MUST destroy the process's private address-space root via
+`free_eprocess_resources` -> `destroy_address_space` after every CPU has left that root.
+All owned user frames and private page-table pages are returned to the buddy allocator.
+**Rule 4.3.4**: `sys_munmap` and `sys_brk` shrink free pages through `mmap_free_range` /
+`heap_free_range` only after the range has been unmapped and the cross-CPU shootdown ACKed.
+**Rule 4.3.5**: Every Ring 3 process has an independent PML4 root stored in its EPROCESS
+(`address_space.root`). Context switches (timer, syscall, exception, initial handoff and return
+to boot) MUST install the incoming thread's process root, or `KERNEL_PML4` for kernel/idle
+threads, before any APC or user memory access. Each CPU records the root actually installed.
+**Rule 4.3.6**: ELF/NXE loading MUST populate the target root explicitly (`load_elf_in_root`),
+apply page-granular W^X permissions, reserve a guard page below the stack and roll back the
+entire root on failure. `USER_SLOT`, heap, mmap, TEB and argument pages are private mappings.
+**Rule 4.3.7**: TLB shootdowns MUST be per-sender/generation-safe (no shared overwritten
+payload), ACK per target CPU, and frames MUST NOT return to the buddy allocator until the
+shootdown succeeds. A timeout quarantines the frames for retry.
+**Rule 4.3.8**: NXL libraries map immutable pages shared read-only into each process root;
+writable segments (GOT, initialized data/BSS) are private initialized copies per process, and
+the dependency closure is mapped before returning exports. Data such as console state is never
+shared mutably between processes.
+**Rule 4.3.9**: Syscall user-memory copies MUST validate ownership and effective permissions
+(`PRESENT` + `USER_ACCESSIBLE` at every level, `WRITABLE` for writes) for every page of the
+range before copying, under `SCHEDULER -> USER_MEMORY_LOCK` and with SMAP allow-windows.
 
 ---
 
@@ -249,10 +273,13 @@ break but pages are allocated on first access (page fault).
 Allocated frames are owned by the allocator client until `free_frame` is called.
 
 **Rule 5.2**: A frame allocated for a user process heap page is owned by that process. It is
-freed ONLY by `heap_free_page` or `heap_free_range` during process exit.
+freed ONLY by `heap_free_page` / `heap_free_range`, or by `destroy_address_space` during
+process exit after the root is quiescent.
 
 **Rule 5.3**: A frame allocated for an mmap page is owned by the process's VMA list entry.
-It is freed ONLY by `mmap_free_range` or `sys_munmap`.
+It is freed ONLY by `mmap_free_range` / `sys_munmap`, or by `destroy_address_space` on exit.
+Shared immutable NXL template pages are marked `PTE_SW_SHARED` and are never freed with a
+process root.
 
 **Rule 5.4**: Slab-allocated objects (`Box`, `Vec`, `String`) are owned by the allocating
 subsystem. Cross-subsystem ownership transfer requires explicit documentation.
@@ -301,6 +328,10 @@ field width (`gs_write_u32` for `current_pid`, `gs_write_u8` for `idle` /
 store spills into the following byte fields and silently clears per-CPU state;
 `this_cpu_set_current_pid` previously used a u64 store and cleared
 `idle`/`need_resched`/`current_irql` on every context switch (F-01-A audit).
+The HAL raw helpers `raw_gs_write_u8`/`raw_gs_write_u16` MUST issue a byte/word
+store (`mov byte/word ptr gs:[...]`), never a 32-bit register store; otherwise
+writing `need_resched` at offset 0x015 clears `current_irql`/padding and
+`run_queue.active_bitmap` at 0x018.
 
 ### 6.2 Preemption
 

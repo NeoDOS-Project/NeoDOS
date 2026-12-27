@@ -325,7 +325,7 @@ unsafe fn send_sipi(vector: u8) {
 unsafe fn send_sipi_to(vector: u8, apic_id: u32) {
     debug_assert_eq!(vector, AP_TRAMPOLINE_VECTOR);
     lapic_write_icr(
-        ((apic_id as u64) << 32)
+        ((apic_id as u64) << 56)
         | (ICR_MODE_SIPI as u64)
         | (ICR_TRIGGER_EDGE as u64)
         | (ICR_LEVEL_ASSERT as u64)
@@ -336,7 +336,7 @@ unsafe fn send_sipi_to(vector: u8, apic_id: u32) {
 /// Send INIT IPI to a specific APIC ID.
 unsafe fn send_init_to(apic_id: u32) {
     lapic_write_icr(
-        ((apic_id as u64) << 32)
+        ((apic_id as u64) << 56)
         | (ICR_MODE_INIT as u64)
         | (ICR_TRIGGER_EDGE as u64)
         | (ICR_LEVEL_ASSERT as u64)
