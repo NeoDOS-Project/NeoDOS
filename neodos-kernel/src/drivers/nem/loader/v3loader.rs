@@ -484,19 +484,40 @@ struct V3HandlerEntry {
 static V3_HANDLERS: spin::Mutex<[Option<V3HandlerEntry>; MAX_V3_HANDLERS]> =
     spin::Mutex::new([None; MAX_V3_HANDLERS]);
 
-fn v3_event_bridge(event: &crate::eventbus::Event) {
-    let table = V3_HANDLERS.lock();
-    for e in table.iter().flatten() {
+fn v3_event_bridge_slot(slot: usize, event: &crate::eventbus::Event) {
+    let entry = {
+        let table = V3_HANDLERS.lock();
+        table.get(slot).and_then(|e| *e)
+    };
+    if let Some(e) = entry {
         if e.event_type == event.event_type {
             unsafe { crate::drivers::nem::driver::set_current_driver(e.driver_id); }
             let f: unsafe extern "C" fn(*const crate::eventbus::Event) -> i32 =
                 unsafe { core::mem::transmute(e.fn_ptr) };
             let _ = unsafe { f(event as *const _) };
             unsafe { crate::drivers::nem::driver::clear_current_driver(); }
-            return;
         }
     }
 }
+
+macro_rules! v3_bridge_fn {
+    ($name:ident, $idx:expr) => {
+        fn $name(event: &crate::eventbus::Event) { v3_event_bridge_slot($idx, event); }
+    };
+}
+v3_bridge_fn!(v3_bridge_0, 0);
+v3_bridge_fn!(v3_bridge_1, 1);
+v3_bridge_fn!(v3_bridge_2, 2);
+v3_bridge_fn!(v3_bridge_3, 3);
+v3_bridge_fn!(v3_bridge_4, 4);
+v3_bridge_fn!(v3_bridge_5, 5);
+v3_bridge_fn!(v3_bridge_6, 6);
+v3_bridge_fn!(v3_bridge_7, 7);
+
+const V3_BRIDGES: [fn(&crate::eventbus::Event); MAX_V3_HANDLERS] = [
+    v3_bridge_0, v3_bridge_1, v3_bridge_2, v3_bridge_3,
+    v3_bridge_4, v3_bridge_5, v3_bridge_6, v3_bridge_7,
+];
 
 /// Register a v3 driver's event handler with the kernel event bus.
 /// Dispatches to the correct driver via a per-event-type lookup table.
@@ -509,24 +530,56 @@ pub fn register_v3_event_bus_handler(
         Some(f) => f as usize,
         None => return Ok(()),
     };
-    {
+    let slot_idx = {
         let mut table = V3_HANDLERS.lock();
-        for slot in table.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(V3HandlerEntry {
+        let pos = table.iter().position(|slot| slot.is_none());
+        match pos {
+            Some(i) => {
+                table[i] = Some(V3HandlerEntry {
                     event_type,
                     fn_ptr: event_fn_ptr,
                     driver_id,
                 });
-                break;
+                i
+            }
+            None => return Err(()),
+        }
+    };
+    if crate::eventbus::EVENT_BUS
+        .register_handler(
+            event_type,
+            crate::eventbus::EventCallback::from(V3_BRIDGES[slot_idx]),
+            "v3_driver_event",
+        )
+        .is_err()
+    {
+        V3_HANDLERS.lock()[slot_idx] = None;
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Remove every v3 event handler and Event Bus callback owned by `driver_id`
+/// before its isolated code is freed (#942).  After this returns no queued or
+/// future event can call into the unloaded driver image.
+pub fn unregister_v3_driver(driver_id: u32) -> usize {
+    let mut removed = 0usize;
+    let slots: Vec<usize> = {
+        let mut table = V3_HANDLERS.lock();
+        let mut indices = Vec::new();
+        for (i, slot) in table.iter_mut().enumerate() {
+            if slot.is_some_and(|e| e.driver_id == driver_id) {
+                *slot = None;
+                indices.push(i);
             }
         }
+        indices
+    };
+    for i in slots {
+        let _ = crate::eventbus::EVENT_BUS.unregister_handler(V3_BRIDGES[i]);
+        removed += 1;
     }
-    crate::eventbus::EVENT_BUS.register_handler(
-        event_type,
-        v3_event_bridge,
-        "v3_driver_event",
-    )
+    removed
 }
 
 // ── Tests ──
@@ -536,6 +589,64 @@ pub fn register_v3_loader_tests() {
     use crate::test_eq;
     use crate::test_ne;
     use crate::test_true;
+
+    test_case!("v3_unregister_driver_removes_handler_and_callback", {
+        // #942: unloading a driver detaches both its V3_HANDLERS slot and the
+        // Event Bus callback so no stale pointer survives.
+        use crate::test_case as _;
+        unsafe extern "C" fn dummy(_ev: *const crate::eventbus::Event) -> i32 { 0 }
+        let event_type: u32 = 0x7FFE;
+        let before = crate::eventbus::EVENT_BUS.count_handlers(event_type);
+        test_true!(register_v3_event_bus_handler(Some(dummy), event_type, 4242).is_ok());
+        test_true!(crate::eventbus::EVENT_BUS.count_handlers(event_type) > before);
+        test_eq!(unregister_v3_driver(4242), 1);
+        test_eq!(crate::eventbus::EVENT_BUS.count_handlers(event_type), before);
+        test_eq!(unregister_v3_driver(4242), 0);
+        // A fresh registration for the same driver still works (slot reusable).
+        test_true!(register_v3_event_bus_handler(Some(dummy), event_type, 4242).is_ok());
+        test_eq!(unregister_v3_driver(4242), 1);
+    });
+
+    test_case!("load_nem_initializes_binds_and_unloads_cycle", {
+        // #951: ObCreate(Driver) path must init/activate the driver, bind the
+        // isolation slot to the real id, and unload both without slot leaks.
+        use crate::nem::build_valid_nem_v3;
+        let path = "C:\\Temp\\WDTESTDRV.NEM";
+        let raw = build_valid_nem_v3("WDTESTDRV", &[0x31, 0xC0, 0xC3], &[], &[], 0, &[]);
+        crate::globals::with_vfs(|vfs| {
+            let _ = vfs.mkdir("C:\\Temp");
+            let _ = vfs.remove_file(path);
+            vfs.create(path).map_err(|_| "create")?;
+            let (drive, node) = vfs.resolve_path(path).map_err(|_| "resolve")?;
+            let mut written = 0usize;
+            while written < raw.len() {
+                let n = vfs
+                    .write(drive, node.inode, written as u64, &raw[written..])
+                    .map_err(|_| "write")?;
+                if n == 0 {
+                    return Err("short write");
+                }
+                written += n;
+            }
+            Ok::<(), &'static str>(())
+        })?;
+        let before = crate::drivers::isolation::iter_isolated_regions().len();
+        for _ in 0..3 {
+            let id = crate::drivers::nem::load_nem_driver(path)?;
+            let state = crate::drivers::driver_runtime::get_driver(id)
+                .map(|d| d.state);
+            test_eq!(state, Some(crate::drivers::driver_runtime::DriverState::Active));
+            test_true!(crate::drivers::isolation::driver_base(id).is_some());
+            test_true!(crate::drivers::hotreload::unload_driver_by_id(id, true).is_ok());
+            test_true!(crate::drivers::driver_runtime::get_driver(id).is_none());
+            test_true!(crate::drivers::isolation::driver_base(id).is_none());
+        }
+        test_eq!(crate::drivers::isolation::iter_isolated_regions().len(), before);
+        // Error path: missing driver file leaves runtime and isolated slots clean.
+        test_true!(crate::drivers::nem::load_nem_driver("C:\\Temp\\NO_SUCH.NEM").is_err());
+        test_eq!(crate::drivers::isolation::iter_isolated_regions().len(), before);
+        let _ = crate::globals::with_vfs(|vfs| vfs.remove_file(path));
+    });
 
     test_case!("v3_kernel_exports_resolve", {
         let addr = resolve_export("hst_push_input_byte");

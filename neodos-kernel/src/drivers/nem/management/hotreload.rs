@@ -317,11 +317,33 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
         }
     }
 
-    // Step 6: Free isolated memory
+    // Step 6: Detach event handlers before freeing code so no queued or
+    // future event can jump into unmapped driver memory (#942), then free
+    // isolated/heap memory.
+    let removed_handlers = v3loader::unregister_v3_driver(id);
+    if removed_handlers > 0 {
+        kinfo!(LogSubsys::Hotreload, "Removed {} v3 event handler(s) for driver {}", removed_handlers, id);
+    }
     if let Some(ref entry) = entry {
         if entry.isolated {
             v3loader::free_isolated_driver(id);
             kinfo!(LogSubsys::Hotreload, "Freed isolated memory for driver {}", id);
+        } else {
+            // Heap-backed driver: release the image too.
+            let dummy = v3loader::NemV3LoadResult {
+                base: entry.isolated_base as *mut u8,
+                total_size: entry.isolated_size as usize,
+                text_base: core::ptr::null_mut(),
+                rodata_base: core::ptr::null_mut(),
+                data_base: core::ptr::null_mut(),
+                text_size: 0, rodata_size: 0, data_size: 0, bss_size: 0,
+                entry_init: None, entry_event: None, entry_activate: None, entry_fini: None,
+                name: alloc::vec::Vec::new(),
+                category: nem::DriverCategory::Demand,
+                isolated: false,
+                driver_id: id,
+            };
+            unsafe { v3loader::unload_nem_v3(&dummy); }
         }
     }
 
@@ -341,6 +363,16 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
         if force { " (forced)" } else { "" });
     kinfo!(LogSubsys::Hotreload, "{}", msg);
     Ok(msg)
+}
+
+/// Unload a driver by its runtime id (used by ObDestroy(Driver) where the Ob
+/// handle only carries the native driver id) (#951).
+pub fn unload_driver_by_id(id: driver_runtime::DriverId, force: bool) -> Result<alloc::string::String, &'static str> {
+    let name = driver_runtime::get_driver(id)
+        .ok_or("Driver not found in runtime")?
+        .name_str()
+        .to_string();
+    unload_driver(&name, force)
 }
 
 // ── Reload driver ──

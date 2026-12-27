@@ -102,7 +102,18 @@ pub fn file_write(
     // resize the file to a bogus (small) value. Reject it instead of writing at
     // the wrong place.
     let write_end_abs = offset.checked_add(data.len() as u64).ok_or(())?;
-    let new_size = core::cmp::max(write_end_abs, new_entry.size) as usize;
+    let new_size_u64 = core::cmp::max(write_end_abs, new_entry.size);
+    let new_size = usize::try_from(new_size_u64).map_err(|_| ())?;
+    // A file larger than the addressable block count cannot be represented by
+    // the u32 extent_count; fail with a controlled error instead of wrapping
+    // and panicking in the block loop (#947).
+    let blocks_needed = new_size_u64
+        .checked_add(BLOCK_SIZE as u64 - 1)
+        .ok_or(())?
+        / BLOCK_SIZE as u64;
+    if blocks_needed > u32::MAX as u64 {
+        return Err(());
+    }
 
     // Si cabe inline
     if new_size <= INLINE_MAX {
@@ -140,55 +151,72 @@ pub fn file_write(
     }
 
     // Necesitamos extents. Alocar bloques.
-    let total_blocks = ((new_size + BLOCK_SIZE - 1) / BLOCK_SIZE) as u32;
+    let total_blocks = blocks_needed as u32;
     let start_block = freelist.alloc_blocks(total_blocks).ok_or(())?;
     let start_sector = partition_base_sector + start_block * 8;
 
     // Preserve bytes outside the written range (write semantics: the file
     // keeps its previous content where this write does not reach). COW
     // allocates fresh blocks, so the old content must be merged explicitly.
-    // Without this, a write whose buffer is shorter than the resulting file
-    // size made the destination slice longer than the source and panicked in
-    // `copy_from_slice` (#461).
-    let need_preserve = new_entry.size > 0
+    // Read the old file one block at a time into a fixed BLOCK_SIZE scratch
+    // buffer instead of copying the whole file to the heap: a 4 KiB append to
+    // a large file used to allocate file_size bytes and could trigger a
+    // Ring-3-triggerable heap OOM panic (#947).
+    let old_size = new_entry.size as usize;
+    let need_preserve = old_size > 0
         && (offset > 0 || (write_end_abs as usize) < new_size);
-    let old = if need_preserve {
-        let mut buf = alloc::vec![0u8; new_entry.size as usize];
-        // `file_read` takes the extent start in **sectors**; `extent_lba` is in
-        // 4096-byte blocks (`neodos_v2::read_entry_bytes` translates it the
-        // same way). Passing the raw block LBA read unrelated data, so a write
-        // split across several `sys_write` calls preserved garbage instead of
-        // the untouched prefix (#748).
+    let old_src = {
         let mut src = entry.clone();
-        src.extent_lba = partition_base_sector + src.extent_lba * 8;
-        let _ = file_read(&src, 0, &mut buf, cache, dev_tag, dev);
-        Some(buf)
-    } else {
-        None
+        // `file_read` expects the extent start in sectors; `extent_lba` is in
+        // 4096-byte blocks (#748).
+        if src.inline_len == 0 {
+            src.extent_lba = partition_base_sector + src.extent_lba * 8;
+        }
+        src
     };
+    let mut old_block = alloc::vec![0u8; BLOCK_SIZE];
 
     // Escribir datos bloque por bloque
     for block_idx in 0..total_blocks {
         let sector_lba = start_sector + block_idx as u64 * 8;
-        let page = cache.get_page_mut(0, 0, block_idx, sector_lba, dev_tag, dev)?;
         let block_start = block_idx as usize * BLOCK_SIZE;
         let to_write = core::cmp::min(BLOCK_SIZE, new_size - block_start);
         if to_write == 0 {
             continue;
         }
 
+        // 1. Seed the block with the previous content (bytes not overwritten),
+        // bounded by both the requested new bytes and the old EOF. Read the
+        // old block before borrowing the destination page from the cache.
+        let mut preserved = 0usize;
+        if need_preserve {
+            let n = to_write.min(old_size.saturating_sub(block_start));
+            if n > 0 {
+                old_block[..n].fill(0);
+                let got = file_read(
+                    &old_src,
+                    block_start as u64,
+                    &mut old_block[..n],
+                    cache,
+                    dev_tag,
+                    dev,
+                )?;
+                if got < n {
+                    // Bytes past the old extents read as zeros (sparse hole).
+                    old_block[got..n].fill(0);
+                }
+                preserved = n;
+            }
+        }
+
+        let page = cache.get_page_mut(0, 0, block_idx, sector_lba, dev_tag, dev)?;
         // #1042: the block comes from the free list, so its on-disk content is
         // whatever a deleted file left there. Clear it before seeding the old
         // content and the new bytes; otherwise a hole between the old EOF and
         // `offset` would expose data from freed blocks.
         page.fill(0);
-
-        // 1. Seed the block with the previous content (bytes not overwritten).
-        if let Some(ref old) = old {
-            let n = to_write.min(old.len().saturating_sub(block_start));
-            if n > 0 {
-                page[..n].copy_from_slice(&old[block_start..block_start + n]);
-            }
+        if preserved > 0 {
+            page[..preserved].copy_from_slice(&old_block[..preserved]);
         }
 
         // 2. Apply the new data over the overlapping byte range.

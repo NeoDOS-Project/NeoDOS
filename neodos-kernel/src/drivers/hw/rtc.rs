@@ -30,11 +30,27 @@ pub fn init() {
     );
 }
 
+/// Push an RTC request, draining queued events (e.g. timer-tick events) if the
+/// normal event queue is momentarily full so the request is never silently
+/// lost. Returns false only if the queue cannot be drained after retries.
+fn push_rtc_event(event_type: u32, data0: u64) -> bool {
+    for _ in 0..8 {
+        if crate::eventbus::EVENT_BUS
+            .push_event(event_type, SOURCE_KERNEL, 0, data0, 0, 0)
+            .is_ok()
+        {
+            return true;
+        }
+        let _ = crate::eventbus::EVENT_BUS.dispatch_pending();
+    }
+    false
+}
+
 pub fn request_datetime() -> Option<DateTime> {
     RTC_VALID.store(false, Ordering::Relaxed);
-    let _ = crate::eventbus::EVENT_BUS.push_event(
-        EVENT_RTC_READ, SOURCE_KERNEL, 0, 0, 0, 0,
-    );
+    if !push_rtc_event(EVENT_RTC_READ, 0) {
+        return None;
+    }
     crate::eventbus::EVENT_BUS.dispatch_pending();
     crate::eventbus::EVENT_BUS.dispatch_pending();
     if RTC_VALID.load(Ordering::Acquire) {
@@ -69,9 +85,9 @@ fn pack_datetime(dt: &DateTime) -> u64 {
 pub fn set_datetime(dt: &DateTime) -> bool {
     let packed = pack_datetime(dt);
     RTC_VALID.store(false, Ordering::Relaxed);
-    let _ = crate::eventbus::EVENT_BUS.push_event(
-        EVENT_RTC_WRITE, SOURCE_KERNEL, 0, packed, 0, 0,
-    );
+    if !push_rtc_event(EVENT_RTC_WRITE, packed) {
+        return false;
+    }
     crate::eventbus::EVENT_BUS.dispatch_pending();
     crate::eventbus::EVENT_BUS.dispatch_pending();
     RTC_VALID.load(Ordering::Acquire)
