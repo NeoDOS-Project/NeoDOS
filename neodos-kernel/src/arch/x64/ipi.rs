@@ -53,28 +53,39 @@ pub const IPI_CALL_FUNCTION: u8 = 0xF2;
 
 // ── TLB Shootdown state ─────────────────────────────────────────────────
 
-/// Shared TLB shootdown payload. Written by the initiator, read by targets.
+/// Per-sender TLB shootdown payload.  Each CPU owns one slot, so concurrent
+/// shootdowns from different CPUs never overwrite each other's range or ACK
+/// state.  The receiver processes every active slot that targets it.
 #[repr(C)]
 pub struct TlbShootdownPayload {
     /// Start address (inclusive, page-aligned).
-    pub start: u64,
+    pub start: AtomicU64,
     /// End address (exclusive, page-aligned).
-    pub end: u64,
-    /// Bitmask of CPUs that must ACK.
-    pub target_mask: u64,
-    /// Number of CPUs that have ACKed.
-    pub ack_count: AtomicU8,
-    /// Set to 1 when all ACKs received.
-    pub done: AtomicBool,
+    pub end: AtomicU64,
+    /// Bitmask of CPUs that must ACK (0 = slot inactive).
+    pub target_mask: AtomicU64,
+    /// Seqlock generation: odd while the sender updates start/end, even when
+    /// the range is stable.  A receiver only acknowledges the even generation
+    /// whose range it loaded and flushed.
+    pub seq: AtomicU64,
+    /// Highest acknowledged generation per target CPU (monotonic).
+    pub ack_seq: [AtomicU64; MAX_CPUS],
 }
 
-static TLB_SHOOTDOWN: TlbShootdownPayload = TlbShootdownPayload {
-    start: 0,
-    end: 0,
-    target_mask: 0,
-    ack_count: AtomicU8::new(0),
-    done: AtomicBool::new(false),
-};
+impl TlbShootdownPayload {
+    const fn new() -> Self {
+        Self {
+            start: AtomicU64::new(0),
+            end: AtomicU64::new(0),
+            target_mask: AtomicU64::new(0),
+            seq: AtomicU64::new(0),
+            ack_seq: [const { AtomicU64::new(0) }; MAX_CPUS],
+        }
+    }
+}
+
+static TLB_SHOOTDOWN: [TlbShootdownPayload; MAX_CPUS] =
+    [const { TlbShootdownPayload::new() }; MAX_CPUS];
 
 // ── Call Function state ──────────────────────────────────────────────────
 
@@ -143,8 +154,10 @@ unsafe fn lapic_write_icr(val: u64) {
 /// # Safety
 /// The APIC ID must be valid and the IPI vector must have a registered handler.
 pub unsafe fn send_ipi(dest_apic_id: u32, vector: u8) {
+    // ICR[63:56] is the destination APIC ID; lapic_write_icr writes the high
+    // dword to ICR_HIGH (0x310), whose bits 31:24 are the destination field.
     lapic_write_icr(
-        ((dest_apic_id as u64) << 32)
+        ((dest_apic_id as u64) << 56)
         | (vector as u64)
         | ICR_DEST_FIXED as u64
         | ICR_TRIGGER_EDGE as u64
@@ -206,71 +219,126 @@ pub unsafe fn send_ipi_mask(mask: u64, vector: u8) {
 /// `Ok(())` if all CPUs acknowledged, `Err(())` on timeout.
 pub fn tlb_shootdown(start: u64, end: u64, target_mask: u64) -> Result<(), ()> {
     let my_cpu = unsafe { cpu_local::this_cpu_id() } as usize;
+    if my_cpu >= MAX_CPUS {
+        return Err(());
+    }
 
-    // Build target mask excluding self
+    // Local invalidation always runs: a caller may ask for a shootdown on a
+    // single-CPU system or after excluding itself.
+    for page in (start..end).step_by(4096) {
+        crate::hal::flush_tlb(page);
+    }
+
+    // Build target mask excluding self.
     let effective_mask = target_mask & !(1u64 << my_cpu);
     if effective_mask == 0 || start >= end {
-        return Ok(()); // Nothing to do
+        return Ok(()); // Nothing else to do
     }
 
-    // Write payload
-    {
-        let payload = &TLB_SHOOTDOWN as *const TlbShootdownPayload as *mut TlbShootdownPayload;
-        unsafe {
-            (*payload).start = start;
-            (*payload).end = end;
-            (*payload).target_mask = effective_mask;
-            (*payload).ack_count.store(0, Ordering::SeqCst);
-            (*payload).done.store(false, Ordering::SeqCst);
-            core::sync::atomic::compiler_fence(Ordering::SeqCst);
-        }
-    }
-
-    // Count expected ACKs (number of bits set in effective_mask)
-    let expected_acks = effective_mask.count_ones() as u8;
+    let slot = &TLB_SHOOTDOWN[my_cpu];
+    // Seqlock update: odd generation while start/end are in flux, then an even
+    // generation published before target_mask/IPI.  Late ACKs from an older
+    // generation carry their old sequence and can never satisfy this one.
+    let writing = slot.seq.load(Ordering::Relaxed).wrapping_add(1) | 1;
+    slot.target_mask.store(0, Ordering::Release);
+    slot.seq.store(writing, Ordering::Release);
+    slot.start.store(start, Ordering::Relaxed);
+    slot.end.store(end, Ordering::Relaxed);
+    let seq = writing.wrapping_add(1) & !1;
+    slot.seq.store(seq, Ordering::Release);
+    slot.target_mask.store(effective_mask, Ordering::Release);
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
 
     // Send IPI to all target CPUs
     unsafe { send_ipi_mask(effective_mask, IPI_TLB_SHOOTDOWN); }
 
-    // Local invalidation
-    for page in (start..end).step_by(4096) {
-        crate::hal::flush_tlb(page);
-    }
-
-    // Wait for ACKs with timeout
+    // Wait for per-CPU ACKs of this exact generation with timeout.
     let mut attempts = 0u32;
-    const MAX_ATTEMPTS: u32 = 10000;
+    const MAX_ATTEMPTS: u32 = 20_000_000;
     loop {
-        let acked = TLB_SHOOTDOWN.ack_count.load(Ordering::SeqCst);
-        if acked >= expected_acks {
-            break;
+        let mut remaining = effective_mask;
+        let mut all_acked = true;
+        while remaining != 0 {
+            let cpu = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            if cpu >= MAX_CPUS || slot.ack_seq[cpu].load(Ordering::Acquire) < seq {
+                all_acked = false;
+                break;
+            }
+        }
+        if all_acked {
+            slot.target_mask.store(0, Ordering::Release);
+            return Ok(());
         }
         unsafe { crate::hal::raw::raw_pause(); }
         attempts += 1;
         if attempts >= MAX_ATTEMPTS {
-            return Err(()); // Timeout
+            // Do not silently pretend the range was invalidated.  The slot is
+            // deactivated so a later request can use it; the caller must defer
+            // frame reclamation until a future successful shootdown.
+            let mut acked = 0u64;
+            for cpu in 0..MAX_CPUS {
+                if slot.ack_seq[cpu].load(Ordering::Acquire) >= seq {
+                    acked |= 1u64 << cpu;
+                }
+            }
+            kwarn!(crate::log::LogSubsys::Memory,
+                "TLB shootdown timeout seq={} start=0x{:x} end=0x{:x} targets=0x{:x} acked=0x{:x}",
+                seq, start, end, effective_mask, acked);
+            slot.target_mask.store(0, Ordering::Release);
+            return Err(());
         }
     }
-
-    Ok(())
 }
 
 /// Handle IPI_TLB_SHOOTDOWN on the receiving CPU.
 ///
-/// Called from the IDT handler for vector 0xF1.
-/// Executes `invlpg` for each page in the shared range and sends ACK.
+/// Called from the IDT handler for vector 0xF1.  Processes every active sender
+/// slot addressed to this CPU, invalidates its range and sets this CPU's ACK
+/// bit.  No global lock is needed, so two concurrent shootdowns cannot deadlock
+/// even when both senders have interrupts disabled while waiting for ACKs.
 #[no_mangle]
 pub extern "C" fn ipi_tlb_shootdown_handler_impl() {
-    let start = TLB_SHOOTDOWN.start;
-    let end = TLB_SHOOTDOWN.end;
-
-    // Invalidate each page in the range
-    for page in (start..end).step_by(4096) {
-        crate::hal::flush_tlb(page);
+    let my_cpu = unsafe { cpu_local::this_cpu_id() } as usize;
+    if my_cpu >= MAX_CPUS {
+        return;
     }
+    let my_bit = 1u64 << my_cpu;
 
-    // Signal ACK
-    TLB_SHOOTDOWN.ack_count.fetch_add(1, Ordering::SeqCst);
+    for slot in TLB_SHOOTDOWN.iter() {
+        // Retry a few times if the sender is updating the seqlock or advances
+        // to a newer generation while we flush; the pending IPI for the newer
+        // generation is delivered after this handler returns if we run out.
+        for _ in 0..4 {
+            let targets = slot.target_mask.load(Ordering::Acquire);
+            if targets & my_bit == 0 {
+                break;
+            }
+            let seq = slot.seq.load(Ordering::Acquire);
+            if seq == 0 || seq & 1 != 0 {
+                continue;
+            }
+            if slot.ack_seq[my_cpu].load(Ordering::Acquire) >= seq {
+                break;
+            }
+            let start = slot.start.load(Ordering::Acquire);
+            let end = slot.end.load(Ordering::Acquire);
+            if slot.seq.load(Ordering::Acquire) != seq {
+                continue;
+            }
+            if start < end {
+                for page in (start..end).step_by(4096) {
+                    crate::hal::flush_tlb(page);
+                }
+            }
+            // ACK only the generation whose range was read and flushed.  A
+            // late ACK for an older generation never satisfies a newer seq.
+            slot.ack_seq[my_cpu].fetch_max(seq, Ordering::SeqCst);
+            if slot.seq.load(Ordering::Acquire) == seq {
+                break;
+            }
+        }
+    }
 }
 
 // ── Call Function ─────────────────────────────────────────────────────────
@@ -285,11 +353,24 @@ pub extern "C" fn ipi_tlb_shootdown_handler_impl() {
 /// # Returns
 /// `Ok(())` if all CPUs acknowledged, `Err(())` on timeout.
 pub fn call_function_all(func: CallFunctionCb, arg: u64, target_mask: u64) -> Result<(), ()> {
+    let expected = call_function_async_start(func, arg, target_mask)?;
+    call_function_async_wait(expected)
+}
+
+/// Publish a call-function request and send the IPI without waiting for ACKs.
+/// Returns the expected ACK count (0 when only the caller was targeted).
+/// Only one call-function request may be outstanding at a time.
+#[doc(hidden)]
+pub fn call_function_async_start(
+    func: CallFunctionCb,
+    arg: u64,
+    target_mask: u64,
+) -> Result<u8, ()> {
     let my_cpu = unsafe { cpu_local::this_cpu_id() } as usize;
 
     let effective_mask = target_mask & !(1u64 << my_cpu);
     if effective_mask == 0 {
-        return Ok(());
+        return Ok(0);
     }
 
     // Write payload
@@ -309,23 +390,32 @@ pub fn call_function_all(func: CallFunctionCb, arg: u64, target_mask: u64) -> Re
 
     // Send IPI
     unsafe { send_ipi_mask(effective_mask, IPI_CALL_FUNCTION); }
+    Ok(expected_acks)
+}
 
-    // Wait for ACKs
-    let mut attempts = 0u32;
-    const MAX_ATTEMPTS: u32 = 10000;
+/// Wait for the ACKs of a previously started call-function request.
+#[doc(hidden)]
+pub fn call_function_async_wait(expected_acks: u8) -> Result<(), ()> {
+    if expected_acks == 0 {
+        return Ok(());
+    }
+    // Wait for ACKs with a TSC-based deadline: the remote callback may perform
+    // real work (e.g. registry authorization stress), so a fixed short spin
+    // budget is not a valid timeout.
+    let start_tsc = unsafe { crate::hal::raw::raw_read_tsc() };
+    // Generous deadline: the remote callback may do serialized registry work
+    // and diagnostic serial output on slow/emulated CPUs.
+    const TIMEOUT_CYCLES: u64 = 30_000_000_000;
     loop {
         let acked = CALL_FUNCTION.ack_count.load(Ordering::SeqCst);
         if acked >= expected_acks {
-            break;
+            return Ok(());
         }
         unsafe { crate::hal::raw::raw_pause(); }
-        attempts += 1;
-        if attempts >= MAX_ATTEMPTS {
+        if unsafe { crate::hal::raw::raw_read_tsc() }.wrapping_sub(start_tsc) >= TIMEOUT_CYCLES {
             return Err(());
         }
     }
-
-    Ok(())
 }
 
 /// Handle IPI_CALL_FUNCTION on the receiving CPU.
@@ -391,4 +481,192 @@ pub fn register_ipi_tests() {
         crate::test_true!(result.is_ok());
         Ok(())
     });
+
+    crate::testing::register("ipi_tlb_shootdown_concurrent_stress", || {
+        use core::sync::atomic::Ordering;
+        let cpus = crate::arch::x64::cpu_local::cpu_count().max(1) as u64;
+        crate::test_true!(cpus <= 16);
+        let mask = (1u64 << cpus) - 1;
+        if cpus <= 1 {
+            for iter in 0..16u64 {
+                let s = 0x1000 + iter * 0x4000;
+                crate::test_true!(tlb_shootdown(s, s + 0x3000, mask).is_ok());
+            }
+            return Ok(());
+        }
+
+        // Real mappings in a process root: CPU1 has the root installed and
+        // reads both VAs (populating its TLB), then the BSP remaps them and
+        // two concurrent, disjoint shootdowns must invalidate both.
+        let root = match crate::arch::x64::paging::create_address_space() {
+            Some(r) => r,
+            None => return Err("create_address_space failed"),
+        };
+        let mut pages = [core::ptr::null_mut::<u8>(); 4];
+        let mut acquired = 0usize;
+        for slot in pages.iter_mut() {
+            let p = crate::hal::alloc_page();
+            if p.is_null() { break; }
+            *slot = p;
+            acquired += 1;
+        }
+        let guard = TlbStressGuard { root, cpus, pages, acquired };
+
+        crate::scheduler::SCHED_TEST_MODE.store(true, Ordering::Relaxed);
+        x86_64::instructions::interrupts::enable();
+        let remote_mask = 1u64 << 1;
+        let va_a = crate::arch::x64::paging::MMAP_BASE;
+        let va_b = va_a + 0x1000;
+        let map_flags = crate::arch::x64::vmm::PTE_WRITABLE | crate::arch::x64::vmm::PTE_USER;
+        let map = |va: u64, phys: u64| -> bool {
+            crate::arch::x64::vmm::map_user_leaf_in_root(root, va, phys, map_flags).is_ok()
+        };
+
+        for iter in 0..32u64 {
+            let old_a = 0x1111_0000_0000_0000u64 ^ (iter << 8);
+            let new_a = 0x2222_0000_0000_0000u64 ^ (iter << 8);
+            let old_b = 0x3333_0000_0000_0000u64 ^ (iter << 8);
+            let new_b = 0x4444_0000_0000_0000u64 ^ (iter << 8);
+            unsafe {
+                core::ptr::write_volatile(pages[0] as *mut u64, old_a);
+                core::ptr::write_volatile(pages[1] as *mut u64, new_a);
+                core::ptr::write_volatile(pages[2] as *mut u64, old_b);
+                core::ptr::write_volatile(pages[3] as *mut u64, new_b);
+            }
+            if !map(va_a, pages[0] as u64) || !map(va_b, pages[2] as u64) {
+                return Err("map old failed");
+            }
+            // Setup flush: remove any entry left by the previous iteration.
+            crate::test_true!(tlb_shootdown(va_a, va_b + 0x1000, mask).is_ok());
+
+            TLB_STRESS_ROOT.store(root, Ordering::Release);
+            TLB_STRESS_VA_A.store(va_a, Ordering::Release);
+            TLB_STRESS_VA_B.store(va_b, Ordering::Release);
+            TLB_STRESS_MASK.store(mask, Ordering::Release);
+
+            // Warm CPU1's TLB and verify it observes the old mappings.
+            let expected = call_function_async_start(tlb_stress_read_worker, 0, remote_mask)
+                .map_err(|_| "read start failed")?;
+            call_function_async_wait(expected).map_err(|_| "read wait timeout")?;
+            crate::test_eq!(TLB_STRESS_READ_A.load(Ordering::Acquire), old_a);
+            crate::test_eq!(TLB_STRESS_READ_B.load(Ordering::Acquire), old_b);
+
+            // Remap both VAs in the root WITHOUT flushing CPU1's TLB.
+            if !map(va_a, pages[1] as u64) || !map(va_b, pages[3] as u64) {
+                return Err("map new failed");
+            }
+
+            // Concurrent disjoint shootdowns: CPU1 flushes range B while the
+            // BSP flushes range A; both target every online CPU.
+            TLB_STRESS_READY.store(0, Ordering::Release);
+            TLB_STRESS_DONE.store(0, Ordering::Release);
+            TLB_STRESS_RESULT.store(0, Ordering::Release);
+            TLB_STRESS_GO.store(0, Ordering::Release);
+            let expected = call_function_async_start(tlb_stress_worker, 0, remote_mask)
+                .map_err(|_| "async start failed")?;
+            while TLB_STRESS_READY.load(Ordering::Acquire) == 0 {
+                unsafe { crate::hal::raw::raw_pause(); }
+            }
+            TLB_STRESS_GO.store(1, Ordering::Release);
+            crate::test_true!(tlb_shootdown(va_a, va_a + 0x1000, mask).is_ok());
+            call_function_async_wait(expected).map_err(|_| "async wait timeout")?;
+            crate::test_eq!(TLB_STRESS_DONE.load(Ordering::Acquire), 1);
+            crate::test_eq!(TLB_STRESS_RESULT.load(Ordering::Acquire), 1);
+
+            // Both sender slots must carry every target ACK for their latest
+            // generation and be deactivated afterwards.
+            for (sender, slot) in [(0usize, &TLB_SHOOTDOWN[0]), (1usize, &TLB_SHOOTDOWN[1])] {
+                crate::test_eq!(slot.target_mask.load(Ordering::Acquire), 0);
+                let seq = slot.seq.load(Ordering::Acquire);
+                crate::test_true!(seq != 0 && (seq & 1) == 0);
+                let targets = mask & !(1u64 << sender);
+                for cpu in 0..(cpus as usize) {
+                    if targets & (1u64 << cpu) != 0 {
+                        crate::test_true!(slot.ack_seq[cpu].load(Ordering::Acquire) >= seq);
+                    }
+                }
+            }
+
+            // CPU1 must now see the new physical pages through both VAs.
+            let expected = call_function_async_start(tlb_stress_read_worker, 0, remote_mask)
+                .map_err(|_| "verify start failed")?;
+            call_function_async_wait(expected).map_err(|_| "verify wait timeout")?;
+            crate::test_eq!(TLB_STRESS_READ_A.load(Ordering::Acquire), new_a);
+            crate::test_eq!(TLB_STRESS_READ_B.load(Ordering::Acquire), new_b);
+        }
+        drop(guard);
+        Ok(())
+    });
+}
+
+struct TlbStressGuard {
+    root: u64,
+    cpus: u64,
+    pages: [*mut u8; 4],
+    acquired: usize,
+}
+
+impl Drop for TlbStressGuard {
+    fn drop(&mut self) {
+        if self.cpus > 1 && self.root != 0 {
+            x86_64::instructions::interrupts::enable();
+            let _ = call_function_all(tlb_stress_restore_root, 0, 1u64 << 1);
+        }
+        crate::scheduler::SCHED_TEST_MODE.store(false, core::sync::atomic::Ordering::Relaxed);
+        x86_64::instructions::interrupts::disable();
+        if self.root != 0 {
+            let _ = crate::arch::x64::paging::destroy_address_space(self.root);
+        }
+        for i in 0..self.acquired {
+            if !self.pages[i].is_null() {
+                crate::hal::free_page(self.pages[i]);
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn tlb_stress_restore_root(_arg: u64) {
+    let kroot = crate::arch::x64::paging::kernel_pml4();
+    if kroot != 0 {
+        crate::arch::x64::vmm::install_root(kroot);
+    }
+}
+
+static TLB_STRESS_ROOT: AtomicU64 = AtomicU64::new(0);
+static TLB_STRESS_VA_A: AtomicU64 = AtomicU64::new(0);
+static TLB_STRESS_VA_B: AtomicU64 = AtomicU64::new(0);
+static TLB_STRESS_READ_A: AtomicU64 = AtomicU64::new(0);
+static TLB_STRESS_READ_B: AtomicU64 = AtomicU64::new(0);
+static TLB_STRESS_READY: AtomicU64 = AtomicU64::new(0);
+static TLB_STRESS_GO: AtomicU64 = AtomicU64::new(0);
+static TLB_STRESS_DONE: AtomicU64 = AtomicU64::new(0);
+static TLB_STRESS_RESULT: AtomicU64 = AtomicU64::new(0);
+static TLB_STRESS_MASK: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "C" fn tlb_stress_read_worker(_arg: u64) {
+    let root = TLB_STRESS_ROOT.load(Ordering::Acquire);
+    crate::arch::x64::vmm::install_root(root);
+    let va_a = TLB_STRESS_VA_A.load(Ordering::Acquire);
+    let va_b = TLB_STRESS_VA_B.load(Ordering::Acquire);
+    let a = core::ptr::read_volatile(va_a as *const u64);
+    let b = core::ptr::read_volatile(va_b as *const u64);
+    TLB_STRESS_READ_A.store(a, Ordering::Release);
+    TLB_STRESS_READ_B.store(b, Ordering::Release);
+}
+
+unsafe extern "C" fn tlb_stress_worker(_arg: u64) {
+    let root = TLB_STRESS_ROOT.load(Ordering::Acquire);
+    crate::arch::x64::vmm::install_root(root);
+    TLB_STRESS_READY.store(1, Ordering::Release);
+    while TLB_STRESS_GO.load(Ordering::Acquire) == 0 {
+        crate::hal::raw::raw_pause();
+    }
+    let va_b = TLB_STRESS_VA_B.load(Ordering::Acquire);
+    let r = tlb_shootdown(
+        va_b,
+        va_b + 0x1000,
+        TLB_STRESS_MASK.load(Ordering::Acquire),
+    );
+    TLB_STRESS_RESULT.store(if r.is_ok() { 1 } else { 0 }, Ordering::Release);
+    TLB_STRESS_DONE.store(1, Ordering::Release);
 }

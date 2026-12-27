@@ -262,7 +262,12 @@ pub fn parse_nem_v3(data: &[u8]) -> Option<ParsedNemV3<'_>> {
     }
 
     let driver_type = NemDriverType::from_u16(header.driver_type)?;
-    let category = DriverCategory::from_u8(header.category as u8).unwrap_or(DriverCategory::Demand);
+    // Validate the full u16: truncating 256 -> 0 silently turned invalid
+    // headers into Boot/System categories.
+    if header.category > DriverCategory::Demand as u16 {
+        return None;
+    }
+    let category = DriverCategory::from_u8(header.category as u8)?;
 
     let relocs: &[NemReloc] = if num_relocs > 0 {
         unsafe { core::slice::from_raw_parts(
@@ -455,6 +460,7 @@ pub fn register_nem_tests() {
     use crate::test_case;
     use crate::test_eq;
     use crate::test_ne;
+    use crate::test_true;
 
 
     // ── v3 tests ──
@@ -473,6 +479,19 @@ pub fn register_nem_tests() {
         test_eq!(p.relocs.len(), 0);
         test_eq!(p.driver_type, NemDriverType::Lifecycle);
         test_eq!(p.category, DriverCategory::Boot);
+    });
+
+    test_case!("nem_v3_parse_rejects_invalid_category", {
+        // category is u16 at header offset 24; values > 2 must be rejected
+        // instead of truncated (256 used to wrap to Boot=0).
+        let code = [0x90u8; 16];
+        for bad in [3u16, 255, 256, 65535] {
+            let mut raw = build_valid_nem_v3("BADCAT", &code, &[], &[], 0, &[]);
+            raw[24..26].copy_from_slice(&bad.to_le_bytes());
+            test_eq!(parse_nem_v3(&raw), None);
+        }
+        let ok = build_valid_nem_v3("OKCAT", &code, &[], &[], 0, &[]);
+        test_true!(parse_nem_v3(&ok).is_some());
     });
 
     test_case!("nem_v3_parse_invalid_magic", {

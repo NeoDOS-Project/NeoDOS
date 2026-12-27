@@ -158,6 +158,50 @@ pub fn register() {
         // PID 2 (a normal process) is killable.
         test_true!(sched.kill_pid(2));
     });
+    test_case!("kill_pid_defers_user_resources_while_running", {
+        // #945: while a CPU still reports the victim as current, kill_pid must
+        // mark it Terminated (observable by waiters) without freeing its root.
+        let cpus = crate::arch::x64::cpu_local::cpu_count();
+        if cpus < 2 { return Ok(()); }
+        let root = crate::arch::x64::paging::create_address_space().expect("root");
+        let mut sched = Scheduler::new();
+        sched.next_tid = 6;
+        let ep_slot = sched.alloc_eprocess_slot().unwrap();
+        let mut ep = Eprocess::new_ring3(42, 0, 2, "\\", 0, 0);
+        ep.user_slot = None;
+        ep.heap_base = 0;
+        ep.heap_break = 0;
+        ep.address_space.attach_root(root);
+        sched.eprocesses[ep_slot] = Some(ep);
+        add_test_thread(&mut sched, 5, 42, 0x400000, PRIORITY_NORMAL, ThreadState::Running);
+
+        let page = crate::arch::x64::cpu_local::kprcb_page(1).expect("kprcb1");
+        let pid_ptr = (page + crate::arch::x64::cpu_local::OFFSET_CURRENT_PID as u64) as *mut u32;
+        let saved = unsafe { core::ptr::read_volatile(pid_ptr) };
+        unsafe { core::ptr::write_volatile(pid_ptr, 42); }
+
+        let killed = sched.kill_pid(42);
+        let ep_kept = sched.find_eprocess(42).is_some();
+        let count_zero = sched.find_eprocess(42).map(|e| e.thread_count == 0).unwrap_or(false);
+        let root_kept = crate::arch::x64::vmm::root_is_registered(root);
+        let thread_term = sched.find_kthread(5)
+            .map(|k| k.state == ThreadState::Terminated)
+            .unwrap_or(false);
+
+        unsafe { core::ptr::write_volatile(pid_ptr, saved); }
+        // Once no CPU reports the pid as current, the zombie reaper frees it.
+        crate::scheduler::lifecycle::reap_pending_zombies(&mut sched, 0);
+        let ep_gone = sched.find_eprocess(42).is_none();
+        let root_gone = !crate::arch::x64::vmm::root_is_registered(root);
+
+        test_true!(killed);
+        test_true!(ep_kept);
+        test_true!(count_zero);
+        test_true!(root_kept);
+        test_true!(thread_term);
+        test_true!(ep_gone);
+        test_true!(root_gone);
+    });
     test_case!("stress_sched_rapid_yield", {
         for i in 0..500 {
             crate::syscall::NEED_RESCHED.store(true, core::sync::atomic::Ordering::SeqCst);

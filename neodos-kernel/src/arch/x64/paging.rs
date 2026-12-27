@@ -1,6 +1,416 @@
 use x86_64::structures::paging::{PageTable, PageTableFlags};
 use x86_64::PhysAddr;
 use crate::scheduler::MmapRegion;
+use super::vmm::{self, PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_PWT, PTE_PCD, PTE_NX,
+    PTE_SW_OWNED, PTE_SW_SHARED, PTE_ADDR_MASK};
+
+// ── Process address-space management ─────────────────────────────────────
+
+/// NXL shared-library window constants (shared with the loader).
+pub const NXL_REGION_BASE: u64 = 0x1e00_0000;
+pub const NXL_REGION_SIZE: u64 = 0x20_0000;
+
+#[inline]
+fn hw_flags_from_hal(flags: u64) -> u64 {
+    let mut raw = PTE_PRESENT;
+    if flags & 0x2 != 0 { raw |= PTE_WRITABLE; }
+    if flags & 0x4 != 0 { raw |= PTE_USER; }
+    if flags & 0x8 != 0 { raw |= PTE_PWT; }
+    if flags & 0x10 != 0 { raw |= PTE_PCD; }
+    if flags & (1u64 << 63) != 0 { raw |= PTE_NX; }
+    raw
+}
+
+/// Map a physical frame into the currently active Ring-3 address space.
+/// Called by the HAL `map_page` for addresses in private user ranges.
+pub fn map_user_page_active(phys: u64, virt: u64, flags: u64) -> i32 {
+    let root = vmm::active_root();
+    let raw = hw_flags_from_hal(flags) | PTE_SW_OWNED;
+    if vmm::map_user_leaf_in_root(root, virt, phys, raw).is_ok() { 0 } else { -1 }
+}
+
+/// Explicit user mapping into an arbitrary address space root.
+/// `owned` frames are released with the address space; `shared` immutable
+/// library frames are skipped during teardown.
+pub fn map_user_page_in_root(root: u64, phys: u64, virt: u64, flags: u64, owned: bool, shared: bool) -> Result<(), ()> {
+    let mut raw = hw_flags_from_hal(flags) | PTE_USER;
+    if shared {
+        raw |= PTE_SW_SHARED;
+    } else if owned {
+        raw |= PTE_SW_OWNED;
+    }
+    vmm::map_user_leaf_in_root(root, virt, phys, raw)
+}
+
+/// Map a kernel/MMIO/driver physical frame.  The kernel root is authoritative;
+/// split PT pages are shared with every process root, so the PTE update is
+/// immediately visible in all address spaces.
+pub fn map_kernel_page(phys: u64, virt: u64, flags: u64) -> i32 {
+    let kroot = kernel_pml4();
+    if kroot == 0 {
+        return -1;
+    }
+    let pte = match vmm::walk_pte_in_root(kroot, virt) {
+        Some(pte) => pte,
+        None => return -1,
+    };
+    let raw = hw_flags_from_hal(flags) & !(PTE_SW_OWNED | PTE_SW_SHARED);
+    pte.set_addr(PhysAddr::new(phys), PageTableFlags::from_bits_truncate(raw));
+    crate::hal::flush_tlb(virt);
+    if !vmm::registered_roots().is_empty() {
+        let mask = build_tlb_target_mask();
+        if mask != 0 {
+            let _ = crate::arch::x64::ipi::tlb_shootdown(virt, virt + PAGE_4K, mask);
+        }
+    }
+    0
+}
+
+/// Clear a kernel PTE in the authoritative kernel root and invalidate remote
+/// translations that share the split page table.
+pub fn unmap_kernel_page(virt: u64) -> i32 {
+    let kroot = kernel_pml4();
+    if kroot == 0 {
+        return -1;
+    }
+    let pte = match vmm::walk_pte_in_root(kroot, virt) {
+        Some(pte) => pte,
+        None => return -1,
+    };
+    if pte.is_unused() {
+        return -1;
+    }
+    pte.set_unused();
+    crate::hal::flush_tlb(virt);
+    if !vmm::registered_roots().is_empty() {
+        let mask = build_tlb_target_mask();
+        if mask != 0 {
+            let _ = crate::arch::x64::ipi::tlb_shootdown(virt, virt + PAGE_4K, mask);
+        }
+    }
+    0
+}
+
+/// Allocate a private PML4 root for a Ring-3 process.
+///
+/// The private hierarchy covers 0..2 GiB in two owned PD pages:
+/// * PD0 has private PTs for the low 2 MiB (TEB), the user window, all heap
+///   slots and the NXL window; other entries are copied from the kernel PD.
+/// * PD1 has private PTs for the mmap window; other entries are copied.
+/// PDPT entries 2/3 (2..4 GiB kernel identity) and PML4 entries >0 are shared
+/// from the kernel root.  All kernel mappings are supervisor-only.
+pub fn create_address_space() -> Option<u64> {
+    let kroot = kernel_pml4();
+    if kroot == 0 {
+        return None;
+    }
+
+    // Ensure the kernel low 2 MiB has a 4 KiB PT so it can be cloned with a
+    // private TEB entry.
+    if split_kernel_2mb_page(0).is_err() {
+        return None;
+    }
+
+    let root = vmm::alloc_zero_table()?;
+    let pdpt = match vmm::alloc_zero_table() {
+        Some(p) => p,
+        None => { vmm::free_table(root); return None; }
+    };
+    let pd0 = match vmm::alloc_zero_table() {
+        Some(p) => p,
+        None => { vmm::free_table(pdpt); vmm::free_table(root); return None; }
+    };
+    let pd1 = match vmm::alloc_zero_table() {
+        Some(p) => p,
+        None => { vmm::free_table(pd0); vmm::free_table(pdpt); vmm::free_table(root); return None; }
+    };
+
+    // Serialize table cloning with kernel-PDE propagation.  If another CPU
+    // splits a kernel 2 MiB page while we copy, it either updates the kernel
+    // root before this lock (so we clone the split entry) or blocks in
+    // propagate_kernel_pde until the root is registered and then updates it.
+    let mut roots = vmm::lock_roots();
+
+    // Copy shared upper-level kernel entries (PML4[1..], including high MMIO).
+    unsafe {
+        for i in 1..512usize {
+            let e = vmm::read_raw(kroot, i);
+            vmm::write_raw(root, i, e);
+        }
+        core::ptr::write_bytes(pdpt as *mut u8, 0, PAGE_4K as usize);
+        core::ptr::write_bytes(pd0 as *mut u8, 0, PAGE_4K as usize);
+        core::ptr::write_bytes(pd1 as *mut u8, 0, PAGE_4K as usize);
+
+        let kpml4e0 = vmm::read_raw(kroot, 0);
+        let kpml4_flags = kpml4e0 & !PTE_ADDR_MASK;
+        vmm::write_raw(root, 0, vmm::make_entry(pdpt, kpml4_flags | PTE_PRESENT));
+
+        let kpdpt = vmm::entry_addr(kpml4e0);
+        for i in 0..512usize {
+            let e = vmm::read_raw(kpdpt, i);
+            if i == 0 || i == 1 {
+                let target = if i == 0 { pd0 } else { pd1 };
+                vmm::write_raw(pdpt, i, vmm::make_entry(target, vmm::dir_flags()));
+            } else {
+                // Kernel-only upper PDPT entries (2..4 GiB) stay shared; strip
+                // the user bit from the directory entry defensively.
+                vmm::write_raw(pdpt, i, e & !PTE_USER);
+            }
+        }
+
+        // Clone kernel PD0/PD1 entries, zeroing every private 2 MiB range.
+        let kpd0 = vmm::read_raw(kpdpt, 0);
+        let kpd1 = vmm::read_raw(kpdpt, 1);
+        if !vmm::entry_present(kpd0) || !vmm::entry_present(kpd1) {
+            vmm::free_table(pd1); vmm::free_table(pd0); vmm::free_table(pdpt); vmm::free_table(root);
+            return None;
+        }
+        let kpd0_phys = vmm::entry_addr(kpd0);
+        let kpd1_phys = vmm::entry_addr(kpd1);
+        for i in 0..512usize {
+            let addr0 = i as u64 * HUGE_PAGE_SIZE;
+            let addr1 = 512 * HUGE_PAGE_SIZE + i as u64 * HUGE_PAGE_SIZE;
+            let e0 = vmm::read_raw(kpd0_phys, i);
+            let e1 = vmm::read_raw(kpd1_phys, i);
+            if !vmm::is_private_2mb_page(addr0) {
+                vmm::write_raw(pd0, i, e0);
+            }
+            if !vmm::is_private_2mb_page(addr1) {
+                // User window/heap/NXL have no entries in the 1..2 GiB PD,
+                // but mmap is private there.
+                vmm::write_raw(pd1, i, e1);
+            }
+        }
+
+        // Clone the low 2 MiB PT so kernel low memory looks identical but the
+        // TEB virtual page (0x7000) is private to this process.
+        let kpde0 = vmm::read_raw(kpd0_phys, 0);
+        if !vmm::entry_present(kpde0) || kpde0 & vmm::PTE_HUGE != 0 {
+            vmm::free_table(pd1); vmm::free_table(pd0); vmm::free_table(pdpt); vmm::free_table(root);
+            return None;
+        }
+        let kpt0 = vmm::entry_addr(kpde0);
+        let low_pt = match vmm::alloc_zero_table() {
+            Some(p) => p,
+            None => { vmm::free_table(pd1); vmm::free_table(pd0); vmm::free_table(pdpt); vmm::free_table(root); return None; }
+        };
+        for i in 0..512usize {
+            // 0x7000 (index 7) is the per-process TEB: never inherit the
+            // kernel's global mapping.
+            if i != 7 {
+                let e = vmm::read_raw(kpt0, i);
+                vmm::write_raw(low_pt, i, e & !(PTE_SW_OWNED | PTE_SW_SHARED));
+            }
+        }
+        // PDE for the low 2 MiB must allow user access so the TEB leaf works.
+        let low_pde_flags = (kpde0 & !(PTE_ADDR_MASK | vmm::PTE_HUGE))
+            | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        vmm::write_raw(pd0, 0, vmm::make_entry(low_pt, low_pde_flags));
+    }
+
+    vmm::register_root_locked(&mut *roots, root);
+    Some(root)
+}
+
+/// Tear down a process address space and return all owned frames/tables to
+/// the buddy allocator.  Must only be called after every CPU has left `root`
+/// (the scheduler zombie path guarantees this before recycling).
+pub fn destroy_address_space(root: u64) -> bool {
+    let root = root & PTE_ADDR_MASK;
+    if root == 0 || root == kernel_pml4() {
+        return false;
+    }
+    if vmm::is_root_active(root) || vmm::active_root() == root {
+        // A CPU still has this root installed: defer, never free live tables.
+        return false;
+    }
+    if !vmm::root_is_registered(root) {
+        return false;
+    }
+    vmm::unregister_root(root);
+
+    unsafe {
+        let pml4e0 = vmm::read_raw(root, 0);
+        if !vmm::entry_present(pml4e0) {
+            vmm::free_table(root);
+            return true;
+        }
+        let pdpt = vmm::entry_addr(pml4e0);
+        for pdpt_idx in 0..2usize {
+            let pe = vmm::read_raw(pdpt, pdpt_idx);
+            if !vmm::entry_present(pe) || pe & vmm::PTE_HUGE != 0 {
+                continue;
+            }
+            let pd = vmm::entry_addr(pe);
+            for i in 0..512usize {
+                let addr2m = ((pdpt_idx as u64) << 30) + (i as u64) * HUGE_PAGE_SIZE;
+                if !vmm::is_private_2mb_page(addr2m) {
+                    continue;
+                }
+                let pde = vmm::read_raw(pd, i);
+                if !vmm::entry_present(pde) || pde & vmm::PTE_HUGE != 0 {
+                    continue;
+                }
+                let pt = vmm::entry_addr(pde);
+                for l in 0..512usize {
+                    let leaf = vmm::read_raw(pt, l);
+                    if !vmm::entry_present(leaf) {
+                        continue;
+                    }
+                    if leaf & PTE_SW_OWNED != 0 && leaf & PTE_SW_SHARED == 0 {
+                        vmm::free_table(vmm::entry_addr(leaf));
+                    }
+                }
+                vmm::free_table(pt);
+            }
+            vmm::free_table(pd);
+        }
+        vmm::free_table(pdpt);
+        vmm::free_table(root);
+    }
+    true
+}
+
+/// Unmap and free every owned leaf in `[start, end)` of an explicit root.
+/// Used to roll back an unpublished/failed kernel template slot; it must not
+/// be used for a root that is still installed (use scheduled teardown).
+pub fn release_owned_pages_in_root(root: u64, start: u64, end: u64) -> u32 {
+    let root = root & PTE_ADDR_MASK;
+    if root == 0 {
+        return 0;
+    }
+    let mut page = start & !(PAGE_4K - 1);
+    let end = (end.saturating_add(PAGE_4K - 1)) & !(PAGE_4K - 1);
+    let mut freed = 0u32;
+    while page < end {
+        if let Some(entry) = vmm::walk_pte_in_root(root, page) {
+            let raw = unsafe {
+                core::ptr::read_volatile(entry as *const _ as *const u64)
+            };
+            if raw & PTE_PRESENT != 0
+                && raw & PTE_SW_OWNED != 0
+                && raw & PTE_SW_SHARED == 0
+            {
+                entry.set_unused();
+                crate::hal::flush_tlb(page);
+                vmm::free_table(vmm::entry_addr(raw));
+                freed += 1;
+            }
+        }
+        page += PAGE_4K;
+    }
+    freed
+}
+
+/// Map a fresh, zeroed owned frame at `virt` in an explicit root.
+pub fn map_fresh_user_page_in_root(root: u64, virt: u64, flags: u64) -> Option<u64> {
+    let phys = crate::hal::alloc_page();
+    if phys.is_null() {
+        return None;
+    }
+    let phys = phys as u64;
+    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, PAGE_4K as usize); }
+    if map_user_page_in_root(root, phys, virt, flags, true, false).is_err() {
+        vmm::free_table(phys);
+        return None;
+    }
+    Some(phys)
+}
+
+/// Apply final W^X flags to a page already mapped in `root`, preserving its
+/// software ownership bits.
+pub fn protect_user_page_in_root(root: u64, virt: u64, writable: bool, executable: bool) -> bool {
+    let mut flags = PTE_PRESENT | PTE_USER;
+    if writable {
+        flags |= PTE_WRITABLE;
+    }
+    // Defense in depth: a writable page is never executable.  Explicit-root
+    // ELF/NXL loading rejects mixed W/X pages before reaching this helper.
+    if (!executable || writable) && crate::arch::x64::features::nx_enabled() {
+        flags |= PTE_NX;
+    }
+    vmm::update_leaf_flags_in_root(root, virt, flags)
+}
+
+/// Map and zero a process's user stack (`USER_STACK_SIZE`, minus the guard
+/// page) in `root`, leaving a one-page non-present guard hole at its base.
+/// The guard sits immediately after the slot's code region and catches stack
+/// overflow before it reaches code/data or the neighbouring slot range.
+pub fn map_user_stack_in_root(root: u64, stack_top: u64) -> bool {
+    if stack_top < USER_STACK_SIZE || stack_top & (PAGE_4K - 1) != 0 {
+        return false;
+    }
+    let start = stack_top - USER_STACK_SIZE;
+    let nx = if crate::arch::x64::features::nx_enabled() { 1u64 << 63 } else { 0 };
+    let mut page = start + PAGE_4K; // guard page at `start` stays unmapped
+    while page < stack_top {
+        if map_fresh_user_page_in_root(root, page, 0x6 | nx).is_none() {
+            return false;
+        }
+        page += PAGE_4K;
+    }
+    true
+}
+
+/// Legacy per-process arguments page at the fixed `0x41F000` address.
+pub fn map_user_args_page_in_root(root: u64) -> bool {
+    const ARGS_ADDR: u64 = 0x41F000;
+    let page = ARGS_ADDR & !(PAGE_4K - 1);
+    if let Some(raw) = vmm::walk_pte_raw_in_root(root, page) {
+        if raw & PTE_PRESENT != 0 {
+            return true;
+        }
+    }
+    let nx = if crate::arch::x64::features::nx_enabled() { 1u64 << 63 } else { 0 };
+    map_fresh_user_page_in_root(root, page, 0x6 | nx).is_some()
+}
+
+/// Update the TEB header fields after a process has been assigned its PID/TID.
+pub fn set_teb_identity_in_root(root: u64, pid: u32, tid: u32) -> bool {
+    const TEB_VADDR: u64 = 0x7000;
+    let raw = match vmm::walk_pte_raw_in_root(root, TEB_VADDR) {
+        Some(e) => e,
+        None => return false,
+    };
+    if raw & PTE_PRESENT == 0 || raw & PTE_SW_OWNED == 0 {
+        return false;
+    }
+    let phys = vmm::entry_addr(raw);
+    unsafe {
+        *(phys as *mut u64) = TEB_VADDR;
+        *((phys + 8) as *mut u32) = pid;
+        *((phys + 12) as *mut u32) = tid;
+    }
+    true
+}
+
+/// Allocate and install a private TEB page at 0x7000 in `root`.
+pub fn setup_teb_in_root(root: u64, pid: u32, tid: u32) -> bool {
+    const TEB_VADDR: u64 = 0x7000;
+    let existing = vmm::walk_pte_raw_in_root(root, TEB_VADDR).unwrap_or(0);
+    if existing & PTE_PRESENT != 0 && existing & PTE_SW_OWNED != 0 {
+        return true;
+    }
+    let phys = crate::hal::alloc_page();
+    if phys.is_null() {
+        return false;
+    }
+    let phys = phys as u64;
+    unsafe {
+        core::ptr::write_bytes(phys as *mut u8, 0, PAGE_4K as usize);
+        // TEB layout: teb_self @0, pid @8, tid @12.
+        *(phys as *mut u64) = TEB_VADDR;
+        *((phys + 8) as *mut u32) = pid;
+        *((phys + 12) as *mut u32) = tid;
+    }
+    let nx = if crate::arch::x64::features::nx_enabled() { 1u64 << 63 } else { 0 };
+    // PRESENT | WRITABLE | USER_ACCESSIBLE | NX
+    if map_user_page_in_root(root, phys, TEB_VADDR, 0x6 | nx, true, false).is_err() {
+        vmm::free_table(phys);
+        return false;
+    }
+    true
+}
 
 // ── TLB shootdown helpers ────────────────────────────────────────────────
 
@@ -42,20 +452,72 @@ fn build_tlb_target_mask() -> u64 {
     tlb_target_mask(my_cpu, count)
 }
 
-/// Perform a cross-CPU TLB shootdown for a single page.
-fn shootdown_single_page(page: u64) {
+/// Frames whose TLB shootdown timed out: never returned to the buddy until a
+/// later successful global invalidation confirms the stale translation is gone.
+struct PendingFree {
+    start: u64,
+    end: u64,
+    phys: u64,
+}
+
+static PENDING_FREES: spin::Mutex<alloc::vec::Vec<PendingFree>> =
+    spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Number of frames currently quarantined after a failed shootdown.
+pub fn pending_free_count() -> usize {
+    PENDING_FREES.lock().len()
+}
+
+fn defer_free_frame(start: u64, end: u64, phys: u64) {
+    PENDING_FREES.lock().push(PendingFree { start, end, phys });
+}
+
+/// Retry quarantined shootdowns.  Called before allocating new shootdown work;
+/// only frees frames whose range now ACKs successfully.
+fn retry_pending_frees() {
+    let pending = {
+        let mut guard = PENDING_FREES.lock();
+        if guard.is_empty() {
+            return;
+        }
+        core::mem::take(&mut *guard)
+    };
     let mask = build_tlb_target_mask();
-    if mask != 0 {
-        let _ = crate::arch::x64::ipi::tlb_shootdown(page, page + 4096, mask);
+    let mut keep = alloc::vec::Vec::new();
+    for p in pending {
+        let ok = mask == 0
+            || crate::arch::x64::ipi::tlb_shootdown(p.start, p.end, mask).is_ok();
+        if ok {
+            crate::hal::free_page(p.phys as *mut u8);
+        } else {
+            keep.push(p);
+        }
+    }
+    if !keep.is_empty() {
+        let mut guard = PENDING_FREES.lock();
+        guard.extend(keep);
     }
 }
 
-/// Perform a cross-CPU TLB shootdown for a range of pages.
-fn shootdown_range(start: u64, end: u64) {
+/// Perform a cross-CPU TLB shootdown for a single page. Returns false on
+/// timeout; callers must keep the physical frame quarantined in that case.
+fn shootdown_single_page(page: u64) -> bool {
+    retry_pending_frees();
     let mask = build_tlb_target_mask();
-    if mask != 0 {
-        let _ = crate::arch::x64::ipi::tlb_shootdown(start, end, mask);
+    if mask == 0 {
+        return true;
     }
+    crate::arch::x64::ipi::tlb_shootdown(page, page + 4096, mask).is_ok()
+}
+
+/// Perform a cross-CPU TLB shootdown for a range of pages.
+fn shootdown_range(start: u64, end: u64) -> bool {
+    retry_pending_frees();
+    let mask = build_tlb_target_mask();
+    if mask == 0 {
+        return true;
+    }
+    crate::arch::x64::ipi::tlb_shootdown(start, end, mask).is_ok()
 }
 
 #[repr(align(4096))]
@@ -111,8 +573,12 @@ pub const USER_LIMIT: u64 = 0x0240_0000; // 36 MB (32 MB window, v0.40)
 /// crossed it and the loader silently truncated the image (#755).
 pub const MAX_BIN_SIZE: u64 = 1024 * 1024;  // 1 MB per user binary (#470)
 pub const USER_STACK_SIZE: u64 = 256 * 1024; // 256 KB (#470)
-pub const USER_SLOT_SIZE: u64 = MAX_BIN_SIZE + USER_STACK_SIZE; // 576 KB
-pub const USER_SLOT_COUNT: u64 = (USER_LIMIT - USER_BASE) / USER_SLOT_SIZE; // 58
+pub const USER_SLOT_SIZE: u64 = MAX_BIN_SIZE + USER_STACK_SIZE; // 1.25 MB
+pub const USER_SLOT_COUNT: u64 = (USER_LIMIT - USER_BASE) / USER_SLOT_SIZE; // 25
+/// Slot 0 covers `USER_BASE..USER_BASE+USER_SLOT_SIZE`, which contains the
+/// legacy arguments page at 0x41F000.  Never assign it to a process so ELF
+/// code/data cannot overlap (or be made read-only under) that ABI buffer.
+pub const USER_SLOT_FIRST_ALLOC: usize = 1;
 
 pub struct UserSlot {
     pub code_base: u64,
@@ -254,7 +720,10 @@ pub fn used_heap_slots() -> usize {
 /// `free_user_slot`). Diagnostic and regression surface for slot leaks.
 pub fn used_user_slots() -> usize {
     use core::sync::atomic::Ordering;
-    SLOT_USED[..USER_SLOT_COUNT as usize].iter().filter(|s| s.load(Ordering::Relaxed)).count()
+    SLOT_USED[USER_SLOT_FIRST_ALLOC..USER_SLOT_COUNT as usize]
+        .iter()
+        .filter(|s| s.load(Ordering::Relaxed))
+        .count()
 }
 
 /// Code base (load address) of user slot `slot_idx`.
@@ -295,6 +764,17 @@ pub fn register_slot_tests() {
         crate::test_eq!(claim_first_free(&used2), None);
         Ok(())
     });
+
+    crate::testing::register("paging_user_slot_zero_reserved", || {
+        // Slot 0 contains the legacy 0x41F000 args page and must never be
+        // assigned to a process image.
+        if let Some(slot) = alloc_user_slot() {
+            let reserved_ok = slot.slot_idx as usize >= USER_SLOT_FIRST_ALLOC;
+            free_user_slot(slot.slot_idx);
+            crate::test_true!(reserved_ok);
+        }
+        Ok(())
+    });
 }
 
 /// Allocate a free user slot, returning its base addresses.
@@ -302,9 +782,11 @@ pub fn register_slot_tests() {
 /// Returns `None` if all slots are in use.
 pub fn alloc_user_slot() -> Option<UserSlot> {
     let count = USER_SLOT_COUNT as usize;
+    let first = USER_SLOT_FIRST_ALLOC;
+    let slots = &SLOT_USED[first..count];
 
-    // Count free slots first
-    let free_count = SLOT_USED[..count]
+    // Count free slots first (slot 0 is reserved for the legacy args page).
+    let free_count = slots
         .iter()
         .filter(|s| !s.load(core::sync::atomic::Ordering::Relaxed))
         .count();
@@ -313,30 +795,26 @@ pub fn alloc_user_slot() -> Option<UserSlot> {
     }
 
     // Pick a random free slot: use RDRAND if available, fallback to sequential
-    let mut target_idx: usize = 0;
+    let mut target_rel: usize = 0;
     if free_count == 1 {
         // Only one free slot — find it directly
-        unsafe {
-            for (i, s) in SLOT_USED.iter().enumerate().take(count) {
-                if !s.load(core::sync::atomic::Ordering::Relaxed) {
-                    target_idx = i;
-                    break;
-                }
+        for (i, s) in slots.iter().enumerate() {
+            if !s.load(core::sync::atomic::Ordering::Relaxed) {
+                target_rel = i;
+                break;
             }
         }
     } else if let Some(r) = crate::hal::rdrand() {
         // Random offset within the free slots
         let pick = (r as usize) % free_count;
         let mut seen = 0;
-        unsafe {
-            for (i, s) in SLOT_USED.iter().enumerate().take(count) {
-                if !s.load(core::sync::atomic::Ordering::Relaxed) {
-                    if seen == pick {
-                        target_idx = i;
-                        break;
-                    }
-                    seen += 1;
+        for (i, s) in slots.iter().enumerate() {
+            if !s.load(core::sync::atomic::Ordering::Relaxed) {
+                if seen == pick {
+                    target_rel = i;
+                    break;
                 }
+                seen += 1;
             }
         }
     } else {
@@ -344,29 +822,28 @@ pub fn alloc_user_slot() -> Option<UserSlot> {
         let tsc = unsafe { crate::hal::raw::raw_read_tsc() };
         let pick = (tsc as usize) % free_count;
         let mut seen = 0;
-        unsafe {
-            for (i, s) in SLOT_USED.iter().enumerate().take(count) {
-                if !s.load(core::sync::atomic::Ordering::Relaxed) {
-                    if seen == pick {
-                        target_idx = i;
-                        break;
-                    }
-                    seen += 1;
+        for (i, s) in slots.iter().enumerate() {
+            if !s.load(core::sync::atomic::Ordering::Relaxed) {
+                if seen == pick {
+                    target_rel = i;
+                    break;
                 }
+                seen += 1;
             }
         }
     }
 
     // #477: claim the picked slot atomically; on contention fall back to the
     // first free slot (never hand out a slot another CPU already claimed).
-    let claimed = if claim_at(&SLOT_USED[..count], target_idx) {
-        target_idx
+    let claimed_rel = if claim_at(slots, target_rel) {
+        target_rel
     } else {
-        match claim_first_free(&SLOT_USED[..count]) {
+        match claim_first_free(slots) {
             Some(i) => i,
             None => return None,
         }
     };
+    let claimed = first + claimed_rel;
     SLOT_ALLOCATED[claimed].store(true, core::sync::atomic::Ordering::Relaxed);
     SLOT_OWNER[claimed].store(crate::scheduler::current_pid(), core::sync::atomic::Ordering::Relaxed);
     Some(UserSlot {
@@ -380,7 +857,7 @@ pub fn alloc_user_slot() -> Option<UserSlot> {
 pub fn free_user_slot(slot_idx: u8) {
     use core::sync::atomic::Ordering;
     let idx = slot_idx as usize;
-    if idx < USER_SLOT_COUNT as usize {
+    if idx >= USER_SLOT_FIRST_ALLOC && idx < USER_SLOT_COUNT as usize {
         let allocated = SLOT_ALLOCATED[idx].load(Ordering::Relaxed);
         let was_used = SLOT_USED[idx].swap(false, Ordering::AcqRel);
         if allocated && !was_used {
@@ -464,16 +941,14 @@ pub unsafe fn init_custom_page_tables() {
         PDPT.0[i].set_addr(pd_addr, dir_flags);
     }
 
-    // 3. Identity-map 0..4 GiB with 2 MB huge pages.
+    // 3. Identity-map 0..4 GiB with supervisor-only 2 MB huge pages.
+    // User virtual ranges are carved out of every process root and mapped with
+    // private 4 KiB page tables; the shared kernel identity map must never be
+    // user-accessible (INV-8 / process isolation).
     for (i, pd) in PD.iter_mut().enumerate().take(4) {
         for j in 0..512usize {
             let addr = (i * 512 + j) as u64 * HUGE_PAGE_SIZE;
-
-            let mut entry_flags = kernel_flags | PageTableFlags::HUGE_PAGE;
-            if is_user_range(addr) {
-                entry_flags |= PageTableFlags::USER_ACCESSIBLE;
-            }
-
+            let entry_flags = kernel_flags | PageTableFlags::HUGE_PAGE;
             pd.0[j].set_addr(PhysAddr::new(addr), entry_flags);
         }
     }
@@ -530,11 +1005,6 @@ unsafe fn map_phys_range_above_4g(start: u64, end: u64, flags: PageTableFlags) {
 /// its end extends into the window from below.  Because our huge pages are
 /// 2 MB-aligned and USER_BASE is 4 MB-aligned, a page either lies entirely
 /// inside or entirely outside the window.
-#[inline]
-fn is_user_range(addr: u64) -> bool {
-    (USER_BASE..USER_LIMIT).contains(&addr)
-}
-
 /// Make the kernel image W^X when NX is available (#650).
 ///
 /// The identity map covers the image with 2 MiB huge pages
@@ -666,6 +1136,12 @@ pub const PAGE_4K: u64 = 4096;
 
 pub const MMAP_BASE: u64 = 0x2000_0000;
 pub const MMAP_TOTAL_SIZE: u64 = 0x200_0000; // 32 MB
+/// Lower half of the mmap window: ordinary anonymous/file VMAs.  The upper
+/// half is reserved for section views so section mappings and process VMAs can
+/// never alias in the same address space.
+pub const MMAP_USER_SIZE: u64 = 0x100_0000; // 16 MB
+pub const SECTION_VIEW_BASE: u64 = MMAP_BASE + MMAP_USER_SIZE;
+pub const SECTION_VIEW_SIZE: u64 = MMAP_TOTAL_SIZE - MMAP_USER_SIZE;
 
 /// Check if a virtual address falls within the mmap region.
 pub fn is_mmap_virtual_addr(virt: u64) -> bool {
@@ -709,50 +1185,107 @@ pub fn mmap_alloc_page(virt: u64, writable: bool) -> Option<u64> {
     }
     let phys = crate::hal::alloc_page();
     if phys.is_null() { return None; }
-    let rc = crate::hal::map_page(phys as u64, virt, mmap_pte_flags(writable));
-    if rc != 0 { return None; }
-    Some(phys as u64)
+    let phys_u64 = phys as u64;
+    unsafe { core::ptr::write_bytes(phys_u64 as *mut u8, 0, PAGE_4K as usize); }
+    let rc = crate::hal::map_page(phys_u64, virt, mmap_pte_flags(writable));
+    if rc != 0 {
+        crate::hal::free_page(phys);
+        return None;
+    }
+    Some(phys_u64)
 }
 
-/// Free a single 4 KB mmap page.
+/// Free a single 4 KB mmap page: unmap, invalidate remote TLBs, then release
+/// the frame only after every target acknowledged (or quarantine on timeout).
 pub fn mmap_free_page(virt: u64) {
     if !is_mmap_virtual_addr(virt) || virt & 0xFFF != 0 {
         return;
     }
-    if let Some(entry) = crate::hal::walk_ptes_4k(virt) {
-        if entry.flags().contains(PageTableFlags::PRESENT) {
-            let phys = entry.addr().as_u64();
-            let _ = crate::hal::unmap_page(virt);
-            shootdown_single_page(virt);
-            crate::hal::free_page(phys as *mut u8);
-        }
+    let root = vmm::active_root();
+    let entry = match vmm::walk_pte_in_root(root, virt) {
+        Some(e) => e,
+        None => return,
+    };
+    let raw = unsafe { core::ptr::read_volatile(entry as *const _ as *const u64) };
+    if raw & PTE_PRESENT == 0 || raw & PTE_SW_OWNED == 0 {
+        return;
+    }
+    let phys = vmm::entry_addr(raw);
+    entry.set_unused();
+    if shootdown_single_page(virt) {
+        crate::hal::free_page(phys as *mut u8);
+    } else {
+        defer_free_frame(virt, virt + PAGE_4K, phys);
     }
 }
 
-/// Free all mmap pages in the range `[start, end)`.
-pub fn mmap_free_range(start: u64, end: u64) {
-    let s = start.max(MMAP_BASE);
-    let e = end.min(MMAP_BASE + MMAP_TOTAL_SIZE);
-    let mut addr = s & !(PAGE_4K - 1);
-    let mut freed_first = 0u64;
-    let mut freed_last = 0u64;
-    while addr < e {
-        if let Some(entry) = crate::hal::walk_ptes_4k(addr) {
-            if entry.flags().contains(PageTableFlags::PRESENT) {
-                let phys = entry.addr().as_u64();
-                if phys != addr {
-                    let _ = crate::hal::unmap_page(addr);
-                    crate::hal::free_page(phys as *mut u8);
-                    if freed_first == 0 { freed_first = addr; }
-                    freed_last = addr + PAGE_4K;
+/// Unmap an owned range in an explicit root in bounded chunks.  Each chunk is
+/// unmapped first, then a single shootdown is performed, and only after a
+/// successful ACK are its frames returned to the buddy allocator.
+fn unmap_owned_range_in_root(root: u64, start: u64, end: u64) -> u32 {
+    let root = root & PTE_ADDR_MASK;
+    if root == 0 {
+        return 0;
+    }
+    // Never touch a root that has already been destroyed/unregistered.
+    if root != (kernel_pml4() & PTE_ADDR_MASK) && !vmm::root_is_registered(root) {
+        return 0;
+    }
+    let mut addr = start & !(PAGE_4K - 1);
+    let end = end & !(PAGE_4K - 1);
+    let mut unmapped = 0u32;
+    const CHUNK: usize = 64;
+    let mut addrs = [0u64; CHUNK];
+    let mut physes = [0u64; CHUNK];
+
+    while addr < end {
+        let chunk_start = addr;
+        let mut n = 0usize;
+        while addr < end && n < CHUNK {
+            if let Some(entry) = vmm::walk_pte_in_root(root, addr) {
+                let raw = unsafe { core::ptr::read_volatile(entry as *const _ as *const u64) };
+                if raw & PTE_PRESENT != 0 && raw & PTE_SW_OWNED != 0 && raw & PTE_SW_SHARED == 0 {
+                    let phys = vmm::entry_addr(raw);
+                    entry.set_unused();
+                    addrs[n] = addr;
+                    physes[n] = phys;
+                    n += 1;
                 }
             }
+            addr += PAGE_4K;
         }
-        addr += PAGE_4K;
+        if n > 0 {
+            let last = addrs[n - 1] + PAGE_4K;
+            let ok = shootdown_range(chunk_start, last);
+            for i in 0..n {
+                if ok {
+                    crate::hal::free_page(physes[i] as *mut u8);
+                } else {
+                    defer_free_frame(addrs[i], addrs[i] + PAGE_4K, physes[i]);
+                }
+            }
+            unmapped += n as u32;
+        }
     }
-    if freed_first < freed_last {
-        shootdown_range(freed_first, freed_last);
-    }
+    unmapped
+}
+
+fn unmap_owned_range(start: u64, end: u64) -> u32 {
+    unmap_owned_range_in_root(vmm::active_root(), start, end)
+}
+
+/// Unmap and free owned mmap pages in an explicit owner root.  Used by section
+/// views so teardown acts on the creator's address space, never on whichever
+/// process happens to be current.
+pub fn unmap_mmap_range_in_root(root: u64, start: u64, end: u64) -> u32 {
+    let s = start.max(MMAP_BASE);
+    let e = end.min(MMAP_BASE + MMAP_TOTAL_SIZE);
+    unmap_owned_range_in_root(root, s, e)
+}
+
+/// Free all mmap pages in the range `[start, end)` in the active root.
+pub fn mmap_free_range(start: u64, end: u64) {
+    let _ = unmap_mmap_range_in_root(vmm::active_root(), start, end);
 }
 
 /// Handle a page fault for on-demand mmap page allocation (anonymous + file-backed).
@@ -838,91 +1371,133 @@ fn load_file_mmap_page(virt: u64, region: &MmapRegion) -> bool {
 }
 
 /// Split a 2 MB huge page at `virt` into 512 × 4 KB page table entries.
-/// Allocates a physical page for the new PT from the frame allocator.
+///
+/// Process-private ranges (TEB/user window/heap/NXL/mmap) are split only in the
+/// active root.  Kernel-only ranges split the shared kernel PD and propagate
+/// the new shared PT pointer to every registered process root.
+static SPLIT_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
 pub fn split_2mb_page(virt: u64) -> Result<(), ()> {
-    let pml4_base = crate::hal::read_cr3() & !0xFFF;
-
-    let pml4_idx = ((virt >> 39) & 0x1FF) as usize;
-    let pdpt_idx = ((virt >> 30) & 0x1FF) as usize;
-    let pd_idx   = ((virt >> 21) & 0x1FF) as usize;
-
-    unsafe {
-        let pml4 = &mut *(pml4_base as *mut PageTable);
-        let pdpt = &mut *(pml4[pml4_idx].addr().as_u64() as *mut PageTable);
-        let pd   = &mut *(pdpt[pdpt_idx].addr().as_u64() as *mut PageTable);
-
-        let pde = &pd[pd_idx];
-        if !pde.flags().contains(PageTableFlags::HUGE_PAGE) {
-            return Ok(()); // Already split
-        }
-        if !pde.flags().contains(PageTableFlags::PRESENT) {
-            return Err(()); // Not present
-        }
-
-        let huge_base = pde.addr().as_u64();
-        let huge_flags = pde.flags();
-
-        // Allocate a 4 KB frame for the new page table
-        let pt_phys = crate::hal::alloc_page();
-        if pt_phys.is_null() { return Err(()); }
-        let pt = &mut *(pt_phys as *mut PageTable);
-        *pt = PageTable::new();
-
-        // Fill PT with identity-mapped 4 KB entries. Heap/mmap pages must be
-        // reachable from Ring 3, so mark their PTEs USER_ACCESSIBLE too — only
-        // setting it on the PDE leaves the leaves kernel-only and any Ring-3
-        // access faults with a *protection* #PF (not handled by the demand
-        // pager, which only recovers not-present faults). This is #300.
-        let leaf_is_user = is_heap_virtual_addr(virt) || is_mmap_virtual_addr(virt);
-        for i in 0..512u64 {
-            let entry_phys = huge_base + i * PAGE_4K;
-            let mut entry_flags = huge_flags;
-            entry_flags.remove(PageTableFlags::HUGE_PAGE);
-            if leaf_is_user {
-                entry_flags |= PageTableFlags::USER_ACCESSIBLE;
-            }
-            pt[i as usize].set_addr(PhysAddr::new(entry_phys), entry_flags);
-        }
-
-        // Replace PD entry: point to PT, clear HUGE_PAGE
-        let mut new_flags = huge_flags;
-        new_flags.remove(PageTableFlags::HUGE_PAGE);
-        if is_heap_virtual_addr(virt) || is_mmap_virtual_addr(virt) {
-            new_flags |= PageTableFlags::USER_ACCESSIBLE;
-        }
-        pd[pd_idx].set_addr(PhysAddr::new(pt_phys as u64), new_flags);
+    let addr2m = virt & !(HUGE_PAGE_SIZE - 1);
+    if vmm::is_private_virt(addr2m) {
+        split_private_2mb_page(addr2m)
+    } else {
+        split_kernel_2mb_page(addr2m)
     }
+}
 
-    crate::hal::flush_tlb(virt);
-    ktrace!(crate::log::LogSubsys::Memory, "Split 2MB page @ 0x{:x}", virt);
+fn split_private_2mb_page(addr2m: u64) -> Result<(), ()> {
+    // Serialize PDE observation + PT allocation; without this two CPUs can
+    // both see HUGE_PAGE and leak one of the new page tables.
+    let _split = SPLIT_LOCK.lock();
+    let root = vmm::active_root();
+    let pd = vmm::private_pd_for_2mb(root, addr2m).ok_or(())?;
+    let idx = ((addr2m >> 21) & 0x1ff) as usize;
+    let pde = unsafe { vmm::read_raw(pd, idx) };
+    if vmm::entry_present(pde) && pde & vmm::PTE_HUGE == 0 {
+        return Ok(()); // Already split
+    }
+    if vmm::entry_present(pde) && pde & vmm::PTE_HUGE != 0 {
+        let huge_base = vmm::entry_addr(pde);
+        let huge_flags = pde & !vmm::PTE_ADDR_MASK;
+        let pt = vmm::alloc_zero_table().ok_or(())?;
+        for i in 0..512u64 {
+            let leaf_phys = huge_base + i * PAGE_4K;
+            // Identity leaves stay supervisor-only; user leaves are installed
+            // explicitly by map_user_page_active with W^X permissions.
+            let leaf_flags = (huge_flags & !(vmm::PTE_HUGE | PTE_USER | PTE_SW_OWNED | PTE_SW_SHARED))
+                | PTE_PRESENT;
+            unsafe { vmm::write_raw(pt, i as usize, vmm::make_entry(leaf_phys, leaf_flags)); }
+        }
+        let new_flags = (pde & !(vmm::PTE_ADDR_MASK | vmm::PTE_HUGE))
+            | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        unsafe { vmm::write_raw(pd, idx, vmm::make_entry(pt, new_flags)); }
+    } else {
+        let pt = vmm::alloc_zero_table().ok_or(())?;
+        let new_flags = PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        unsafe { vmm::write_raw(pd, idx, vmm::make_entry(pt, new_flags)); }
+    }
+    crate::hal::flush_tlb(addr2m);
+    ktrace!(crate::log::LogSubsys::Memory, "Split private 2MB page @ 0x{:x}", addr2m);
     Ok(())
 }
 
-/// Set USER_ACCESSIBLE on the PD entry covering `virt`.
-/// Required when `split_2mb_page` creates a new page table for a non-heap/mmap address,
-/// because the PD entry gates user access for all 512 PTEs it covers.
-pub fn set_pd_user_accessible(virt: u64, user: bool) -> Result<(), ()> {
-    let pml4_base = crate::hal::read_cr3() & !0xFFF;
-    let pml4_idx = ((virt >> 39) & 0x1FF) as usize;
-    let pdpt_idx = ((virt >> 30) & 0x1FF) as usize;
-    let pd_idx   = ((virt >> 21) & 0x1FF) as usize;
-
-    unsafe {
-        let pml4 = &mut *(pml4_base as *mut PageTable);
-        let pdpt = &mut *(pml4[pml4_idx].addr().as_u64() as *mut PageTable);
-        let pd   = &mut *(pdpt[pdpt_idx].addr().as_u64() as *mut PageTable);
-
-        let pde = &mut pd[pd_idx];
-        let phys = pde.addr();
-        let mut flags = pde.flags();
-        if user {
-            flags |= PageTableFlags::USER_ACCESSIBLE;
-        } else {
-            flags.remove(PageTableFlags::USER_ACCESSIBLE);
-        }
-        pde.set_addr(phys, flags);
+fn split_kernel_2mb_page(addr2m: u64) -> Result<(), ()> {
+    let _split = SPLIT_LOCK.lock();
+    let kroot = kernel_pml4();
+    if kroot == 0 {
+        return Err(());
+    }
+    let pml4e = unsafe { vmm::read_raw(kroot, 0) };
+    if !vmm::entry_present(pml4e) || pml4e & vmm::PTE_HUGE != 0 {
+        return Err(());
+    }
+    let pdpt = vmm::entry_addr(pml4e);
+    let pdpt_idx = ((addr2m >> 30) & 0x1ff) as usize;
+    if pdpt_idx >= 4 {
+        return Err(());
+    }
+    let pdpe = unsafe { vmm::read_raw(pdpt, pdpt_idx) };
+    if !vmm::entry_present(pdpe) || pdpe & vmm::PTE_HUGE != 0 {
+        return Err(());
+    }
+    let pd = vmm::entry_addr(pdpe);
+    let pd_idx = ((addr2m >> 21) & 0x1ff) as usize;
+    let pde = unsafe { vmm::read_raw(pd, pd_idx) };
+    if !vmm::entry_present(pde) {
+        return Err(());
+    }
+    if pde & vmm::PTE_HUGE == 0 {
+        return Ok(()); // Already split
     }
 
+    let huge_base = vmm::entry_addr(pde);
+    let huge_flags = pde & !vmm::PTE_ADDR_MASK;
+    let pt = vmm::alloc_zero_table().ok_or(())?;
+    for i in 0..512u64 {
+        let leaf_phys = huge_base + i * PAGE_4K;
+        let leaf_flags = (huge_flags & !(vmm::PTE_HUGE | PTE_USER | PTE_SW_OWNED | PTE_SW_SHARED))
+            | PTE_PRESENT;
+        unsafe { vmm::write_raw(pt, i as usize, vmm::make_entry(leaf_phys, leaf_flags)); }
+    }
+    let new_flags = (pde & !(vmm::PTE_ADDR_MASK | vmm::PTE_HUGE | PTE_USER))
+        | PTE_PRESENT | PTE_WRITABLE;
+    let new_pde = vmm::make_entry(pt, new_flags);
+    unsafe { vmm::write_raw(pd, pd_idx, new_pde); }
+    // Every process root that copied this 2 MB kernel PDE now points at the
+    // same shared PT page.
+    vmm::propagate_kernel_pde(addr2m, new_pde);
+    if !vmm::registered_roots().is_empty() {
+        let mask = build_tlb_target_mask();
+        if mask != 0 {
+            let _ = crate::arch::x64::ipi::tlb_shootdown(addr2m, addr2m + HUGE_PAGE_SIZE, mask);
+        }
+    }
+    crate::hal::flush_tlb(addr2m);
+    ktrace!(crate::log::LogSubsys::Memory, "Split kernel 2MB page @ 0x{:x}", addr2m);
+    Ok(())
+}
+
+/// Set USER_ACCESSIBLE on the PD entry covering `virt` in the active root.
+pub fn set_pd_user_accessible(virt: u64, user: bool) -> Result<(), ()> {
+    let root = vmm::active_root();
+    let pml4e = unsafe { vmm::read_raw(root, ((virt >> 39) & 0x1ff) as usize) };
+    if !vmm::entry_present(pml4e) || pml4e & vmm::PTE_HUGE != 0 {
+        return Err(());
+    }
+    let pdpt = vmm::entry_addr(pml4e);
+    let pdpe = unsafe { vmm::read_raw(pdpt, ((virt >> 30) & 0x1ff) as usize) };
+    if !vmm::entry_present(pdpe) || pdpe & vmm::PTE_HUGE != 0 {
+        return Err(());
+    }
+    let pd = vmm::entry_addr(pdpe);
+    let idx = ((virt >> 21) & 0x1ff) as usize;
+    let pde = unsafe { vmm::read_raw(pd, idx) };
+    if !vmm::entry_present(pde) {
+        return Err(());
+    }
+    let new_pde = if user { pde | PTE_USER } else { pde & !PTE_USER };
+    unsafe { vmm::write_raw(pd, idx, new_pde); }
     crate::hal::flush_tlb(virt);
     Ok(())
 }
@@ -954,29 +1529,45 @@ pub fn heap_alloc_page(virt: u64) -> Option<u64> {
     }
     let phys = crate::hal::alloc_page();
     if phys.is_null() { return None; }
+    let phys_u64 = phys as u64;
+    // Never hand stale contents to a new process.
+    unsafe { core::ptr::write_bytes(phys_u64 as *mut u8, 0, PAGE_4K as usize); }
     // PRESENT | WRITABLE | USER_ACCESSIBLE, plus NX when the CPU supports it:
     // heap data is never executable (W^X, NEODOS-09 / #639).
     let nx = if crate::arch::x64::features::nx_enabled() { 1u64 << 63 } else { 0 };
-    let rc = crate::hal::map_page(phys as u64, virt, 0x6 | nx);
-    if rc != 0 { return None; }
+    let rc = crate::hal::map_page(phys_u64, virt, 0x6 | nx);
+    if rc != 0 {
+        crate::hal::free_page(phys);
+        return None;
+    }
     // MEM-PROC (#274): count this resident page against its heap slot.
     if let Some(slot) = heap_slot_of(virt) {
         HEAP_SLOT_RESIDENT[slot].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
-    Some(phys as u64)
+    Some(phys_u64)
 }
 
-/// Free a 4 KB heap page: clear its PTE and release the physical frame.
+/// Free a 4 KB heap page: clear its PTE, invalidate remote TLBs, release frame.
 pub fn heap_free_page(virt: u64) {
     if !is_heap_virtual_addr(virt) || virt & 0xFFF != 0 {
         return;
     }
-    let entry = crate::hal::walk_ptes_4k(virt);
-    let Some(entry) = entry else { return };
-    let phys = entry.addr().as_u64();
-    let _ = crate::hal::unmap_page(virt);
-    shootdown_single_page(virt);
-    crate::hal::free_page(phys as *mut u8);
+    let root = vmm::active_root();
+    let entry = match vmm::walk_pte_in_root(root, virt) {
+        Some(e) => e,
+        None => return,
+    };
+    let raw = unsafe { core::ptr::read_volatile(entry as *const _ as *const u64) };
+    if raw & PTE_PRESENT == 0 || raw & PTE_SW_OWNED == 0 {
+        return;
+    }
+    let phys = vmm::entry_addr(raw);
+    entry.set_unused();
+    if shootdown_single_page(virt) {
+        crate::hal::free_page(phys as *mut u8);
+    } else {
+        defer_free_frame(virt, virt + PAGE_4K, phys);
+    }
     // MEM-PROC (#274): drop this page from its heap slot's resident count.
     if let Some(slot) = heap_slot_of(virt) {
         let _ = HEAP_SLOT_RESIDENT[slot].fetch_update(
@@ -990,27 +1581,9 @@ pub fn heap_free_page(virt: u64) {
 pub fn heap_free_range(start: u64, end: u64) {
     let s = start.max(PROCESS_HEAP_BASE);
     let e = end.min(PROCESS_HEAP_BASE + MAX_HEAP_SLOTS as u64 * PROCESS_HEAP_SIZE);
-    let mut addr = s & !(PAGE_4K - 1);
-    let mut freed_first = 0u64;
-    let mut freed_last = 0u64;
-    let mut freed_pages = 0u32;
-
-    while addr < e {
-        if let Some(entry) = crate::hal::walk_ptes_4k(addr) {
-            if entry.flags().contains(PageTableFlags::PRESENT) {
-                let phys = entry.addr().as_u64();
-                if phys != addr {
-                    let _ = crate::hal::unmap_page(addr);
-                    crate::hal::free_page(phys as *mut u8);
-                    freed_pages += 1;
-                    if freed_first == 0 { freed_first = addr; }
-                    freed_last = addr + PAGE_4K;
-                }
-            }
-        }
-        addr += PAGE_4K;
-    }
-    // MEM-PROC (#274): subtract the freed pages from the owning heap slot(s).
+    if s >= e { return; }
+    let freed_pages = unmap_owned_range(s, e);
+    // MEM-PROC (#274): subtract the freed pages from the owning heap slot.
     if freed_pages > 0 {
         if let Some(slot) = heap_slot_of(s) {
             let _ = HEAP_SLOT_RESIDENT[slot].fetch_update(
@@ -1019,76 +1592,63 @@ pub fn heap_free_range(start: u64, end: u64) {
                 |v| Some(v.saturating_sub(freed_pages)));
         }
     }
-    if freed_first < freed_last {
-        shootdown_range(freed_first, freed_last);
-    }
 }
 
 /// Handle a page fault for the TEB page at 0x7000.
 /// Returns true if the fault was handled.
 pub fn handle_teb_page_fault(virt: u64) -> bool {
-    // TEB is at 0x7000, within the first 4 KB page of the TEB region
     if (0x7000..0x8000).contains(&virt) {
-        // Check if PTEs exist (page table was split)
         let aligned = virt & !(PAGE_4K - 1);
-        if crate::hal::walk_ptes_4k(aligned).is_none() {
-            // Need to split the 2 MB page first
-            if split_2mb_page(aligned).is_err() {
-                return false;
-            }
-            let _ = set_pd_user_accessible(aligned, true);
-        }
-        // Check if the TEB page is already mapped
-        if let Some(entry) = crate::hal::walk_ptes_4k(aligned) {
-            if entry.flags().contains(PageTableFlags::PRESENT) {
-                return true; // Already mapped
-            }
-        }
-        // Allocate and map TEB page
-        let phys = crate::hal::alloc_page();
-        if phys.is_null() { return false; }
-        unsafe { core::ptr::write_bytes(phys, 0, 4096); }
-        let rc = crate::hal::map_page(phys as u64, aligned, 0x7);
-        if rc != 0 {
-            crate::hal::free_page(phys);
+        let root = vmm::active_root();
+        if root == 0 || root == kernel_pml4() {
             return false;
         }
-        // The exception layer initializes the TEB contents; arch only maps it.
-        teb_writer_hook(aligned);
-        return true;
+        if let Some(raw) = vmm::walk_pte_raw_in_root(root, aligned) {
+            if raw & PTE_PRESENT != 0 && raw & PTE_USER != 0 {
+                return true;
+            }
+        }
+        // A process must already own a root and slot; never populate a global
+        // TEB for kernel/idle contexts.
+        let (pid, tid) = (crate::scheduler::current_pid(), crate::scheduler::current_tid());
+        if pid == 0 || !setup_teb_in_root(root, pid, tid) {
+            return false;
+        }
+        // The exception layer may initialize extra TEB fields through the hook.
+        crate::hal::safe::with_user_access(|| teb_writer_hook(aligned));
+        true
+    } else {
+        false
     }
-    false
 }
 
 /// Handle a page fault for on-demand heap allocation.
 /// Called from the page fault handler.
 /// Returns true if the fault was handled (instruction will be re-executed).
 pub fn handle_heap_page_fault(virt: u64, user: bool, write: bool) -> bool {
-    if !is_heap_virtual_addr(virt) {
+    if !is_heap_virtual_addr(virt) || !user {
         return false;
     }
-    // Only handle user-mode page-not-present faults in the heap range
-    if !user {
-        return false;
-    }
-
     let aligned = virt & !(PAGE_4K - 1);
-
-    // Check if the PT entry exists (page table split)
-    if crate::hal::walk_ptes_4k(aligned).is_none() {
-        // Try to split the 2 MB page on demand
-        if split_2mb_page(aligned).is_err() {
-            return false;
-        }
+    // #949: only the current process's heap_base..heap_break may fault in a
+    // page.  Never accept another slot or a page past brk.
+    let (heap_base, heap_break) = crate::scheduler::current_process_heap_range();
+    if heap_base == 0 || aligned < heap_base || aligned >= heap_break {
+        return false;
     }
-
-    // Allocate a physical page and map it
+    let root = vmm::active_root();
+    if root == 0 || root == kernel_pml4() {
+        return false;
+    }
+    // Ensure the private page table exists; never map another process's slot.
+    if vmm::walk_pte_in_root(root, aligned).is_none() && split_2mb_page(aligned).is_err() {
+        return false;
+    }
     match heap_alloc_page(aligned) {
         Some(phys) => {
             kdebug!(crate::log::LogSubsys::Memory,
                 "Demand-alloc 4K @ 0x{:x} → phys 0x{:x} (write={})",
-                aligned, phys, write
-            );
+                aligned, phys, write);
             true
         }
         None => false,
@@ -1115,10 +1675,40 @@ pub fn map_mmio_4k(virt: u64, phys: u64, size: u64, flags: PageTableFlags) -> bo
 
 // ── Tests ────────────────────────────────────────────────────────────────
 
+// SMP split serialization test worker (shared explicit process root).
+static SPLIT_TEST_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SPLIT_TEST_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SPLIT_TEST_READY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SPLIT_TEST_GO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SPLIT_TEST_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SPLIT_TEST_RESULT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+unsafe extern "C" fn split_test_worker(_arg: u64) {
+    use core::sync::atomic::Ordering;
+    let root = SPLIT_TEST_ROOT.load(Ordering::Acquire);
+    vmm::install_root(root);
+    SPLIT_TEST_READY.store(1, Ordering::Release);
+    while SPLIT_TEST_GO.load(Ordering::Acquire) == 0 {
+        unsafe { crate::hal::raw::raw_pause(); }
+    }
+    let r = split_2mb_page(SPLIT_TEST_ADDR.load(Ordering::Acquire));
+    SPLIT_TEST_RESULT.store(if r.is_ok() { 1 } else { 0 }, Ordering::Release);
+    SPLIT_TEST_DONE.store(1, Ordering::Release);
+    let kroot = kernel_pml4();
+    if kroot != 0 {
+        vmm::install_root(kroot);
+    }
+}
+
 /// Regression tests for #331: the TLB target mask must never re-acquire the
 /// scheduler lock from within the process-exit page-free path.
 pub fn register_paging_tests() {
-    use crate::{test_case, test_eq};
+    use crate::{test_case, test_eq, test_true};
+
+    test_case!("walk_ptes_4k_rejects_missing_intermediate_table", {
+        // The boot identity map occupies the bottom of the canonical range.
+        test_eq!(crate::hal::walk_ptes_4k(0x0000_7f80_0000_0000).is_none(), true);
+    });
 
     test_case!("tlb_target_mask_excludes_self", {
         test_eq!(tlb_target_mask(0, 1), 0b0);
@@ -1159,6 +1749,203 @@ pub fn register_paging_tests() {
             v
         });
         test_eq!(value, 0b10);
+    });
+
+    test_case!("address_space_private_backing_same_va", {
+        let root_a = create_address_space().expect("root A");
+        let root_b = create_address_space().expect("root B");
+        let phys_a = vmm::alloc_zero_table().expect("frame A");
+        let phys_b = vmm::alloc_zero_table().expect("frame B");
+        test_true!(phys_a != phys_b);
+        unsafe {
+            core::ptr::write_bytes(phys_a as *mut u8, 0xA1, PAGE_4K as usize);
+            core::ptr::write_bytes(phys_b as *mut u8, 0xB2, PAGE_4K as usize);
+        }
+        // Same virtual address in both address spaces, different physical frames.
+        test_true!(map_user_page_in_root(root_a, phys_a, USER_BASE, 0x6, true, false).is_ok());
+        test_true!(map_user_page_in_root(root_b, phys_b, USER_BASE, 0x6, true, false).is_ok());
+        let ea = vmm::walk_pte_raw_in_root(root_a, USER_BASE).unwrap();
+        let eb = vmm::walk_pte_raw_in_root(root_b, USER_BASE).unwrap();
+        test_eq!(vmm::entry_addr(ea), phys_a);
+        test_eq!(vmm::entry_addr(eb), phys_b);
+        test_eq!(unsafe { *(phys_a as *const u8) }, 0xA1);
+        test_eq!(unsafe { *(phys_b as *const u8) }, 0xB2);
+        // A page mapped only in A is not visible in B, and both roots enforce U.
+        let (fa, _) = vmm::effective_user_access(root_a, USER_BASE).unwrap();
+        test_true!(fa & PTE_USER != 0);
+        test_eq!(vmm::effective_user_access(root_b, USER_BASE + PAGE_4K).is_some(), false);
+        test_true!(destroy_address_space(root_a));
+        test_true!(destroy_address_space(root_b));
+    });
+
+    test_case!("address_space_kernel_mappings_supervisor_only", {
+        let root = create_address_space().expect("root");
+        // Kernel image identity mapping must be present but never USER reachable.
+        test_true!(vmm::effective_user_access(root, 0x400_0000).is_none());
+        // Low memory identity (except TEB) stays supervisor.
+        test_true!(vmm::effective_user_access(root, 0x8000).is_none());
+        // Foreign process heap/NXL slots are unmapped in a fresh root.
+        test_true!(vmm::walk_pte_raw_in_root(root, PROCESS_HEAP_BASE)
+            .map(|e| e & PTE_PRESENT != 0).unwrap_or(false) == false);
+        test_true!(vmm::walk_pte_raw_in_root(root, MMAP_BASE)
+            .map(|e| e & PTE_PRESENT != 0).unwrap_or(false) == false);
+        // The shared kernel root itself must not expose the NXL template,
+        // low TEB page or user window to Ring 3.
+        let kroot = kernel_pml4();
+        test_true!(vmm::effective_user_access(kroot, NXL_REGION_BASE).is_none());
+        test_true!(vmm::effective_user_access(kroot, 0x7000).is_none());
+        test_true!(vmm::effective_user_access(kroot, USER_BASE).is_none());
+        test_true!(destroy_address_space(root));
+    });
+
+    test_case!("address_space_stack_has_guard_and_wx_pages", {
+        let root = create_address_space().expect("root");
+        let top = USER_BASE + 0x20_0000;
+        test_true!(map_user_stack_in_root(root, top));
+        let stack_start = top - USER_STACK_SIZE;
+        // First page below the stack is an unmapped guard hole.
+        test_true!(vmm::effective_user_access(root, stack_start).is_none());
+        // The rest of the stack is mapped RW and NX (W^X).
+        let (sflags, _) = vmm::effective_user_access(root, stack_start + PAGE_4K).unwrap();
+        test_true!(sflags & PTE_USER != 0);
+        test_true!(sflags & PTE_WRITABLE != 0);
+        if crate::arch::x64::features::nx_enabled() {
+            test_true!(sflags & PTE_NX != 0);
+        }
+        // Data-only pages stay writable and NX regardless of the requested
+        // executable bit being false; executable pages keep NX clear.
+        let page = USER_BASE + 0x1000;
+        test_true!(map_fresh_user_page_in_root(root, page, 0x6).is_some());
+        test_true!(protect_user_page_in_root(root, page, true, false));
+        let (wflags, _) = vmm::effective_user_access(root, page).unwrap();
+        test_true!(wflags & PTE_WRITABLE != 0);
+        if crate::arch::x64::features::nx_enabled() {
+            test_true!(wflags & PTE_NX != 0);
+        }
+        test_true!(protect_user_page_in_root(root, page, false, true));
+        let (xflags, _) = vmm::effective_user_access(root, page).unwrap();
+        test_true!(xflags & PTE_WRITABLE == 0);
+        if crate::arch::x64::features::nx_enabled() {
+            test_true!(xflags & PTE_NX == 0);
+        }
+        test_true!(destroy_address_space(root));
+    });
+
+    test_case!("address_space_destroy_reclaims_all_frames", {
+        let before = crate::memory::stats().free_pages;
+        test_eq!(pending_free_count(), 0);
+        // Repeat so a per-root leak (root + PDPT + PDs + PTs + stack pages)
+        // stands out far above any concurrent allocation on another CPU.
+        for _ in 0..4 {
+            let root = create_address_space().expect("root");
+            test_true!(map_user_stack_in_root(root, USER_BASE + 0x20_0000));
+            test_true!(setup_teb_in_root(root, 77, 88));
+            test_true!(destroy_address_space(root));
+        }
+        let after = crate::memory::stats().free_pages;
+        // Small SMP noise tolerance; leaking one root costs dozens of frames.
+        test_true!(after + 16 >= before);
+    });
+
+    test_case!("split_2mb_page_serialized_smp", {
+        use core::sync::atomic::Ordering;
+        struct Guards {
+            prev: u64,
+            root: u64,
+        }
+        impl Drop for Guards {
+            fn drop(&mut self) {
+                crate::scheduler::SCHED_TEST_MODE.store(false, Ordering::Relaxed);
+                x86_64::instructions::interrupts::disable();
+                vmm::install_root(self.prev);
+                let _ = destroy_address_space(self.root);
+            }
+        }
+        let prev = vmm::active_root();
+        let root = create_address_space().expect("root");
+        let _guards = Guards { prev, root };
+        vmm::install_root(root);
+
+        let addr = MMAP_BASE;
+        SPLIT_TEST_ROOT.store(root, Ordering::Release);
+        SPLIT_TEST_ADDR.store(addr, Ordering::Release);
+        SPLIT_TEST_READY.store(0, Ordering::Release);
+        SPLIT_TEST_GO.store(0, Ordering::Release);
+        SPLIT_TEST_DONE.store(0, Ordering::Release);
+        SPLIT_TEST_RESULT.store(0, Ordering::Release);
+
+        let cpus = crate::arch::x64::cpu_local::cpu_count().max(1) as u64;
+        test_true!(cpus <= 16);
+        let before = crate::memory::stats().free_pages;
+        crate::scheduler::SCHED_TEST_MODE.store(true, Ordering::Relaxed);
+        x86_64::instructions::interrupts::enable();
+        let expected = if cpus > 1 {
+            let mask = 1u64 << 1; // one remote CPU, still targeting all shootdowns
+            let e = crate::arch::x64::ipi::call_function_async_start(
+                split_test_worker, 0, mask,
+            ).map_err(|_| "ipi start")?;
+            while SPLIT_TEST_READY.load(Ordering::Acquire) == 0 {
+                unsafe { crate::hal::raw::raw_pause(); }
+            }
+            e
+        } else {
+            0
+        };
+        SPLIT_TEST_GO.store(1, Ordering::Release);
+        let bsp_ok = split_2mb_page(addr).is_ok();
+        if cpus > 1 {
+            crate::arch::x64::ipi::call_function_async_wait(expected)
+                .map_err(|_| "ipi wait")?;
+            test_eq!(SPLIT_TEST_DONE.load(Ordering::Acquire), 1);
+            test_eq!(SPLIT_TEST_RESULT.load(Ordering::Acquire), 1);
+        }
+        test_true!(bsp_ok);
+        let after = crate::memory::stats().free_pages;
+        // Exactly one page-table frame allocated for the shared 2 MB split.
+        test_eq!(before.saturating_sub(after), 1);
+        test_true!(vmm::walk_pte_raw_in_root(root, addr).is_some());
+    });
+
+    test_case!("address_space_destroy_refuses_active_root", {
+        let root = create_address_space().expect("root");
+        let prev = vmm::active_root();
+        vmm::install_root(root);
+        test_true!(!destroy_address_space(root));
+        vmm::install_root(prev);
+        test_true!(destroy_address_space(root));
+    });
+
+    test_case!("heap_fault_rejects_foreign_slot_and_past_brk", {
+        use crate::arch::x64::vmm;
+        let root = create_address_space().expect("root");
+        let base = PROCESS_HEAP_BASE;
+        let saved = unsafe {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            let ep = lock.find_eprocess_mut(0).expect("boot eprocess");
+            let saved = (ep.address_space.root, ep.heap_base, ep.heap_break);
+            ep.address_space.root = root;
+            ep.heap_base = base;
+            ep.heap_break = base + PAGE_4K;
+            saved
+        };
+        vmm::install_root(root);
+        let foreign = PROCESS_HEAP_BASE + (MAX_HEAP_SLOTS as u64 - 1) * PROCESS_HEAP_SIZE;
+        test_true!(!handle_heap_page_fault(base + PAGE_4K, true, true)); // past break
+        test_true!(!handle_heap_page_fault(foreign, true, true));       // other slot
+        test_true!(handle_heap_page_fault(base, true, true));           // own break
+        vmm::install_root(kernel_pml4());
+        heap_slot_reset(0);
+        unsafe {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            if let Some(ep) = lock.find_eprocess_mut(0) {
+                ep.address_space.root = saved.0;
+                ep.heap_base = saved.1;
+                ep.heap_break = saved.2;
+            }
+        }
+        test_true!(destroy_address_space(root));
     });
 }
 

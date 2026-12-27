@@ -325,7 +325,7 @@ unsafe fn send_sipi(vector: u8) {
 unsafe fn send_sipi_to(vector: u8, apic_id: u32) {
     debug_assert_eq!(vector, AP_TRAMPOLINE_VECTOR);
     lapic_write_icr(
-        ((apic_id as u64) << 32)
+        ((apic_id as u64) << 56)
         | (ICR_MODE_SIPI as u64)
         | (ICR_TRIGGER_EDGE as u64)
         | (ICR_LEVEL_ASSERT as u64)
@@ -336,7 +336,7 @@ unsafe fn send_sipi_to(vector: u8, apic_id: u32) {
 /// Send INIT IPI to a specific APIC ID.
 unsafe fn send_init_to(apic_id: u32) {
     lapic_write_icr(
-        ((apic_id as u64) << 32)
+        ((apic_id as u64) << 56)
         | (ICR_MODE_INIT as u64)
         | (ICR_TRIGGER_EDGE as u64)
         | (ICR_LEVEL_ASSERT as u64)
@@ -661,11 +661,31 @@ fn detect_apic_id_count() -> u32 {
     }
 }
 
+/// Read the current CPU's physical APIC ID from the xAPIC ID register.
+pub fn read_current_lapic_id() -> u32 {
+    unsafe {
+        let base = msr::read_apic_base_msr() & !0xFFF;
+        if base == 0 { return 0; }
+        (crate::hal::mmio::read32((base + 0x20) as usize) >> 24) & 0xFF
+    }
+}
+
+/// Physical APIC ID assigned to logical CPU 0 (the BSP).
+pub fn bsp_apic_id() -> u32 {
+    unsafe { AP_APIC_IDS[0] }
+}
+
 /// Main SMP initialization function.
 ///
 /// Called by BSP during boot after heap and physical memory are ready.
 /// Returns the total number of CPUs (BSP + APs).
 pub fn init_smp() -> usize {
+    init_smp_with_ids(&[])
+}
+
+/// Like [`init_smp`] but seeds logical-CPU APIC IDs from the MADT list.  This
+/// removes the QEMU-specific assumption that APIC IDs are linear and BSP=0.
+pub fn init_smp_with_ids(madt_ids: &[u32]) -> usize {
     let _lock = AP_STARTUP_LOCK.lock();
 
     kinfo!(crate::log::LogSubsys::Boot, "Starting SMP initialization...");
@@ -673,13 +693,28 @@ pub fn init_smp() -> usize {
     // Step 1: Allocate per-CPU KPRCB pages
     cpu_local_mod::init_kprcb_pages();
 
+    let bsp_apic = read_current_lapic_id();
+    let mut ordered = [0u32; MAX_CPUS];
+    let mut ordered_count = 0usize;
+    ordered[ordered_count] = bsp_apic;
+    ordered_count += 1;
+    for &id in madt_ids {
+        if id != bsp_apic && ordered_count < MAX_CPUS {
+            ordered[ordered_count] = id;
+            ordered_count += 1;
+        }
+    }
+
     // Fill AP_KPRCB_PTRS for all CPUs from cpu_local KPRCB_PAGES (FASE: was only BSP)
     unsafe {
         for cpu in 0..MAX_CPUS {
             if let Some(p) = cpu_local_mod::kprcb_page(cpu) {
                 AP_KPRCB_PTRS[cpu] = p;
-                // Also set APIC ID placeholder (will be updated by AP itself or MADT)
-                AP_APIC_IDS[cpu] = cpu as u32; // assume linear APIC IDs for QEMU -smp 2
+                AP_APIC_IDS[cpu] = if cpu < ordered_count {
+                    ordered[cpu]
+                } else {
+                    bsp_apic.wrapping_add(cpu as u32)
+                };
             }
         }
     }
@@ -688,11 +723,12 @@ pub fn init_smp() -> usize {
     if let Some(bsp_kprcb) = cpu_local_mod::kprcb_page(0) {
         unsafe {
             AP_KPRCB_PTRS[0] = bsp_kprcb;
-            AP_APIC_IDS[0] = 0;
+            AP_APIC_IDS[0] = bsp_apic;
+            (*((bsp_kprcb + 4) as *mut u32)) = bsp_apic;
             msr::write_gs_base(bsp_kprcb);
             cpu_local_mod::mark_cpu_online(0);
         }
-        kinfo!(crate::log::LogSubsys::Boot, "BSP KPRCB at 0x{:x}, GS base set", bsp_kprcb);
+        kinfo!(crate::log::LogSubsys::Boot, "BSP KPRCB at 0x{:x}, APIC id {}, GS base set", bsp_kprcb, bsp_apic);
     }
     crate::serial_println!("[SMP] KPRCB PTRS filled: [0]=0x{:x} [1]=0x{:x}", unsafe { AP_KPRCB_PTRS[0] }, unsafe { AP_KPRCB_PTRS[1] });
 
@@ -864,6 +900,13 @@ pub fn register_smp_tests() {
         if bsp {
             crate::test_eq!(cpu_local_mod::kprcb_page(0).is_some(), true);
         }
+        Ok(())
+    });
+
+    crate::testing::register("smp_bsp_apic_id_matches_hardware", || {
+        let hw = read_current_lapic_id();
+        crate::test_eq!(bsp_apic_id(), hw);
+        crate::test_eq!(cpu_local_mod::apic_id(0), Some(hw));
         Ok(())
     });
 }

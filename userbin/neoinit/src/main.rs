@@ -227,6 +227,8 @@ pub extern "C" fn _start() -> ! {
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "PATHSLASH", true, b"PATHSLASH");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "FILETEST", true, b"FILETEST");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "SUBSTTEST", false, b"SUBSTTEST");
+        // #945: remote Ring-3 termination on SMP (victim spinning on another CPU).
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "SMPKILL", false, b"SMPKILL");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "ASYNCTEST", false, b"ASYNCTEST");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "STORAGETEST", false, b"STORAGETEST");
         try_spawn_test_with_args("C:\\Programs\\neodisk.nxe", "NEODISKTEST", false, b"/SELFTEST");

@@ -137,6 +137,8 @@ core::arch::global_asm!(
     // Clear exit_now and jump to exit_to_kernel
     "mov byte ptr gs:[{exit_now_off}], 0", // OFFSET_EXIT_NOW
     ".extern exit_to_kernel",
+    ".extern exit_restore_kernel_root",
+    "call exit_restore_kernel_root",
     "jmp exit_to_kernel",
     // Non-last thread exit: check if thread was terminated
     "4:",
@@ -900,7 +902,9 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
         // spinlock critical section is active, but a `yield_requested` set
         // before entering the section would still force a switch-out. Never
         // deschedule a thread that holds a non-IRQ-safe lock.
-        let should_preempt = (current_state == Some(ThreadState::Ready) || current_yield)
+        let should_preempt = (current_state == Some(ThreadState::Ready)
+            || current_state == Some(ThreadState::Terminated)
+            || current_yield)
             && !crate::scheduler::preempt_disabled();
 
         crate::trace_timer_irq!(
@@ -961,6 +965,11 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
             netd_record_select(next as *const _ as u64, next_rsp, next_ks);
             if next_rsp == 0 {
                 if unsafe { (*next).is_idle } {
+                    let cur_pid = scheduler.find_kthread(tid).map(|k| k.pid).unwrap_or(0);
+                    let cur_root = scheduler.address_space_root_for_pid(cur_pid);
+                    if cur_root != 0 {
+                        crate::arch::x64::vmm::install_root(cur_root);
+                    }
                     crate::hal::ack_irq(32);
                     crate::invariants::timer_irq_exit();
                     crate::invariants::irq_exit_clear();
@@ -1026,6 +1035,10 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
                     let cur_pid = current.pid;
                     unsafe {
                         crate::arch::x64::cpu_local::sync_per_cpu_current(cur_ptr, cur_pid);
+                    }
+                    let cur_root = scheduler.address_space_root_for_pid(cur_pid);
+                    if cur_root != 0 {
+                        crate::arch::x64::vmm::install_root(cur_root);
                     }
                 }
                 scheduler.current_tid = tid;
@@ -1274,6 +1287,11 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
             netd_record_select(next as *const _ as u64, next_rsp, next_ks);
             if next_rsp == 0 {
                 if unsafe { (*next).is_idle } {
+                    let cur_pid = scheduler.find_kthread(tid).map(|k| k.pid).unwrap_or(0);
+                    let cur_root = scheduler.address_space_root_for_pid(cur_pid);
+                    if cur_root != 0 {
+                        crate::arch::x64::vmm::install_root(cur_root);
+                    }
                     crate::hal::ack_irq(32);
                     crate::invariants::timer_irq_exit();
                     crate::invariants::irq_exit_clear();

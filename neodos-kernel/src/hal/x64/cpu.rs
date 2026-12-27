@@ -103,6 +103,9 @@ pub extern "C" fn read_cr3() -> u64 {
 #[inline(never)]
 pub extern "C" fn write_cr3(val: u64) {
     unsafe { raw::raw_write_cr3(val); }
+    // Track the root actually installed on this CPU (Rule: scheduler publishes
+    // selection before the physical CR3 switch, so consumers read this record).
+    crate::arch::x64::vmm::note_root_installed(val);
 }
 
 #[no_mangle]

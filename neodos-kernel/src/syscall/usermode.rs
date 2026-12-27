@@ -206,13 +206,34 @@ pub fn create_process_from_ob_path(
         None => return Err(CreateProcessError::NoMemory),
     };
 
+    // Every Ring 3 process gets a private PML4 root.  The image and stack are
+    // populated into this root before the initial thread is published.
+    let root = match crate::arch::x64::paging::create_address_space() {
+        Some(r) => r,
+        None => {
+            crate::arch::x64::paging::free_user_slot(slot.slot_idx);
+            return Err(CreateProcessError::NoMemory);
+        }
+    };
+    if !crate::arch::x64::paging::map_user_stack_in_root(root, slot.stack_top)
+        || !crate::arch::x64::paging::map_user_args_page_in_root(root)
+        || !crate::arch::x64::paging::setup_teb_in_root(root, 0, 0)
+    {
+        crate::arch::x64::paging::destroy_address_space(root);
+        crate::arch::x64::paging::free_user_slot(slot.slot_idx);
+        return Err(CreateProcessError::NoMemory);
+    }
+
     // #762: the image may only occupy this process's code region. The slot
     // also carries the stack right after it, so the size bound is the code
     // part only, not `USER_SLOT_SIZE`.
     let region = crate::elf::LoadRegion::new(slot.code_base, MAX_PROCESS_BIN as u64);
-    let result = match crate::elf::load_elf(&bin_data, region, None, slot.code_base) {
+    let mut addr_space = crate::memory::address_space::AddressSpace::new();
+    addr_space.attach_root(root);
+    let result = match crate::elf::load_elf_in_root(&bin_data, region, Some(&mut addr_space), slot.code_base, root) {
         Ok(r) => r,
         Err(_) => {
+            crate::arch::x64::paging::destroy_address_space(root);
             crate::arch::x64::paging::free_user_slot(slot.slot_idx);
             return Err(CreateProcessError::InvalidElf);
         }
@@ -226,6 +247,7 @@ pub fn create_process_from_ob_path(
         cwd_path,
         parent_pid,
         name,
+        addr_space,
     ) {
         Ok(pid) => Ok(CreatedProcess {
             pid,
@@ -235,6 +257,7 @@ pub fn create_process_from_ob_path(
             stack_top: slot.stack_top,
         }),
         Err(_) => {
+            crate::arch::x64::paging::destroy_address_space(root);
             crate::arch::x64::paging::free_user_slot(slot.slot_idx);
             Err(CreateProcessError::NoMemory)
         }
@@ -252,7 +275,23 @@ pub fn activate_process(pid: u32) -> bool {
     })
 }
 
-pub fn spawn_usermode(entry: u64, stack_top: u64, slot_idx: u8, cwd_drive: u8, cwd_path: &str, parent_pid: u32, name: &str) -> Result<u32, &'static str> {
+pub fn spawn_usermode(
+    entry: u64,
+    stack_top: u64,
+    slot_idx: u8,
+    cwd_drive: u8,
+    cwd_path: &str,
+    parent_pid: u32,
+    name: &str,
+    address_space: crate::memory::address_space::AddressSpace,
+) -> Result<u32, &'static str> {
+    let root = address_space.root;
+    // Map the core NXL gateway before publishing the initial thread.  If this
+    // fails, the caller destroys the whole root and no half-initialized process
+    // becomes runnable.
+    if root != 0 && !crate::nxl::map_core_into_process_root(root) {
+        return Err("NoMem: core NXL mapping failed");
+    }
     // F-DEV-02: zombie queue backpressure — bounded queue without loss. If storm
     // fills queue, try synchronous reclaim before allocating resources; if still
     // backpressured (all zombies still running), fail spawn with NoMem instead
@@ -325,12 +364,24 @@ pub fn spawn_usermode(entry: u64, stack_top: u64, slot_idx: u8, cwd_drive: u8, c
         s.add_ring3_process_with_stack(
             entry, slot_idx, cwd_drive, cwd_path,
             heap_base, parent_pid, name, rsp, kernel_stack_top, stack,
-            None, None, None, parent_token,
+            None, None, None, parent_token, address_space,
         )
     });
 
     match result {
         Ok(pid) => {
+            // Initial thread is Suspended until activation; finalize its TEB
+            // identity and map the core NXL gateway into its private root.
+            let tid = crate::hal::without_interrupts(|| {
+                let lock = scheduler::current_scheduler().lock();
+                lock.kthreads.iter().flatten()
+                    .find(|k| k.pid == pid && k.tid > 0)
+                    .map(|k| k.tid)
+                    .unwrap_or(0)
+            });
+            if root != 0 && tid != 0 {
+                crate::arch::x64::paging::set_teb_identity_in_root(root, pid, tid);
+            }
             // Success: heap slot is now owned by the new Eprocess, do not free.
             crate::serial_println!("[SPAWN] pid={} heap_base=0x{:x} slot={} OK", pid, heap_base, slot_idx);
             Ok(pid)
@@ -354,12 +405,13 @@ pub fn wait_for_process(pid: u32) {
 
     crate::serial_println!("[USERMODE] wait_for_process pid={}", pid);
 
-    let (entry, user_stack_top, kernel_stack_top) = crate::hal::without_interrupts(|| {
+    let (entry, user_stack_top, kernel_stack_top, target_root) = crate::hal::without_interrupts(|| {
         let s = scheduler::current_scheduler().lock();
         for k in s.kthreads.iter().flatten() {
             if k.pid == pid && k.tid > 0 {
                 let entry_ = k.rip;
                 let ks_top = k.kernel_stack_top;
+                let root = s.address_space_root_for_pid(pid);
                 let sp = if let Some(ep) = s.find_eprocess(pid) {
                     if let Some(slot) = ep.user_slot {
                         crate::arch::x64::paging::user_slot_stack_top(slot)
@@ -369,10 +421,10 @@ pub fn wait_for_process(pid: u32) {
                 } else {
                     k.rsp
                 };
-                return (entry_, sp, ks_top);
+                return (entry_, sp, ks_top, root);
             }
         }
-        (0u64, 0u64, 0u64)
+        (0u64, 0u64, 0u64, 0u64)
     });
 
     if entry == 0 {
@@ -483,6 +535,10 @@ pub fn wait_for_process(pid: u32) {
     // transition to the Userland phase is explicit, not implicit by timing.
     crate::scheduler::require_phase(crate::scheduler::BootPhase::SmpReady, "usermode_handoff");
     crate::scheduler::set_phase(crate::scheduler::BootPhase::Userland);
+    // Install the target process root before the Ring-3 iretq.
+    if target_root != 0 {
+        crate::arch::x64::vmm::install_root(target_root);
+    }
     execute_usermode(entry, user_stack_top);
 
     // When the Ring 3 process exits, exit_to_kernel restores the boot
@@ -505,6 +561,16 @@ pub fn wait_for_process(pid: u32) {
 
 /// Signal the current CPU to exit to kernel mode on next syscall return.
 /// Writes to both the global EXIT_NOW and the per-CPU KPRCB exit_now flag.
+/// Restore the kernel address space before the Boot/NeoInit handoff returns
+/// through `exit_to_kernel` (called from the exit_now syscall return path).
+#[no_mangle]
+pub extern "C" fn exit_restore_kernel_root() {
+    let kroot = crate::arch::x64::paging::kernel_pml4();
+    if kroot != 0 {
+        crate::arch::x64::vmm::install_root(kroot);
+    }
+}
+
 pub fn request_exit_to_kernel() {
     EXIT_NOW.store(1, Ordering::SeqCst);
     // Also set per-CPU flag via GS segment (write directly, not via pointer)

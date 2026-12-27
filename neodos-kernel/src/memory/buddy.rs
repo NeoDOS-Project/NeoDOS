@@ -1,8 +1,18 @@
 use spin::Mutex;
 use lazy_static::lazy_static;
 use core::cmp;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::memory::slab;
+
+/// Frames that could not be inserted into a fixed free-list (order slot full).
+/// They are marked used again instead of being silently dropped; free_pages
+/// stays exact and the overflow is observable.
+pub static FREE_SLOT_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+
+pub fn free_slot_overflow_count() -> u64 {
+    FREE_SLOT_OVERFLOW.load(Ordering::Relaxed)
+}
 
 const PAGE_SIZE: u64 = 4096;
 pub const MAX_ORDER: usize = 10;
@@ -105,11 +115,21 @@ impl BuddyAllocator {
         frame ^ (1usize << order)
     }
 
-    fn push_slot(&mut self, order: usize, addr: u64) {
+    fn push_slot(&mut self, order: usize, addr: u64) -> bool {
         let count = self.free_counts[order] as usize;
         if count < MAX_FREE_SLOTS {
             self.free_slots[order][count] = addr;
             self.free_counts[order] = (count + 1) as u16;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mark_block_used(&mut self, frame: usize, order: usize) {
+        let pages = 1usize << order;
+        for f in frame..frame.saturating_add(pages) {
+            self.bitmap_set(f);
         }
     }
 
@@ -194,8 +214,7 @@ impl BuddyAllocator {
                 if let Some(s) = run_start {
                     let count = frame - s;
                     if count > 0 {
-                        self.free_pages += count as u64;
-                        self.free_add_run(s, count);
+                        self.free_pages += self.free_add_run(s, count) as u64;
                     }
                     run_start = None;
                 }
@@ -203,9 +222,13 @@ impl BuddyAllocator {
         }
     }
 
-    fn free_add_run(&mut self, start_frame: usize, count: usize) {
+    /// Insert a free run into the per-order lists.  Returns the number of
+    /// pages actually inserted; a block whose order list is full is marked
+    /// used again and counted as overflow (never silently lost).
+    fn free_add_run(&mut self, start_frame: usize, count: usize) -> usize {
         let mut addr = start_frame;
         let mut remaining = count;
+        let mut inserted = 0usize;
         while remaining > 0 {
             let mut order = MAX_ORDER;
             while order > 0 && (addr & ((1usize << order) - 1)) != 0 {
@@ -223,10 +246,21 @@ impl BuddyAllocator {
             }
             let block_pages = 1usize << order;
             let phys = Self::frame_to_page(addr);
-            self.push_slot(order, phys);
+            if self.push_slot(order, phys) {
+                inserted += block_pages;
+            } else {
+                let lost = FREE_SLOT_OVERFLOW.fetch_add(1, Ordering::Relaxed) + 1;
+                self.mark_block_used(addr, order);
+                if lost == 1 || lost.is_multiple_of(64) {
+                    kwarn!(crate::log::LogSubsys::Memory,
+                        "buddy free-list overflow order={} addr=0x{:x} lost_frames={}",
+                        order, phys, block_pages);
+                }
+            }
             remaining -= block_pages;
             addr += block_pages;
         }
+        inserted
     }
 
     pub fn alloc_frames(&mut self, order: usize) -> Option<u64> {
@@ -235,17 +269,25 @@ impl BuddyAllocator {
             if self.free_counts[o] > 0 {
                 let addr = self.pop_slot(o)?;
                 let frame = Self::page_to_frame(addr);
-                self.bitmap_set(frame);
 
                 let allocated_pages = 1usize << o;
                 let needed_pages = 1usize << order;
+                // Every frame of the allocated block must be marked used: only
+                // setting the first frame left the tail "free" in the bitmap,
+                // so a later rebuild_free_lists() resurrected live sub-pages
+                // (e.g. the tail of an order-2 AP stack) into the free lists.
+                for f in frame..frame + needed_pages {
+                    self.bitmap_set(f);
+                }
+                let mut lost_pages = 0usize;
                 if allocated_pages > needed_pages {
                     let remaining_start = frame + needed_pages;
                     let remaining_count = allocated_pages - needed_pages;
-                    self.free_add_run(remaining_start, remaining_count);
+                    let inserted = self.free_add_run(remaining_start, remaining_count);
+                    lost_pages = remaining_count.saturating_sub(inserted);
                 }
 
-                self.free_pages -= needed_pages as u64;
+                self.free_pages -= (needed_pages + lost_pages) as u64;
                 return Some(addr);
             }
         }
@@ -279,7 +321,10 @@ impl BuddyAllocator {
 
         let mut cur_order = order;
 
-        self.bitmap_clear(frame);
+        // The whole block was marked used on allocation; clear every sub-page.
+        for f in frame..frame + needed_pages {
+            self.bitmap_clear(f);
+        }
 
         while cur_order < MAX_ORDER {
             let buddy = Self::buddy_of(frame, cur_order);
@@ -296,8 +341,24 @@ impl BuddyAllocator {
         }
 
         let merged_addr = Self::frame_to_page(frame);
-        self.push_slot(cur_order, merged_addr);
-        self.free_pages += needed_pages as u64;
+        if self.push_slot(cur_order, merged_addr) {
+            self.free_pages += needed_pages as u64;
+        } else {
+            // Never silently drop a freed block: restore the used bits and do
+            // not inflate free_pages; the overflow is counted/logged.  Any
+            // absorbed buddy pages were already counted as free, so remove them
+            // from free_pages because the merged block is now leaked-used.
+            let lost = FREE_SLOT_OVERFLOW.fetch_add(1, Ordering::Relaxed) + 1;
+            let leaked_pages = 1usize << cur_order;
+            self.mark_block_used(frame, cur_order);
+            self.free_pages = self.free_pages
+                .saturating_sub(leaked_pages.saturating_sub(needed_pages) as u64);
+            if lost == 1 || lost.is_multiple_of(64) {
+                kwarn!(crate::log::LogSubsys::Memory,
+                    "buddy free-list full on free: order={} addr=0x{:x} frame={}",
+                    cur_order, merged_addr, frame);
+            }
+        }
     }
 
     pub fn allocate_frame(&mut self) -> Option<u64> {
@@ -391,6 +452,60 @@ pub fn is_free_frame(addr: u64) -> bool {
     ALLOCATOR.lock().is_free_frame(addr)
 }
 
+
+
 pub fn total_frames() -> u64 {
     ALLOCATOR.lock().total_pages()
+}
+
+pub fn register_buddy_tests() {
+    use crate::{test_case, test_eq, test_true};
+
+    test_case!("buddy_alloc_frames_marks_all_pages_used", {
+        // Regression: allocating an order>0 block must set the bitmap for every
+        // sub-page; otherwise rebuild_free_lists resurrects live pages.
+        let p = crate::memory::alloc_frames(2).expect("order-2 alloc");
+        for i in 0..4u64 {
+            test_eq!(is_free_frame(p + i * 4096), false);
+        }
+        crate::memory::free_frames(p, 2);
+        for i in 0..4u64 {
+            test_eq!(is_free_frame(p + i * 4096), true);
+        }
+    });
+
+    test_case!("buddy_free_slot_overflow_is_accounted", {
+        // Local allocator with a 1026-page region: allocate every frame, then
+        // free the 513 even frames (buddies stay allocated => no coalescing).
+        // The order-0 list holds 512; the 513th free must report overflow and
+        // keep free_pages exact instead of silently dropping the block.
+        let mut bm = [0u64; 64];
+        // Box: BuddyAllocator is ~45 KB (free_slots) and must not live on the
+        // 16 KB kernel stack.
+        let mut alloc = alloc::boxed::Box::new(BuddyAllocator::new());
+        alloc.init_bitmap(bm.as_mut_ptr(), bm.len());
+        let pages = 1026usize;
+        let bytes = (pages * PAGE_SIZE as usize) as u64;
+        alloc.init_from_regions(&[(0, bytes)], bytes);
+        test_eq!(alloc.free_pages(), pages as u64);
+
+        let mut frames = alloc::vec::Vec::new();
+        for _ in 0..pages {
+            frames.push(alloc.allocate_frame().expect("frame"));
+        }
+        test_eq!(alloc.free_pages(), 0);
+
+        let overflow_before = free_slot_overflow_count();
+        for i in (0..=1024).step_by(2) {
+            alloc.free_frame(frames[i]);
+        }
+        test_eq!(alloc.free_pages(), 512);
+        test_eq!(free_slot_overflow_count(), overflow_before + 1);
+        // The block that could not be inserted is marked used, not "free".
+        test_eq!(alloc.is_free_frame(frames[1024]), false);
+        test_eq!(alloc.is_free_frame(frames[0]), true);
+        // The 512 inserted blocks are still allocatable.
+        let p = alloc.allocate_frame().expect("inserted free frame");
+        test_true!(p % PAGE_SIZE == 0);
+    });
 }

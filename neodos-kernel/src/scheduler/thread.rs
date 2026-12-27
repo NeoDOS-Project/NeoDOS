@@ -123,7 +123,7 @@ impl Kthread {
             kernel_stack_top,
             kernel_stack_size: crate::scheduler::types::KERNEL_STACK_SIZE,
             kernel_stack: Some(stack),
-            teb_base: 0,
+            teb_base: 0x7000,
             cpu: unsafe { crate::arch::x64::cpu_local::this_cpu_id() },
             obj_id: None,
             kernel_apc_queue: VecDeque::new(),

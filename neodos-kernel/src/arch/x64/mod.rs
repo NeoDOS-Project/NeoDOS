@@ -4,6 +4,7 @@ pub mod idt;
 pub mod pic;
 pub mod serial;
 pub mod paging;
+pub mod vmm;
 pub mod msr;
 pub mod smp;
 pub mod cpu_local;

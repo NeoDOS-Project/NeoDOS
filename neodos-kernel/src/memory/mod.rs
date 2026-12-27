@@ -181,6 +181,15 @@ const MMAP_WINDOW: (u64, u64) = (
     crate::arch::x64::paging::MMAP_BASE + crate::arch::x64::paging::MMAP_TOTAL_SIZE,
 );
 
+/// NXL shared-library virtual window (mirrors `arch::x64::paging`).  The
+/// virtual range is never used as kernel memory; reserve its identity slots so
+/// the buddy allocator cannot place page tables/heap objects where a kernel
+/// identity leaf could alias a process mapping.
+const NXL_WINDOW: (u64, u64) = (
+    crate::arch::x64::paging::NXL_REGION_BASE,
+    crate::arch::x64::paging::NXL_REGION_BASE + crate::arch::x64::paging::NXL_REGION_SIZE,
+);
+
 #[inline]
 fn overlaps_window(start: u64, size: u64) -> bool {
     start < USER_WINDOW.1 && start + size > USER_WINDOW.0
@@ -458,6 +467,13 @@ pub fn init(boot_info: &crate::BootInfo) {
     // `init_mmap_demand_paging`; its frames must never back kernel page
     // tables, slab objects or stacks (writable from Ring 3 otherwise).
     buddy::mark_used_region(MMAP_WINDOW.0, MMAP_WINDOW.1 - MMAP_WINDOW.0);
+    // NXL virtual window: reserved for shared library mappings.
+    if NXL_WINDOW.0 < usable_max {
+        let end = NXL_WINDOW.1.min(usable_max);
+        if end > NXL_WINDOW.0 {
+            buddy::mark_used_region(NXL_WINDOW.0, end - NXL_WINDOW.0);
+        }
+    }
 
     // Firmware page tables and read-only (W^X) RAM are still live: keep them
     // out of the buddy allocator until the kernel installs its own tables.
@@ -985,6 +1001,37 @@ pub fn register_free_bad_tests() {
         // Free it, then re-probe: a second free must be detected.
         unsafe { alloc::alloc::dealloc(p, l8) };
         test_eq!(unsafe { audit_free_probe(p, l8) }, Some(FreeBadKind::AlreadyFree));
+    });
+
+    test_case!("n476_free_bad_cross_cpu_slab_cache", {
+        use crate::slab::{audit_free_probe, FreeBadKind};
+        use crate::arch::x64::cpu_local;
+        let l8 = Layout::from_size_align(8, 8).unwrap();
+        let p = unsafe { alloc::alloc::alloc(l8) };
+        test_true!(!p.is_null());
+        // Inject p into CPU1's hot cache for the 8-byte size class, then probe
+        // as if a migrated thread freed it a second time on CPU0.
+        let page = cpu_local::kprcb_page(1);
+        if let Some(page) = page {
+            let cache_base = page + cpu_local::OFFSET_SLAB_CACHES as u64;
+            let count_ptr = (cache_base + 0x108) as *mut u16;
+            let slot0_ptr = (cache_base + 0x008) as *mut u64;
+            let saved_count = unsafe { core::ptr::read_volatile(count_ptr) };
+            let saved_slot0 = unsafe { core::ptr::read_volatile(slot0_ptr) };
+            unsafe {
+                core::ptr::write_volatile(slot0_ptr, p as u64);
+                core::ptr::write_volatile(count_ptr, 1u16);
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            }
+            let found = unsafe { audit_free_probe(p, l8) };
+            unsafe {
+                core::ptr::write_volatile(count_ptr, saved_count);
+                core::ptr::write_volatile(slot0_ptr, saved_slot0);
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            }
+            test_eq!(found, Some(FreeBadKind::AlreadyFree));
+        }
+        unsafe { alloc::alloc::dealloc(p, l8) };
     });
 }
 

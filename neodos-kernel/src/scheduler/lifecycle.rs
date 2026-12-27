@@ -212,9 +212,12 @@ pub fn defer_reap_with_scheduler(sched: &mut Scheduler, pid: u32) {
             break;
         }
         if !sched.recycle_terminated(pid_to_reclaim) {
-            // A stale queue entry is not a silent loss: keep it only if the PID
-            // is still live, otherwise drop it as a stale record.
-            if crate::arch::x64::cpu_local::is_pid_running_on_any_cpu(pid_to_reclaim) {
+            // A failed recycle may be a deferred address-space teardown (the
+            // EPROCESS still exists), not a stale entry.  Keep the obligation
+            // until the root is quiescent; only drop records with no process.
+            if sched.find_eprocess(pid_to_reclaim).is_some()
+                || crate::arch::x64::cpu_local::is_pid_running_on_any_cpu(pid_to_reclaim)
+            {
                 ZOMBIE_QUEUE.lock().requeue(pid_to_reclaim);
             } else {
                 ZOMBIE_STALE_DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -289,9 +292,12 @@ pub fn reap_pending_zombies(sched: &mut Scheduler, exclude_pid: u32) {
         }
         // Recycle may take other locks (Ob), but not the zombie queue, so safe.
         if !sched.recycle_terminated(pid) {
-            // A stale queue entry is not a silent loss: if the PID is still live
-            // somewhere, requeue it; otherwise drop the stale record.
-            if crate::arch::x64::cpu_local::is_pid_running_on_any_cpu(pid) {
+            // Keep the reclamation obligation when the EPROCESS still exists
+            // (e.g. address-space root active on another CPU); only stale
+            // records with no process are dropped.
+            if sched.find_eprocess(pid).is_some()
+                || crate::arch::x64::cpu_local::is_pid_running_on_any_cpu(pid)
+            {
                 ZOMBIE_QUEUE.lock().requeue(pid);
             } else {
                 ZOMBIE_STALE_DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -396,24 +402,55 @@ pub fn quarantine_push_for_test() -> u64 {
 /// them (guards on `user_slot.take()`, `heap_base != 0`, empty mmap, closed
 /// handles). Used by `recycle_terminated` and `kill_pid` so resources are freed
 /// exactly once regardless of which path reclaims the process.
-fn free_eprocess_resources(eproc: &mut Eprocess) {
+fn free_eprocess_resources(eproc: &mut Eprocess) -> bool {
+    // Address-space teardown is centralized in the paging layer.  A private
+    // root owns all user frames/TEB/stack/heap/mmap and page-table pages, so it
+    // must be destroyed as a unit after the current CPU leaves it and only
+    // when no other CPU still has it installed.
+    let root = eproc.address_space.root;
+    if root != 0 {
+        // Drop section-view metadata bound to this root BEFORE the page tables
+        // are freed, so a later section destroy cannot touch a recycled root.
+        let _ = crate::object::section::drop_views_for_root(root);
+        if crate::arch::x64::vmm::active_root() == root {
+            let kroot = crate::arch::x64::paging::kernel_pml4();
+            crate::arch::x64::vmm::install_root(kroot);
+        }
+        if !crate::arch::x64::paging::destroy_address_space(root) {
+            // Never free metadata while a CPU still uses the root; the caller
+            // must defer recycle (zombie path) and retry later.
+            kwarn!(LogSubsys::Sched,
+                "pid {} address space still active on a CPU; deferring teardown", eproc.pid);
+            return false;
+        }
+        eproc.address_space.root = 0;
+        eproc.address_space.loaded_segments.clear();
+    } else {
+        // Legacy/synthetic metadata without a private root: keep the old
+        // range based cleanup (tests construct Eprocess::new_ring3 directly).
+        if eproc.heap_base != 0 {
+            crate::arch::x64::paging::heap_free_range(
+                eproc.heap_base,
+                eproc.heap_base + crate::arch::x64::paging::PROCESS_HEAP_SIZE,
+            );
+            let heap_idx = ((eproc.heap_base - crate::arch::x64::paging::PROCESS_HEAP_BASE)
+                / crate::arch::x64::paging::PROCESS_HEAP_SIZE) as u8;
+            crate::arch::x64::paging::heap_slot_reset(heap_idx as usize);
+        }
+        for r in eproc.mmap_regions.iter() {
+            crate::arch::x64::paging::mmap_free_range(r.base, r.base + r.len);
+        }
+    }
     if let Some(slot) = eproc.user_slot.take() {
         crate::arch::x64::paging::free_user_slot(slot);
     }
     if eproc.heap_base != 0 {
-        crate::arch::x64::paging::heap_free_range(
-            eproc.heap_base,
-            eproc.heap_base + crate::arch::x64::paging::PROCESS_HEAP_SIZE,
-        );
         let heap_idx = ((eproc.heap_base - crate::arch::x64::paging::PROCESS_HEAP_BASE)
             / crate::arch::x64::paging::PROCESS_HEAP_SIZE) as u8;
         crate::arch::x64::paging::heap_slot_reset(heap_idx as usize);
         crate::arch::x64::paging::free_heap_slot(heap_idx);
         eproc.heap_base = 0;
         eproc.heap_break = 0;
-    }
-    for r in eproc.mmap_regions.iter() {
-        crate::arch::x64::paging::mmap_free_range(r.base, r.base + r.len);
     }
     eproc.mmap_regions.clear();
     eproc.mmap_next = crate::arch::x64::paging::MMAP_BASE;
@@ -428,6 +465,7 @@ fn free_eprocess_resources(eproc: &mut Eprocess) {
         }
         eproc.handle_table.set(i as u8, crate::handle::HandleEntry::closed());
     }
+    true
 }
 
 impl Scheduler {
@@ -564,6 +602,7 @@ impl Scheduler {
         mut ob_id: Option<ObId>,
         mut thread_obj_id: Option<ObId>,
         parent_token: crate::security::token::Token,
+        address_space: crate::memory::address_space::AddressSpace,
     ) -> Result<u32, &'static str> {
         if kernel_stack_top == 0 {
             kerror!(LogSubsys::Sched, "[BUGCHECK] TID=NEW kernel_stack_top=0");
@@ -618,7 +657,7 @@ impl Scheduler {
             exit_code: 0,
             obj_id,
             ob_id,
-            address_space: crate::memory::address_space::AddressSpace::new(),
+            address_space,
             token: parent_token,
             vt_num: 0,
             args: [0u8; 256],
@@ -810,8 +849,9 @@ impl Scheduler {
         kdebug!(LogSubsys::Sched, "[SCHED] CREATE TID={} PID={} priority={} state=Ready",
             tid, self.next_pid - 1, priority);
 
-        // Netd is found by the global priority scan, not the run queue.
-        // This prevents netd from starving the boot thread (TID 0).
+        // Kernel threads are enqueued like any other Ready thread; the boot
+        // thread (TID 0) is never enqueued, so the global priority scan remains
+        // the fairness backstop.  See docs/scheduler/scheduler.md.
         Some(tid)
     }
 
@@ -854,14 +894,31 @@ impl Scheduler {
         // threads/stacks once no CPU is executing on them.
         let running = crate::arch::x64::cpu_local::is_pid_running_on_any_cpu(pid);
 
-        // Free resources from eprocess
+        // #945: if the victim still executes on a CPU, NEVER free its user
+        // slot/heap/mmap/handles/root here.  Mark it Terminated, let the next
+        // schedule/timer switch it away, and let the zombie reaper destroy the
+        // address space only after every CPU has left it.
         if let Some(ep_idx) = ep_idx {
-            if running {
-                if let Some(ep) = self.eprocesses[ep_idx].as_mut() {
-                    free_eprocess_resources(ep);
+            // The process is dead for waiters as soon as every thread is
+            // marked Terminated.  Resources stay owned until the deferred
+            // teardown (#945); thread_count=0 lets ObWait observe the exit
+            // without blocking on a wakeup that never comes.
+            if let Some(eproc) = self.eprocesses[ep_idx].as_mut() {
+                eproc.thread_count = 0;
+                eproc.exit_code = -1;
+            }
+            if !running {
+                let freed = match self.eprocesses[ep_idx].as_mut() {
+                    Some(eproc) => free_eprocess_resources(eproc),
+                    None => true,
+                };
+                if freed {
+                    self.eprocesses[ep_idx] = None;
+                } else {
+                    // A CPU still had the root installed: keep the EPROCESS
+                    // and let the zombie reaper retry once the root is free.
+                    defer_reap_with_scheduler(self, pid);
                 }
-            } else if let Some(mut eproc) = self.eprocesses[ep_idx].take() {
-                free_eprocess_resources(&mut eproc);
             }
         }
 
@@ -964,9 +1021,15 @@ impl Scheduler {
         });
         if let Some(ep_idx) = ep_idx {
             // F-02-B: release external resources exactly once (idempotent; may
-            // already be done by terminate_current).
-            if let Some(ep) = self.eprocesses[ep_idx].as_mut() {
-                free_eprocess_resources(ep);
+            // already be done by terminate_current).  If a CPU still uses the
+            // root, keep the whole EPROCESS/threads so the zombie queue retries
+            // instead of leaking frames/handles or dropping the obligation.
+            let freed = match self.eprocesses[ep_idx].as_mut() {
+                Some(ep) => free_eprocess_resources(ep),
+                None => true,
+            };
+            if !freed {
+                return false;
             }
             // Remove all remaining threads (should be 0 at this point)
             let tids: Vec<u32> = self.thread_tids_for_pid(pid);
@@ -1033,33 +1096,10 @@ impl Scheduler {
             ep.thread_count = ep.thread_count.saturating_sub(1);
             ep.exit_code = exit_code;
             if ep.thread_count == 0 {
-                // Free user slot, heap, mmap, handles — same as handler_exit
-                if let Some(slot) = ep.user_slot.take() {
-                    crate::arch::x64::paging::free_user_slot(slot);
-                }
-                if ep.heap_base != 0 {
-                    crate::arch::x64::paging::heap_free_range(ep.heap_base, ep.heap_base + crate::arch::x64::paging::PROCESS_HEAP_SIZE);
-                    let heap_idx = ((ep.heap_base - crate::arch::x64::paging::PROCESS_HEAP_BASE) / crate::arch::x64::paging::PROCESS_HEAP_SIZE) as u8;
-                    crate::arch::x64::paging::free_heap_slot(heap_idx);
-                    ep.heap_base = 0;
-                    ep.heap_break = 0;
-                }
-                for r in ep.mmap_regions.iter() {
-                    crate::arch::x64::paging::mmap_free_range(r.base, r.base + r.len);
-                }
-                ep.mmap_regions.clear();
-                ep.mmap_next = crate::arch::x64::paging::MMAP_BASE;
-                for i in 0..ep.handle_table.len() {
-                    let h = ep.handle_table[i];
-                    if h.is_pipe_read() {
-                        crate::object::pipe::PIPE_MANAGER.dec_read_ref(h.native_id().unwrap_or(0) as u8);
-                    } else if h.is_pipe_write() {
-                        crate::object::pipe::PIPE_MANAGER.dec_write_ref(h.native_id().unwrap_or(0) as u8);
-                    } else if h.has_ob_object() {
-                        let _ = crate::object::ob_close_object(h.object_id);
-                    }
-                    ep.handle_table.set(i as u8, crate::handle::HandleEntry::closed());
-                }
+                // Free all external resources through the single idempotent
+                // teardown path (including the private address-space root).
+                // A false result leaves the EPROCESS for the zombie retry.
+                let _ = free_eprocess_resources(ep);
                 // Wake ChildExit waiters
                 let ce_magic = crate::kwait::WaitReason::ChildExit { pid }.encode_magic();
                 for k in self.kthreads.iter_mut().flatten() {

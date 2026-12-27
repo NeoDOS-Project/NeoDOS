@@ -56,6 +56,7 @@ pub fn set_class_handled(info_class: u32) -> bool {
 /// public ABI rejected them with `EINVAL` before the handler ran.
 pub fn set_info_allows_empty_payload(info_class: u32) -> bool {
     info_class == ObSetInfoClass::FileDelete as u32
+        || info_class == ObSetInfoClass::ProcessTerminate as u32
         || info_class == ObSetInfoClass::SetForegroundProcess as u32
         || info_class == ObSetInfoClass::SocketListen as u32
         || info_class == ObSetInfoClass::SocketClose as u32

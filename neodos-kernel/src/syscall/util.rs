@@ -1,7 +1,6 @@
 //! Syscall utilities — extracted from mod.rs (mechanical split)
 use alloc::string::{String, ToString};
 use spin::Mutex;
-use x86_64::structures::paging::PageTableFlags;
 use crate::scheduler::Scheduler;
 
 // P0.2: dedicated lock for user-memory address space (heap/mmap) to make user
@@ -12,101 +11,122 @@ use crate::scheduler::Scheduler;
 // pointer cannot be freed mid-copy (NEODOS-04 / #634).
 pub(crate) static USER_MEMORY_LOCK: Mutex<()> = Mutex::new(());
 
-/// Check if a user page is present (PTE PRESENT bit). For 4KB pages (heap/mmap/NXL)
-/// we must walk the PT; for huge pages (USER window 0..4GiB identity-mapped) the
-/// walk returns None and we treat as present (huge pages are always PRESENT).
+/// Effective access check on the active address space: the walk verifies
+/// PRESENT + USER_ACCESSIBLE at every paging level and WRITABLE at the leaf
+/// for writes (SMAP/SMEP-compatible effective permissions).
 #[inline]
-fn is_page_present(virt: u64) -> bool {
-    if let Some(pte) = crate::hal::walk_ptes_4k(virt) {
-        pte.flags().contains(PageTableFlags::PRESENT)
-    } else {
-        // Huge page (USER window, NXL, or unsplit heap/mmap). For heap/mmap the
-        // region is always split at init, so None after split means not present
-        // is handled by caller's range check, but we treat huge USER window as present.
-        // Conservative: check if virt is in USER window huge pages -> true, else false.
-        virt >= crate::arch::x64::paging::USER_BASE && virt < crate::arch::x64::paging::USER_LIMIT
-    }
-}
-
-pub(crate) fn is_user_ptr_valid(ptr: u64, len: u64) -> bool {
-    // Heap/mmap first: they are carved out of the USER window (see
-    // `is_valid_user_byte_locked`), so the window shortcut must not shadow the
-    // per-process break. Presence is still checked per byte afterwards.
-    let (heap_base, heap_break) = crate::scheduler::current_process_heap_range();
-    if heap_base != 0 && ptr >= heap_base && ptr.saturating_add(len) <= heap_break {
-        return true;
-    }
-    // A range that touches a heap slot but is not fully inside our break is
-    // not ours to touch (#745).
-    let last = ptr.saturating_add(len.saturating_sub(1));
-    if crate::arch::x64::paging::is_heap_virtual_addr(ptr)
-        || crate::arch::x64::paging::is_heap_virtual_addr(last)
+fn page_effective(p: u64, write: bool) -> bool {
+    let root = crate::arch::x64::vmm::active_root();
+    let Some((flags, _huge)) = crate::arch::x64::vmm::effective_user_access(root, p) else {
+        return false;
+    };
+    if flags & crate::arch::x64::vmm::PTE_PRESENT == 0
+        || flags & crate::arch::x64::vmm::PTE_USER == 0
     {
         return false;
     }
-    let regions = crate::scheduler::current_process_mmap_regions();
-    for r in &regions {
-        // #763: base 0 is not a real mapping; never treat it as user memory.
-        if r.base == 0 {
-            continue;
-        }
-        if ptr >= r.base && ptr.saturating_add(len) <= r.base + r.len {
-            return true;
-        }
+    if write && flags & crate::arch::x64::vmm::PTE_WRITABLE == 0 {
+        return false;
     }
-    if ptr >= 0x1E000000 && ptr.saturating_add(len) <= 0x1E200000 {
-        return true;
+    true
+}
+
+/// Ownership/range + effective-permission check for one byte in a process.
+fn user_byte_allowed(sched: &Scheduler, p: u64, write: bool) -> bool {
+    let pid = sched.current_pid();
+    let Some(ep) = sched.find_eprocess(pid) else {
+        return false;
+    };
+    // The active hardware root must be this process's private root; never
+    // validate a pointer against a stale/different translation.
+    if ep.address_space.root == 0
+        || crate::arch::x64::vmm::active_root() != ep.address_space.root
+    {
+        return false;
     }
-    if ptr >= crate::arch::x64::paging::USER_BASE && ptr.saturating_add(len) <= crate::arch::x64::paging::USER_LIMIT {
-        return true;
+
+    // Heap: strictly inside the current brk and present/effective.
+    if ep.heap_base != 0 && p >= ep.heap_base && p < ep.heap_break {
+        return page_effective(p, write);
+    }
+    if crate::arch::x64::paging::is_heap_virtual_addr(p) {
+        return false;
+    }
+
+    // mmap: only registered VMAs, and only within their effective pages.
+    if crate::arch::x64::paging::is_mmap_virtual_addr(p) {
+        let in_region = ep.mmap_regions.iter().any(|r| {
+            r.base != 0 && p >= r.base && p < r.base + r.len
+        });
+        return in_region && page_effective(p, write);
+    }
+
+    // User slot code+stack, args page, TEB and loaded NXL slots only exist in
+    // this root if they belong to this process.  Range checks keep stale PTEs
+    // (if any) from authorizing unrelated addresses.
+    let own_slot = ep.user_slot.map(|s| {
+        let base = crate::arch::x64::paging::user_slot_code_base(s);
+        let top = crate::arch::x64::paging::user_slot_stack_top(s);
+        (base, top)
+    });
+    let in_own_slot = own_slot
+        .map(|(b, t)| p >= b && p < t)
+        .unwrap_or(false);
+    let in_args = (0x41F000..0x420000).contains(&p);
+    let in_teb = (0x7000..0x8000).contains(&p);
+    let in_nxl = (0x1e00_0000..0x1e20_0000).contains(&p);
+    if in_own_slot || in_args || in_teb || in_nxl {
+        return page_effective(p, write);
     }
     false
+}
+
+fn is_user_range_valid(ptr: u64, len: u64, write: bool) -> bool {
+    if len == 0 {
+        return ptr != 0;
+    }
+    let end = match ptr.checked_add(len) {
+        Some(e) => e,
+        None => return false,
+    };
+    let last = end - 1;
+    let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
+    let sched = crate::scheduler::current_scheduler().lock();
+    let mut ok = true;
+    let mut p = ptr;
+    while p < end {
+        if !user_byte_allowed(&sched, p, write) {
+            ok = false;
+            break;
+        }
+        let next_page = (p & !0xfff) + 0x1000;
+        p = next_page.min(end);
+    }
+    // Ownership boundaries (e.g. heap_break) can fall inside a page, so the
+    // page-start scan alone would accept a range that ends past the break.
+    if ok && !user_byte_allowed(&sched, last, write) {
+        ok = false;
+    }
+    drop(sched);
+    unsafe { crate::hal::irql::lower_irql(old_irql); }
+    ok
+}
+
+pub(crate) fn is_user_ptr_valid(ptr: u64, len: u64) -> bool {
+    is_user_range_valid(ptr, len, false)
+}
+
+/// Same range check as [`is_user_ptr_valid`] but requires write permission.
+/// Use for output buffers before performing syscall side effects.
+pub(crate) fn is_user_ptr_writable(ptr: u64, len: u64) -> bool {
+    is_user_range_valid(ptr, len, true)
 }
 
 /// Is a single byte of user memory accessible by the current process? Must be
 /// called with SCHEDULER + USER_MEMORY_LOCK held (F-DEV-01: heap/mmap require
 /// the PTE to be PRESENT so we never fault at DISPATCH, INV-14).
-fn is_valid_user_byte_locked(sched: &Scheduler, p: u64) -> bool {
-    // Heap and mmap slots live *inside* the USER window, where they replace
-    // the identity-mapped huge pages with 4 KB demand-paged ones. They must be
-    // checked first: the "always present" shortcut below is only valid for the
-    // huge pages no slot overrides. Getting this order wrong made the kernel
-    // write into an absent heap page (Ring 0 #PF → panic) whenever a syscall
-    // filled a user buffer that crossed into a page the process had not
-    // touched yet.
-    let pid = sched.current_pid();
-    if let Some(ep) = sched.find_eprocess(pid) {
-        if ep.heap_base != 0 && p >= ep.heap_base && p < ep.heap_break {
-            // Heap pages are 4KB demand-paged — must be PRESENT.
-            return is_page_present(p);
-        }
-        for r in &ep.mmap_regions {
-            if r.base == 0 {
-                continue;
-            }
-            if p >= r.base && p < r.base + r.len {
-                // mmap pages are 4KB demand-paged — must be PRESENT.
-                return is_page_present(p);
-            }
-        }
-    }
-    // Any address inside the heap *region* that did not match the block above
-    // is either past the process's break or another process's slot. Both are
-    // unmapped in this address space, and the window shortcut below would
-    // otherwise report them as accessible (#745: `copy_to_user` then wrote a
-    // byte past the break and panicked).
-    if crate::arch::x64::paging::is_heap_virtual_addr(p) {
-        return false;
-    }
-    if p >= 0x1E000000 && p < 0x1E200000 {
-        // NXL region is split at init_nxl_region, check PRESENT.
-        return is_page_present(p);
-    }
-    if p >= crate::arch::x64::paging::USER_BASE && p < crate::arch::x64::paging::USER_LIMIT {
-        // USER window is identity-mapped huge pages PRESENT|USER — always present.
-        return true;
-    }
-    false
+fn is_valid_user_byte_locked(sched: &Scheduler, p: u64, write: bool) -> bool {
+    user_byte_allowed(sched, p, write)
 }
 
 /// Run `op` with SCHEDULER -> USER_MEMORY_LOCK held, so that validating a user
@@ -193,11 +213,16 @@ pub(crate) fn copy_from_user(dst: &mut [u8], src: u64) -> Result<usize, ()> {
         return Err(());
     }
     with_user_memory_locked(|sched| {
-        for (i, slot) in dst.iter_mut().enumerate() {
+        // Validate the complete range (every page, every paging level) before
+        // copying any byte so a fault cannot leave a partial kernel buffer.
+        for i in 0..dst.len() {
             let cur = user_addr(src, i)?;
-            if !is_valid_user_byte_locked(sched, cur) {
+            if !is_valid_user_byte_locked(sched, cur, false) {
                 return Err(());
             }
+        }
+        for (i, slot) in dst.iter_mut().enumerate() {
+            let cur = user_addr(src, i)?;
             *slot = unsafe { (cur as *const u8).read() };
         }
         Ok(dst.len())
@@ -211,11 +236,16 @@ pub(crate) fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), ()> {
         return Err(());
     }
     with_user_memory_locked(|sched| {
-        for (i, b) in src.iter().enumerate() {
+        // Pre-validate every destination byte (effective WRITABLE on the leaf
+        // and USER on all levels) before performing any write.
+        for i in 0..src.len() {
             let cur = user_addr(dst, i)?;
-            if !is_valid_user_byte_locked(sched, cur) {
+            if !is_valid_user_byte_locked(sched, cur, true) {
                 return Err(());
             }
+        }
+        for (i, b) in src.iter().enumerate() {
+            let cur = user_addr(dst, i)?;
             unsafe { (cur as *mut u8).write(*b) };
         }
         Ok(())
@@ -242,7 +272,7 @@ pub(crate) fn copy_user_string(ptr: u64) -> Result<String, ()> {
     with_user_memory_locked(|sched| {
         while len < 255 {
             let cur = user_addr(ptr, len)?;
-            if !is_valid_user_byte_locked(sched, cur) {
+            if !is_valid_user_byte_locked(sched, cur, false) {
                 return Err(());
             }
             let byte = unsafe { (cur as *const u8).read() };

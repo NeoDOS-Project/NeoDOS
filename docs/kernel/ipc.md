@@ -263,7 +263,8 @@ Used for DPC dispatch, event bus delivery, background I/O completion callbacks.
 
 ### Delivery Queues
 
-Two lock-free SPSC ring buffers:
+Two priority ring buffers protected by `queue_lock` (interrupt-safe short critical sections;
+dispatch is serialized across CPUs by `dispatch_lock`):
 
 - **High priority**: 16 slots (for time-sensitive events like keyboard input)
 - **Normal priority**: 64 slots (for general events like disk completion)

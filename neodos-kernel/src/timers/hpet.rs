@@ -306,6 +306,45 @@ struct MadtProcessorLocalX2Apic {
     acpi_processor_uid: u32,
 }
 
+/// Return the enabled processor APIC IDs advertised by the MADT, in table
+/// order.  Used by SMP bring-up so APIC IDs are not assumed linear or BSP=0.
+pub fn madt_lapic_ids() -> alloc::vec::Vec<u32> {
+    let mut ids = alloc::vec::Vec::new();
+    let Some(madt) = find_madt_table() else { return ids; };
+    let madt_header_size = core::mem::size_of::<AcpiMadt>() as u32;
+    let total_len = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(madt.header.length)) };
+    if total_len <= madt_header_size {
+        return ids;
+    }
+    let data_ptr = madt as *const AcpiMadt as u64;
+    let mut offset = madt_header_size as u64;
+    while offset + 2 <= total_len as u64 {
+        unsafe {
+            let entry = (data_ptr + offset) as *const MadtEntryHeader;
+            let entry_type = (*entry).entry_type;
+            let record_length = (*entry).record_length as u64;
+            if record_length < 2 { break; }
+            if entry_type == 0 && record_length >= 8 {
+                let lapic = (data_ptr + offset) as *const MadtProcessorLocalApic;
+                let apic_id = core::ptr::read_unaligned(core::ptr::addr_of!((*lapic).apic_id));
+                let flags = core::ptr::read_unaligned(core::ptr::addr_of!((*lapic).flags));
+                if (flags & 1) != 0 && !ids.contains(&(apic_id as u32)) {
+                    ids.push(apic_id as u32);
+                }
+            } else if entry_type == 9 && record_length >= 16 {
+                let x2apic = (data_ptr + offset) as *const MadtProcessorLocalX2Apic;
+                let apic_id = core::ptr::read_unaligned(core::ptr::addr_of!((*x2apic).apic_id));
+                let flags = core::ptr::read_unaligned(core::ptr::addr_of!((*x2apic).flags));
+                if (flags & 1) != 0 && !ids.contains(&apic_id) {
+                    ids.push(apic_id);
+                }
+            }
+            offset += record_length;
+        }
+    }
+    ids
+}
+
 /// Return all ISA interrupt source overrides from the MADT.
 pub fn get_isa_overrides() -> alloc::vec::Vec<(u8, u32, u16)> {
     let mut overrides = alloc::vec::Vec::new();

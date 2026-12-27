@@ -162,6 +162,20 @@ pub(crate) fn accept_non_ring3_dispatch(handoff: bool, next: *const Kthread) -> 
 /// `None`. It deliberately enforces the same I-RUNREADY guard
 /// ([`candidate_owned_elsewhere`], #293/#346) as every other dispatch site
 /// (#354); the caller commits the state.
+/// Install the CR3 root for `next` while the scheduler lock is held.  Kernel
+/// and idle threads have no private root and switch back to `KERNEL_PML4`.
+#[inline]
+pub(crate) fn install_thread_address_space(sched: &Scheduler, next: *const Kthread) {
+    if next.is_null() {
+        return;
+    }
+    let pid = unsafe { (*next).pid };
+    let root = sched.address_space_root_for_pid(pid);
+    if root != 0 {
+        crate::arch::x64::vmm::install_root(root);
+    }
+}
+
 impl Scheduler {
     pub fn select_fallback_ring3(&self, self_cpu: u32) -> Option<usize> {
         for prio in 0..PRIORITY_COUNT {
@@ -590,6 +604,7 @@ impl Scheduler {
                 prev, idle_tid);
             crate::trace_cswitch!(prev as u64, idle_tid as u64);
             crate::trace_sched_switch!(prev, prev_state, idle_tid, idle.state.to_u8());
+            install_thread_address_space(self, ptr);
             let prev_pid = self.find_kthread(prev).map(|t| t.pid).unwrap_or(0);
             reap_pending_zombies(self, prev_pid);
         }
@@ -685,6 +700,7 @@ impl Scheduler {
                         // F-02-A: reap must exclude the context we are switching AWAY
                         // from (its kernel stack is still under us), not the new one.
                         // The new pid is Running, so it can never be in the zombie queue.
+                        install_thread_address_space(self, ptr);
                         let prev_pid = self.find_kthread(prev).map(|t| t.pid).unwrap_or(0);
                         reap_pending_zombies(self, prev_pid);
                         return ptr;
@@ -732,6 +748,7 @@ impl Scheduler {
                         crate::trace_cswitch!(prev as u64, tid as u64);
                         crate::trace_sched_switch!(prev, prev_state, tid, k.state.to_u8());
                         // F-02-A: exclude the previous context's pid (stack in use).
+                        install_thread_address_space(self, ptr);
                         let prev_pid = self.find_kthread(prev).map(|t| t.pid).unwrap_or(0);
                         reap_pending_zombies(self, prev_pid);
                         return ptr;
@@ -834,6 +851,7 @@ impl Scheduler {
             if self.kprcb_thread_in_self() {
                 unsafe { crate::arch::x64::cpu_local::sync_per_cpu_current(picked_ptr, picked_pid); }
             }
+            install_thread_address_space(self, picked_ptr);
             // F-02-A: exclude the pid being switched away from (stack still in use).
             let prev_pid = self.find_kthread(picked_prev).map(|t| t.pid).unwrap_or(0);
             reap_pending_zombies(self, prev_pid);
