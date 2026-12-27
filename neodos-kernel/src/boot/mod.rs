@@ -106,8 +106,9 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         crate::hal::halt();
     }
 
-    // 1. Initialize Graphics Renderer
-    graphics::init(boot_info.fb_info);
+    // 1. Record Graphics info; rendering stays blocked (Inactive) until the
+    // UC- mapping is validated and published after the custom page tables.
+    graphics::early_init(boot_info.fb_info);
     drivers::ps2::set_leds(0b100); // Caps Lock ON = kernel entry
 
     // 1b. Set up RAM disk from bootloader-loaded FS image
@@ -289,7 +290,12 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
             let _ = object::namespace::ob_insert_object("\\Global\\Info\\Keyboard", kbd_id);
         }
         if let Ok(vt_id) = object::ob_create_object(ObType::Key, "VtInfo", 11, 0, None) {
-            let _ = object::namespace::ob_insert_object("\\Global\\Info\\VtInfo", vt_id);
+            let sd = crate::security::access::descriptor_for_vt_info();
+            if object::ob_set_security(vt_id, sd).is_ok() {
+                let _ = object::namespace::ob_insert_object("\\Global\\Info\\VtInfo", vt_id);
+            } else {
+                let _ = object::ob_destroy_object(vt_id);
+            }
         }
         if let Ok(net_id) = object::ob_create_object(ObType::Key, "Network", 10, 0, None) {
             let _ = object::namespace::ob_insert_object("\\Global\\Info\\Network", net_id);
@@ -391,14 +397,25 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         arch::x64::paging::init_custom_page_tables();
     }
     crate::serial_println!("[PAGING] after init_custom_page_tables");
+    let mut fb_mapped = false;
     if let Some((fb_start, fb_size)) = graphics::framebuffer_range() {
-        let ok = unsafe { arch::x64::paging::configure_framebuffer(fb_start, fb_size) };
-        if !ok {
+        fb_mapped = unsafe { arch::x64::paging::configure_framebuffer(fb_start, fb_size) };
+        if !fb_mapped {
             kwarn!(LogSubsys::Kernel,
                 "Framebuffer 0x{:x}+0x{:x} not mappable; continuing on serial console",
                 fb_start, fb_size);
+        }
+    }
+    if fb_mapped {
+        if graphics::commit_mapping() {
+            crate::serial_println!(
+                "[PAGING] framebuffer mapping committed (state={:?})",
+                graphics::display_state());
+        } else {
             graphics::disable();
         }
+    } else {
+        graphics::disable();
     }
 
     // Split heap region huge pages into 4 KB PTs for demand paging

@@ -415,3 +415,22 @@ pub fn propagate_kernel_pde(addr2m: u64, pde_raw: u64) {
         }
     }
 }
+
+/// Update (or insert) a shared kernel PDPT entry in every registered process
+/// root. Used when a high (>4 GiB) framebuffer identity mapping is added to the
+/// kernel root after a root was cloned. The kernel root itself is updated by
+/// the caller before this runs.
+pub fn propagate_kernel_pdpt(pdpt_idx: usize, entry_raw: u64) {
+    if pdpt_idx >= 512 {
+        return;
+    }
+    let roots = ROOTS.lock();
+    for root in roots.iter() {
+        let pml4e0 = unsafe { read_raw(*root, 0) };
+        if !entry_present(pml4e0) || pml4e0 & PTE_HUGE != 0 {
+            continue;
+        }
+        let pdpt = entry_addr(pml4e0);
+        unsafe { write_raw(pdpt, pdpt_idx, entry_raw); }
+    }
+}

@@ -575,4 +575,50 @@ pub fn register_security_tests() {    sam::register_sam_tests();
         test_true!(crate::security::token::token_may_impersonate_session(&imp, 7, 4));
     });
 
+    test_case!("interactive_group_and_vt_info_descriptor", {
+        use crate::security::access::{descriptor_for_vt_info, se_access_check};
+        use crate::security::acl::{ACCESS_ALL, ACCESS_READ, ACCESS_WRITE};
+        use crate::security::token::Token;
+
+        test_eq!(sid_interactive().format_string(), "S-1-5-4");
+        test_eq!(well_known_sid("Interactive").unwrap(), sid_interactive());
+        let user = Token::new_user();
+        test_true!(user.is_in_group(&sid_interactive()));
+        test_eq!(user.session_id, 1);
+
+        // Token::from_sam attaches Interactive only to non-zero sessions.
+        let entry = {
+            let db = SAM_DB.lock();
+            db.find_by_username("NeoDOS").unwrap().clone()
+        };
+        let session0 = Token::from_sam(&entry, 0);
+        let session2 = Token::from_sam(&entry, 2);
+        test_true!(!session0.is_in_group(&sid_interactive()));
+        test_true!(session2.is_in_group(&sid_interactive()));
+
+        let sd = descriptor_for_vt_info();
+        // Interactive users can write + read; plain user tokens are read-only.
+        test_true!(se_access_check(&user, Some(&sd), ACCESS_WRITE));
+        test_true!(se_access_check(&user, Some(&sd), ACCESS_READ));
+        let mut plain = Token::new_user();
+        plain.groups.retain(|g| *g != sid_interactive());
+        plain.session_id = 0;
+        test_true!(!se_access_check(&plain, Some(&sd), ACCESS_WRITE));
+        test_true!(se_access_check(&plain, Some(&sd), ACCESS_READ));
+        // SYSTEM and Administrators have full control (admin bypass + explicit ACE).
+        let admin = Token::new_admin();
+        let mut unpriv_system = Token::new(sid_builtin_system(), false);
+        unpriv_system.groups.clear();
+        test_true!(se_access_check(&admin, Some(&sd), ACCESS_ALL));
+        test_true!(se_access_check(&unpriv_system, Some(&sd), ACCESS_ALL));
+
+        // The live \Global\Info\VtInfo object created at boot carries this
+        // explicit descriptor (no NULL/absent descriptor allow-all path).
+        if let Ok(vt_id) = crate::object::namespace::ob_lookup_path("\\Global\\Info\\VtInfo") {
+            test_true!(crate::object::ob_check_access(vt_id, &user, ACCESS_WRITE));
+            test_true!(!crate::object::ob_check_access(vt_id, &plain, ACCESS_WRITE));
+            test_true!(crate::object::ob_check_access(vt_id, &plain, ACCESS_READ));
+        }
+    });
+
 }

@@ -24,10 +24,11 @@ pub struct Sid {
 | `sid_builtin_guest()` | `S-1-5-21-0-0-0-501` | Built-in Guest account |
 | `sid_builtin_user()` | `S-1-5-21-0-0-0-1000` | Default domain user |
 | `sid_builtin_administrators()` | `S-1-5-32-544` | Built-in Administrators group |
+| `sid_interactive()` | `S-1-5-4` | `NT AUTHORITY\INTERACTIVE`: tokens with a live interactive session |
 | `sid_world()` | `S-1-1-0` | `Everyone`: read-only trustee for public data |
 
 `WELL_KNOWN_SIDS` (the `SeWellKnownSids` table) maps the canonical names
-(`SYSTEM`, `Administrator`, `Guest`, `Users`) to SIDs; look them up with
+(`SYSTEM`, `Administrator`, `Guest`, `Users`, `Interactive`) to SIDs; look them up with
 `well_known_sid(name)` (case-insensitive). Domain RIDs are exposed as
 `RID_ADMINISTRATOR(500)`, `RID_GUEST(501)`, `RID_USER(1000)`, with
 `sid_builtin_domain()` = `S-1-5-21-0-0-0`.
@@ -41,6 +42,9 @@ pub struct Sid {
   `Users` + `Administrators` groups.
 - `Token::from_sam(entry, session_id)` issues a token from a SAM account;
   ordinary accounts get `Users`; admin accounts also get `Administrators`.
+  Any non-zero `session_id` adds the `Interactive` group (`S-1-5-4`);
+  `Token::new_user()` (the phase-1 interactive token, session 1) also carries
+  it. Child tokens inherit the group via `inherit_from`.
 - The default interactive account is `NeoDOS` (`-1000`, non-admin). `NeoInit`
   spawns the shell with this token through the `ObCreate(Process)` attrs
   bit 32; only an admin/SYSTEM caller may request it.
@@ -59,6 +63,13 @@ pub struct Sid {
   and recreated files keep the inherited descriptor.
 - Logon binds a token to an `ObType::Session` object; `LOGON`/`RUNAS` spawn a
   shell with that session token (bit 33). See "Sessions and logon" below.
+- `\Global\Info\VtInfo` has an explicit descriptor
+  (`access::descriptor_for_vt_info()`): SYSTEM and Administrators full,
+  `Interactive` read/write, `Users` read-only. `DismissBootSplash` and
+  `SetProcessVt` require a WRITE handle **and** revalidate
+  `ob_check_access(..., ACCESS_WRITE)` with the caller's token on every call;
+  there is no name/PID bypass. Offline/logged-off sessions fail the access
+  check even before the DACL is consulted.
 
 ## Sessions and logon (v0.55)
 

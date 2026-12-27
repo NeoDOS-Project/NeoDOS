@@ -62,21 +62,33 @@ the logo or duplicates the renderer. `FramebufferInfo.flags` bit 0
    via GOP BLT and sets the splash flag. The asset is embedded with
    `include_bytes!`; there is no image decoder or direct framebuffer format
    assumption (GOP converts the `BltPixel` buffer to the active mode).
-2. **Kernel phase 1** (`graphics::init`) sees the flag and skips the initial
-   black clear. While the splash is active, `graphics::with_renderer` returns
-   `None`, cursor blink/VT redraws are suppressed, and `console` output only
-   updates serial logging (and harmless state); no boot text is painted over
-   the logo. Serial diagnostics remain complete.
+2. **Kernel phase 1** (`graphics::early_init`) records the framebuffer and
+   keeps the display state `Inactive`: rendering stays blocked until the paging
+   layer validates and installs the UC- supervisor mapping after custom page
+   tables, then `graphics::commit_mapping()` publishes either `Active` (splash
+   preserved, no black clear) or `ConsoleReady` (no splash). In `Active`,
+   `Dismissing` and `Emergency`, `graphics::with_renderer` returns `None`,
+   cursor blink/VT redraws are suppressed, and `console` output only updates
+   serial logging (and harmless state); no boot text is painted over the logo.
+   Serial diagnostics remain complete.
 3. **Interactive UI hand-off** — before printing its first prompt, NeoShell,
    NeoLogon (and future NeoUI) calls `libneodos::console::dismiss_boot_splash()`,
    which sends `ObSetInfoClass::DismissBootSplash = 71` (empty payload) to
-   `\Global\Info\VtInfo`. The kernel clears the screen, resets console state
-   and all VT shadow buffers, and re-enables console rendering. NeoInit calls
-   the same helper on shell-spawn failure so the error is visible.
-4. **Panics and critical boot failures** reveal diagnostics immediately:
-   the panic handler resets console state and clears the splash with a
-   non-blocking `try_lock`, and fatal boot paths (`storage`, `superblock`,
-   `filesystem mount`, `user slot`, `NeoInit spawn`) dismiss the splash before
+   `\Global\Info\VtInfo`. The kernel serializes the hand-off through an atomic
+   `Active -> Dismissing -> ConsoleReady` state machine under the console lock:
+   it resets ANSI/cursor/ROW/COL and all VT shadow buffers, clears the frame and
+   then re-enables console rendering. The call is idempotent and concurrent
+   callers cannot double-transition. It requires a WRITE handle and a current
+   DACL grant (SYSTEM/Administrators full, `Interactive` write, `Users`
+   read-only; logged-off sessions denied). NeoInit calls the same helper on
+   shell-spawn failure so the error is visible.
+4. **Panics and critical boot failures** reveal diagnostics safely: the panic
+   handler claims a single panic owner, enters `Emergency`, emits essential raw
+   lock-free serial diagnostics first, then writes the crash dump/forensic dump
+   through the lock-free serial writer and draws a best-effort framebuffer
+   banner with `try_lock` only (never `println!`/`SERIAL1.lock()`/heap). Fatal
+   boot paths (`storage`, `superblock`, `filesystem mount`, `user slot`,
+   `NeoInit spawn`) dismiss the splash through the normal state machine before
    printing the error on both serial and screen.
 5. **Verbose boot** — creating `\EFI\NeoDOS\boot.cfg` with `VERBOSE=1` (or
    `SPLASH=0`) skips the splash so the kernel draws the full verbose graphical

@@ -72,6 +72,23 @@ cannot run to release it, and the CPU is wedged. Concretely:
 > `graphics::RENDERER.lock()` while thread code held `RENDERER` with interrupts enabled
 > (e.g. `console::scroll()`), the timer handler spun forever and froze the system. Fixed
 > by `try_lock()` in the handler; see `docs/investigation/console-irq-lock-freeze-2026-10-11.md`.
+>
+> **Keyboard hotkeys** (`Alt+F1..F8` VT switch, `Ctrl+Alt+V` diagnostics) and
+> the console/ANSI/VT state locks are likewise **never** acquired in IRQ context:
+> the keyboard IRQ only enqueues work on the IRQ-safe work queue; the worker
+> runs in normal context under the IRQ-safe console lock. `console::write_char`,
+> `clear_screen`, VT switch and splash dismiss serialize console/ANSI/VT state
+> and take `RENDERER` only after the console lock (lock order: console ->
+> renderer); the timer cursor path remains atomics + `RENDERER.try_lock()`.
+>
+> **Panic/emergency path**: the panic handler disables interrupts, claims a
+> single global panic owner (re-entrant/concurrent panics print one raw line and
+> halt), enters `graphics::SplashState::Emergency` (normal console/serial output
+> suppressed), and writes essential diagnostics through the lock-free raw COM1
+> writer before any graphics attempt. It never calls `println!`, `SERIAL1.lock()`,
+> `format!` or allocates. Framebuffer output is best-effort with `try_lock`
+> only and is skipped until the framebuffer mapping was committed; crash dumps
+> are written to the RAM buffer and raw serial regardless of framebuffer state.
 
 **INV-4. NO SCHEDULER INVOCATION FROM RING 0 (KERNEL) EXCEPT EXPLICIT SITES.**
 The scheduler is invoked at exactly these points:
@@ -681,18 +698,21 @@ inactive VT processes from corrupting the visible display.
 
 ### 11.4 VT Switching
 
-**Rule 11.4.1**: VT switching is triggered by Alt+F1–F4 in the PS/2 IRQ1 handler:
+**Rule 11.4.1**: VT switching is triggered by Alt+F1–F4 in the PS/2 IRQ1 handler,
+which **only enqueues a work item** on the IRQ-safe work queue (never performs the
+switch or console rendering in IRQ context):
 
 - Alt+F1 → VT0 (scancode 0x3B)
 - Alt+F2 → VT1 (scancode 0x3C)
 - Alt+F3 → VT2 (scancode 0x3D)
 - Alt+F4 → VT3 (scancode 0x3E)
 
-**Rule 11.4.2**: On VT switch, the kernel:
+**Rule 11.4.2**: The deferred VT switch worker runs under the IRQ-safe console
+lock and:
 
 1. Saves the current VT's `ConsoleState` (cursor, colors, visibility)
 2. Restores the target VT's saved `ConsoleState`
-3. Clears the physical framebuffer
+3. Clears the physical framebuffer (suppressed while the splash/emergency state owns it)
 4. Redraws all non-zero characters from the target VT's `VtShadowBuffer`
 
 **Rule 11.4.3**: VT switching does NOT alter the foreground process or scheduler state.
@@ -710,6 +730,11 @@ either reading the file content (returns `[vt_num, active_vt, ...]`) or calling
 **Rule 11.5.3**: A process can change its own VT number by opening `\Global\Info\VtInfo`
 with WRITE access and calling `ob_set_info(fd, 17, &[new_vt])`.
 This affects which VT queue `sys_read(fd=0)` reads from for that process.
+The caller's handle must have been opened with `ACCESS_WRITE` and the object's
+current DACL is revalidated against the caller token; `\Global\Info\VtInfo` is
+created with an explicit descriptor (SYSTEM/Administrators full, `Interactive`
+read/write, `Users` read-only), so `None`/NULL DACL allow-all semantics never
+apply to it. The same gates apply to `DismissBootSplash = 71`.
 
 ### 11.6 Keyboard Layout (NeoKBD)
 

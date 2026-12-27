@@ -13,6 +13,21 @@ use core::sync::atomic::{AtomicUsize, AtomicBool, Ordering};
 static ROW: AtomicUsize = AtomicUsize::new(0);
 static COL: AtomicUsize = AtomicUsize::new(0);
 
+/// Serializes console state (ROW/COL, ANSI parser, cursor flags, VT shadows)
+/// and the transition hand-off. Every blocking acquisition disables interrupts
+/// first, so a timer/keyboard IRQ can never interrupt a holder on the same CPU
+/// and spin on it (INV-3). IRQ-side cursor drawing stays lock-free (`try_lock`
+/// on `RENDERER` + atomics).
+static CONSOLE_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+#[inline]
+pub(crate) fn with_console_lock<R>(f: impl FnOnce() -> R) -> R {
+    crate::hal::without_interrupts(|| {
+        let _guard = CONSOLE_LOCK.lock();
+        f()
+    })
+}
+
 // ── Cursor blink ──
 static CURSOR_VISIBLE: AtomicBool = AtomicBool::new(true);
 static CURSOR_BLINK_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -31,15 +46,16 @@ pub struct VgaWriter;
 
 impl Write for VgaWriter {
     fn write_str(&mut self, s: &str) -> Result {
+        // Caller owns CONSOLE_LOCK (see `_print`).
         for c in s.chars() {
-            write_codepoint(c as u32);
+            write_codepoint_locked(c as u32);
         }
         Ok(())
     }
 }
 
-pub fn write_codepoint(cp: u32) {
-    let index: u8 = if cp <= 0xFF {
+fn codepoint_to_byte(cp: u32) -> u8 {
+    if cp <= 0xFF {
         cp as u8
     } else {
         match cp {
@@ -50,13 +66,20 @@ pub fn write_codepoint(cp: u32) {
             0x251C => 0x85, // ├
             _      => 0x81, // full block fallback
         }
-    };
-    write_char(index);
+    }
+}
+
+fn write_codepoint_locked(cp: u32) {
+    write_char_inner(codepoint_to_byte(cp));
 }
 
 pub fn _print(args: Arguments) {
-    let mut writer = VgaWriter;
-    let _ = Write::write_fmt(&mut writer, args);
+    if crate::graphics::emergency_active() { return; }
+    with_console_lock(|| {
+        let mut writer = VgaWriter;
+        let _ = Write::write_fmt(&mut writer, args);
+    });
+    if crate::graphics::emergency_active() { return; }
     crate::serial_print!("{}", args);
 }
 
@@ -78,7 +101,7 @@ impl ConsoleState {
     }
 }
 
-pub fn save_state() -> ConsoleState {
+pub(crate) fn save_state_unlocked() -> ConsoleState {
     ConsoleState {
         row: ROW.load(Ordering::SeqCst),
         col: COL.load(Ordering::SeqCst),
@@ -89,7 +112,7 @@ pub fn save_state() -> ConsoleState {
     }
 }
 
-pub fn restore_state(state: &ConsoleState) {
+pub(crate) fn restore_state_unlocked(state: &ConsoleState) {
     ROW.store(state.row, Ordering::SeqCst);
     COL.store(state.col, Ordering::SeqCst);
     ANSI_FG.store(state.fg, Ordering::Relaxed);
@@ -99,9 +122,13 @@ pub fn restore_state(state: &ConsoleState) {
     draw_cursor(state.cursor_visible);
 }
 
-pub fn redraw_from_shadow(shadow: &crate::input::vt::VtShadowBuffer) {
-    // Runs from the keyboard IRQ (Alt+F1..F8 VT switch). Hold the renderer once,
-    // IRQ-safe, and blit the held guard (INV-3, Rule 3.5.1).
+pub fn save_state() -> ConsoleState {
+    with_console_lock(save_state_unlocked)
+}
+
+pub(crate) fn redraw_from_shadow_unlocked(shadow: &crate::input::vt::VtShadowBuffer) {
+    // Caller holds CONSOLE_LOCK (VT switch now runs from deferred work, never
+    // directly from the keyboard IRQ). Hold the renderer once, IRQ-safe.
     crate::graphics::with_renderer(|r| {
         let Some(r) = r else { return };
         r.clear(ANSI_COLORS[0]);
@@ -133,7 +160,8 @@ fn console_max_row() -> usize {
 
 
 // ── Character output ──────────────────────────────────────────────────────
-pub fn write_char(c: u8) {
+fn write_char_inner(c: u8) {
+    if crate::graphics::emergency_active() { return; }
     // Check ANSI parser state first
     if ANSI_STATE.load(Ordering::Relaxed) != ANSI_NORMAL {
         handle_ansi_byte(c);
@@ -195,6 +223,9 @@ fn draw_char_at(c: u8, row: usize, col: usize) {
 }
 
 fn scroll() {
+    // Keep the VT shadow coherent even while graphical rendering is suppressed
+    // (splash active / no framebuffer) so VT switches redraw the right content.
+    crate::input::manager::scroll_active_shadow();
     crate::graphics::with_renderer(|r| {
         let Some(r) = r else { return };
         let fb = r.fb.base_address as *mut u32;
@@ -221,15 +252,20 @@ fn scroll() {
 }
 
 pub fn print_str(s: &str) {
-    for c in s.chars() {
-        write_codepoint(c as u32);
-    }
+    if crate::graphics::emergency_active() { return; }
+    with_console_lock(|| {
+        for c in s.chars() {
+            write_codepoint_locked(c as u32);
+        }
+    });
+    if crate::graphics::emergency_active() { return; }
     crate::serial_print!("{}", s);
 }
 
 pub fn draw_cursor(visible: bool) {
-    // Never paint the cursor over the boot splash.
-    if crate::graphics::splash_active() {
+    // Never paint the cursor over the boot splash, during the dismiss
+    // transition, before the mapping is published or during an emergency.
+    if !crate::graphics::console_ready() {
         return;
     }
     // Cursor blinking is driven from the BSP timer IRQ (`cursor_timer_tick`).
@@ -244,6 +280,9 @@ pub fn draw_cursor(visible: bool) {
         Some(g) => g,
         None => return,
     };
+    if !crate::graphics::console_ready() {
+        return;
+    }
     let Some(r) = guard.as_ref() else { return };
     // Read the framebuffer geometry from the held guard instead of calling
     // `console_max_row`/`console_width`, which would take the lock again.
@@ -264,10 +303,13 @@ pub fn draw_cursor(visible: bool) {
 /// Enable or disable automatic cursor blinking.
 /// When enabled, the blink state toggles on each timer tick.
 pub fn set_cursor_blink(enabled: bool) {
-    CURSOR_BLINK_ENABLED.store(enabled, Ordering::SeqCst);
-    CURSOR_VISIBLE.store(true, Ordering::SeqCst);
-    CURSOR_BLINK_COUNTER.store(0, Ordering::SeqCst);
-    draw_cursor(true);
+    if crate::graphics::emergency_active() { return; }
+    with_console_lock(|| {
+        CURSOR_BLINK_ENABLED.store(enabled, Ordering::SeqCst);
+        CURSOR_VISIBLE.store(true, Ordering::SeqCst);
+        CURSOR_BLINK_COUNTER.store(0, Ordering::SeqCst);
+        draw_cursor(true);
+    });
 }
 
 /// Called from the timer IRQ every tick.
@@ -290,41 +332,60 @@ pub fn cursor_blink_enabled() -> bool {
 }
 
 pub fn clear_screen() {
-    ROW.store(0, Ordering::SeqCst);
-    COL.store(0, Ordering::SeqCst);
-    crate::graphics::with_renderer(|r| {
-        if let Some(r) = r {
-            r.clear(current_bg_rgb());
-        }
+    if crate::graphics::emergency_active() { return; }
+    with_console_lock(|| {
+        ROW.store(0, Ordering::SeqCst);
+        COL.store(0, Ordering::SeqCst);
+        crate::input::manager::clear_active_shadow();
+        crate::graphics::with_renderer(|r| {
+            if let Some(r) = r {
+                r.clear(current_bg_rgb());
+            }
+        });
     });
 }
 
 /// Dismiss the bootloader splash and hand the display to the interactive
 /// console. Called from userland (NeoShell/NeoLogon/future NeoUI) through
 /// `ObSetInfoClass::DismissBootSplash`, and from critical boot failures.
-/// Resets console state/shadows so verbose boot output kept on serial never
-/// appears over the logo; virtual terminals start clean afterwards.
+/// The state transition is claimed atomically (only one caller wins) so the
+/// ANSI/cursor/ROW/COL/VT reset happens exactly once, under the console lock
+/// while graphical rendering is blocked (`Dismissing`), and only then is the
+/// framebuffer cleared and `ConsoleReady` published.
 pub fn dismiss_boot_splash() -> bool {
-    if !crate::graphics::splash_active() {
-        return false;
-    }
-    ROW.store(0, Ordering::SeqCst);
-    COL.store(0, Ordering::SeqCst);
-    CURSOR_BLINK_ENABLED.store(false, Ordering::SeqCst);
-    CURSOR_VISIBLE.store(true, Ordering::SeqCst);
-    CURSOR_BLINK_COUNTER.store(0, Ordering::SeqCst);
-    ansi::reset_ansi_state();
-    crate::input::reset_vt_state();
-    crate::graphics::dismiss_splash()
+    with_console_lock(|| {
+        if !crate::graphics::try_begin_splash_dismiss() {
+            return false;
+        }
+        ROW.store(0, Ordering::SeqCst);
+        COL.store(0, Ordering::SeqCst);
+        CURSOR_BLINK_ENABLED.store(false, Ordering::SeqCst);
+        CURSOR_VISIBLE.store(true, Ordering::SeqCst);
+        CURSOR_BLINK_COUNTER.store(0, Ordering::SeqCst);
+        ansi::reset_ansi_state();
+        crate::input::reset_vt_state();
+        crate::graphics::finish_splash_dismiss()
+    })
 }
 
-/// Panic-path reveal: reset console state and clear the splash without
-/// blocking on the renderer lock, so the panic banner appears immediately.
+/// Panic-path reveal: switch graphics to Emergency and best-effort clear the
+/// splash without blocking on the renderer lock or touching console/VT state.
 pub fn reveal_boot_splash_for_panic() {
-    ROW.store(0, Ordering::SeqCst);
-    COL.store(0, Ordering::SeqCst);
-    ansi::reset_ansi_state();
     crate::graphics::reveal_for_panic();
+}
+
+/// Best-effort panic text output to the framebuffer. No allocation, no
+/// blocking lock, no ANSI/VT/console state mutation.
+pub fn emergency_print_args(args: Arguments) {
+    struct EmergencyWriter;
+    impl Write for EmergencyWriter {
+        fn write_str(&mut self, s: &str) -> Result {
+            crate::graphics::emergency_write_str(s);
+            Ok(())
+        }
+    }
+    let mut w = EmergencyWriter;
+    let _ = Write::write_fmt(&mut w, args);
 }
 
 fn console_width() -> usize {

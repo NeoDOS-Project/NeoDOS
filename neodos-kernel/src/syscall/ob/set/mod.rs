@@ -381,6 +381,7 @@ pub fn register_ob_set_tests() {
         test_true!(!fs::flush_access_allowed(crate::security::acl::ACCESS_READ));
     });
 
+    process::register_tests();
     sam::register_tests();
 
     // #491: the RTC-write ACK guard lives in `time` (the module that already

@@ -446,9 +446,14 @@ space return ENOMEM.
 
 Boot splash hand-off: `ObSetInfoClass::DismissBootSplash = 71` (empty payload,
 target `\Global\Info\VtInfo`) clears the bootloader splash, resets console/VT
-state and reveals the interactive console. NeoShell, NeoLogon and future NeoUI
-call it through `libneodos::console::dismiss_boot_splash()` right before their
-first prompt; it is idempotent.
+state and reveals the interactive console. Authorization is two-layer: the
+handle must have been opened with WRITE access and the object's current DACL
+is revalidated against the caller token (`SYSTEM`/`Administrators` full,
+`Interactive` group write, `Users` read-only; `EACCES` otherwise, logged-off
+sessions denied by `SeAccessCheck`). The transition is an atomic
+`Active -> Dismissing -> ConsoleReady` hand-off; repeated or concurrent calls
+are idempotent. NeoShell, NeoLogon and future NeoUI call it through
+`libneodos::console::dismiss_boot_splash()` right before their first prompt.
 
 Storage read model (#493/#494): query `\Global\Info\Storage` (Key
 `native_id = 14`) with `ObInfoClass::StorageDisks = 58`,

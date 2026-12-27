@@ -81,6 +81,12 @@ detected physical memory.
      `shootdown_single_page()` / `shootdown_range()` build an all-others mask and
      send IPI 0xF1 (lock-free mask builder; see
      `docs/investigation/smp331-exit-tlb-shootdown-self-deadlock.md`).
+   - Framebuffer mappings (`configure_framebuffer`): validate/plan the whole
+     range before any table write, reject process-private windows and >4 GiB
+     out-of-window, set UC- supervisor-only flags, propagate low PDEs / high
+     PDPTs to process roots, drop `PAGE_TABLE_LOCK` before the shootdown and
+     roll back on verification/shootdown failure. Renderer access stays
+     blocked until `graphics::commit_mapping()`.
 
 6. **Heap/mmap bound changes** (`src/memory/layout.rs`)
    Update the region descriptors and ensure no overlap with kernel image, stack,
