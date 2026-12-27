@@ -264,7 +264,11 @@ Used for DPC dispatch, event bus delivery, background I/O completion callbacks.
 ### Delivery Queues
 
 Two priority ring buffers protected by `queue_lock` (interrupt-safe short critical sections;
-dispatch is serialized across CPUs by `dispatch_lock`):
+`push_event` runs with local IRQs masked so IRQ producers can never deadlock on it).
+Consumers are serialized across CPUs by `dispatch_lock` + `dispatch_owner`: any CPU may
+drain the bus, but each event is popped exactly once, and recursive dispatch on the CPU
+already dispatching returns 0 instead of deadlocking. `push_event` returns `Ok` only after
+the event is linked into the queue, so an accepted event is never lost:
 
 - **High priority**: 16 slots (for time-sensitive events like keyboard input)
 - **Normal priority**: 64 slots (for general events like disk completion)

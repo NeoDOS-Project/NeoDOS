@@ -65,6 +65,9 @@ static AP_READY_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Total CPUs (BSP + APs) after SMP init.
 static TOTAL_CPUS: AtomicU32 = AtomicU32::new(1); // BSP counts as 1
 
+/// CPU count advertised by the MADT (0 when the MADT was unavailable).
+static EXPECTED_CPUS: AtomicU32 = AtomicU32::new(0);
+
 /// Physical addresses of per-CPU KPRCB pages (BSP writes, APs read).
 static mut AP_KPRCB_PTRS: [u64; MAX_CPUS] = [0; MAX_CPUS];
 
@@ -487,6 +490,10 @@ pub extern "sysv64" fn ap_entry(stack_top: u64) -> ! {
     if !apic_timer_hook() {
         loop { unsafe { crate::hal::raw::raw_hlt_once(); } }
     }
+    // The AP only self-registers as online after GDT/IDT, PML4, idle Kthread
+    // and APIC timer are ready. `cpu_local::mark_cpu_online` is monotonic, so
+    // APs finishing out of order can never shrink CPU_COUNT (#950).
+    cpu_local_mod::mark_cpu_online(my_cpu as u32);
     // Do NOT enable interrupts here: `ap_enter_idle` installs the per-CPU
     // current thread and iretqs into `idle_task` with RFLAGS.IF=1. Enabling
     // them earlier let a timer IRQ run on the ap_entry stack with a null
@@ -683,6 +690,53 @@ pub fn init_smp() -> usize {
     init_smp_with_ids(&[])
 }
 
+/// Wait until `ready` reaches the expected AP count (or exceeds zero when the
+/// expected count is unknown).  Returns `(last_count, reached)`; the poll
+/// callback is injectable so the late-AP and missing-AP paths can be unit
+/// tested without rebooting.
+fn wait_for_ready_count<F: FnMut()>(
+    ready: &AtomicU32,
+    expected_known: bool,
+    expected_aps: u32,
+    max_attempts: u32,
+    mut wait_tick: F,
+) -> (u32, bool) {
+    let mut attempts = 0u32;
+    loop {
+        let count = ready.load(Ordering::SeqCst);
+        let done = if expected_known { count >= expected_aps } else { count > 0 };
+        if done || attempts >= max_attempts {
+            return (count, done);
+        }
+        wait_tick();
+        attempts += 1;
+    }
+}
+
+/// Record a CPU coming online in TOTAL_CPUS (monotonic; used by AP self-mark).
+pub fn note_cpu_online_count(count: u32) {
+    TOTAL_CPUS.fetch_max(count, Ordering::SeqCst);
+}
+
+/// Wait until `cpu_local::cpu_count()` reaches `target` or the timeout expires
+/// (10 ms per attempt).  Returns the final online count.
+pub fn wait_for_online_cpus(target: u32, max_attempts: u32) -> u32 {
+    let mut attempts = 0u32;
+    loop {
+        let count = crate::arch::x64::cpu_local::cpu_count();
+        if count >= target || attempts >= max_attempts {
+            return count;
+        }
+        wait_ms(10);
+        attempts += 1;
+    }
+}
+
+/// Pure expected online count update used by tests (monotonic fetch_max).
+pub fn next_total_cpus(current: u32, cpu_id: u32) -> u32 {
+    current.max(cpu_id.saturating_add(1))
+}
+
 /// Like [`init_smp`] but seeds logical-CPU APIC IDs from the MADT list.  This
 /// removes the QEMU-specific assumption that APIC IDs are linear and BSP=0.
 pub fn init_smp_with_ids(madt_ids: &[u32]) -> usize {
@@ -698,11 +752,17 @@ pub fn init_smp_with_ids(madt_ids: &[u32]) -> usize {
     let mut ordered_count = 0usize;
     ordered[ordered_count] = bsp_apic;
     ordered_count += 1;
+    let mut expected_aps = 0u32;
     for &id in madt_ids {
         if id != bsp_apic && ordered_count < MAX_CPUS {
             ordered[ordered_count] = id;
             ordered_count += 1;
+            expected_aps += 1;
         }
+    }
+    let expected_known = !madt_ids.is_empty();
+    if expected_known {
+        EXPECTED_CPUS.store((1 + expected_aps).min(MAX_CPUS as u32), Ordering::SeqCst);
     }
 
     // Fill AP_KPRCB_PTRS for all CPUs from cpu_local KPRCB_PAGES (FASE: was only BSP)
@@ -735,6 +795,14 @@ pub fn init_smp_with_ids(madt_ids: &[u32]) -> usize {
     crate::serial_println!("[SMP] calling dump_madt");
     madt_dump_hook();
     crate::serial_println!("[SMP] dump_madt done");
+
+    // Trust the MADT when it is present: if only the BSP is enabled there is
+    // no need to send INIT/SIPI broadcasts to non-existent APs.
+    if expected_known && expected_aps == 0 {
+        kinfo!(crate::log::LogSubsys::Boot, "MADT lists only the BSP; single CPU mode");
+        TOTAL_CPUS.store(1, Ordering::SeqCst);
+        return 1;
+    }
 
     // Step 2: Detect AP count by checking if we have any APs
     // Send INIT IPI briefly and check ICR — in VirtualBox IPIs to non-existent APs
@@ -807,42 +875,47 @@ pub fn init_smp_with_ids(madt_ids: &[u32]) -> usize {
     wait_ms(200); // longer per Intel: need 200ms after SIPI
     unsafe { core::arch::asm!("mov dx,0x3F8; mov al,0x57; out dx,al", out("dx")_, out("al")_, options(nomem,nostack)); } // 'W' wait start
 
-    // Step 8: Wait for APs to become ready (poll AP_READY_COUNT)
-    let mut ap_count = 0u32;
-    let mut attempts = 0u32;
-    let max_attempts = 100; // 100 × 10ms = 1 second timeout
-
-    while attempts < max_attempts {
-        ap_count = AP_READY_COUNT.load(Ordering::SeqCst);
-        if ap_count > 0 {
-            crate::serial_println!("[SMP] AP_READY_COUNT={} after {} ms", ap_count, attempts*10);
-            unsafe { core::arch::asm!("mov dx,0x3F8; mov al,0x52; out dx,al", out("dx")_, out("al")_, options(nomem,nostack)); } // 'R' ready
-            break;
-        }
-        // raw tick marker 'w' each attempt
-        if attempts % 10 == 0 {
-            unsafe { core::arch::asm!("mov dx,0x3F8; mov al,0x77; out dx,al", out("dx")_, out("al")_, options(nomem,nostack)); } // 'w'
-        }
-        wait_ms(10);
-        attempts += 1;
-        if attempts % 20 == 0 {
-            crate::serial_println!("[SMP] waiting AP_READY_COUNT 0... {} ms", attempts*10);
-        }
-    }
-
-    if ap_count == 0 {
+    // Step 8: Wait for all MADT-advertised APs to reach the early ready
+    // handshake.  The old loop stopped at the first AP_READY_COUNT > 0, so a
+    // late AP was invisible to IPI/TLB masks (#950).  When the MADT is absent
+    // we keep the legacy "at least one AP" behaviour.
+    let (mut ap_count, reached) = wait_for_ready_count(
+        &AP_READY_COUNT,
+        expected_known,
+        expected_aps,
+        100, // 100 x 10 ms = 1 s
+        || wait_ms(10),
+    );
+    if reached {
+        crate::serial_println!(
+            "[SMP] AP_READY_COUNT={} (expected {})",
+            ap_count,
+            if expected_known { expected_aps } else { 1 }
+        );
+        unsafe { core::arch::asm!("mov dx,0x3F8; mov al,0x52; out dx,al", out("dx")_, out("al")_, options(nomem,nostack)); } // 'R' ready
+    } else if ap_count > 0 {
+        kwarn!(crate::log::LogSubsys::Boot,
+            "Only {}/{} APs ready after timeout; continuing with the started APs",
+            ap_count, expected_aps);
+    } else {
         kwarn!(crate::log::LogSubsys::Boot, "No APs found (single CPU mode)");
         crate::serial_println!("[SMP] TIMEOUT AP_READY_COUNT still 0 after 1s — will retry SIPI");
-        // Fallthrough to retry instead of returning
     }
 
-    // Step 9: Second SIPI if needed
+    // Step 9: Second SIPI if needed (no AP answered at all)
     if ap_count == 0 {
         crate::serial_println!("[SMP] Retrying SIPI vector=0x{:x}...", sipi_vector);
         kinfo!(crate::log::LogSubsys::Boot, "Retrying SIPI...");
         unsafe { send_sipi(sipi_vector); }
         wait_ms(200);
-        ap_count = AP_READY_COUNT.load(Ordering::SeqCst);
+        let (count, _) = wait_for_ready_count(
+            &AP_READY_COUNT,
+            expected_known,
+            expected_aps,
+            20, // 200 ms after the retry SIPI
+            || wait_ms(10),
+        );
+        ap_count = count;
         crate::serial_println!("[SMP] after retry AP_READY_COUNT={}", ap_count);
     }
 
@@ -852,21 +925,23 @@ pub fn init_smp_with_ids(madt_ids: &[u32]) -> usize {
         return 1;
     }
 
-    let total = 1 + ap_count; // BSP + APs
-    TOTAL_CPUS.store(total, Ordering::SeqCst);
-
-    // Update cpu_local module's CPU count
-    for i in 0..total as usize {
-        cpu_local_mod::mark_cpu_online(i as u32);
-    }
-
-    kinfo!(crate::log::LogSubsys::Boot, "{} CPU(s) online (1 BSP + {} AP(s))", total, ap_count);
+    // APs self-register in `ap_entry` once GDT/IDT/PML4/idle/APIC are ready
+    // (`mark_cpu_online` is monotonic), so only report how many were started.
+    let total = 1 + ap_count.min((MAX_CPUS - 1) as u32);
+    kinfo!(crate::log::LogSubsys::Boot,
+        "{} CPU(s) started (1 BSP + {} AP(s)); awaiting AP online registration",
+        total, ap_count);
     total as usize
 }
 
 /// Get the total number of CPUs.
 pub fn total_cpus() -> usize {
     TOTAL_CPUS.load(Ordering::SeqCst) as usize
+}
+
+/// CPU count expected from the MADT at boot (0 if the MADT was unavailable).
+pub fn expected_cpus() -> u32 {
+    EXPECTED_CPUS.load(Ordering::SeqCst)
 }
 
 /// Get the BSP's CPU ID (always 0).
@@ -907,6 +982,63 @@ pub fn register_smp_tests() {
         let hw = read_current_lapic_id();
         crate::test_eq!(bsp_apic_id(), hw);
         crate::test_eq!(cpu_local_mod::apic_id(0), Some(hw));
+        Ok(())
+    });
+
+    crate::testing::register("smp_online_count_is_monotonic", || {
+        // Out-of-order AP completion must never lower either counter.
+        crate::test_eq!(cpu_local_mod::next_online_count(1, 3), 4);
+        crate::test_eq!(cpu_local_mod::next_online_count(4, 1), 4);
+        crate::test_eq!(next_total_cpus(2, 1), 2);
+        crate::test_eq!(next_total_cpus(2, 4), 5);
+        Ok(())
+    });
+
+    crate::testing::register("smp_wait_for_late_and_missing_aps", || {
+        // Simulated artificial AP delay via the injectable wait callback: the
+        // counter only reaches the MADT target after 3 poll ticks.  The old
+        // `> 0` logic returned after the first tick and lost late APs.
+        let ready = AtomicU32::new(0);
+        let mut ticks = 0u32;
+        let res = {
+            let mut tick = || {
+                ticks += 1;
+                ready.fetch_add(1, Ordering::SeqCst);
+            };
+            wait_for_ready_count(&ready, true, 3, 10, &mut tick)
+        };
+        crate::test_eq!(res.0, 3);
+        crate::test_true!(res.1);
+        crate::test_eq!(ticks, 3);
+
+        // Missing AP: timeout with partial count, never hang, never pretend
+        // the missing CPU came online.
+        let partial = AtomicU32::new(1);
+        let (count, reached) = wait_for_ready_count(&partial, true, 3, 5, || {});
+        crate::test_eq!(count, 1);
+        crate::test_true!(!reached);
+
+        // Unknown expected count (no MADT): at least one AP is enough.
+        let unknown = AtomicU32::new(0);
+        let res = {
+            let mut tick = || { unknown.fetch_add(1, Ordering::SeqCst); };
+            wait_for_ready_count(&unknown, false, 7, 10, &mut tick)
+        };
+        crate::test_eq!(res.0, 1);
+        crate::test_true!(res.1);
+        Ok(())
+    });
+
+    crate::testing::register("smp_cpu_count_matches_madt", || {
+        let expected = expected_cpus();
+        if expected != 0 {
+            crate::test_eq!(cpu_local_mod::cpu_count(), expected);
+            crate::test_eq!(total_cpus() as u32, expected);
+            for cpu in 0..expected as usize {
+                crate::test_true!(cpu_local_mod::kprcb_page(cpu).is_some());
+                crate::test_true!(cpu_local_mod::apic_id(cpu).is_some());
+            }
+        }
         Ok(())
     });
 }

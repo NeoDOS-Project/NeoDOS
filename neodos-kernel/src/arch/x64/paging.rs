@@ -1398,16 +1398,24 @@ fn split_private_2mb_page(addr2m: u64) -> Result<(), ()> {
         return Ok(()); // Already split
     }
     if vmm::entry_present(pde) && pde & vmm::PTE_HUGE != 0 {
-        let huge_base = vmm::entry_addr(pde);
-        let huge_flags = pde & !vmm::PTE_ADDR_MASK;
         let pt = vmm::alloc_zero_table().ok_or(())?;
-        for i in 0..512u64 {
-            let leaf_phys = huge_base + i * PAGE_4K;
-            // Identity leaves stay supervisor-only; user leaves are installed
-            // explicitly by map_user_page_active with W^X permissions.
-            let leaf_flags = (huge_flags & !(vmm::PTE_HUGE | PTE_USER | PTE_SW_OWNED | PTE_SW_SHARED))
-                | PTE_PRESENT;
-            unsafe { vmm::write_raw(pt, i as usize, vmm::make_entry(leaf_phys, leaf_flags)); }
+        // Only the low 2 MiB identity page must remain present after a split
+        // (kernel low memory / trampoline / TEB base).  Heap, mmap, NXL and
+        // user windows are demand-paged: leave every leaf non-present so the
+        // first Ring 3 access faults and allocates a private zeroed frame (#940).
+        // Populating identity leaves here would keep `phys == virt` mappings
+        // present (no #PF, munmap cannot revoke them, and W^X is lost).
+        if addr2m == 0 {
+            let huge_base = vmm::entry_addr(pde);
+            let huge_flags = pde & !vmm::PTE_ADDR_MASK;
+            for i in 0..512u64 {
+                let leaf_phys = huge_base + i * PAGE_4K;
+                // Identity leaves stay supervisor-only; user leaves are installed
+                // explicitly by map_user_page_active with W^X permissions.
+                let leaf_flags = (huge_flags & !(vmm::PTE_HUGE | PTE_USER | PTE_SW_OWNED | PTE_SW_SHARED))
+                    | PTE_PRESENT;
+                unsafe { vmm::write_raw(pt, i as usize, vmm::make_entry(leaf_phys, leaf_flags)); }
+            }
         }
         let new_flags = (pde & !(vmm::PTE_ADDR_MASK | vmm::PTE_HUGE))
             | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
@@ -1934,6 +1942,20 @@ pub fn register_paging_tests() {
         test_true!(!handle_heap_page_fault(base + PAGE_4K, true, true)); // past break
         test_true!(!handle_heap_page_fault(foreign, true, true));       // other slot
         test_true!(handle_heap_page_fault(base, true, true));           // own break
+        // #940: the heap page must be a private zeroed frame, not identity.
+        let heap_raw = vmm::walk_pte_raw_in_root(root, base).expect("heap PTE");
+        test_true!(heap_raw & vmm::PTE_PRESENT != 0);
+        test_true!(heap_raw & vmm::PTE_USER != 0);
+        test_true!(heap_raw & vmm::PTE_SW_OWNED != 0);
+        let heap_phys = vmm::entry_addr(heap_raw);
+        test_true!(heap_phys != base);
+        if crate::arch::x64::features::nx_enabled() {
+            test_true!(heap_raw & vmm::PTE_NX != 0);
+        }
+        unsafe {
+            let bytes = core::slice::from_raw_parts(heap_phys as *const u8, PAGE_4K as usize);
+            test_true!(bytes.iter().all(|&b| b == 0));
+        }
         vmm::install_root(kernel_pml4());
         heap_slot_reset(0);
         unsafe {
@@ -1943,6 +1965,87 @@ pub fn register_paging_tests() {
                 ep.address_space.root = saved.0;
                 ep.heap_base = saved.1;
                 ep.heap_break = saved.2;
+            }
+        }
+        test_true!(destroy_address_space(root));
+    });
+
+    test_case!("mmap_anon_fault_allocates_zeroed_private_frame_and_unmaps", {
+        use crate::arch::x64::vmm;
+        use crate::scheduler::MmapRegion;
+        // Boot split of the kernel root must leave heap/mmap leaves unpresent.
+        let kroot = kernel_pml4();
+        test_true!(vmm::walk_pte_raw_in_root(kroot, PROCESS_HEAP_BASE)
+            .map(|e| e & vmm::PTE_PRESENT != 0).unwrap_or(false) == false);
+        test_true!(vmm::walk_pte_raw_in_root(kroot, MMAP_BASE)
+            .map(|e| e & vmm::PTE_PRESENT != 0).unwrap_or(false) == false);
+
+        let root = create_address_space().expect("root");
+        let prev_root = vmm::active_root();
+        let saved = unsafe {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            let ep = lock.find_eprocess_mut(0).expect("boot eprocess");
+            let saved = (
+                ep.address_space.root,
+                ep.mmap_regions.clone(),
+                ep.mmap_next,
+            );
+            ep.address_space.attach_root(root);
+            ep.mmap_regions.clear();
+            ep.mmap_next = MMAP_BASE;
+            saved
+        };
+        let region = MmapRegion {
+            base: 0,
+            len: PAGE_4K,
+            prot: 3,
+            flags: 1,
+            drive: 0,
+            inode: 0,
+            file_size: 0,
+        };
+        let base = unsafe {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            lock.find_eprocess_mut(0).unwrap().mmap_add(region).expect("vma")
+        };
+        vmm::install_root(root);
+
+        // No present leaf before the fault; no identity mapping at all.
+        test_true!(vmm::walk_pte_raw_in_root(root, base)
+            .map(|e| e & vmm::PTE_PRESENT != 0).unwrap_or(false) == false);
+        test_true!(handle_mmap_page_fault(base, true, true));
+
+        let raw = vmm::walk_pte_raw_in_root(root, base).expect("mmap PTE");
+        test_true!(raw & vmm::PTE_PRESENT != 0);
+        test_true!(raw & vmm::PTE_USER != 0);
+        test_true!(raw & vmm::PTE_WRITABLE != 0);
+        test_true!(raw & vmm::PTE_SW_OWNED != 0);
+        if crate::arch::x64::features::nx_enabled() {
+            test_true!(raw & vmm::PTE_NX != 0);
+        }
+        let phys = vmm::entry_addr(raw);
+        test_true!(phys != base);
+        test_true!(phys < MMAP_BASE || phys >= MMAP_BASE + MMAP_TOTAL_SIZE);
+        unsafe {
+            let bytes = core::slice::from_raw_parts(phys as *const u8, PAGE_4K as usize);
+            test_true!(bytes.iter().all(|&b| b == 0));
+        }
+
+        // munmap revokes both the VMA mapping and the leaf, freeing the frame.
+        mmap_free_range(base, base + PAGE_4K);
+        test_true!(vmm::walk_pte_raw_in_root(root, base)
+            .map(|e| e & vmm::PTE_PRESENT != 0).unwrap_or(false) == false);
+
+        vmm::install_root(prev_root);
+        unsafe {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            if let Some(ep) = lock.find_eprocess_mut(0) {
+                ep.address_space.root = saved.0;
+                ep.mmap_regions = saved.1;
+                ep.mmap_next = saved.2;
             }
         }
         test_true!(destroy_address_space(root));

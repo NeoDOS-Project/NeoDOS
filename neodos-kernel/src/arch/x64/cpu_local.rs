@@ -539,9 +539,19 @@ pub fn set_apic_id(cpu_id: usize, apic_id: u32) {
     }
 }
 
-/// Mark a CPU as online.
+/// Pure monotonic online-count update: never shrinks when APs finish out of
+/// order, and is used by both the BSP and self-registering APs.
+#[inline]
+pub fn next_online_count(current: u32, cpu_id: u32) -> u32 {
+    current.max(cpu_id.saturating_add(1))
+}
+
+/// Mark a CPU as online (monotonic, safe to call from the AP or BSP).
 pub fn mark_cpu_online(cpu_id: u32) {
-    CPU_COUNT.store(cpu_id + 1, core::sync::atomic::Ordering::Relaxed);
+    let next = cpu_id.saturating_add(1);
+    let previous = CPU_COUNT.fetch_max(next, core::sync::atomic::Ordering::SeqCst);
+    let now = previous.max(next);
+    crate::arch::x64::smp::note_cpu_online_count(now);
 }
 
 /// Get the number of CPUs currently online.

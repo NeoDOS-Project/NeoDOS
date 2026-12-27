@@ -339,7 +339,7 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     // the BSP, not on an AP.
     drop(crate::scheduler::current_scheduler().lock());
     let madt_ids = timers::hpet::madt_lapic_ids();
-    let cpu_count = arch::x64::smp::init_smp_with_ids(&madt_ids);
+    let mut cpu_count = arch::x64::smp::init_smp_with_ids(&madt_ids);
     // GS is programmed per-CPU now: pin CPU0's KPRCB to the boot thread so the
     // per-CPU identity (Rule 6.1.5) is valid before APs start scheduling.
     crate::scheduler::sync_bsp_identity();
@@ -414,6 +414,15 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     // Phase 13: all boot-time page-table setup is complete. Let parked APs adopt
     // the final kernel address space.
     arch::x64::paging::publish_paging_final();
+    // APs self-register online after adopting the final PML4; wait so
+    // CPU_COUNT reflects every executing CPU before scheduling/tests (#950).
+    let online = arch::x64::smp::wait_for_online_cpus(cpu_count as u32, 100);
+    if online as usize != cpu_count {
+        kwarn!(LogSubsys::Boot,
+            "AP online count {} differs from started {}; using {}",
+            online, cpu_count, online);
+        cpu_count = online as usize;
+    }
 
     // ============================================
     // PHASE 3 (after custom page tables): Storage stack
