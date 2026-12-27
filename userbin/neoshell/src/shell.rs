@@ -667,6 +667,8 @@ impl Shell {
     }
 
     pub fn run(&mut self) -> ! {
+        // The interactive UI is ready: replace the boot splash with the console.
+        libneodos::console::dismiss_boot_splash();
         let mut vb = [0u8; 128];
         let ver = if let Ok(fd) = syscall::sys_ob_open("\\Global\\Info\\Version", syscall::ob_access::READ) {
             let b = if let Ok(n) = syscall::sys_ob_query_info(fd, syscall::ObInfoClass::Version, &mut vb) {

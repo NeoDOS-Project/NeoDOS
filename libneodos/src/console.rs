@@ -49,6 +49,23 @@ pub fn is_loaded() -> bool {
     CONSOLE_BASE.load(Ordering::Relaxed) != 0
 }
 
+/// Dismiss the kernel boot splash (if still visible) so the interactive
+/// console becomes visible. Safe to call repeatedly; no-op without a splash.
+/// Used by NeoShell, NeoLogon and future NeoUI right before their first prompt.
+pub fn dismiss_boot_splash() {
+    if let Ok(fd) = crate::syscall::sys_ob_open(
+        "\\Global\\Info\\VtInfo",
+        crate::syscall::ob_access::WRITE,
+    ) {
+        let _ = crate::syscall::sys_ob_set_info(
+            fd,
+            crate::syscall::ObSetInfoClass::DismissBootSplash,
+            &[],
+        );
+        let _ = crate::syscall::sys_close(fd);
+    }
+}
+
 // ── Input ──────────────────────────────────────
 
 /// Read a line into a buffer with editing support.

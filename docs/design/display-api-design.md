@@ -27,7 +27,8 @@ pub struct FramebufferInfo {
     pub stride: usize,
     pub bpp: u8,       // validated 32-bpp by the kernel renderer
     pub format: u8,    // 0 = Rgb, 1 = Bgr
-    pub _reserved: [u8; 6],
+    pub flags: u8,     // bit0 = boot splash active (bootloader hand-off)
+    pub _reserved: [u8; 5],
 }
 
 pub static RENDERER: Mutex<Option<Renderer>> = Mutex::new(None);

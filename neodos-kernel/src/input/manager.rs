@@ -138,6 +138,22 @@ impl InputManager {
 pub fn init() {
     unsafe { INPUT_MANAGER.vt_states[0] = crate::console::save_state(); }
 }
+
+/// Reset every VT's shadow buffer and saved console state. Used once when the
+/// boot splash hands off to the interactive console: boot output was emitted
+/// to serial only and must not leak into any VT.
+pub fn reset_vt_state() {
+    crate::hal::without_interrupts(|| unsafe {
+        for vt in 0..VT_COUNT {
+            INPUT_MANAGER.vt_states[vt] = ConsoleState::new();
+            for row in INPUT_MANAGER.vt_shadow[vt].chars.iter_mut() {
+                for ch in row.iter_mut() {
+                    *ch = 0;
+                }
+            }
+        }
+    });
+}
 pub fn active_vt() -> usize { unsafe { INPUT_MANAGER.active_vt() } }
 pub fn switch_vt(vt: usize) { unsafe { INPUT_MANAGER.switch_vt(vt); } }
 pub fn push_byte(b: u8) -> Result<(), ()> { unsafe { INPUT_MANAGER.push_byte(b) } }

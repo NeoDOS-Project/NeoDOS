@@ -457,8 +457,9 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         let dev = match bdevs.get(primary_idx) {
             Some(dev) => dev,
             None => {
-                kerror!(LogSubsys::Kernel, "Primary block device not found at index {}", primary_idx);
-                kerror!(LogSubsys::Kernel, "Cannot continue without storage. Halting.");
+                crate::console::dismiss_boot_splash();
+                println!("[!] Primary block device not found at index {}", primary_idx);
+                println!("[!] Cannot continue without storage. Halting.");
                 crate::hal::halt();
             }
         };
@@ -521,9 +522,10 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
             data
         },
         Err(e) => {
-            kerror!(LogSubsys::Kernel, "Failed to read superblock: {:?}", e);
-            kerror!(LogSubsys::Kernel, "Storage device may be unresponsive or corrupt.");
-            kerror!(LogSubsys::Kernel, "Cannot continue without filesystem. Halting.");
+            crate::console::dismiss_boot_splash();
+            println!("[!] Failed to read superblock: {:?}", e);
+            println!("[!] Storage device may be unresponsive or corrupt.");
+            println!("[!] Cannot continue without filesystem. Halting.");
             crate::hal::halt();
         }
     };
@@ -570,9 +572,10 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
             println!("[+] {} filesystem mounted on C:", fs_type_label);
         }
         Err(e) => {
-            kerror!(LogSubsys::Kernel, "Failed to mount filesystem: {}", e);
-            kerror!(LogSubsys::Kernel, "Filesystem may be corrupt or in an unsupported format.");
-            kerror!(LogSubsys::Kernel, "Cannot continue. Halting.");
+            crate::console::dismiss_boot_splash();
+            println!("[!] Failed to mount filesystem: {}", e);
+            println!("[!] Filesystem may be corrupt or in an unsupported format.");
+            println!("[!] Cannot continue. Halting.");
             crate::hal::halt();
         }
     }
@@ -914,9 +917,10 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     let slot = match arch::x64::paging::alloc_user_slot() {
         Some(s) => s,
         None => {
-            kerror!(LogSubsys::Kernel, "No free user slots for NeoInit.");
-            kerror!(LogSubsys::Kernel, "All {} user slots are exhausted.", arch::x64::paging::USER_SLOT_COUNT);
-            kerror!(LogSubsys::Kernel, "Cannot continue without Ring 3 process space. Halting.");
+            crate::console::dismiss_boot_splash();
+            println!("[!] No free user slots for NeoInit.");
+            println!("[!] All {} user slots are exhausted.", arch::x64::paging::USER_SLOT_COUNT);
+            println!("[!] Cannot continue without Ring 3 process space. Halting.");
             crate::hal::halt();
         }
     };
@@ -933,8 +937,9 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         );
 
     if !loaded {
-        kerror!(LogSubsys::Kernel, "Neither NEOINIT.NXE nor NEOSHELL.NXE found or valid.");
-        kerror!(LogSubsys::Kernel, "Ring 3 shell required to boot. Halting.");
+        crate::console::dismiss_boot_splash();
+        println!("[!] Neither NEOINIT.NXE nor NEOSHELL.NXE found or valid.");
+        println!("[!] Ring 3 shell required to boot. Halting.");
         crate::hal::halt();
     }
 
@@ -946,8 +951,9 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         Ok(pid) => pid,
         Err(e) => {
             arch::x64::paging::destroy_address_space(init_root);
-            kerror!(LogSubsys::Kernel, "Failed to spawn NeoInit: {:?}", e);
-            kerror!(LogSubsys::Kernel, "Ring 3 init process required. Halting.");
+            crate::console::dismiss_boot_splash();
+            println!("[!] Failed to spawn NeoInit: {:?}", e);
+            println!("[!] Ring 3 init process required. Halting.");
             crate::hal::halt();
         }
     };
@@ -979,8 +985,9 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     usermode::wait_for_process(pid);
 
     // If we get here, NeoInit exited (shouldn't happen)
-    kerror!(LogSubsys::Kernel, "NeoInit PID {} exited unexpectedly!", pid);
-    kerror!(LogSubsys::Kernel, "Ring 3 init process must not exit. Halting.");
+    crate::console::dismiss_boot_splash();
+    println!("[!] NeoInit PID {} exited unexpectedly!", pid);
+    println!("[!] Ring 3 init process must not exit. Halting.");
     crate::hal::halt();
 }
 

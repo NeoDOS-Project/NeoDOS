@@ -30,6 +30,7 @@ fn git_stdout(args: &[&str]) -> Option<String> {
 fn main() {
     let git_rev = git_revision();
     println!("cargo:rustc-env=NEODOS_GIT_REV={git_rev}");
+    println!("cargo:rerun-if-changed=assets/neodos-boot-logo.bgrx");
 
     // Re-run when HEAD or refs move (new commit, branch switch, new tag).
     if std::path::Path::new("../.git/HEAD").exists() {

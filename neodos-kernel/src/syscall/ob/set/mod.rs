@@ -58,6 +58,7 @@ pub fn set_info_allows_empty_payload(info_class: u32) -> bool {
     info_class == ObSetInfoClass::FileDelete as u32
         || info_class == ObSetInfoClass::ProcessTerminate as u32
         || info_class == ObSetInfoClass::SetForegroundProcess as u32
+        || info_class == ObSetInfoClass::DismissBootSplash as u32
         || info_class == ObSetInfoClass::SocketListen as u32
         || info_class == ObSetInfoClass::SocketClose as u32
         || info_class == ObSetInfoClass::SessionLock as u32

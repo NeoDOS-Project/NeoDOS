@@ -136,7 +136,7 @@ descriptor from the creating token.
 The kernel boot sequence is a strict linear pipeline of phases:
 
 ```text
-PHASE 1     Serial init, GDT, IDT (early exceptions)
+PHASE 1     Graphics init (preserve bootloader splash flag) + serial init, GDT, IDT (early exceptions)
 PHASE 2     CPU structures: IDT, MSI, PIC remap, HPET/PIT/APIC timer
 PHASE 2.3   PCIe ECAM: read MCFG, map MMIO as UC-, activate ECAM (after heap + pagetables)
 PHASE 2.5   Memory init: UEFI map → buddy allocator, crash dump area

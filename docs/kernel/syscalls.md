@@ -444,6 +444,12 @@ the protective MBR and both CRCs; delete zeroes the entry. ESP (and NeoDOS on
 disk 0) require `force`; mounted partitions return BUSY; full table or no
 space return ENOMEM.
 
+Boot splash hand-off: `ObSetInfoClass::DismissBootSplash = 71` (empty payload,
+target `\Global\Info\VtInfo`) clears the bootloader splash, resets console/VT
+state and reveals the interactive console. NeoShell, NeoLogon and future NeoUI
+call it through `libneodos::console::dismiss_boot_splash()` right before their
+first prompt; it is idempotent.
+
 Storage read model (#493/#494): query `\Global\Info\Storage` (Key
 `native_id = 14`) with `ObInfoClass::StorageDisks = 58`,
 `StoragePartitions = 59` (input `u32 disk`, then overwritten with entries),

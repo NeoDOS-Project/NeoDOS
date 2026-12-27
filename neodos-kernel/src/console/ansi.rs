@@ -101,6 +101,21 @@ pub(crate) fn current_bg_rgb() -> u32 {
     resolve_color(ANSI_BG.load(Ordering::Relaxed), false)
 }
 
+/// Restore default ANSI attributes and parser state (splash -> console
+/// transition resets the boot output that was never painted graphically).
+pub(crate) fn reset_ansi_state() {
+    ANSI_STATE.store(ANSI_NORMAL, Ordering::Relaxed);
+    ANSI_FG.store(enc_color(CM_ANSI, 7), Ordering::Relaxed);
+    ANSI_BG.store(enc_color(CM_ANSI, 0), Ordering::Relaxed);
+    ANSI_BOLD.store(false, Ordering::Relaxed);
+    unsafe {
+        ANSI_CSI_PARAM = 0;
+        ANSI_CSI_PARAMS = [0; 8];
+        ANSI_CSI_COUNT = 0;
+        ANSI_CSI_HAS_DIGIT = false;
+    }
+}
+
 // ── ANSI escape handler ───────────────────────────────────────────────────
 pub(crate) fn handle_ansi_byte(c: u8) {
     let state = ANSI_STATE.load(Ordering::Relaxed);
