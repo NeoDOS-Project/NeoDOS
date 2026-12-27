@@ -417,8 +417,12 @@ fn format_test() -> u32 {
     let ob_path = "\\Global\\FileSystem\\C:\\Programs\\neoshell.nxe";
     match syscall::sys_ob_create(ob_path, 1, None, attrs) {
         Ok(fd) => {
-            let _ = syscall::sys_ob_wait(fd);
+            let wait_res = syscall::sys_ob_wait(fd);
             let _ = syscall::sys_close(fd);
+            if wait_res.is_err() {
+                write_str(b"[NEODISK] SHELLTEST FAIL wait\r\n");
+                return EXIT_IO;
+            }
         }
         Err(_) => {
             write_str(b"[NEODISK] SHELLTEST FAIL spawn\r\n");

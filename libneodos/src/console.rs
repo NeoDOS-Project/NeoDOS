@@ -49,6 +49,28 @@ pub fn is_loaded() -> bool {
     CONSOLE_BASE.load(Ordering::Relaxed) != 0
 }
 
+/// Query whether the kernel boot splash is currently active.
+///
+/// Returns `Some(true)` while the bootloader-rendered splash owns the
+/// framebuffer, `Some(false)` once dismissed (or never shown), and `None` if
+/// the query itself failed (for example on a kernel without the BootSplash
+/// info class). NeoInit uses this to supervise interactive UI readiness.
+pub fn boot_splash_active() -> Option<bool> {
+    let fd = crate::syscall::sys_ob_open(
+        "\\Global\\Info\\VtInfo",
+        crate::syscall::ob_access::READ,
+    )
+    .ok()?;
+    let mut byte = [0u8; 1];
+    let result = crate::syscall::sys_ob_query_info(
+        fd,
+        crate::syscall::ObInfoClass::BootSplash,
+        &mut byte,
+    );
+    let _ = crate::syscall::sys_close(fd);
+    result.ok().map(|n| n >= 1 && byte[0] != 0)
+}
+
 /// Dismiss the kernel boot splash (if still visible) so the interactive
 /// console becomes visible. Safe to call repeatedly; no-op without a splash.
 /// Used by NeoShell, NeoLogon and future NeoUI right before their first prompt.

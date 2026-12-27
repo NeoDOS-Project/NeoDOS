@@ -111,17 +111,32 @@ the logo or duplicates the renderer. `FramebufferInfo.flags` bit 0
    cursor blink/VT redraws are suppressed, and `console` output only updates
    serial logging (and harmless state); no boot text is painted over the logo.
    Serial diagnostics remain complete.
-3. **Interactive UI hand-off** — before printing its first prompt, NeoShell,
-   NeoLogon (and future NeoUI) calls `libneodos::console::dismiss_boot_splash()`,
-   which sends `ObSetInfoClass::DismissBootSplash = 71` (empty payload) to
+3. **Interactive UI hand-off / readiness contract** — before printing its
+   first prompt, NeoShell, NeoLogon (and future NeoUI) calls
+   `libneodos::console::dismiss_boot_splash()`, which sends
+   `ObSetInfoClass::DismissBootSplash = 71` (empty payload) to
    `\Global\Info\VtInfo`. The kernel serializes the hand-off through an atomic
    `Active -> Dismissing -> ConsoleReady` state machine under the console lock:
    it resets ANSI/cursor/ROW/COL and all VT shadow buffers, clears the frame and
    then re-enables console rendering. The call is idempotent and concurrent
    callers cannot double-transition. It requires a WRITE handle and a current
    DACL grant (SYSTEM/Administrators full, `Interactive` write, `Users`
-   read-only; logged-off sessions denied). NeoInit calls the same helper on
-   shell-spawn failure so the error is visible.
+   read-only; logged-off sessions denied). DismissBootSplash is the explicit
+   "UI ready" signal; no executable names are coupled in the kernel (#1146).
+   NeoInit calls the same helper on shell-spawn failure so the error is
+   visible.
+   - NeoInit queries splash state through `ObInfoClass::BootSplash = 63` (one
+     byte on `\Global\Info\VtInfo`, READ access) and polls only while the
+     splash is active, using bounded `sys_ob_wait_timeout` slices (100 ms).
+     An inactive splash skips polling entirely, so successful boots are not
+     delayed.
+   - If the spawned shell exits before dismissing, NeoInit dismisses once and
+     prints the accurate early-exit message. If the UI is still alive and has
+     not dismissed after a bounded deadline (8 s), NeoInit dismisses as a
+     fallback but keeps supervising the live child until it exits (never kills
+     it); custom/non-dismissing UIs therefore cannot leave the logo stuck.
+   - Spawn failures and short-lived child exits use bounded exponential backoff
+     (`sys_sleep_ms`, 100 ms → 2 s cap) to prevent respawn storms.
 4. **Panics and critical boot failures** reveal diagnostics safely: the panic
    handler claims a single panic owner, enters `Emergency`, emits essential raw
    lock-free serial diagnostics first, then writes the crash dump/forensic dump

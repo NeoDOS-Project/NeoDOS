@@ -18,6 +18,7 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObInfoClass::ServiceConfig as u32
         || info_class == ObInfoClass::ServiceStatus as u32
         || info_class == ObInfoClass::SessionInfo as u32
+        || info_class == ObInfoClass::BootSplash as u32
 }
 
 /// Dispatch the `session` info classes.
@@ -425,6 +426,171 @@ pub(super) fn dispatch(
             }
             sz as u64
         }
+        _ if info_class == ObInfoClass::BootSplash as u32 => {
+            if entry.object_id == 0
+                || entry.access & crate::security::acl::ACCESS_READ == 0
+            {
+                return err_to_u64(SyscallError::Acces);
+            }
+            let obj = match crate::object::ob_lookup(entry.object_id) {
+                Some(o) => o,
+                None => return err_to_u64(SyscallError::BadF),
+            };
+            if obj.obj_type != crate::object::ObType::Key || obj.native_id != 11 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            if buf_size < 1 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let active = crate::graphics::splash_active() as u8;
+            if copy_to_user(buf_ptr, &[active]).is_err() {
+                return err_to_u64(SyscallError::Fault);
+            }
+            1u64
+        }
         _ => err_to_u64(SyscallError::Inval),
     }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Tests — #1146 BootSplash query
+// ═══════════════════════════════════════════════════════════════════════
+
+pub(crate) fn register_tests() {
+    use crate::handle::HandleEntry;
+    use crate::syscall::{Registers, err_to_u64, SyscallError};
+    use crate::{test_case, test_eq, test_true};
+
+    const BOOT_FD: u8 = 16;
+
+    fn with_query_fixture<R>(
+        entry: HandleEntry,
+        f: impl FnOnce(u64) -> R,
+    ) -> R {
+        use crate::arch::x64::{paging, vmm};
+        let root = paging::create_address_space().expect("create test root");
+        paging::map_fresh_user_page_in_root(root, paging::USER_BASE, 0x6)
+            .expect("map test page");
+        let (saved_root, saved_handle) = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            let ep = lock.find_eprocess_mut(0).expect("boot eprocess");
+            let saved_root = (
+                ep.address_space.root,
+                ep.user_slot,
+                ep.heap_base,
+                ep.heap_break,
+            );
+            ep.address_space.root = root;
+            ep.user_slot = Some(0);
+            ep.heap_base = 0;
+            ep.heap_break = 0;
+            let saved_handle = ep.handle_table.get(BOOT_FD);
+            ep.handle_table.set(BOOT_FD, entry);
+            (saved_root, saved_handle)
+        });
+        vmm::install_root(root);
+        let r = f(paging::USER_BASE);
+        vmm::install_root(paging::kernel_pml4());
+        crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            if let Some(ep) = lock.find_eprocess_mut(0) {
+                ep.handle_table.set(BOOT_FD, saved_handle);
+                ep.address_space.root = saved_root.0;
+                ep.user_slot = saved_root.1;
+                ep.heap_base = saved_root.2;
+                ep.heap_break = saved_root.3;
+            }
+        });
+        assert!(paging::destroy_address_space(root));
+        r
+    }
+
+    fn query_boot_splash(entry: HandleEntry, buf_size: u64) -> (u64, u8) {
+        with_query_fixture(entry, |ptr| {
+            let r = crate::syscall::ob::query::handler_ob_query_info(Registers::new(
+                42,
+                BOOT_FD as u64,
+                ObInfoClass::BootSplash as u64,
+                ptr,
+                buf_size,
+                0,
+            ));
+            let mut out = [0xFFu8; 1];
+            let _ = crate::syscall::copy_from_user(&mut out, ptr);
+            (r, out[0])
+        })
+    }
+
+    test_case!("ob_query_boot_splash_class_abi", {
+        test_eq!(ObInfoClass::BootSplash as u32, 63);
+        // Legacy classes keep their frozen ids.
+        test_eq!(ObInfoClass::StorageMounts as u32, 61);
+        test_true!(crate::syscall::ob::query::info_class_handled(
+            ObInfoClass::BootSplash as u32
+        ));
+    });
+
+    test_case!("ob_query_boot_splash_valid_handle", {
+        let id = crate::object::ob_create_object(
+            crate::object::ObType::Key,
+            "VtInfoTest",
+            11,
+            0,
+            None,
+        )
+        .unwrap();
+        let expected = crate::graphics::splash_active() as u8;
+        let (r, byte) = query_boot_splash(HandleEntry::ob_object(id, 1), 1);
+        test_eq!(r, 1);
+        test_eq!(byte, expected);
+        let _ = crate::object::ob_destroy_object(id);
+    });
+
+    test_case!("ob_query_boot_splash_requires_read_access", {
+        let id = crate::object::ob_create_object(
+            crate::object::ObType::Key,
+            "VtInfoTestW",
+            11,
+            0,
+            None,
+        )
+        .unwrap();
+        // WRITE-only handle must not be allowed to query.
+        let (r, _) = query_boot_splash(HandleEntry::ob_object(id, 2), 1);
+        test_eq!(r, err_to_u64(SyscallError::Acces));
+        let _ = crate::object::ob_destroy_object(id);
+    });
+
+    test_case!("ob_query_boot_splash_wrong_object_rejected", {
+        let wrong_type = crate::object::ob_create_object(
+            crate::object::ObType::Key,
+            "NotVtInfo",
+            99,
+            0,
+            None,
+        )
+        .unwrap();
+        let (r, _) = query_boot_splash(HandleEntry::ob_object(wrong_type, 1), 1);
+        test_eq!(r, err_to_u64(SyscallError::Inval));
+        let _ = crate::object::ob_destroy_object(wrong_type);
+
+        let not_key = crate::object::ob_create_object(
+            crate::object::ObType::Process,
+            "NotKey",
+            11,
+            0,
+            None,
+        )
+        .unwrap();
+        let (r, _) = query_boot_splash(HandleEntry::ob_object(not_key, 1), 1);
+        test_eq!(r, err_to_u64(SyscallError::Inval));
+        let _ = crate::object::ob_destroy_object(not_key);
+    });
+
+    test_case!("ob_query_boot_splash_rejects_closed_handle", {
+        let (r, _) = query_boot_splash(HandleEntry::closed(), 1);
+        test_eq!(r, err_to_u64(SyscallError::BadF));
+    });
 }

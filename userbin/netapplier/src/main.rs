@@ -140,7 +140,16 @@ pub extern "C" fn _start() -> ! {
         // Wait for the next config-change notification; the finite timeout is
         // the polling fallback when notifications are unavailable (#364).
         match ev_fd {
-            Some(fd) => { let _ = syscall::sys_ob_wait_timeout(fd, POLL_FALLBACK_MS); }
+            Some(fd) => match syscall::sys_ob_wait_timeout(fd, POLL_FALLBACK_MS) {
+                Ok(()) => {}
+                Err(e) if e == syscall::ETIMEDOUT => {}
+                Err(_) => {
+                    // Hard wait failure: degrade to the bounded poll fallback
+                    // instead of spinning or ignoring the error.
+                    for _ in 0..POLL_SPIN { core::hint::spin_loop(); }
+                    syscall::sys_yield();
+                }
+            },
             None => {
                 for _ in 0..POLL_SPIN { core::hint::spin_loop(); }
                 syscall::sys_yield();

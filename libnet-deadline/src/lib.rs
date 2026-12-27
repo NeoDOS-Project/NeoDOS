@@ -23,7 +23,7 @@ pub fn connect<N, P, W>(total: Deadline, mut now: N, mut poll: P, mut wait: W) -
 where
     N: FnMut() -> Result<u64, HttpError>,
     P: FnMut() -> Poll<()>,
-    W: FnMut(u32),
+    W: FnMut(u32) -> Result<(), HttpError>,
 {
     loop {
         let t = now()?;
@@ -43,7 +43,7 @@ where
         if rem == 0 {
             return Err(HttpError::Timeout);
         }
-        wait(rem);
+        wait(rem)?;
     }
 }
 
@@ -59,7 +59,7 @@ pub fn io_ready<N, P, W>(
 where
     N: FnMut() -> Result<u64, HttpError>,
     P: FnMut() -> Result<Poll<usize>, HttpError>,
-    W: FnMut(u32),
+    W: FnMut(u32) -> Result<(), HttpError>,
 {
     let start = now()?;
     let idle = io_deadline(start, total, idle_ms);
@@ -80,7 +80,7 @@ where
         if rem == 0 {
             return Err(HttpError::Timeout);
         }
-        wait(rem);
+        wait(rem)?;
     }
 }
 
@@ -96,7 +96,7 @@ pub fn write_all<N, P, W>(
 where
     N: FnMut() -> Result<u64, HttpError>,
     P: FnMut(&[u8]) -> Result<Poll<usize>, HttpError>,
-    W: FnMut(u32),
+    W: FnMut(u32) -> Result<(), HttpError>,
 {
     let mut off = 0usize;
     while off < buf.len() {
@@ -126,6 +126,7 @@ mod tests {
             |ms| {
                 waits += 1;
                 now.set(now.get() + ms as u64);
+                Ok(())
             },
         );
         assert_eq!(result, Err(HttpError::Timeout));
@@ -139,7 +140,7 @@ mod tests {
             Deadline { at_ms: 100 },
             || Ok(0),
             || Poll::<()>::Closed,
-            |_| {},
+            |_| Ok(()),
         );
         assert_eq!(result, Err(HttpError::Connect));
     }
@@ -150,7 +151,7 @@ mod tests {
         let total = Deadline { at_ms: 100 };
         let mut reads = 0usize;
         loop {
-            match io_ready(total, 1_000, || Ok(now.get()), || Ok(Poll::Ready(1)), |_| {}) {
+            match io_ready(total, 1_000, || Ok(now.get()), || Ok(Poll::Ready(1)), |_| Ok(())) {
                 Ok(1) => {
                     reads += 1;
                     now.set(now.get() + 10);
@@ -171,7 +172,7 @@ mod tests {
             50,
             || Ok(now.get()),
             || Ok(Poll::Pending),
-            |ms| now.set(now.get() + ms as u64),
+            |ms| { now.set(now.get() + ms as u64); Ok(()) },
         );
         assert_eq!(result, Err(HttpError::Timeout));
         assert_eq!(now.get(), 50);
@@ -191,7 +192,7 @@ mod tests {
                 written += 1;
                 Ok(Poll::Ready(1))
             },
-            |_| {},
+            |_| Ok(()),
         );
         assert_eq!(result, Ok(()));
         assert_eq!(written, 5);
@@ -206,7 +207,7 @@ mod tests {
             1_000,
             || Ok(now.get()),
             |_| Ok(Poll::Pending),
-            |ms| now.set(now.get() + ms as u64),
+            |ms| { now.set(now.get() + ms as u64); Ok(()) },
         );
         assert_eq!(result, Err(HttpError::Timeout));
     }

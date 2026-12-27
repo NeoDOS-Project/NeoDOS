@@ -21,7 +21,7 @@
   "counts": {
     "syscalls": 37,
     "ob_types": 24,
-    "ob_info_classes": 62,
+    "ob_info_classes": 63,
     "ob_set_info_classes": 65
   },
   "syscalls": [
@@ -151,7 +151,8 @@
     { "value": 58, "name": "StorageDisks" },
     { "value": 59, "name": "StoragePartitions" },
     { "value": 60, "name": "StorageVolumes" },
-    { "value": 61, "name": "StorageMounts" }
+    { "value": 61, "name": "StorageMounts" },
+    { "value": 63, "name": "BootSplash" }
   ],
   "ob_set_info_classes": [
     { "value": 0, "name": "ProcessPriority" },

@@ -234,6 +234,7 @@ pub fn register_tests() {
     crate::syscall::register_ob_query_tests();
     crate::syscall::register_destroy_tests();
     crate::syscall::register_ob_boundary_tests();
+    crate::syscall::register_ob_wait_tests();
     crate::syscall::register_mmap_tests();
     crate::nem::register_nem_tests();
     crate::elf::register_elf_tests();

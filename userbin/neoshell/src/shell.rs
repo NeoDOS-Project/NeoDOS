@@ -342,8 +342,9 @@ impl Shell {
         let trimmed = trim_ascii(line);
         if trimmed.is_empty() { return; }
         let mut pp = [0usize; MAX_PIPELINE];
-        if pipeline::parse_pipeline(trimmed, &mut pp) > 0 {
-            self.execute_pipeline(trimmed, &pp); return;
+        let np = pipeline::parse_pipeline(trimmed, &mut pp);
+        if np > 0 {
+            self.execute_pipeline(trimmed, &pp[..np]); return;
         }
         if trimmed.len() == 2 && trimmed[1] == b':' {
             let dc = if trimmed[0] >= b'a' && trimmed[0] <= b'z' { trimmed[0] - 32 } else { trimmed[0] };
@@ -429,8 +430,11 @@ impl Shell {
                                 // infers it from ObWait, because NeoInit also waits on
                                 // NeoShell and that would make Ctrl+C kill the shell.
                                 let _ = syscall::sys_ob_set_info(fd, syscall::ob_set_info_class::SET_FOREGROUND, &[]);
-                                if syscall::sys_ob_wait(fd).is_err() { write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes()); write_err(b"\r\n"); }
-                                else if iscd {
+                                let wait_res = syscall::sys_ob_wait(fd);
+                                if wait_res.is_err() {
+                                    write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+                                    write_err(b"\r\n");
+                                } else if iscd {
                                     let mut rb = [0u8; 256];
                                     unsafe { core::ptr::copy_nonoverlapping(ARGS_ADDR as *const u8, rb.as_mut_ptr(), 256); }
                                     // CD publishes a NUL-padded buffer: trim NULs, not
@@ -472,77 +476,197 @@ impl Shell {
         let nc = pp.len() + 1;
         let mut rf = [0xFFu8; MAX_PIPELINE];
         let mut wf = [0xFFu8; MAX_PIPELINE];
+        let mut cf = [0xFFu8; MAX_PIPELINE + 1];
+        let mut spawned = 0usize;
+
+        // Create all pipe pairs up front.
+        let mut pipe_err = false;
         for i in 0..pp.len() {
-            let mut fds = [0u64;2];
-            let mut pn = [0u8;16]; pn[..7].copy_from_slice(b"\\Pipe/p");
-            let mut pos = 7; let mut v = i as u64;
-            if v==0 {
-                if pos >= 15 { write_err(b"\r\n"); write_err(tr_id!(IDS_PIPE_ERROR).as_bytes()); write_err(b"\r\n"); for j in 0..i { if rf[j]!=0xFF{let _=syscall::sys_close(rf[j]);} if wf[j]!=0xFF{let _=syscall::sys_close(wf[j]);} } return; }
-                pn[pos]=b'0'; pos+=1;
-            }
-            else {
-                let mut d=[0u8;4]; let mut nd=0; while v>0&&nd<4 { d[nd]=b'0'+(v%10)as u8; v/=10; nd+=1; }
-                if pos + nd >= 15 { write_err(b"\r\n"); write_err(tr_id!(IDS_PIPE_ERROR).as_bytes()); write_err(b"\r\n"); for j in 0..i { if rf[j]!=0xFF{let _=syscall::sys_close(rf[j]);} if wf[j]!=0xFF{let _=syscall::sys_close(wf[j]);} } return; }
-                for di in(0..nd).rev(){ pn[pos]=d[di]; pos+=1; }
-            }
-            if pos >= 16 { write_err(b"\r\n"); write_err(tr_id!(IDS_PIPE_ERROR).as_bytes()); write_err(b"\r\n"); for j in 0..i { if rf[j]!=0xFF{let _=syscall::sys_close(rf[j]);} if wf[j]!=0xFF{let _=syscall::sys_close(wf[j]);} } return; }
-            pn[pos]=0;
-            let ps = unsafe { core::str::from_utf8_unchecked(&pn[..pos]) };
-            if syscall::sys_ob_create(ps,4,Some(&mut fds),0).is_err() {
-                for j in 0..i {
-                    if rf[j] != 0xFF { let _ = syscall::sys_close(rf[j]); rf[j]=0xFF; }
-                    if wf[j] != 0xFF { let _ = syscall::sys_close(wf[j]); wf[j]=0xFF; }
+            let mut fds = [0u64; 2];
+            let mut pn = [0u8; 16];
+            pn[..7].copy_from_slice(b"\\Pipe\\p");
+            let mut pos = 7usize;
+            let mut v = i as u64;
+            if v == 0 {
+                pn[pos] = b'0';
+                pos += 1;
+            } else {
+                let mut d = [0u8; 4];
+                let mut nd = 0usize;
+                while v > 0 && nd < 4 {
+                    d[nd] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    nd += 1;
                 }
-                write_err(b"\r\n"); write_err(tr_id!(IDS_PIPE_ERROR).as_bytes()); write_err(b"\r\n"); return;
+                if pos + nd >= 15 {
+                    pipe_err = true;
+                    break;
+                }
+                for di in (0..nd).rev() {
+                    pn[pos] = d[di];
+                    pos += 1;
+                }
             }
-            rf[i]=fds[0] as u8; wf[i]=fds[1] as u8;
+            pn[pos] = 0;
+            let ps = unsafe { core::str::from_utf8_unchecked(&pn[..pos]) };
+            if syscall::sys_ob_create(ps, 4, Some(&mut fds), 0).is_err() {
+                pipe_err = true;
+                break;
+            }
+            rf[i] = fds[0] as u8;
+            wf[i] = fds[1] as u8;
         }
-        let mut err = false; let mut cs = 0;
+        if pipe_err {
+            for j in 0..pp.len() {
+                if rf[j] != 0xFF { let _ = syscall::sys_close(rf[j]); rf[j] = 0xFF; }
+                if wf[j] != 0xFF { let _ = syscall::sys_close(wf[j]); wf[j] = 0xFF; }
+            }
+            write_err(b"\r\n");
+            write_err(tr_id!(IDS_PIPE_ERROR).as_bytes());
+            write_err(b"\r\n");
+            return;
+        }
+
+        let mut err = false;
+        let mut cs = 0usize;
         for ci in 0..nc {
-            let ce = if ci<pp.len() { pp[ci] } else { line.len() };
-            let sl = trim_ascii(&line[cs..ce]); cs = ce+1;
-            if sl.is_empty() { write_err(b"\r\n"); write_err(tr_id!(IDS_PIPE_SYNTAX).as_bytes()); write_err(b"\r\n"); err=true; break; }
+            let ce = if ci < pp.len() { pp[ci] } else { line.len() };
+            let sl = trim_ascii(&line[cs..ce]);
+            cs = ce + 1;
+            if sl.is_empty() {
+                write_err(b"\r\n");
+                write_err(tr_id!(IDS_PIPE_SYNTAX).as_bytes());
+                write_err(b"\r\n");
+                err = true;
+                break;
+            }
             let parsed = redir::parse_line(sl);
             if let Some(e) = parsed.error {
-                write_err(b"\r\n"); write_err(e.as_bytes()); write_err(b"\r\n"); err=true; break;
+                write_err(b"\r\n");
+                write_err(e.as_bytes());
+                write_err(b"\r\n");
+                err = true;
+                break;
             }
             let cn = &parsed.cmd[..parsed.cmd_len];
             let ca = &parsed.args[..parsed.args_len];
             let pfds = parsed.fds;
-            let mut cu=[0u8;32]; let cl={let n=cn.len().min(31); cu[..n].copy_from_slice(&cn[..n]); make_ascii_uppercase(&mut cu[..n]); n};
+            let mut cu = [0u8; 32];
+            let cl = {
+                let n = cn.len().min(31);
+                cu[..n].copy_from_slice(&cn[..n]);
+                make_ascii_uppercase(&mut cu[..n]);
+                n
+            };
             if BUILTINS.iter().any(|&bi| bi == &cu[..cl]) {
                 pfds.close_all();
-                write_err(b"\r\n"); write_err(tr_id!(IDS_PIPE_BUILTIN).as_bytes()); write_err(b"\r\n"); err=true; break;
+                write_err(b"\r\n");
+                write_err(tr_id!(IDS_PIPE_BUILTIN).as_bytes());
+                write_err(b"\r\n");
+                err = true;
+                break;
             }
             match self.resolve_path(&cu[..cl]) {
                 Ok(full) => {
-                    let fs = core::str::from_utf8(&full[..full.iter().position(|&b|b==0).unwrap_or(full.len())]).unwrap_or("");
-                    unsafe { let d=ARGS_ADDR as *mut u8; d.write_bytes(0,256); let n=ca.len().min(255); core::ptr::copy_nonoverlapping(ca.as_ptr(),d,n); d.add(n).write(0); }
-                    let si = if pfds.stdin_fd != 0xFF { pfds.stdin_fd } else if ci==0 { 0xFF } else { rf[ci-1] };
-                    let so = if pfds.stdout_fd != 0xFF { pfds.stdout_fd } else if ci==nc-1 { 0xFF } else { wf[ci] };
+                    let fs = core::str::from_utf8(
+                        &full[..full.iter().position(|&b| b == 0).unwrap_or(full.len())],
+                    )
+                    .unwrap_or("");
+                    unsafe {
+                        let d = ARGS_ADDR as *mut u8;
+                        d.write_bytes(0, 256);
+                        let n = ca.len().min(255);
+                        core::ptr::copy_nonoverlapping(ca.as_ptr(), d, n);
+                        d.add(n).write(0);
+                    }
+                    let si = if pfds.stdin_fd != 0xFF {
+                        pfds.stdin_fd
+                    } else if ci == 0 {
+                        0xFF
+                    } else {
+                        rf[ci - 1]
+                    };
+                    let so = if pfds.stdout_fd != 0xFF {
+                        pfds.stdout_fd
+                    } else if ci == nc - 1 {
+                        0xFF
+                    } else {
+                        wf[ci]
+                    };
                     let se = if pfds.stderr_fd != 0xFF { pfds.stderr_fd } else { 0xFF };
-                    let pk = (si as u64)|((so as u64)<<8)|((se as u64)<<16);
-                    let mut ob=[0u8;512];
-                    match syscall::sys_ob_create(to_ob_path(fs,&mut ob), syscall::ob_type::PROCESS, None, pk) {
-                        Ok(_) => {
+                    let pk = (si as u64) | ((so as u64) << 8) | ((se as u64) << 16);
+                    let mut ob = [0u8; 512];
+                    match syscall::sys_ob_create(
+                        to_ob_path(fs, &mut ob),
+                        syscall::ob_type::PROCESS,
+                        None,
+                        pk,
+                    ) {
+                        Ok(fd) => {
                             pfds.close_all();
-                            write_str(b"\r\n["); write_u64(0); write_str(b"] "); write_str(cn); write_str(b"\r\n");
+                            if spawned < cf.len() {
+                                cf[spawned] = fd;
+                                spawned += 1;
+                            } else {
+                                let _ = syscall::sys_close(fd);
+                            }
+                            write_str(b"\r\n[");
+                            write_u64(0);
+                            write_str(b"] ");
+                            write_str(cn);
+                            write_str(b"\r\n");
                         }
                         Err(_) => {
                             pfds.close_all();
-                            write_err(b"\r\nBad command or file name\r\n"); err=true; break;
+                            write_err(b"\r\nBad command or file name\r\n");
+                            err = true;
+                            break;
                         }
                     }
                 }
                 Err(_) => {
                     pfds.close_all();
-                    write_err(b"\r\nBad command or file name\r\n"); err=true; break;
+                    write_err(b"\r\nBad command or file name\r\n");
+                    err = true;
+                    break;
                 }
             }
-            if ci>0 && rf[ci-1] != 0xFF { let _=syscall::sys_close(rf[ci-1]); rf[ci-1]=0xFF; }
-            if ci<pp.len() && wf[ci] != 0xFF { let _=syscall::sys_close(wf[ci]); wf[ci]=0xFF; }
+            // The parent must not keep any pipe end that a child now owns:
+            // otherwise EOF never reaches the next stage and waits deadlock.
+            if ci > 0 && rf[ci - 1] != 0xFF {
+                let _ = syscall::sys_close(rf[ci - 1]);
+                rf[ci - 1] = 0xFF;
+            }
+            if ci < pp.len() && wf[ci] != 0xFF {
+                let _ = syscall::sys_close(wf[ci]);
+                wf[ci] = 0xFF;
+            }
         }
-        if err { for i in 0..pp.len() { if rf[i] != 0xFF { let _=syscall::sys_close(rf[i]); rf[i]=0xFF; } if wf[i] != 0xFF { let _=syscall::sys_close(wf[i]); wf[i]=0xFF; } } }
+
+        // Close every remaining parent pipe end before waiting so readers see
+        // EOF even on a partial spawn error.
+        for j in 0..pp.len() {
+            if rf[j] != 0xFF { let _ = syscall::sys_close(rf[j]); rf[j] = 0xFF; }
+            if wf[j] != 0xFF { let _ = syscall::sys_close(wf[j]); wf[j] = 0xFF; }
+        }
+
+        // Wait for ALL spawned children (even after a mid-pipeline error) and
+        // close every child handle. A wait failure is reported, not ignored.
+        let mut wait_failed = false;
+        for i in 0..spawned {
+            let fd = cf[i];
+            if fd == 0xFF { continue; }
+            if syscall::sys_ob_wait(fd).is_err() {
+                wait_failed = true;
+            }
+            let _ = syscall::sys_close(fd);
+            cf[i] = 0xFF;
+        }
+        if wait_failed {
+            write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+            write_err(b"\r\n");
+        }
+        let _ = err;
     }
 
     fn cmd_cwd(&self) {

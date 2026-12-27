@@ -10,7 +10,8 @@
 //!
 //! The self-test exercises the public socket ABI end-to-end in Ring 3:
 //! create/bind/listen/connect/send/recv/close, plus the blocking socket wait
-//! (`sys_ob_wait`) so the application never busy-polls.
+//! (`sys_ob_wait_timeout`, finite slices) so the application never busy-polls
+//! or blocks forever.
 
 extern crate alloc;
 
@@ -19,7 +20,7 @@ use libneodos::syscall;
 use libneodos::{i18n, tr_id};
 use libneodos::syscall::{
     ob_socket_accept, ob_socket_bind, ob_socket_close, ob_socket_connect, ob_socket_create,
-    ob_socket_listen, ob_socket_recv, ob_socket_send, sys_ob_query_info, sys_ob_wait, ObInfoClass,
+    ob_socket_listen, ob_socket_recv, ob_socket_send, sys_ob_query_info, sys_ob_wait_timeout, ObInfoClass,
 };
 
 struct SbrkAlloc;
@@ -42,6 +43,20 @@ const TCP_ESTABLISHED: u32 = 4;
 const TCP_CLOSED: u32 = 0;
 
 const APP_NAME: &str = "tcptest";
+/// Finite socket wait slice; every wait is bounded so a protocol bug fails
+/// the test instead of blocking the boot probe forever.
+const WAIT_TIMEOUT_MS: u64 = 50;
+const WAIT_ITERS: u32 = 20;
+
+/// Return true when the object became ready or the finite slice expired.
+/// A hard wait error (EBADF, EINVAL, ...) is false so the caller fails.
+fn wait_slice(fd: u8) -> bool {
+    match sys_ob_wait_timeout(fd, WAIT_TIMEOUT_MS) {
+        Ok(()) => true,
+        Err(e) if e == syscall::ETIMEDOUT => true,
+        Err(_) => false,
+    }
+}
 
 // NLT string IDs (must match data/locale/*/tcptest.toml).
 const IDS_FAIL_PREFIX: u32 = i18n::key_id("tcptest.fail.prefix");
@@ -123,12 +138,17 @@ fn tcp_state(fd: u8) -> u32 {
 /// Block (via `ob_wait`) until the connection is Established. Bounded so a
 /// protocol bug shows up as a test failure instead of a hung test run.
 fn wait_established(fd: u8, what: &str) -> bool {
-    for _ in 0..500_000u32 {
+    for _ in 0..WAIT_ITERS {
         match tcp_state(fd) {
             TCP_ESTABLISHED => return true,
             TCP_CLOSED => return false,
             _ => {
-                let _ = sys_ob_wait(fd);
+                if !wait_slice(fd) {
+                    write_str(tr_id!(IDS_WAIT_TIMEOUT_PREFIX).as_bytes());
+                    write_str(what.as_bytes());
+                    write_str(b"\r\n");
+                    return false;
+                }
             }
         }
     }
@@ -141,7 +161,7 @@ fn wait_established(fd: u8, what: &str) -> bool {
 /// Receive at least `want` bytes, blocking on the socket wait primitive.
 fn recv_exact(fd: u8, buf: &mut [u8], want: usize) -> bool {
     let mut got = 0usize;
-    for _ in 0..500_000u32 {
+    for _ in 0..WAIT_ITERS {
         if got >= want {
             return true;
         }
@@ -149,7 +169,9 @@ fn recv_exact(fd: u8, buf: &mut [u8], want: usize) -> bool {
             Ok(0) => return false, // peer closed
             Ok(n) => got += n,
             Err(_) => {
-                let _ = sys_ob_wait(fd);
+                if !wait_slice(fd) {
+                    return false;
+                }
             }
         }
     }
@@ -220,11 +242,13 @@ fn run_self_test() -> bool {
 
 /// Block on the listener until a connection is available, then accept it.
 fn wait_accept(listener: u8) -> u8 {
-    for _ in 0..500_000u32 {
+    for _ in 0..WAIT_ITERS {
         match ob_socket_accept(listener) {
             Ok(fd) => return fd,
             Err(_) => {
-                let _ = sys_ob_wait(listener);
+                if !wait_slice(listener) {
+                    fail(tr_id!(IDS_WAIT_TIMEOUT_PREFIX))
+                }
             }
         }
     }

@@ -65,13 +65,10 @@ pub fn handler_ob_destroy(regs: crate::syscall::Registers) -> u64 {
         let _ = crate::object::namespace::ob_remove_object(&name);
     }
 
-    crate::hal::without_interrupts(|| {
-        let s = scheduler::current_scheduler();
-        let mut lock = s.lock();
-        if let Some(ep) = lock.current_eprocess_mut() {
-            ep.handle_table[fd as usize].close();
-        }
-    });
+    let mut entry = crate::syscall::take_current_handle(fd);
+    if entry.is_open() {
+        entry.close();
+    }
     0
 }
 

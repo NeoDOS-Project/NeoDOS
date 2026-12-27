@@ -17,6 +17,7 @@ language = "es-ES"
 "usage.desc1" = 1012
 "usage.desc2" = 1013
 "usage.desc3" = 1014
+"wait.error" = 1015
 
 [strings]
 "header" = "Herramientas Principal de NeoDOS"
@@ -33,3 +34,4 @@ language = "es-ES"
 "usage.desc1" = "  Lista los comandos disponibles con descripciones."
 "usage.desc2" = "  AYUDA <comando>    Muestra ayuda detallada de un comando."
 "usage.desc3" = "  AYUDA              Lista todos los comandos."
+"wait.error" = "corehelp: error esperando al proceso hijo\r\n"

@@ -566,13 +566,10 @@ pub(super) fn dispatch(
             }
             let _ = crate::globals::remove_file_path(vfs_path);
             let _ = crate::object::namespace::ob_remove_object(obj_name);
-            crate::hal::without_interrupts(|| {
-                let s = scheduler::current_scheduler();
-                let mut lock = s.lock();
-                if let Some(ep) = lock.current_eprocess_mut() {
-                    ep.handle_table[fd as usize].close();
-                }
-            });
+            let mut old = crate::syscall::take_current_handle(fd);
+            if old.is_open() {
+                old.close();
+            }
             0
         }
         _ if info_class == ObSetInfoClass::FsckRepair as u32 => {

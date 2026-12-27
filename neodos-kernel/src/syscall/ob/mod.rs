@@ -18,6 +18,7 @@ pub use set::handler_ob_set_info;
 pub use set::register_ob_set_tests;
 pub use r#enum::handler_ob_enum;
 pub use wait::handler_ob_wait;
+pub use wait::register_ob_wait_tests;
 pub use destroy::handler_ob_destroy;
 
 // Snapshot and service remain in mod.rs (not split per spec, kept for minimal change)

@@ -25,6 +25,7 @@ pub use stats::register_ob_stats_tests;
 /// Register the Ob query-domain tests (SAM account listing).
 pub fn register_ob_query_tests() {
     sam::register_tests();
+    session::register_tests();
 }
 
 /// Upper bound for a single `ob_query_info`/`ob_set_info` payload. Prevents a

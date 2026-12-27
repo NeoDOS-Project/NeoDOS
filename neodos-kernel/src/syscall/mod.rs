@@ -46,6 +46,7 @@ pub use self::ob::register_ob_stats_tests;
 pub use self::ob::register_ob_set_tests;
 pub use self::ob::query::register_ob_query_tests;
 pub use self::ob::register_ob_boundary_tests;
+pub use self::ob::register_ob_wait_tests;
 pub use self::handlers::register_mmap_tests;
 
 
@@ -580,6 +581,45 @@ pub(crate) fn current_handle_entry(fd: u8) -> crate::handle::HandleEntry {
         let lock = s.lock();
         if let Some(ep) = lock.current_eprocess() {
             return ep.handle_table.get(fd);
+        }
+        crate::handle::HandleEntry::closed()
+    })
+}
+
+/// Remove and return the caller's handle entry under the scheduler lock.
+/// Callers release the returned entry *outside* the lock: closing a pipe end
+/// may wake waiters and take the scheduler lock (re-entrant otherwise).
+pub(crate) fn take_current_handle(fd: u8) -> crate::handle::HandleEntry {
+    crate::hal::without_interrupts(|| {
+        let s = scheduler::current_scheduler();
+        let mut lock = s.lock();
+        if let Some(ep) = lock.current_eprocess_mut() {
+            let old = ep.handle_table.get(fd);
+            if old.is_open() {
+                ep.handle_table.set(fd, crate::handle::HandleEntry::closed());
+            }
+            return old;
+        }
+        crate::handle::HandleEntry::closed()
+    })
+}
+
+/// Like [`take_current_handle`] but only removes the slot when it refers to
+/// `object_id` (SocketClose must not close a reused fd).
+pub(crate) fn take_current_handle_if_object(
+    fd: u8,
+    object_id: crate::object::ObId,
+) -> crate::handle::HandleEntry {
+    crate::hal::without_interrupts(|| {
+        let s = scheduler::current_scheduler();
+        let mut lock = s.lock();
+        if let Some(ep) = lock.current_eprocess_mut() {
+            let old = ep.handle_table.get(fd);
+            if old.is_open() && old.object_id == object_id {
+                ep.handle_table.set(fd, crate::handle::HandleEntry::closed());
+                return old;
+            }
+            return crate::handle::HandleEntry::closed();
         }
         crate::handle::HandleEntry::closed()
     })

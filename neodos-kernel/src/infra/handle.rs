@@ -325,6 +325,16 @@ impl HandleTable {
             self.entries[f as usize] = e1;
             return Some((f, len as u8));
         }
+        if first.is_none() && second.is_none() {
+            // Empty post-stdio table (fresh process): grow by two entries.
+            let len = self.entries.len();
+            if len > 254 {
+                return None;
+            }
+            self.entries.push(e1);
+            self.entries.push(e2);
+            return Some((len as u8, (len + 1) as u8));
+        }
         match (first, second) {
             (Some(a), Some(b)) => {
                 self.entries[a as usize] = e1;
@@ -390,6 +400,18 @@ pub fn register_tests() {
             let nid = entry.native_id().unwrap_or(0xFFFFFFFF);
             test_eq!(nid, i as u64);
         }
+    });
+
+    test_case!("alloc_two_handles_grows_fresh_table", {
+        let mut ht = HandleTable::with_defaults();
+        let (r, w) = ht.alloc_two_handles(
+            HandleEntry::pipe_read(0),
+            HandleEntry::pipe_write(0),
+        ).expect("fresh table must grow for a pipe pair");
+        test_eq!(r, 3);
+        test_eq!(w, 4);
+        test_true!(ht.get(r).is_open());
+        test_true!(ht.get(w).is_open());
     });
 
     test_case!("handle_table_reuse_closed_slots", {

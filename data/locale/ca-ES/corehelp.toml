@@ -17,6 +17,7 @@ language = "ca-ES"
 "usage.desc1" = 1012
 "usage.desc2" = 1013
 "usage.desc3" = 1014
+"wait.error" = 1015
 
 [strings]
 "header" = "Eines Principals de NeoDOS"
@@ -33,3 +34,4 @@ language = "ca-ES"
 "usage.desc1" = "  Llista les ordres disponibles amb descripcions."
 "usage.desc2" = "  AJUDA <ordre>    Mostra ajuda detallada d'una ordre."
 "usage.desc3" = "  AJUDA            Llista totes les ordres."
+"wait.error" = "corehelp: error esperant el procés fill\r\n"
