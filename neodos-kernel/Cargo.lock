@@ -30,6 +30,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "libboot-abi"
+version = "0.1.0"
+
+[[package]]
 name = "libcrypto"
 version = "0.2.0"
 dependencies = [
@@ -63,6 +67,7 @@ name = "neodos_kernel"
 version = "0.57.0"
 dependencies = [
  "lazy_static",
+ "libboot-abi",
  "libcrypto",
  "libnlt",
  "linked_list_allocator",

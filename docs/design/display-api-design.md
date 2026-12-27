@@ -16,9 +16,17 @@
 NeoDOS can only draw to the screen from Ring 0, and only as a text console.
 There is no path for a Ring 3 process to produce pixels.
 
-`neodos-kernel/src/graphics/mod.rs` is a kernel-only singleton:
+`FramebufferInfo` (48 bytes, boot ABI v2) is defined once in the shared
+`libboot-abi` crate and re-exported by `neodos-kernel/src/graphics/mod.rs`
+(along with `FB_FORMAT_RGB`/`FB_FORMAT_BGR` and `FB_FLAG_SPLASH_ACTIVE`). The
+renderer remains a kernel-only singleton:
 
 ```rust
+pub use libboot_abi::{
+    FramebufferInfo, FB_FLAG_SPLASH_ACTIVE, FB_FORMAT_BGR, FB_FORMAT_RGB,
+};
+
+// libboot-abi:
 pub struct FramebufferInfo {
     pub base_address: u64,
     pub size: usize,
@@ -68,7 +76,7 @@ The `Renderer` walks the GOP framebuffer obtained by the UEFI bootloader
 
 | File | Role | Relevant to display? |
 |------|------|----------------------|
-| `neodos-kernel/src/graphics/mod.rs` | `FramebufferInfo`, `Renderer`, `RENDERER` | **YES** — kernel-only pixel path |
+| `neodos-kernel/src/graphics/mod.rs` | `FramebufferInfo` (re-export from `libboot-abi`), `Renderer`, `RENDERER` | **YES** — kernel-only pixel path |
 | `neodos-kernel/src/console/mod.rs` | Text rendering, scroll, cursor | **YES** — must yield FB in graphics mode |
 | `neodos-kernel/src/graphics/font.rs` | Bitmap glyph blitting | No |
 | `neodos-kernel/src/input/vt.rs` | Per-VT shadow buffers | **YES** — VT ownership/mode |
@@ -76,7 +84,7 @@ The `Renderer` walks the GOP framebuffer obtained by the UEFI bootloader
 | `neodos-kernel/src/object/section.rs` | Anonymous shared memory | Partial — not FB-backed |
 | `neodos-kernel/src/arch/x64/paging.rs` | FB UC- mapping, mmap 4 KB demand paging | **YES** — map back buffer |
 | `neodos-kernel/src/object/types.rs` | Ob types / info classes | **YES** — new variants |
-| `neodos-bootloader/src/main.rs` | GOP `FramebufferInfo` | No (already consumed) |
+| `neodos-bootloader/src/main.rs` | GOP `FramebufferInfo` (shared via `libboot-abi`) | No (already consumed) |
 | `libneodos/` | User-mode library | **YES** — new `display` module |
 
 ### 1.4 Scope of This Document

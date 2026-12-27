@@ -80,28 +80,39 @@ pub use boot::abi_freeze;
 pub use syscall::{nxl, usermode};
 pub use arch::x64::idt::panic_classification;
 
-use graphics::FramebufferInfo;
+pub use libboot_abi::BootInfo;
 
 pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const KERNEL_GIT_REV: &str = env!("NEODOS_GIT_REV");
 /// Product codename, kept separate from the exported version string.
 pub const KERNEL_CODENAME: &str = "The Rusty DOS Revival";
 
-const BOOTINFO_MAGIC: u32 = 0x4E444F53; // "NDOS" in ASCII
+/// Project release code (`0x00MMmmPP`). Informational only: boot compatibility
+/// is enforced through `libboot_abi::BOOT_ABI_VERSION` / `struct_size`, not
+/// this value.
 const KERNEL_VERSION_CODE: u32 = (57) << 8 | 0; // v0.57.0
 
-#[repr(C)]
-pub struct BootInfo {
-    pub magic: u32,           // must be 0x4E444F53
-    pub version: u32,         // bootloader version (0x00MMmmPP: major, minor, patch)
-    pub fb_info: FramebufferInfo,
-    pub memory_map_addr: u64,
-    pub memory_map_size: u64,
-    pub memory_map_desc_size: u64,
-    pub memory_map_desc_version: u32,
-    pub fs_image_addr: u64,
-    pub fs_image_size: u64,
-    pub acpi_rsdp_addr: u64,  // ACPI RSDP physical address (0 if not found)
+/// Kernel's required boot ABI marker. The bootloader reads this ELF section
+/// (`.neodos.boot`) and rejects an incompatible kernel before jumping to it.
+#[used]
+#[link_section = ".neodos.boot"]
+static KERNEL_BOOT_ABI_MARKER: libboot_abi::BootAbiMarker = libboot_abi::KERNEL_BOOT_MARKER;
+
+#[cold]
+fn reject_boot_abi(err: libboot_abi::BootAbiError) -> ! {
+    // Too early for the logging subsystem: signal via distinct keyboard LEDs
+    // and raw serial, then halt without touching any BootInfo field.
+    drivers::ps2::set_leds(err.led_pattern());
+    arch::x64::init_serial();
+    raw_serial_println!(
+        "[BOOT] FATAL: incompatible BootInfo header: {:?} (expected magic={:#010x} abi={} struct_size={})",
+        err,
+        libboot_abi::BOOTINFO_MAGIC,
+        libboot_abi::BOOT_ABI_VERSION,
+        libboot_abi::BOOTINFO_STRUCT_SIZE
+    );
+    hal::disable_interrupts();
+    hal::halt();
 }
 
 #[no_mangle]
@@ -109,11 +120,15 @@ pub struct BootInfo {
 /// # Safety
 ///
 /// This function is called directly by the bootloader after exiting UEFI boot services.
-/// It must only be called once, with a valid `BootInfo` pointer provided by the bootloader.
-/// The caller must ensure that the boot info structure is correctly initialized and that
-/// the system is in a state suitable for kernel initialization (long mode enabled, page
-/// tables set up, etc.).
-pub unsafe extern "sysv64" fn rust_start(boot_info: &BootInfo) -> ! {
+/// It must only be called once, with a `BootInfo` pointer provided by the bootloader.
+/// The caller must ensure the boot info structure is readable and the system is in a
+/// state suitable for kernel initialization (long mode enabled, page tables set up, etc.).
+/// Only the stable header is validated before any remaining field is read.
+pub unsafe extern "sysv64" fn rust_start(boot_info_ptr: *const BootInfo) -> ! {
+    let boot_info = match libboot_abi::validate_boot_ptr(boot_info_ptr) {
+        Ok(info) => info,
+        Err(err) => reject_boot_abi(err),
+    };
     boot::init(boot_info)
 }
 #[panic_handler]

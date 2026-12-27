@@ -24,14 +24,18 @@ UEFI Firmware (OVMF)
        ↓
 NeoDOS Bootloader (UEFI application)
   - initializes UEFI services + logging
-  - initializes GOP framebuffer info
-  - loads `kernel.elf` from the ESP (FAT32 partition)
+  - initializes GOP framebuffer info (validated RGB/BGR, BltOnly/Bitmask rejected)
+  - loads `kernel.elf` from the ESP (FAT32 partition) and validates its
+    `.neodos.boot` boot ABI marker before loading/jumping
   - loads ELF PT_LOAD segments into memory
   - loads NeoDOS FS image into memory (RAM disk)
+  - reads optional `boot.cfg` (max 4096 bytes, warning + defaults on errors)
   - calls ExitBootServices and captures the final UEFI memory map
-  - calls the kernel entry point as: extern "sysv64" fn(&BootInfo) -> !
+  - calls the kernel entry point as: extern "sysv64" fn(*const BootInfo) -> !
        ↓
 NeoDOS Kernel (x86_64-unknown-none)
+  - entry: validate BootInfo header (magic, boot ABI version, struct_size) from
+    the raw pointer before reading any other field; halt with LED/serial on mismatch
   - graphics init + RAM disk + serial + VGA console
   - CPU structures (GDT/IDT/MSI/PIC)
   - timers: HPET (ACPI, includes ACPI power init: RSDP→FADT→S5/reset) → APIC timer
@@ -130,17 +134,36 @@ The bootloader loads the NeoDOS filesystem image into memory (as a raw byte buff
 
 ## Boot ABI (`BootInfo`)
 
-The bootloader passes a pointer to a `BootInfo` struct using the System V AMD64 ABI:
+The boot ABI types and validation live in the shared `no_std` crate
+`libboot-abi` (`libboot-abi/src/lib.rs`); both the bootloader and the kernel
+depend on it as a path dependency (no duplicated structs).
 
-- `RDI` = `&BootInfo` (first argument)
+The bootloader passes a pointer to `BootInfo` using the System V AMD64 ABI:
 
-`BootInfo` contains:
+- `RDI` = `*const BootInfo`
+
+`BootInfo` (120 bytes for `BOOT_ABI_VERSION = 2`, align 8) starts with a stable
+16-byte `BootHeader`:
 
 - `magic: u32` — must be `0x4E444F53` ("NDOS")
-- `version: u32` — bootloader version code (`0x00MMmmPP`)
-- GOP framebuffer info (base, size, width/height/stride)
+- `abi_version: u32` — `BOOT_ABI_VERSION = 2` (binary layout contract)
+- `struct_size: u32` — `BOOTINFO_STRUCT_SIZE = 120` (must match `size_of`)
+- `release_version: u32` — product release code (`0x00MMmmPP`), informational only
+
+Remaining fields:
+
+- `fb_info: FramebufferInfo` (48 bytes: base, size, width, height, stride, bpp, format, flags)
 - raw pointer to the final UEFI memory map buffer plus its metadata (`size`, `desc_size`, `desc_version`)
 - `fs_image_addr: u64` / `fs_image_size: u64` — RAM disk buffer location
+- `acpi_rsdp_addr: u64` — ACPI RSDP (0 if not found)
+
+`rust_start` validates magic, boot ABI version and `struct_size` from the raw
+header before creating a `&BootInfo` or reading any other field; an incompatible
+layout is rejected with a distinct LED code, raw serial diagnostic and halt. A
+release-version mismatch is only logged as a warning. The bootloader also
+validates the kernel's required `.neodos.boot` marker (`magic = "NDOSABI\0"`,
+ABI version, struct size) from the ELF section table before jumping, so an old
+kernel is rejected before execution.
 
 The memory map buffer is intentionally leaked by the bootloader after `ExitBootServices` so the kernel can read it.
 

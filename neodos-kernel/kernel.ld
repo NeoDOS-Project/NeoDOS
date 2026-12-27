@@ -10,7 +10,11 @@ SECTIONS
         *(.rodata*)
     }
     __kernel_text_end = .;
-    
+
+    .neodos.boot : {
+        KEEP(*(.neodos.boot))
+    }
+
     .data : {
         *(.data*)
     }
