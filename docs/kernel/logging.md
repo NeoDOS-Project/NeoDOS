@@ -99,7 +99,7 @@ kinfo!(LogSubsys::Net, "NIC {} inicializada", nic_id);
 - **Ejemplos:**
 
   ```rust
-  kwarn!(LogSubsys::Kernel, "Version mismatch: bootloader v{:x}, kernel v{:x}");
+  kwarn!(LogSubsys::Kernel, "Release version mismatch (informational): bootloader v{:x}, kernel v{:x}");
   kwarn!(LogSubsys::Boot, "No APs detected (single CPU mode)");
   kwarn!(LogSubsys::Driver, "Driver {} faulted, continuing without it", name);
   ```

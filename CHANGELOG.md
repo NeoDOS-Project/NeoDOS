@@ -2,6 +2,28 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## Unreleased
+
+### Boot
+
+- **Boot ABI v2 con cabecera validada y marcador ELF (#1139).** Nuevo crate
+  `no_std` compartido `libboot-abi` como única fuente de verdad de `BootInfo`
+  (120 bytes), `FramebufferInfo` (48 bytes), constantes y validación, con
+  aserciones compile-time y tests host. `BootInfo` empieza por `BootHeader`
+  (magic, `BOOT_ABI_VERSION = 2`, `struct_size`, release informativo); el kernel
+  valida la cabecera desde el puntero crudo antes de leer el resto y rechaza
+  layouts incompatibles con LEDs/serial; el bootloader valida el marcador
+  `.neodos.boot` del kernel antes del salto. `abi/kernel-abi.json` incluye
+  `abi.boot`.
+- **GOP robusto y fallback de handles (#1140).** `extract_fb_from_gop` valida
+  formato (`Rgb`/`Bgr`), dimensiones, `stride`, overflow, base y capacidad antes
+  de llamar a `frame_buffer()` (nunca en `BltOnly`); `find_handles` se ejecuta
+  aunque falle `get_handle_for_protocol`, manteniendo `GetProtocol`.
+- **`boot.cfg` acotado y splash con asignación fallible (#1145).** `boot.cfg`
+  opcional con límite de 4096 bytes, rechazo seguro de no regulares, lectura
+  acotada/asignación fallible y parser host-testeado en `libboot-abi` con
+  fallback a defaults; el buffer del logo usa `try_reserve_exact`.
+
 ## v0.57.0 — 2026-12-27
 
 ### NeoDOS v0.57.0 — Kernel Foundation

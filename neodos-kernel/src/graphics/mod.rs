@@ -2,54 +2,12 @@
 
 pub mod font;
 
-pub const FB_FORMAT_RGB: u8 = 0;
-pub const FB_FORMAT_BGR: u8 = 1;
-
-/// `FramebufferInfo.flags` bit: the bootloader drew the splash and the kernel
-/// must preserve it until the interactive UI dismisses it.
-pub const FB_FLAG_SPLASH_ACTIVE: u8 = 1 << 0;
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FramebufferInfo {
-    pub base_address: u64,
-    pub size: usize,
-    pub width: usize,
-    pub height: usize,
-    pub stride: usize,
-    /// Bits per pixel; the renderer supports 32-bpp GOP Rgb/Bgr modes.
-    pub bpp: u8,
-    /// 0 = Rgb, 1 = Bgr.
-    pub format: u8,
-    /// Boot hand-off flags (bit0 = splash active); layout-compatible with the
-    /// former reserved bytes so the BootInfo ABI size is unchanged.
-    pub flags: u8,
-    pub _reserved: [u8; 5],
-}
-
-impl FramebufferInfo {
-    /// True when the surface is a supported 32-bpp layout whose complete
-    /// stride × height × 4-byte buffer fits inside `size` (#1024).
-    pub fn is_valid(&self) -> bool {
-        if self.base_address == 0 || self.width == 0 || self.height == 0 {
-            return false;
-        }
-        if self.bpp != 32 || (self.format != FB_FORMAT_RGB && self.format != FB_FORMAT_BGR) {
-            return false;
-        }
-        if self.stride < self.width {
-            return false;
-        }
-        match self
-            .stride
-            .checked_mul(self.height)
-            .and_then(|pixels| pixels.checked_mul(4))
-        {
-            Some(bytes) => bytes <= self.size,
-            None => false,
-        }
-    }
-}
+// FramebufferInfo and its format/flags constants are shared with the UEFI
+// bootloader through `libboot-abi` (single source of truth). Keep the
+// historical `crate::graphics::{FramebufferInfo, FB_FORMAT_*, FB_FLAG_*}` paths.
+pub use libboot_abi::{
+    FramebufferInfo, FB_FLAG_SPLASH_ACTIVE, FB_FORMAT_BGR, FB_FORMAT_RGB,
+};
 
 pub struct Renderer {
     pub fb: FramebufferInfo,

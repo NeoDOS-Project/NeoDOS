@@ -6,7 +6,7 @@
 
 pub mod abi_freeze;
 use crate::*;
-use crate::{BootInfo, BOOTINFO_MAGIC, KERNEL_CODENAME, KERNEL_GIT_REV, KERNEL_VERSION, KERNEL_VERSION_CODE};
+use crate::{BootInfo, KERNEL_CODENAME, KERNEL_GIT_REV, KERNEL_VERSION, KERNEL_VERSION_CODE};
 use crate::fs::fat32::Fat32Driver;
 use crate::fs::vfs::gpt;
 use crate::fs::neodos_v2::NeoDosFsV2;
@@ -99,12 +99,8 @@ pub(crate) fn load_boot_program(
 }
 
 pub unsafe fn init(boot_info: &BootInfo) -> ! {
-    // 0. Verify boot info magic and version
-    if boot_info.magic != BOOTINFO_MAGIC {
-        // Too early for serial — signal via keyboard LEDs
-        drivers::ps2::set_leds(0b001); // Scroll Lock ON = boot magic mismatch
-        crate::hal::halt();
-    }
+    // Phase 0 (magic, boot ABI version and struct size validation) already ran
+    // in `rust_start()` against the raw header before this reference existed.
 
     // 1. Initialize Graphics Renderer
     graphics::init(boot_info.fb_info);
@@ -122,13 +118,25 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     boot_benchmark::mark(boot_benchmark::BootStage::KernelEntry);
     boot_benchmark::watchdog_arm();
 
-    // Check bootloader version compatibility
-    let bootloader_version = boot_info.version;
-    if bootloader_version != KERNEL_VERSION_CODE {
-        kwarn!(LogSubsys::Kernel, "Version mismatch: bootloader v{:x}, kernel v{:x}",
-            bootloader_version, KERNEL_VERSION_CODE);
+    // Product release version is informational only; ABI compatibility was
+    // already enforced at entry (magic, boot ABI version, struct_size).
+    let bootloader_release = boot_info.header.release_version;
+    if bootloader_release != KERNEL_VERSION_CODE {
+        kwarn!(
+            LogSubsys::Kernel,
+            "Release version mismatch (informational): bootloader v{:x}, kernel v{:x}; boot ABI v{} accepted",
+            bootloader_release,
+            KERNEL_VERSION_CODE,
+            boot_info.header.abi_version
+        );
     } else {
-        kinfo!(LogSubsys::Kernel, "Bootloader version: v{} (compatible)", env!("CARGO_PKG_VERSION"));
+        kinfo!(
+            LogSubsys::Kernel,
+            "Bootloader release v{} compatible (boot ABI v{}, struct {} bytes)",
+            env!("CARGO_PKG_VERSION"),
+            boot_info.header.abi_version,
+            boot_info.header.struct_size
+        );
     }
 
     kinfo!(LogSubsys::Kernel, "Graphics initialized: {}x{}", boot_info.fb_info.width, boot_info.fb_info.height);
@@ -1012,7 +1020,54 @@ fn bench_config_from_registry() -> Option<(bool, bool)> {
 }
 
 pub fn register_boot_tests() {
-    use crate::{test_case, test_true};
+    use crate::{test_case, test_eq, test_true};
+
+    test_case!("boot_abi_header_validates_before_reading_fields", {
+        let valid = BootInfo {
+            header: libboot_abi::BootHeader::current(KERNEL_VERSION_CODE),
+            fb_info: libboot_abi::NO_GOP_FALLBACK,
+            memory_map_addr: 0,
+            memory_map_size: 0,
+            memory_map_desc_size: 0,
+            memory_map_desc_version: 0,
+            _reserved0: 0,
+            fs_image_addr: 0,
+            fs_image_size: 0,
+            acpi_rsdp_addr: 0,
+        };
+        let ptr = &valid as *const BootInfo;
+        let ok = unsafe { libboot_abi::validate_boot_ptr(ptr) }.is_ok();
+        test_true!(ok);
+        test_true!(unsafe { libboot_abi::validate_boot_ptr(core::ptr::null()) }.is_err());
+
+        let mut bad_magic = valid;
+        bad_magic.header.magic = 0;
+        bad_magic.header.abi_version = 999;
+        test_true!(matches!(
+            unsafe { libboot_abi::validate_boot_ptr(&bad_magic as *const BootInfo) },
+            Err(libboot_abi::BootAbiError::BadMagic { .. })
+        ));
+
+        let mut bad_ver = valid;
+        bad_ver.header.abi_version = libboot_abi::BOOT_ABI_VERSION + 1;
+        test_true!(matches!(
+            unsafe { libboot_abi::validate_boot_ptr(&bad_ver as *const BootInfo) },
+            Err(libboot_abi::BootAbiError::UnsupportedAbiVersion { .. })
+        ));
+
+        let mut bad_size = valid;
+        bad_size.header.struct_size = 104;
+        test_true!(matches!(
+            unsafe { libboot_abi::validate_boot_ptr(&bad_size as *const BootInfo) },
+            Err(libboot_abi::BootAbiError::UnexpectedStructSize { .. })
+        ));
+
+        let mut other_release = valid;
+        other_release.header.release_version = 0x1234;
+        test_true!(unsafe { libboot_abi::validate_boot_ptr(&other_release as *const BootInfo) }.is_ok());
+        test_eq!(core::mem::size_of::<BootInfo>(), libboot_abi::BOOTINFO_STRUCT_SIZE as usize);
+        test_eq!(core::mem::size_of::<crate::graphics::FramebufferInfo>(), libboot_abi::FRAMEBUFFER_INFO_SIZE as usize);
+    });
 
     test_case!("boot_fallback_loads_neoshell_without_neoinit", {
         if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }

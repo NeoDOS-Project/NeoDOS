@@ -127,6 +127,18 @@ traversal) MUST evaluate `SeAccessCheck` before acting. `security_id = 0` uses
 the safe default descriptor; it is never a bypass. New files receive an owner
 descriptor from the creating token.
 
+**INV-14. BOOT ABI IS SHARED, HEADER-VALIDATED AND VERSIONED SEPARATELY.**
+`BootInfo`, `FramebufferInfo`, their constants and layout assertions MUST live
+only in `libboot-abi`. `BootInfo` MUST start with the stable `BootHeader`
+(magic, `BOOT_ABI_VERSION`, `BOOTINFO_STRUCT_SIZE`, informational release
+version). The kernel entry MUST validate magic, boot ABI version and
+`struct_size` from the raw header BEFORE forming a reference or reading any
+other field; incompatible layouts MUST halt with a distinct diagnostic and MUST
+NOT be interpreted as the current struct. The bootloader MUST validate the
+kernel ELF `.neodos.boot` marker before jumping. The boot ABI version MUST be
+bumped on incompatible layout changes and MUST remain independent from the
+project release version (release mismatch is informational only).
+
 ---
 
 ## 3. Kernel Contract
@@ -136,6 +148,8 @@ descriptor from the creating token.
 The kernel boot sequence is a strict linear pipeline of phases:
 
 ```text
+PHASE 0     Entry validation: read only BootHeader, verify magic/BOOT_ABI_VERSION/
+            BOOTINFO_STRUCT_SIZE before reading any other BootInfo field
 PHASE 1     Graphics init (preserve bootloader splash flag) + serial init, GDT, IDT (early exceptions)
 PHASE 2     CPU structures: IDT, MSI, PIC remap, HPET/PIT/APIC timer
 PHASE 2.3   PCIe ECAM: read MCFG, map MMIO as UC-, activate ECAM (after heap + pagetables)
@@ -988,6 +1002,7 @@ The following changes are ALWAYS breaking (MAJOR bump):
 | Memory layout | Change base address of a registered region |
 | Process states | Add/remove states or transition rules |
 | Boot phases | Reorder, remove, or add mandatory phases between existing ones |
+| Boot ABI (`BootInfo`/`FramebufferInfo`) | Change field layout/size without bumping `BOOT_ABI_VERSION`/`BOOTINFO_STRUCT_SIZE` |
 
 **Rule 16.2.1**: Breaking changes MUST be documented in `CHANGELOG.md` with a `### Breaking`
 header.
