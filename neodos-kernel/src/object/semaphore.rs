@@ -47,19 +47,32 @@ impl SemaphoreManager {
         self.semaphores.free(sem_id as usize);
     }
 
-    pub fn release(&mut self, sem_id: u32, release_count: i32) -> bool {
+    /// Release permits and return `(ok, permits_to_wake)`.  Never calls
+    /// `kwait_wake` while holding SEMAPHORE_MANAGER (avoids #957 AB-BA with
+    /// SCHEDULER -> SEMAPHORE_MANAGER in process teardown).
+    pub fn release_prepare(&mut self, sem_id: u32, release_count: i32) -> (bool, u32) {
         if release_count <= 0 {
-            return false;
+            return (false, 0);
         }
         if let Some(s) = self.semaphores.get_mut(sem_id as usize) {
             let was_zero = s.count == 0;
             s.count = (s.count + release_count).min(s.max_count);
-            if was_zero && s.count > 0 {
-                kwait::kwait_wake(&WaitReason::Semaphore { sem_id });
-            }
-            return true;
+            let permits = if was_zero && s.count > 0 { s.count as u32 } else { 0 };
+            return (true, permits);
         }
-        false
+        (false, 0)
+    }
+
+    /// Consume permits transferred to woken waiters.
+    pub fn consume_woken(&mut self, sem_id: u32, woken: u32) {
+        if let Some(s) = self.semaphores.get_mut(sem_id as usize) {
+            s.count = s.count.saturating_sub(woken as i32).max(0);
+        }
+    }
+
+    /// State-only release kept for local unit tests (no scheduler wakeups).
+    pub fn release(&mut self, sem_id: u32, release_count: i32) -> bool {
+        self.release_prepare(sem_id, release_count).0
     }
 
     pub fn wait_decrement(&mut self, sem_id: u32) -> bool {
@@ -85,34 +98,49 @@ impl SemaphoreManager {
 
 static SEMAPHORE_MANAGER: Mutex<SemaphoreManager> = Mutex::new(SemaphoreManager::new());
 
+/// Access SEMAPHORE_MANAGER through the lock-order checker.  Wakeups run
+/// after this helper returns and releases the manager lock (#957).
+fn with_semaphore<R>(f: impl FnOnce(&mut SemaphoreManager) -> R) -> R {
+    let _order = crate::lock_order::Guard::new(crate::lock_order::SEMAPHORE_MANAGER);
+    f(&mut SEMAPHORE_MANAGER.lock())
+}
+
 pub struct SemaphoreObOps;
 
 impl ObOperations for SemaphoreObOps {
     fn on_destroy(&self, _id: ObId, native_id: u64) {
-        SEMAPHORE_MANAGER.lock().free(native_id as u32);
+        with_semaphore(|m| m.free(native_id as u32));
     }
 }
 
 pub static SEMAPHORE_OPS: SemaphoreObOps = SemaphoreObOps;
 
 pub fn alloc_semaphore(ob_id: ObId, initial_count: i32, max_count: i32) -> Result<u32, ObError> {
-    SEMAPHORE_MANAGER.lock().alloc(ob_id, initial_count, max_count)
+    with_semaphore(|m| m.alloc(ob_id, initial_count, max_count))
 }
 
 pub fn free_semaphore(sem_id: u32) {
-    SEMAPHORE_MANAGER.lock().free(sem_id);
+    with_semaphore(|m| m.free(sem_id));
 }
 
 pub fn release_semaphore(sem_id: u32, release_count: i32) -> bool {
-    SEMAPHORE_MANAGER.lock().release(sem_id, release_count)
+    let (ok, permits) = with_semaphore(|m| m.release_prepare(sem_id, release_count));
+    if !ok || permits == 0 {
+        return ok;
+    }
+    let woken = kwait::kwait_wake_n(&WaitReason::Semaphore { sem_id }, permits);
+    if woken > 0 {
+        with_semaphore(|m| m.consume_woken(sem_id, woken));
+    }
+    ok
 }
 
 pub fn try_wait_semaphore(sem_id: u32) -> bool {
-    SEMAPHORE_MANAGER.lock().wait_decrement(sem_id)
+    with_semaphore(|m| m.wait_decrement(sem_id))
 }
 
 pub fn get_semaphore_count(sem_id: u32) -> i32 {
-    SEMAPHORE_MANAGER.lock().get_count(sem_id)
+    with_semaphore(|m| m.get_count(sem_id))
 }
 
 pub fn register_semaphore_tests() {

@@ -62,7 +62,7 @@ static AP_STARTUP_LOCK: Mutex<()> = Mutex::new(());
 /// Number of APs that have finished initialization.
 static AP_READY_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// Total CPUs (BSP + APs) after SMP init.
+/// Number of operational CPUs (same truth as `cpu_local::cpu_count()`).
 static TOTAL_CPUS: AtomicU32 = AtomicU32::new(1); // BSP counts as 1
 
 /// CPU count advertised by the MADT (0 when the MADT was unavailable).
@@ -259,7 +259,7 @@ core::arch::global_asm!(
     // ── Shared data (filled by BSP before sending SIPI) ──
     ".align 8",
     "ap_stack_table:",
-    ".zero 16 * 4",                        // 32-bit stack pointers, indexed by APIC ID
+    ".zero 256 * 4",                       // 32-bit stack pointers, indexed by 8-bit APIC ID
     "ap_pml4_ptr:",
     ".8byte 0",
     "ap_entry_ptr:",
@@ -379,7 +379,7 @@ pub extern "sysv64" fn ap_entry(stack_top: u64) -> ! {
     let my_cpu: usize = unsafe {
         let mut found: Option<usize> = None;
         for (i, &id) in AP_APIC_IDS.iter().enumerate().take(MAX_CPUS).skip(1) {
-            if id == my_apic && id != 0 {
+            if id == my_apic {
                 found = Some(i);
                 break;
             }
@@ -392,10 +392,13 @@ pub extern "sysv64" fn ap_entry(stack_top: u64) -> ! {
                 AP_APIC_IDS[idx] = my_apic;
                 idx
             } else {
-                1
+                MAX_CPUS
             }
         }
     };
+    if my_cpu >= MAX_CPUS {
+        loop { unsafe { crate::hal::raw::raw_hlt_once(); } }
+    }
 
     // Marker 'D' before GS
     unsafe { core::arch::asm!("mov dx, 0x3F8; mov al, 0x44; out dx, al", out("dx") _, out("al") _, options(nomem, nostack)); } // 'D'
@@ -490,14 +493,10 @@ pub extern "sysv64" fn ap_entry(stack_top: u64) -> ! {
     if !apic_timer_hook() {
         loop { unsafe { crate::hal::raw::raw_hlt_once(); } }
     }
-    // The AP only self-registers as online after GDT/IDT, PML4, idle Kthread
-    // and APIC timer are ready. `cpu_local::mark_cpu_online` is monotonic, so
-    // APs finishing out of order can never shrink CPU_COUNT (#950).
-    cpu_local_mod::mark_cpu_online(my_cpu as u32);
     // Do NOT enable interrupts here: `ap_enter_idle` installs the per-CPU
-    // current thread and iretqs into `idle_task` with RFLAGS.IF=1. Enabling
-    // them earlier let a timer IRQ run on the ap_entry stack with a null
-    // current_thread, corrupting the AP frame (rip into the stack) (#844).
+    // current thread and iretqs into `idle_task` with RFLAGS.IF=1. The AP
+    // marks itself online at the top of `idle_task`, after the idle frame,
+    // KPRCB identity and IF=1 are live (#950 D950-4).
     unsafe { ap_enter_idle(idle_ptr) }
 }
 
@@ -593,25 +592,39 @@ unsafe fn restore_trampoline() {
 /// # Safety
 /// Must be called after copy_trampoline(). Stacks must be below 4 GiB (the
 /// trampoline loads 32-bit stack pointers in protected mode).
-unsafe fn patch_trampoline(pml4_ptr: u64, entry_ptr: u64) {
+unsafe fn patch_trampoline(pml4_ptr: u64, entry_ptr: u64) -> bool {
     let base = AP_TRAMPOLINE_ADDR;
 
-    // Per-AP stack table, indexed by APIC ID (32-bit entries; stacks < 4 GiB).
+    // Per-AP stack table, indexed by the real 8-bit APIC ID (32-bit entries;
+    // stacks < 4 GiB).  IDs > 0xFF cannot be represented by the xAPIC ID
+    // register read in the real-mode trampoline, so fail bring-up instead of
+    // truncating/colliding stacks (#950 D950-3).
     let table_offset = (ap_stack_table as *const () as usize) - (ap_trampoline_start as *const () as usize);
     let pml4_offset = (ap_pml4_ptr as *const () as usize) - (ap_trampoline_start as *const () as usize);
     let entry_offset = (ap_entry_ptr as *const () as usize) - (ap_trampoline_start as *const () as usize);
+    let mut valid = true;
 
     for cpu in 0..MAX_CPUS {
         let stack = AP_STACK_PTRS[cpu];
         if stack == 0 { continue; }
         let apic = AP_APIC_IDS[cpu];
-        let idx = (apic as usize) & (MAX_CPUS - 1);
+        if apic == u32::MAX { continue; } // unused logical slot
+        if apic > 0xFF {
+            crate::serial_println!("[SMP] APIC ID {} for cpu {} exceeds xAPIC 8-bit range", apic, cpu);
+            valid = false;
+            continue;
+        }
+        let idx = apic as usize;
         let slot = (base + table_offset as u64 + (idx * core::mem::size_of::<u32>()) as u64) as *mut u32;
         core::ptr::write_volatile(slot, stack as u32);
+    }
+    if !valid {
+        return false;
     }
 
     *((base + pml4_offset as u64) as *mut u64) = pml4_ptr;
     *((base + entry_offset as u64) as *mut u64) = entry_ptr;
+    true
 }
 
 /// Quick check if APs might be present.
@@ -682,14 +695,6 @@ pub fn bsp_apic_id() -> u32 {
     unsafe { AP_APIC_IDS[0] }
 }
 
-/// Main SMP initialization function.
-///
-/// Called by BSP during boot after heap and physical memory are ready.
-/// Returns the total number of CPUs (BSP + APs).
-pub fn init_smp() -> usize {
-    init_smp_with_ids(&[])
-}
-
 /// Wait until `ready` reaches the expected AP count (or exceeds zero when the
 /// expected count is unknown).  Returns `(last_count, reached)`; the poll
 /// callback is injectable so the late-AP and missing-AP paths can be unit
@@ -713,9 +718,21 @@ fn wait_for_ready_count<F: FnMut()>(
     }
 }
 
-/// Record a CPU coming online in TOTAL_CPUS (monotonic; used by AP self-mark).
+/// Record the operational online CPU count in TOTAL_CPUS (monotonic; the
+/// bitmap `ONLINE_MASK` is the source of truth).
 pub fn note_cpu_online_count(count: u32) {
     TOTAL_CPUS.fetch_max(count, Ordering::SeqCst);
+}
+
+/// Pure highest online logical CPU id + 1 for an online bitmap (distinct from
+/// the operational count when a middle CPU is missing).
+pub fn online_index_bound(mask: u64) -> u32 {
+    if mask == 0 { 0 } else { 64 - mask.leading_zeros() }
+}
+
+/// Pure operational count for an online bitmap.
+pub fn total_cpus_for_mask(mask: u64) -> u32 {
+    mask.count_ones()
 }
 
 /// Wait until `cpu_local::cpu_count()` reaches `target` or the timeout expires
@@ -732,10 +749,7 @@ pub fn wait_for_online_cpus(target: u32, max_attempts: u32) -> u32 {
     }
 }
 
-/// Pure expected online count update used by tests (monotonic fetch_max).
-pub fn next_total_cpus(current: u32, cpu_id: u32) -> u32 {
-    current.max(cpu_id.saturating_add(1))
-}
+
 
 /// Like [`init_smp`] but seeds logical-CPU APIC IDs from the MADT list.  This
 /// removes the QEMU-specific assumption that APIC IDs are linear and BSP=0.
@@ -772,6 +786,8 @@ pub fn init_smp_with_ids(madt_ids: &[u32]) -> usize {
                 AP_KPRCB_PTRS[cpu] = p;
                 AP_APIC_IDS[cpu] = if cpu < ordered_count {
                     ordered[cpu]
+                } else if expected_known {
+                    u32::MAX // not advertised by MADT; never launch a stack
                 } else {
                     bsp_apic.wrapping_add(cpu as u32)
                 };
@@ -851,8 +867,20 @@ pub fn init_smp_with_ids(madt_ids: &[u32]) -> usize {
     unsafe {
         let stack_for_ap1 = AP_STACK_PTRS[1];
         if stack_for_ap1 != 0 {
-            patch_trampoline(pml4_phys, ap_entry_ptr);
-            crate::serial_println!("[SMP] patch_trampoline pml4=0x{:x} entry=0x{:x} (per-AP stacks)", pml4_phys, ap_entry_ptr);
+            if patch_trampoline(pml4_phys, ap_entry_ptr) {
+                crate::serial_println!("[SMP] patch_trampoline pml4=0x{:x} entry=0x{:x} (per-AP stacks)", pml4_phys, ap_entry_ptr);
+            } else {
+                kerror!(crate::log::LogSubsys::Boot,
+                    "Unsupported APIC topology for xAPIC trampoline; continuing single CPU");
+                for slot in AP_STACK_PTRS.iter_mut() {
+                    if *slot != 0 {
+                        crate::memory::free_frames(*slot - AP_STACK_SIZE as u64, 2);
+                        *slot = 0;
+                    }
+                }
+                TOTAL_CPUS.store(1, Ordering::SeqCst);
+                return 1;
+            }
         } else {
             crate::serial_println!("[SMP] ERROR no stack for AP1");
         }
@@ -986,11 +1014,17 @@ pub fn register_smp_tests() {
     });
 
     crate::testing::register("smp_online_count_is_monotonic", || {
-        // Out-of-order AP completion must never lower either counter.
+        // Monotonic id helper and bitmap-derived counts must stay distinct:
+        // online {0,2,3} has count=3 but logical id bound=4.
         crate::test_eq!(cpu_local_mod::next_online_count(1, 3), 4);
         crate::test_eq!(cpu_local_mod::next_online_count(4, 1), 4);
-        crate::test_eq!(next_total_cpus(2, 1), 2);
-        crate::test_eq!(next_total_cpus(2, 4), 5);
+        crate::test_eq!(cpu_local_mod::count_online(0b1011), 3);
+        crate::test_eq!(total_cpus_for_mask(0b1011), 3);
+        crate::test_eq!(cpu_local_mod::index_bound(0b1011), 4);
+        crate::test_eq!(online_index_bound(0b1011), 4);
+        crate::test_eq!(online_index_bound(0), 0);
+        crate::test_eq!(cpu_local_mod::cpu_count(), cpu_local_mod::online_mask().count_ones());
+        crate::test_eq!(total_cpus() as u32, cpu_local_mod::cpu_count());
         Ok(())
     });
 
@@ -1033,11 +1067,15 @@ pub fn register_smp_tests() {
         let expected = expected_cpus();
         if expected != 0 {
             crate::test_eq!(cpu_local_mod::cpu_count(), expected);
+            crate::test_eq!(cpu_local_mod::online_mask(), (1u64 << expected) - 1);
             crate::test_eq!(total_cpus() as u32, expected);
+            crate::test_eq!(cpu_local_mod::online_index_bound(), expected);
             for cpu in 0..expected as usize {
+                crate::test_true!(cpu_local_mod::cpu_is_online(cpu));
                 crate::test_true!(cpu_local_mod::kprcb_page(cpu).is_some());
                 crate::test_true!(cpu_local_mod::apic_id(cpu).is_some());
             }
+            crate::test_true!(!cpu_local_mod::cpu_is_online(expected as usize));
         }
         Ok(())
     });

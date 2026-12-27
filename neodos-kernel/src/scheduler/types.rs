@@ -309,6 +309,9 @@ pub struct Eprocess {
     pub mmap_next: u64,
     pub thread_count: u32,
     pub exit_code: i64,
+    /// True while a forced kill is waiting for the victim CPU(s) to leave the
+    /// process before death becomes visible to waiters/Service Manager (#945).
+    pub kill_pending: bool,
     pub obj_id: Option<ObId>,
     pub ob_id: Option<ObId>,
     pub address_space: crate::memory::address_space::AddressSpace,

@@ -369,6 +369,9 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         } else {
             kerror!(LogSubsys::Ioapic, "Boot route check FAIL: IOAPIC destination mismatch");
         }
+        // #997: route HPET timer 0 as an NMI watchdog now that the IOAPIC is
+        // active and the APIC timer owns the kernel tick.
+        crate::watchdog::init_nmi_source();
     } else {
         println!("[!] I/O APIC not found, using legacy PIC");
     }
@@ -649,6 +652,7 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     nxl::init_nxl_region();
     drivers::hotreload::init_hot_reload();
     crate::syscall::set_driver_unload_hook(crate::drivers::hotreload::unload_driver);
+    crate::syscall::set_driver_unload_by_id_hook(crate::drivers::hotreload::unload_driver_by_id);
     crate::drivers::nem::loader::hst::set_wake_hook(crate::syscall::wake_blocked_readers);
     nxl::load_nxl();
 

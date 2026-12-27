@@ -712,9 +712,10 @@ fn tevent_smp_dispatch_serialized() -> Result<(), &'static str> {
         c.store(0, Ordering::Relaxed);
     }
 
-    let cpus = crate::arch::x64::cpu_local::cpu_count().max(1) as u64;
-    test_true!(cpus <= EB_SMP_MAX_CPUS as u64);
-    let mask = (1u64 << cpus) - 1;
+    let online = crate::arch::x64::cpu_local::online_mask();
+    let cpus = online.count_ones() as u64;
+    test_true!(cpus > 0 && cpus <= EB_SMP_MAX_CPUS as u64);
+    let mask = online;
     let loops = EB_SMP_LOOPS;
 
     crate::scheduler::SCHED_TEST_MODE.store(true, Ordering::Relaxed);
@@ -738,13 +739,17 @@ fn tevent_smp_dispatch_serialized() -> Result<(), &'static str> {
     test_eq!(pushed, loops * cpus);
     test_eq!(handled, pushed);
     // Every accepted event must be handled exactly once: count each unique
-    // per-CPU/iteration id and reject both duplicates and losses.
-    let total = (loops * cpus) as usize;
-    for idx in 0..total {
-        test_eq!(EB_SMP_COUNTS[idx].load(Ordering::Relaxed), 1);
-    }
-    for idx in total..EB_SMP_COUNTS.len() {
-        test_eq!(EB_SMP_COUNTS[idx].load(Ordering::Relaxed), 0);
+    // per-CPU/iteration id and reject both duplicates and losses.  Walk the
+    // online bitmap so a non-contiguous CPU set is also checked correctly.
+    for cpu in 0..EB_SMP_MAX_CPUS {
+        let is_online = (online & (1u64 << cpu)) != 0;
+        for i in 0..loops as usize {
+            let idx = cpu * loops as usize + i;
+            test_eq!(
+                EB_SMP_COUNTS[idx].load(Ordering::Relaxed),
+                if is_online { 1 } else { 0 }
+            );
+        }
     }
     test_true!(EB_SMP_BUS.unregister_handler(eb_smp_handler));
     Ok(())
