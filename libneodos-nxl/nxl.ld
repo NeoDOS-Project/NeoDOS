@@ -1,21 +1,30 @@
 ENTRY(nxl_entry)
 SECTIONS
 {
-    /* Single LOAD segment: export table first, then code */
+    /* Fixed-base NXL: export table must stay at the slot base. */
     . = 0x1e000000;
-    __nxl_start = .;
 
     .export_table : {
         KEEP(*(.export_table))
     }
 
+    .dynamic : {
+        *(.dynamic)
+    }
+
+    .got : {
+        *(.got)
+        *(.got.plt)
+    }
+
+    . = ALIGN(4096);
     .text : {
-        . = ALIGN(16);
         *(.text.entry)
         *(.text*)
         *(.rodata*)
     }
 
+    . = ALIGN(4096);
     .data : {
         *(.data*)
     }
@@ -25,5 +34,4 @@ SECTIONS
         *(COMMON)
     }
 
-    __nxl_end = .;
 }

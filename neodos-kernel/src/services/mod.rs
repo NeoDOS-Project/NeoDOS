@@ -43,11 +43,16 @@ struct PendingExits {
     len: usize,
 }
 
-static PENDING_EXITS: Mutex<PendingExits> = Mutex::new(PendingExits {
-    entries: [(0, 0); PENDING_EXIT_CAP],
-    head: 0,
-    len: 0,
-});
+// IRQ-safe mutex: terminate paths enqueue while interrupts are disabled and
+// notifications must never be dropped because of a transient contention
+// (#945 D945-6). The lock is only held to copy one entry, never across
+// scheduler/service-manager calls.
+static PENDING_EXITS: crate::hal::x64::irql::IfMutex<PendingExits> =
+    crate::hal::x64::irql::IfMutex::new(PendingExits {
+        entries: [(0, 0); PENDING_EXIT_CAP],
+        head: 0,
+        len: 0,
+    });
 static PENDING_EXIT_COUNT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
@@ -58,13 +63,12 @@ pub fn notify_process_exit(pid: u32, exit_code: i64) {
     if pid < 2 {
         return; // idle/kernel (0) and NeoInit (1) are never services
     }
-    if let Some(mut q) = PENDING_EXITS.try_lock() {
-        if q.len < PENDING_EXIT_CAP {
-            let idx = (q.head + q.len) % PENDING_EXIT_CAP;
-            q.entries[idx] = (pid, exit_code);
-            q.len += 1;
-            PENDING_EXIT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
-        }
+    let mut q = PENDING_EXITS.lock();
+    if q.len < PENDING_EXIT_CAP {
+        let idx = (q.head + q.len) % PENDING_EXIT_CAP;
+        q.entries[idx] = (pid, exit_code);
+        q.len += 1;
+        PENDING_EXIT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -88,19 +92,17 @@ pub fn process_pending_exits() {
         None => return,
     };
     loop {
-        let item = match PENDING_EXITS.try_lock() {
-            Some(mut q) => {
-                if q.len == 0 {
-                    None
-                } else {
-                    let e = q.entries[q.head];
-                    q.head = (q.head + 1) % PENDING_EXIT_CAP;
-                    q.len -= 1;
-                    PENDING_EXIT_COUNT.fetch_sub(1, core::sync::atomic::Ordering::Release);
-                    Some(e)
-                }
+        let item = {
+            let mut q = PENDING_EXITS.lock();
+            if q.len == 0 {
+                None
+            } else {
+                let e = q.entries[q.head];
+                q.head = (q.head + 1) % PENDING_EXIT_CAP;
+                q.len -= 1;
+                PENDING_EXIT_COUNT.fetch_sub(1, core::sync::atomic::Ordering::Release);
+                Some(e)
             }
-            None => None,
         };
         match item {
             Some((pid, code)) => {
@@ -129,11 +131,12 @@ struct PendingShutdowns {
     len: usize,
 }
 
-static PENDING_SHUTDOWNS: Mutex<PendingShutdowns> = Mutex::new(PendingShutdowns {
-    entries: [(0, 0); PENDING_SHUTDOWN_CAP],
-    head: 0,
-    len: 0,
-});
+static PENDING_SHUTDOWNS: crate::hal::x64::irql::IfMutex<PendingShutdowns> =
+    crate::hal::x64::irql::IfMutex::new(PendingShutdowns {
+        entries: [(0, 0); PENDING_SHUTDOWN_CAP],
+        head: 0,
+        len: 0,
+    });
 static PENDING_SHUTDOWN_COUNT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
@@ -146,15 +149,14 @@ pub fn request_service_shutdown(pid: u32) {
     if pid < 2 {
         return;
     }
-    if let Some(mut q) = PENDING_SHUTDOWNS.try_lock() {
-        if q.len < PENDING_SHUTDOWN_CAP {
-            let idx = (q.head + q.len) % PENDING_SHUTDOWN_CAP;
-            // Deadline is resolved against the owning service at drain time; 0
-            // here means "look it up from the Service Manager".
-            q.entries[idx] = (pid, 0);
-            q.len += 1;
-            PENDING_SHUTDOWN_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
-        }
+    let mut q = PENDING_SHUTDOWNS.lock();
+    if q.len < PENDING_SHUTDOWN_CAP {
+        let idx = (q.head + q.len) % PENDING_SHUTDOWN_CAP;
+        // Deadline is resolved against the owning service at drain time; 0
+        // here means "look it up from the Service Manager".
+        q.entries[idx] = (pid, 0);
+        q.len += 1;
+        PENDING_SHUTDOWN_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -178,7 +180,8 @@ pub fn process_pending_shutdowns() {
     // Snapshot the requests without holding SERVICE_MANAGER, then act.
     let mut requests: [(u32, u64); PENDING_SHUTDOWN_CAP] = [(0, 0); PENDING_SHUTDOWN_CAP];
     let mut n = 0usize;
-    if let Some(mut q) = PENDING_SHUTDOWNS.try_lock() {
+    {
+        let mut q = PENDING_SHUTDOWNS.lock();
         while q.len > 0 && n < PENDING_SHUTDOWN_CAP {
             requests[n] = q.entries[q.head];
             q.head = (q.head + 1) % PENDING_SHUTDOWN_CAP;

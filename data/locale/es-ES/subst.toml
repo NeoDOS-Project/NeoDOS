@@ -1,0 +1,25 @@
+[meta]
+app = "subst"
+language = "es-ES"
+
+[ids]
+"usage" = 1001
+"usage.line2" = 1002
+"usage.line3" = 1003
+"map.ok" = 1004
+"del.ok" = 1005
+"err.map" = 1006
+"err.del" = 1007
+"err.perm" = 1008
+"err.usage" = 1009
+
+[strings]
+"usage" = "SUBST [X: destino:] | SUBST /D X: | SUBST /?"
+"usage.line2" = "  Asigna la unidad X: a otra unidad montada (persistente)."
+"usage.line3" = "  /D X:  elimina el alias"
+"map.ok" = "Unidad asignada: "
+"del.ok" = "Alias eliminado: "
+"err.map" = "subst: no se pudo crear el alias de unidad."
+"err.del" = "subst: no se pudo eliminar el alias de unidad."
+"err.perm" = "subst: permiso denegado (se requiere administrador)."
+"err.usage" = "subst: se esperaba 'X: destino:' o '/D X:'."

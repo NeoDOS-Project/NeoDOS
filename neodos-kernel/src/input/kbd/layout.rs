@@ -330,14 +330,6 @@ pub fn compose_in(layout: &KbdLayout, dead: u32, base: u32) -> u32 {
     if dead == base { dead } else { b'?' as u32 }
 }
 
-pub fn compose(dead: u32, base: u32) -> u32 {
-    let kbd = crate::kbd::KBD.lock();
-    match kbd.active_layout() {
-        Some(layout) => compose_in(layout, dead, base),
-        None => if dead == base { dead } else { b'?' as u32 },
-    }
-}
-
 fn builtin_us_layout() -> [KeyEntry; 256] {
     let mut entries = [KeyEntry::empty(); 256];
     // Basic US keyboard layout (scancode set 1)

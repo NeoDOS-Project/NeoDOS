@@ -96,12 +96,11 @@ pub(super) fn handler_write(regs: super::Registers) -> u64 {
             Err(_) => err_to_u64(SyscallError::Pipe),
         }
     } else if entry.obj_type() == Some(crate::object::ObType::Filesystem) {
-        let drive_idx = entry.drive().unwrap_or(0) as usize;
-        let inode_num = entry.native_id().unwrap_or(0) as u32;
+        let Some((drive_idx, inode_num)) = entry.live_fs_target() else {
+            return err_to_u64(SyscallError::BadF);
+        };
         let handle_offset = entry.offset;
-        let result = crate::globals::with_vfs(|vfs| {
-            vfs.write(drive_idx, inode_num, handle_offset, slice)
-        });
+        let result = crate::globals::write(drive_idx, inode_num, handle_offset, slice);
         match result {
             Ok(bytes_written) => {
                 crate::hal::without_interrupts(|| {
@@ -189,12 +188,14 @@ pub(super) fn handler_read(regs: super::Registers) -> u64 {
                 let s = crate::scheduler::current_scheduler();
                 let mut lock = s.lock();
                 if let Some(k) = lock.current_kthread_mut() {
-                    let before = k.state.to_u8();
-                    k.state = crate::scheduler::ThreadState::Blocked { waiting_for: 0xFFFFFFFF };
-                    k.waiting_for = Some(0xFFFFFFFF);
-                    crate::scheduler::diag::ev(
-                        crate::scheduler::diag::EV_BLOCK, k.cpu, k.tid, k.rsp, before as u64);
-                    crate::trace_sched_state!(k.tid, before, k.state.to_u8(), 3u8);
+                    if k.state != crate::scheduler::ThreadState::Terminated {
+                        let before = k.state.to_u8();
+                        k.state = crate::scheduler::ThreadState::Blocked { waiting_for: 0xFFFFFFFF };
+                        k.waiting_for = Some(0xFFFFFFFF);
+                        crate::scheduler::diag::ev(
+                            crate::scheduler::diag::EV_BLOCK, k.cpu, k.tid, k.rsp, before as u64);
+                        crate::trace_sched_state!(k.tid, before, k.state.to_u8(), 3u8);
+                    }
                 }
                 crate::syscall::set_need_resched();
                 None // signal block
@@ -410,7 +411,9 @@ pub(super) fn handler_mmap(regs: super::Registers) -> u64 {
             if let Some(ep) = lock.current_eprocess_mut() {
                 let entry = ep.handle_table[fd as usize];
                 if entry.obj_type() == Some(crate::object::ObType::Filesystem) {
-                    return (entry.drive().unwrap_or(0) as usize, entry.native_id().unwrap_or(0) as u32);
+                    if let Some((drive, inode)) = entry.live_fs_target() {
+                        return (drive, inode);
+                    }
                 }
             }
             (usize::MAX, 0)
@@ -420,9 +423,7 @@ pub(super) fn handler_mmap(regs: super::Registers) -> u64 {
             return err_to_u64(SyscallError::BadF);
         }
 
-        let file_info = crate::globals::with_vfs(|vfs| {
-            vfs.stat(drive_idx, inode_num)
-        });
+        let file_info = crate::globals::stat(drive_idx, inode_num);
         let (file_size, file_mode) = match file_info {
             Ok(node) => (node.size, node.mode),
             Err(_) => return err_to_u64(SyscallError::NoEnt),

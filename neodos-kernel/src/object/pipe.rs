@@ -182,23 +182,40 @@ impl PipeManager {
         }
     }
 
+    /// Drop one read-end reference.  The end is only marked closed when the
+    /// final reference goes away (#948): closing a dup'd fd must not force
+    /// EOF on the surviving copies.
     pub fn dec_read_ref(&self, pipe_id: u8) {
         self.with_pipe(pipe_id as usize, |pipe| {
             if pipe.read_refs > 0 {
                 pipe.read_refs -= 1;
             }
-            pipe.read_closed = true;
+            if pipe.read_refs == 0 {
+                pipe.read_closed = true;
+            }
         });
         self.maybe_free_pipe(pipe_id);
     }
 
+    /// Drop one write-end reference.  The last writer raises write_closed and
+    /// wakes every blocked reader so they observe EOF (#948).
     pub fn dec_write_ref(&self, pipe_id: u8) {
-        self.with_pipe(pipe_id as usize, |pipe| {
-            if pipe.write_refs > 0 {
-                pipe.write_refs -= 1;
-            }
-            pipe.write_closed = true;
-        });
+        let closed = self
+            .with_pipe(pipe_id as usize, |pipe| {
+                if pipe.write_refs > 0 {
+                    pipe.write_refs -= 1;
+                }
+                if pipe.write_refs == 0 {
+                    pipe.write_closed = true;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if closed {
+            wake_pipe_readers(pipe_id);
+        }
         self.maybe_free_pipe(pipe_id);
     }
 
@@ -266,7 +283,15 @@ fn wake_pipe_readers(pipe_id: u8) {
 }
 
 pub fn block_current_for_pipe(pipe_id: u8) {
-    crate::kwait::kwait_block(crate::kwait::WaitReason::PipeRead { pipe_id: pipe_id as u16 });
+    let reason = crate::kwait::WaitReason::PipeRead { pipe_id: pipe_id as u16 };
+    crate::kwait::kwait_block(reason);
+    // Close the check->block race (#948): after publishing Blocked, re-check
+    // readability (data or EOF).  A writer/close that ran between the caller's
+    // failed read and kwait_block would otherwise have sent its wake before we
+    // were Blocked; self-wake here makes the retry happen.
+    if matches!(pipe_peek_read_ready(pipe_id), Some(true)) {
+        crate::kwait::kwait_wake(&reason);
+    }
 }
 
 // ── ObOperations integration (OB-016) ──
@@ -429,6 +454,49 @@ pub fn register_tests() {
             lock.kthreads[0].as_ref().unwrap().state
         });
         test_eq!(state2, ThreadState::Ready);
+        PIPE_MANAGER.dec_read_ref(pid);
+        PIPE_MANAGER.dec_write_ref(pid);
+    });
+
+    test_case!("pipe_refcount_close_semantics", {
+        // #948: closing a duplicated end must not close the pipe until the
+        // last reference is dropped.
+        let pid = PIPE_MANAGER.alloc().unwrap();
+        PIPE_MANAGER.inc_read_ref(pid);
+        PIPE_MANAGER.inc_write_ref(pid);
+        PIPE_MANAGER.inc_write_ref(pid);
+        PIPE_MANAGER.dec_write_ref(pid);
+        test_eq!(pipe_peek_write_closed(pid), Some(false));
+        PIPE_MANAGER.write(pid, b"still-open").unwrap();
+        let mut buf = [0u8; 32];
+        test_eq!(PIPE_MANAGER.read(pid, &mut buf).unwrap(), b"still-open".len());
+        PIPE_MANAGER.dec_write_ref(pid);
+        test_eq!(pipe_peek_write_closed(pid), Some(true));
+        test_eq!(PIPE_MANAGER.read(pid, &mut buf).unwrap(), 0);
+        PIPE_MANAGER.inc_read_ref(pid);
+        PIPE_MANAGER.dec_read_ref(pid);
+        test_eq!(pipe_peek_read_closed(pid), Some(false));
+        PIPE_MANAGER.dec_read_ref(pid);
+        test_eq!(pipe_peek_read_closed(pid), Some(true));
+    });
+
+    test_case!("pipe_block_rechecks_readiness_after_block", {
+        // #948: a write/close racing with block publication must not lose the
+        // wakeup: block_current_for_pipe rechecks and makes the thread Ready.
+        use crate::scheduler::ThreadState;
+        let pid = PIPE_MANAGER.alloc().unwrap();
+        PIPE_MANAGER.inc_read_ref(pid);
+        PIPE_MANAGER.inc_write_ref(pid);
+        // Data is already available before the block call: the post-block
+        // recheck must wake the thread immediately.
+        PIPE_MANAGER.write(pid, b"x").unwrap();
+        crate::object::pipe::block_current_for_pipe(pid);
+        let state = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let lock = s.lock();
+            lock.kthreads[0].as_ref().unwrap().state
+        });
+        test_eq!(state, ThreadState::Ready);
         PIPE_MANAGER.dec_read_ref(pid);
         PIPE_MANAGER.dec_write_ref(pid);
     });

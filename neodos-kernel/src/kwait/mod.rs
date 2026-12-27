@@ -166,21 +166,62 @@ pub fn kwait_block_with_deadline_status(
     let armed = deadline_tsc != 0;
     let old_irql = unsafe { irql::raise_irql(DISPATCH_LEVEL) };
     let mut lock = scheduler::current_scheduler().lock();
-    if armed {
-        register_deadline(magic, deadline_tsc);
-    }
+    let mut did_block = false;
     if let Some(k) = lock.current_kthread_mut() {
-        prepare_waiter(k, timeout_result, deadline_tsc);
-        let before = k.state.to_u8();
-        scheduler::Scheduler::remove_from_run_queue(k);
-        k.state = ThreadState::Blocked { waiting_for: magic };
-        k.waiting_for = Some(magic);
-        crate::trace_sched_state!(k.tid, before, k.state.to_u8(), 3u8); // KWAIT_BLOCK
+        // A remote kill may have marked this thread Terminated while it was
+        // already inside the syscall. Never overwrite Terminated with Blocked
+        // (or a later wake could revive it, #945 D945-1).
+        if k.state != ThreadState::Terminated {
+            if armed {
+                register_deadline(magic, deadline_tsc);
+            }
+            prepare_waiter(k, timeout_result, deadline_tsc);
+            let before = k.state.to_u8();
+            scheduler::Scheduler::remove_from_run_queue(k);
+            k.state = ThreadState::Blocked { waiting_for: magic };
+            k.waiting_for = Some(magic);
+            did_block = true;
+            crate::trace_sched_state!(k.tid, before, k.state.to_u8(), 3u8); // KWAIT_BLOCK
+        }
     }
     crate::scheduler::request_resched();
     drop(lock);
     unsafe { irql::lower_irql(old_irql) };
-    armed
+    did_block && armed
+}
+
+/// Wake up to `max_waiters` threads blocked on `reason` and return how many
+/// were actually woken.  Used by counting objects (semaphores) so one release
+/// cannot wake every waiter (#957).
+pub fn kwait_wake_n(reason: &WaitReason, max_waiters: u32) -> u32 {
+    if max_waiters == 0 {
+        return 0;
+    }
+    let magic = reason.encode_magic();
+    let mut woken = 0u32;
+    let old_irql = unsafe { irql::raise_irql(DISPATCH_LEVEL) };
+    let mut scheduler = scheduler::current_scheduler().lock();
+    for k in scheduler.kthreads.iter_mut().flatten() {
+        if woken >= max_waiters {
+            break;
+        }
+        if k.state == ThreadState::Terminated {
+            continue;
+        }
+        if k.waiting_for == Some(magic) && matches!(k.state, ThreadState::Blocked { .. }) {
+            k.waiting_for = None;
+            k.timed_out.store(false, core::sync::atomic::Ordering::Relaxed);
+            scheduler::Scheduler::make_thread_ready(k);
+            scheduler::request_resched();
+            woken += 1;
+        }
+    }
+    drop(scheduler);
+    unsafe { irql::lower_irql(old_irql) };
+    if woken > 0 {
+        cancel_deadline(magic);
+    }
+    woken
 }
 
 /// Wake ALL threads blocked on a specific wait reason.
@@ -193,6 +234,9 @@ pub fn kwait_wake(reason: &WaitReason) {
     let old_irql = unsafe { irql::raise_irql(DISPATCH_LEVEL) };
     let mut scheduler = scheduler::current_scheduler().lock();
     for k in scheduler.kthreads.iter_mut().flatten() {
+        if k.state == ThreadState::Terminated {
+            continue;
+        }
         if k.waiting_for == Some(magic) && matches!(k.state, ThreadState::Blocked { .. }) {
             k.waiting_for = None;
             // A real readiness wake supersedes a pending timeout delivery.
@@ -212,6 +256,9 @@ fn kwait_wake_timed_out(reason: &WaitReason) {
     let old_irql = unsafe { irql::raise_irql(DISPATCH_LEVEL) };
     let mut scheduler = scheduler::current_scheduler().lock();
     for k in scheduler.kthreads.iter_mut().flatten() {
+        if k.state == ThreadState::Terminated {
+            continue;
+        }
         if k.waiting_for == Some(magic) && matches!(k.state, ThreadState::Blocked { .. }) {
             k.timed_out.store(true, core::sync::atomic::Ordering::Relaxed);
             k.waiting_for = None;

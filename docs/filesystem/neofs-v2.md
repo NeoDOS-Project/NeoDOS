@@ -141,6 +141,24 @@ si es 0, se **reconstruye** recorriendo el B-tree del directorio actual **y los
 bloques 0/1, marcando como libres los bloques no alcanzables. La reconstrucción
 es por tanto snapshot-aware y no libera bloques referenciados por un snapshot.
 
+El mount valida el superbloque antes de reconstruir nada (#1002): CRC32 (con el
+campo de checksum a cero), geometría (`num_blocks` contra el tamaño de la
+partición) y que `root_btree_lba`, `freelist_lba`, `snapshot_table_lba` y la
+raíz de seguridad caigan en `[1, num_blocks)`. Un superbloque corrupto falla el
+mount en vez de montar en RW y liberar bloques vivos.
+
+Recorrer el B-tree es seguro frente a imágenes manipuladas (#986): `walk` y
+`walk_lbas` mantienen un conjunto de nodos visitados y una cota de profundidad,
+de modo que un nodo que se apunta a sí mismo o un ciclo A→B→A termina con
+`WalkError::Cycle`/`TooDeep` en vez de desbordar la pila. `lookup` también está
+acotado. `live_blocks` propaga ese error y el mount lo trata como corrupción:
+rechaza montar en vez de reconstruir la free list con bloques no visitados.
+
+La reconstrucción no tiene un tope fijo de raíces (#987): el límite es la
+geometría del volumen. Si aparecen más raíces de directorio distintas que
+`num_blocks`, el volumen es inconsistente y el mount falla; nunca se corta el
+recorrido en silencio para luego marcar como libres los directorios restantes.
+
 Asignación **best-fit**: se elige la región libre más pequeña que quepa y se
 divide si es mayor de lo pedido. `free()` fusiona con las regiones adyacentes
 izquierda/derecha.
@@ -160,10 +178,13 @@ Caben ~170 entradas por nodo. Máximo 64 snapshots (anillo circular). El `id` qu
 usa la API es la **generación** (no se reutiliza al borrar/expulsar).
 
 La tabla **se persiste en disco** como un único nodo tipo 4: `save_sb` la
-serializa, guarda su LBA en `snapshot_table_lba` y libera el bloque anterior, de
-modo que los snapshots sobreviven a un remontaje/reinicio. La tabla vacía se
+escribe en un bloque **nuevo** (COW), guarda su LBA en `snapshot_table_lba` y
+libera el bloque anterior solo después de publicar el superbloque. Un corte
+nunca deja el puntero apuntando a una tabla a medio escribir. La tabla vacía se
 representa con `snapshot_table_lba = 0` (no ocupa bloque). Al montar se carga si
-el puntero es distinto de cero.
+el puntero es distinto de cero; si el bloque no deserializa (tipo de nodo o CRC
+inválidos) el montaje **falla** en vez de sustituirlo por una tabla vacía, que
+perdería los snapshots y reutilizaría sus bloques.
 
 ---
 
@@ -208,9 +229,17 @@ archivo está intacto; si cae después del 7, los datos ya están en el
 dispositivo. `save_sb` propaga el error de escritura del sector 0 y de la tabla
 de snapshots (antes se descartaba). No hay journal ni replay.
 
+**Huecos y bloques liberados (#1042):** los extents nuevos se zero-fillan antes
+de sembrar el prefijo antiguo y los datos nuevos. Un `write` más allá del EOF
+deja ceros en el hueco y nunca expone el contenido previo de un bloque recién
+asignado por la freelist (que puede venir de un fichero borrado).
+
 **Barrera explícita:** `ObSetInfoClass::FlushFile = 63` sobre un handle de
 fichero con permiso de escritura vuelca los extents sucios del inodo (NT
-`FlushFileBuffers`). `neocurl` lo llama antes de cerrar la salida y
+`FlushFileBuffers`) y después llama a `BlockDevice::flush` (FLUSH CACHE EXT en
+AHCI, Flush en NVMe, BLK_T_FLUSH en virtio). `save_sb` hace lo mismo tras
+publicar el superbloque, de modo que un commit con éxito sobrevive a un corte
+de alimentación (#975). `neocurl` lo llama antes de cerrar la salida y
 `cm_flush_key` sincroniza el hive tras escribirlo en sitio. Las páginas sucias
 restantes se vacían de forma acotada con `flush_cache_if_needed`, que se
 re-arma mientras quede trabajo.
@@ -257,7 +286,9 @@ DEL INFORME.TXT
 4. root_version++
 ```
 
-`DEL` siempre libera los bloques de datos inmediatamente. Es O(log n + extents).
+`DEL` solo borra ficheros: si la entrada es un directorio devuelve `NotAFile`
+y no toca el árbol, para no dejar huérfano todo su subárbol (#973). Libera los
+bloques de datos al publicar la raíz. Es O(log n + extents).
 
 Cuando se elimina la última entrada de un directorio, su B-tree queda vacío: la
 caché del inodo pasa a `root = 0` y la entrada del padre se republica con
@@ -268,12 +299,17 @@ que dos resoluciones no creen dos inodos sobre el mismo árbol (#844). Un nodo
 interno vacío (bloque liberado o a cero) se trata como árbol ausente en
 `lookup`/`insert`/`delete`, nunca como `entries[0]`.
 
+El inodo es el índice en `inode_cache`; al borrar un hijo se libera su slot y
+`alloc_inum` reutiliza el primer hueco. Un bucle crear/borrar mantiene el `Vec`
+acotado en vez de crecer ~120 B por iteración hasta agotar el heap (#1045).
+
 ### 3.5 Borrar directorio
 
 ```text
 RD VACIO
-1. Si el directorio tiene entradas (archivos o subdirs): "Directory not empty"
-2. Si está vacío: eliminar entrada del B-tree (COW), root_version++
+1. Si la entrada es un fichero: "Not a file" (no se borra)
+2. Si el directorio tiene entradas (archivos o subdirs): "Directory not empty"
+3. Si está vacío: eliminar entrada del B-tree (COW), root_version++
 
 RD /F PROYECTO  (force: borra aunque tenga contenido)
 1. Lookup del nodo directory de PROYECTO
@@ -288,8 +324,12 @@ RD /F PROYECTO  (force: borra aunque tenga contenido)
 ```text
 1. Validar el nombre nuevo: > NAME_MAX (48) bytes → NameTooLong
 2. Lookup del DirEntry en el directorio padre
-3. Modificar el nombre en el DirEntry
-4. Actualizar el B-tree (COW)
+3. Si el destino existe: debe ser del mismo tipo. Un fichero destino se
+   reemplaza y sus extents se encolan para reclamar; un directorio destino
+   solo se reemplaza si está vacío (`DirectoryNotEmpty` en caso contrario).
+   Un cambio de tipo devuelve `NotAFile` (#973).
+4. Modificar el nombre en el DirEntry y encolar la raíz sustituida
+5. Actualizar el B-tree (COW)
 5. root_version++
 ```
 
@@ -314,12 +354,18 @@ SNAPSHOT EXTRACT N <src> <dst>
 1. Resolver <src> en el árbol del snapshot N (root_btree_lba de N)
 2. Leer el fichero (inline o extents) — los bloques siguen vivos por COW
 3. Crear/escribir <dst> en el árbol actual
-4. No modifica el volumen: recuperación por fichero (estilo "Versiones anteriores")
+4. Copiar el DACL del origen (`security_id` + descriptor); si el origen tiene
+   DACL y no se puede leer, la extracción falla (#1043)
+5. No modifica el volumen: recuperación por fichero (estilo "Versiones anteriores")
 
 SNAPSHOT PURGE
 1. Vaciar snapshot table
 2. root_version++
 3. Los bloques que solo referenciaban snapshots viejos se recolectan
+
+RESTORE filtra de `cow_garbage` los bloques alcanzables desde la raíz
+restaurada, de modo que un PURGE posterior no libera la raíz ni los extents que
+el árbol restaurado sigue usando (#970).
 
 Nota: RESTORE no pierde los snapshots más recientes. El FS sigue
 escribiendo en el nuevo root_btree_lba. Los snapshots viejos siguen
@@ -496,14 +542,26 @@ neodos-kernel/src/
 | `neofs_v2_inline_small_file` | Archivo <208 bytes → sin bloques de datos |
 | `neofs_v2_large_file_extents` | Archivo >4KB → múltiples extents, lectura correcta |
 | `neofs_v2_checksum_updated_for_large_file` | CRC32 recalculado también >64 KiB |
+| `neofs_v2_extent_hole_reads_as_zero` | Hueco en extents → ceros, nunca datos de bloques liberados |
+| `neofs_v2_extent_hole_offset_above_block` | Primer write por encima del bloque 0 → bloque previo a cero |
 | `neofs_v2_read_rejects_size_beyond_extents` | `size > extent_count*4096` → IOError |
 | `neofs_v2_rejects_names_longer_than_48_bytes` | >48 B → NameTooLong, sin truncar |
 | `neofs_v2_recreate_releases_extents` | Recrear trunca y libera extents (100 veces) |
 | `neofs_v2_snapshot_create_list` | Crear snapshots → listar → IDs correctos |
 | `neofs_v2_snapshot_restore` | Modificar, snapshot, modificar más, restaurar → datos del snapshot |
+| `neofs_v2_snapshot_table_is_cow` | Cada guardado va a un bloque nuevo; el anterior se libera tras publicar el superbloque |
+| `neofs_v2_snapshot_restore_purge_preserves_live_tree` | RESTORE + PURGE no libera la raíz/extents restaurados |
+| `neofs_v2_inode_cache_reuses_deleted_slots` | Crear/borrar 1000 veces reutiliza el mismo inodo y no crece la caché |
+| `neofs_v2_snapshot_extract_preserves_dacl` | SNAPSHOT EXTRACT conserva la DACL del origen; un origen sin DACL no inventa una |
+| `neofs_v2_commit_flushes_device` | Cada commit y `FlushFile` emiten `BlockDevice::flush` |
+| `neofs_v2_survives_simulated_power_loss` | Tras commit + drop de la caché volátil y del page cache, el volumen remonta y `fsck --deep` da 0 errores |
+| `test_device_volatile_cache_needs_flush` | El dispositivo de test pierde escrituras sin flush y las conserva con flush |
+| `neofs_v2_corrupt_snapshot_table_refuses_mount` | Tabla corrupta → el montaje falla, no se sustituye por vacía |
 | `neofs_v2_freelist_alloc_free` | Alocar bloque → usado. Liberar → libre |
 | `neofs_v2_freelist_merge_adjacent` | Liberar bloques adyacentes → una región |
 | `neofs_v2_freelist_survives_remount` | Free list persistida → remontar → misma lista y archivos |
+| `neofs_v2_mount_rejects_superblock_crc_mismatch` | CRC del superbloque alterado → mount falla |
+| `neofs_v2_mount_rejects_out_of_range_root` | `root_btree_lba` fuera de rango → mount falla |
 | `neofs_v2_freelist_recovers_without_persisted_list` | `freelist_lba=0` → reconstrucción desde el B-tree al montar |
 | `neofs_v2_freelist_multi_node_chain` | >340 regiones → cadena de varios nodos tipo 3 |
 | `neofs_v2_fsck_clean` | FS sin errores → fsck no reporta nada |

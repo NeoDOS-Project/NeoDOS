@@ -4,13 +4,27 @@ use x86_64::structures::tss::TaskStateSegment;
 use x86_64::VirtAddr;
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::arch::x64::cpu_local::MAX_CPUS;
-pub const DOUBLE_FAULT_IST_INDEX: u16 = 1;
+
+// IST indices are **software** indices: `EntryOptions::set_stack_index`
+// adds one before programming the gate (hardware IST1 == software 0), and
+// `TaskStateSegment::interrupt_stack_table` is indexed from zero.  Gate and
+// TSS entry must therefore use the same constant *without* any adjustment.
+// #996: the previous value (1) programmed IST2 while the TSS only filled
+// entry [0] (IST1), leaving the #DF gate with a null stack pointer.
+/// Software IST index for #DF (hardware IST1).
+pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
+/// Software IST index for NMI (hardware IST2).
+pub const NMI_IST_INDEX: u16 = 1;
+/// Software IST index for #MC (hardware IST3).
+pub const MACHINE_CHECK_IST_INDEX: u16 = 2;
+
+/// Size of every IST stack (one 32 KiB region per CPU and vector).
+pub const IST_STACK_SIZE: usize = 4096 * 8;
 
 #[repr(align(16))]
 #[derive(Copy, Clone)]
-struct AlignedStack([u8; 4096 * 8]);
+struct AlignedStack([u8; IST_STACK_SIZE]);
 
-static mut DOUBLE_FAULT_STACK: AlignedStack = AlignedStack([0; 4096 * 8]);
 /// TSS MUST be in a writable section.  LTO can place statics with
 /// internal linkage into the read-only r-x segment, which would
 /// silently discard set_kernel_stack() writes and leave RSP0=0
@@ -27,7 +41,13 @@ static mut PER_CPU_TSS: [TaskStateSegment; MAX_CPUS] = {
     arr
 };
 static PER_CPU_TSS_READY: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
-static mut PER_CPU_DF_STACK: [AlignedStack; MAX_CPUS] = [AlignedStack([0; 4096 * 8]); MAX_CPUS];
+static mut PER_CPU_DF_STACK: [AlignedStack; MAX_CPUS] = [AlignedStack([0; IST_STACK_SIZE]); MAX_CPUS];
+/// #999: NMI must run on its own stack; it is precisely the exception that
+/// has to work when the interrupted stack is unusable.
+static mut PER_CPU_NMI_STACK: [AlignedStack; MAX_CPUS] = [AlignedStack([0; IST_STACK_SIZE]); MAX_CPUS];
+/// #999: #MC also gets a dedicated stack so the status dump never faults on
+/// the interrupted stack.
+static mut PER_CPU_MC_STACK: [AlignedStack; MAX_CPUS] = [AlignedStack([0; IST_STACK_SIZE]); MAX_CPUS];
 
 lazy_static! {
     static ref GDT: (GlobalDescriptorTable, Selectors) = {
@@ -86,20 +106,51 @@ pub fn set_kernel_stack(stack_top: u64) {
     }
 }
 
+/// Install the IST stack tops for `cpu` in `tss`.
+///
+/// # Safety
+/// `tss` must point to a live, writable `TaskStateSegment` owned by `cpu`.
+unsafe fn install_ist_stacks(tss: *mut TaskStateSegment, cpu: usize) {
+    debug_assert!(cpu < MAX_CPUS);
+    // Address of the inner array (field 0) so the field is a real use, not
+    // just the struct address; the dead-code guard tracks the field.
+    let df_base = core::ptr::addr_of!(PER_CPU_DF_STACK[cpu].0) as *const u8;
+    let nmi_base = core::ptr::addr_of!(PER_CPU_NMI_STACK[cpu].0) as *const u8;
+    let mc_base = core::ptr::addr_of!(PER_CPU_MC_STACK[cpu].0) as *const u8;
+    let df_top = df_base as u64 + IST_STACK_SIZE as u64;
+    let nmi_top = nmi_base as u64 + IST_STACK_SIZE as u64;
+    let mc_top = mc_base as u64 + IST_STACK_SIZE as u64;
+    (*tss).interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = VirtAddr::new(df_top);
+    (*tss).interrupt_stack_table[NMI_IST_INDEX as usize] = VirtAddr::new(nmi_top);
+    (*tss).interrupt_stack_table[MACHINE_CHECK_IST_INDEX as usize] = VirtAddr::new(mc_top);
+}
+
+/// Stack top currently programmed in the TSS for a software IST index.
+/// Used by the #996/#999 self-tests and diagnostics.
+pub fn ist_stack_top(software_index: u16) -> u64 {
+    let cpu = if crate::hal::safe::GsBase::read() != 0 {
+        unsafe { crate::arch::x64::cpu_local::this_cpu_id() as usize }
+    } else { 0 };
+    unsafe {
+        if cpu < MAX_CPUS && PER_CPU_TSS_READY[cpu].load(Ordering::Relaxed) {
+            PER_CPU_TSS[cpu].interrupt_stack_table[software_index as usize].as_u64()
+        } else {
+            TSS.interrupt_stack_table[software_index as usize].as_u64()
+        }
+    }
+}
+
 pub fn init() {
     use x86_64::instructions::segmentation::{CS, Segment};
     use x86_64::instructions::tables::load_tss;
 
     unsafe {
-        // BSP: setup both global TSS (fallback) and PER_CPU_TSS[0]
-        let df_stack_top = DOUBLE_FAULT_STACK.0.as_ptr() as u64 + 4096 * 8;
-        TSS.interrupt_stack_table[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = VirtAddr::new(df_stack_top);
-        let df_stack_top0 = PER_CPU_DF_STACK[0].0.as_ptr() as u64 + 4096 * 8;
-        PER_CPU_TSS[0].interrupt_stack_table[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = VirtAddr::new(df_stack_top0);
-        // Copy TSS template to per-CPU entry (privilege stacks will be set later)
+        // BSP: setup both global TSS (fallback) and PER_CPU_TSS[0].
+        install_ist_stacks(core::ptr::addr_of_mut!(TSS), 0);
+        // Copy TSS template to per-CPU entry (privilege stacks will be set
+        // later) and then install its own IST stacks.
         PER_CPU_TSS[0] = TSS;
-        // But keep the DF stack we just set
-        PER_CPU_TSS[0].interrupt_stack_table[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = VirtAddr::new(df_stack_top0);
+        install_ist_stacks(core::ptr::addr_of_mut!(PER_CPU_TSS[0]), 0);
     }
 
     GDT.0.load();
@@ -122,8 +173,7 @@ pub fn init_ap(cpu_id: usize) {
     use x86_64::instructions::tables::load_tss;
     if cpu_id >= MAX_CPUS || cpu_id == 0 { return; }
     unsafe {
-        let df_stack_top = PER_CPU_DF_STACK[cpu_id].0.as_ptr() as u64 + 4096 * 8;
-        PER_CPU_TSS[cpu_id].interrupt_stack_table[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = VirtAddr::new(df_stack_top);
+        install_ist_stacks(core::ptr::addr_of_mut!(PER_CPU_TSS[cpu_id]), cpu_id);
         // Build a per-CPU GDT with its own TSS descriptor
         let mut gdt = GlobalDescriptorTable::new();
         let kernel_code = gdt.add_entry(Descriptor::kernel_code_segment());

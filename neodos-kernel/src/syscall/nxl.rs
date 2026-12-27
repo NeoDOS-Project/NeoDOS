@@ -2,6 +2,7 @@ use crate::arch::x64::paging;
 use crate::log::LogSubsys;
 use crate::globals;
 use crate::fs::vfs::{VfsNode, MODE_DIR, MODE_FILE};
+use crate::memory::address_space::SegmentInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 use lazy_static::lazy_static;
@@ -24,6 +25,15 @@ struct NxlSlot {
     base: u64,
     size: usize,
     name: [u8; 24],
+}
+
+/// Global module metadata used to instantiate an NXL image in each process
+/// address space (immutable pages shared, writable segments copied).
+#[derive(Clone)]
+struct NxlModule {
+    segments: Vec<SegmentInfo>,
+    load_offset: u64,
+    image: Vec<u8>,
 }
 
 /// ELF64 section header (64 bytes). Only the fields we need are read.
@@ -58,8 +68,13 @@ lazy_static! {
 }
 
 lazy_static! {
+    /// Per-slot module metadata (segments, relocation base, raw bytes).
+    static ref NXL_MODULES: Mutex<[Option<NxlModule>; NXL_SLOT_COUNT]> =
+        Mutex::new([const { None }; NXL_SLOT_COUNT]);
+}
+
+lazy_static! {
     static ref NXL_REGISTRY: Mutex<[NxlSlot; NXL_SLOT_COUNT]> = {
-        const SLOT: NxlSlot = NxlSlot { loaded: false, base: 0, size: 0, name: [0u8; 24] };
         Mutex::new([
             NxlSlot { loaded: false, base: 0x1e00_0000, size: 0, name: [0u8; 24] },
             NxlSlot { loaded: false, base: 0x1e04_0000, size: 0, name: [0u8; 24] },
@@ -165,7 +180,293 @@ fn dump_abi_table(base: u64) {
     }
 }
 
-pub fn nxl_load(path: &str) -> Option<u64> {
+fn root_phys_for(root: u64, virt: u64) -> Option<u64> {
+    let raw = crate::arch::x64::vmm::walk_pte_raw_in_root(root, virt)?;
+    if raw & crate::arch::x64::vmm::PTE_PRESENT == 0 {
+        return None;
+    }
+    Some(crate::arch::x64::vmm::entry_addr(raw) + (virt & 0xfff))
+}
+
+fn root_read_u32(root: u64, virt: u64) -> Option<u32> {
+    let phys = root_phys_for(root, virt)?;
+    Some(unsafe { core::ptr::read_volatile(phys as *const u32) })
+}
+
+fn root_write_u64_checked(root: u64, virt: u64, value: u64) -> bool {
+    let raw = match crate::arch::x64::vmm::walk_pte_raw_in_root(root, virt) {
+        Some(r) => r,
+        None => return false,
+    };
+    let need = crate::arch::x64::vmm::PTE_PRESENT
+        | crate::arch::x64::vmm::PTE_WRITABLE
+        | crate::arch::x64::vmm::PTE_SW_OWNED;
+    if raw & need != need
+        || raw & crate::arch::x64::vmm::PTE_SW_SHARED != 0
+    {
+        return false;
+    }
+    // The kernel template root keeps its pages supervisor-only; process roots
+    // must still expose the import slot to Ring 3.
+    let kroot = crate::arch::x64::paging::kernel_pml4() & crate::arch::x64::vmm::PTE_ADDR_MASK;
+    if root & crate::arch::x64::vmm::PTE_ADDR_MASK != kroot
+        && raw & crate::arch::x64::vmm::PTE_USER == 0
+    {
+        return false;
+    }
+    let phys = crate::arch::x64::vmm::entry_addr(raw) + (virt & 0xfff);
+    unsafe { core::ptr::write_unaligned(phys as *mut u64, value); }
+    true
+}
+
+/// Remove USER_ACCESSIBLE from every leaf (and the PDE) of a kernel-template
+/// NXL slot.  The template lives in `KERNEL_PML4` for convenience, but must
+/// never be reachable from Ring 3; process roots receive their own USER PTEs.
+fn strip_kernel_template_user(root: u64, start: u64, end: u64) {
+    use crate::arch::x64::vmm;
+    let block = start & !(paging::HUGE_PAGE_SIZE - 1);
+    if let Some(pd) = vmm::private_pd_for_2mb(root, block) {
+        let idx = ((block >> 21) & 0x1ff) as usize;
+        let pde = unsafe { vmm::read_raw(pd, idx) };
+        if vmm::entry_present(pde) && pde & vmm::PTE_HUGE == 0 {
+            unsafe { vmm::write_raw(pd, idx, pde & !vmm::PTE_USER); }
+        }
+    }
+    let mut page = start & !(paging::PAGE_4K - 1);
+    let end = (end.saturating_add(paging::PAGE_4K - 1)) & !(paging::PAGE_4K - 1);
+    while page < end {
+        if let Some(entry) = vmm::walk_pte_in_root(root, page) {
+            let raw = unsafe {
+                core::ptr::read_volatile(entry as *const _ as *const u64)
+            };
+            if raw & vmm::PTE_PRESENT != 0 && raw & vmm::PTE_USER != 0 {
+                // Clear only the USER bit, preserving the frame/address.
+                let leaf_ptr = entry as *const _ as *mut u64;
+                unsafe { core::ptr::write_volatile(leaf_ptr, raw & !vmm::PTE_USER); }
+                crate::hal::flush_tlb(page);
+            }
+        }
+        page += paging::PAGE_4K;
+    }
+}
+
+/// Roll back an unpublished/failed NXL template slot: free its owned frames,
+/// withdraw its resolved symbols and release the registry reservation.
+fn release_failed_template_slot(
+    slot_idx: usize,
+    slot_base: u64,
+    segments: Option<&[SegmentInfo]>,
+) {
+    let kroot = paging::kernel_pml4();
+    paging::release_owned_pages_in_root(
+        kroot,
+        slot_base,
+        slot_base + NXL_SLOT_SIZE,
+    );
+    if let Some(segs) = segments {
+        let mut reg = NXL_SYMBOLS.lock();
+        reg.retain(|(_, addr)| !nxl_image_contains(segs, *addr, 1));
+    }
+    {
+        let mut modules = NXL_MODULES.lock();
+        if let Some(slot) = modules.get_mut(slot_idx) {
+            *slot = None;
+        }
+    }
+    {
+        let mut registry = NXL_REGISTRY.lock();
+        if let Some(slot) = registry.get_mut(slot_idx) {
+            slot.loaded = false;
+        }
+    }
+}
+
+/// Root-aware import resolver: validates targets against the image segments
+/// then writes through the explicit page tables (works before the root is
+/// installed and for per-process private data copies).
+fn resolve_nxl_imports_in_root(
+    data: &[u8],
+    load_offset: u64,
+    segments: &[SegmentInfo],
+    root: u64,
+) -> Result<(), &'static str> {
+    walk_nxl_imports(data, load_offset, false, |_name, slot, _value| {
+        if slot & 7 != 0 || !nxl_image_contains(segments, slot, 8) {
+            return Err("NXL import target outside the image");
+        }
+        Ok(())
+    })?;
+    walk_nxl_imports(data, load_offset, true, |name, slot, value| {
+        if slot & 7 != 0 || !nxl_image_contains(segments, slot, 8) {
+            return Err("NXL import target outside the image");
+        }
+        if !root_write_u64_checked(root, slot, value) {
+            return Err("NXL import target is not writable in process root");
+        }
+        kdebug!(LogSubsys::Nxl, "resolved NXL import {:?} -> 0x{:x} (root 0x{:x})", name, value, root);
+        Ok(())
+    })
+}
+
+fn find_slot_by_export_base(base: u64) -> Option<usize> {
+    let registry = NXL_REGISTRY.lock();
+    registry.iter().position(|s| s.loaded && s.base == base)
+}
+
+fn module_slot_for_address(addr: u64) -> Option<usize> {
+    let modules = NXL_MODULES.lock();
+    for (i, m) in modules.iter().enumerate() {
+        if let Some(module) = m {
+            if nxl_image_contains(&module.segments, addr, 1) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Map one globally-loaded NXL slot into `root`: immutable pages share the
+/// kernel template frames, writable pages get a private initialized copy, and
+/// dependency closures are mapped before imports are patched.
+fn map_nxl_slot_into_root(root: u64, slot_idx: usize, visiting: &mut u32) -> bool {
+    if root == 0 {
+        return false;
+    }
+    let kroot = crate::arch::x64::paging::kernel_pml4();
+    if root == kroot {
+        return true;
+    }
+    let (export_addr, module) = {
+        let reg = NXL_REGISTRY.lock();
+        let Some(slot) = reg.get(slot_idx) else { return false; };
+        if !slot.loaded { return false; }
+        let base = slot.base;
+        let module = match NXL_MODULES.lock()[slot_idx].as_ref() {
+            Some(m) => m.clone(),
+            None => return false,
+        };
+        (base, module)
+    };
+    if *visiting & (1u32 << slot_idx) != 0 {
+        return true; // cycle: already being mapped in this traversal
+    }
+    *visiting |= 1u32 << slot_idx;
+
+    // Map each page of each segment (union of permissions for shared pages).
+    for seg in &module.segments {
+        let seg_start = seg.vaddr & !(paging::PAGE_4K - 1);
+        let seg_end = (seg.vaddr + seg.memsz + paging::PAGE_4K - 1) & !(paging::PAGE_4K - 1);
+        let mut page = seg_start;
+        while page < seg_end {
+            if let Some(raw) = crate::arch::x64::vmm::walk_pte_raw_in_root(root, page) {
+                if raw & crate::arch::x64::vmm::PTE_PRESENT != 0
+                    && raw & crate::arch::x64::vmm::PTE_USER != 0
+                {
+                    page += paging::PAGE_4K;
+                    continue;
+                }
+            }
+            let mut writable = false;
+            let mut executable = false;
+            for s in &module.segments {
+                let ps = s.vaddr & !(paging::PAGE_4K - 1);
+                let pe = (s.vaddr + s.memsz + paging::PAGE_4K - 1) & !(paging::PAGE_4K - 1);
+                if page >= ps && page < pe {
+                    writable |= s.flags & 2 != 0;
+                    executable |= s.flags & 1 != 0;
+                }
+            }
+            let template = match crate::arch::x64::vmm::walk_pte_raw_in_root(kroot, page) {
+                Some(t) if t & crate::arch::x64::vmm::PTE_PRESENT != 0 => t,
+                _ => {
+                    *visiting &= !(1u32 << slot_idx);
+                    return false;
+                }
+            };
+            let template_phys = crate::arch::x64::vmm::entry_addr(template);
+            let nx = if (!executable || writable) && crate::arch::x64::features::nx_enabled() {
+                1u64 << 63
+            } else { 0 };
+            if writable {
+                let phys = crate::hal::alloc_page();
+                if phys.is_null() {
+                    *visiting &= !(1u32 << slot_idx);
+                    return false;
+                }
+                let phys = phys as u64;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        template_phys as *const u8, phys as *mut u8, paging::PAGE_4K as usize);
+                }
+                if paging::map_user_page_in_root(root, phys, page, 0x6 | nx, true, false).is_err() {
+                    crate::hal::free_page(phys as *mut u8);
+                    *visiting &= !(1u32 << slot_idx);
+                    return false;
+                }
+            } else {
+                if paging::map_user_page_in_root(root, template_phys, page, 0x4 | nx, false, true).is_err() {
+                    *visiting &= !(1u32 << slot_idx);
+                    return false;
+                }
+            }
+            page += paging::PAGE_4K;
+        }
+    }
+
+    // Dependency closure: every resolved import whose target belongs to another
+    // loaded NXL must be mapped in this process before patching GOT/data.
+    let mut deps: Vec<usize> = Vec::new();
+    let _ = walk_nxl_imports(&module.image, module.load_offset, false, |_name, _slot, value| {
+        if let Some(dep) = module_slot_for_address(value) {
+            if dep != slot_idx && !deps.contains(&dep) {
+                deps.push(dep);
+            }
+        }
+        Ok(())
+    });
+    for dep in deps {
+        if !map_nxl_slot_into_root(root, dep, visiting) {
+            *visiting &= !(1u32 << slot_idx);
+            return false;
+        }
+    }
+
+    // Patch imports in this process's private data pages.
+    if resolve_nxl_imports_in_root(&module.image, module.load_offset, &module.segments, root).is_err() {
+        *visiting &= !(1u32 << slot_idx);
+        return false;
+    }
+    // Validate the ABI version through this root's translation.
+    if root_read_u32(root, export_addr) == Some(0) {
+        *visiting &= !(1u32 << slot_idx);
+        return false;
+    }
+    *visiting &= !(1u32 << slot_idx);
+    true
+}
+
+/// Map the core syscall-gateway NXL (`fs.nxl`) and its dependency closure into
+/// a freshly created process root.
+pub fn map_core_into_process_root(root: u64) -> bool {
+    if root == 0 {
+        return false;
+    }
+    let core_base = CORE_EXPORT_BASE.load(Ordering::Acquire);
+    let mut idx = find_slot_by_export_base(core_base);
+    if idx.is_none() {
+        let reg = NXL_REGISTRY.lock();
+        idx = reg.iter().position(|s| s.loaded && s.base == NXL_REGION_BASE);
+    }
+    match idx {
+        Some(i) => {
+            let mut visiting = 0u32;
+            map_nxl_slot_into_root(root, i, &mut visiting)
+        }
+        None => false,
+    }
+}
+
+fn nxl_load_global(path: &str) -> Option<u64> {
     let mut buf_vec: Vec<u8> = alloc::vec![0u8; NXL_MAX_SIZE];
     let buf = buf_vec.as_mut_slice();
 
@@ -253,33 +554,39 @@ pub fn nxl_load(path: &str) -> Option<u64> {
 
     kinfo!(LogSubsys::Nxl, "Loading '{}' @ slot {} => 0x{:x} (compiled 0x{:x})", path, slot_idx, base, compiled_base);
 
+    let kroot = paging::kernel_pml4();
     let region = crate::elf::LoadRegion::new(base, NXL_SLOT_SIZE);
-    let result = match crate::elf::load_elf(data, region, None, 0) {
-        Ok(r) => r,
+    let result = match crate::elf::load_elf_in_root(data, region, None, 0, kroot) {
+        Ok(r) => {
+            strip_kernel_template_user(kroot, base, base + NXL_SLOT_SIZE);
+            r
+        }
         Err(e) => {
             kerror!(LogSubsys::Nxl, "ELF load failed: {:?}", e);
-            // Release the reserved slot on failure
-            let mut registry = NXL_REGISTRY.lock();
-            registry[slot_idx].loaded = false;
+            release_failed_template_slot(slot_idx, base, None);
             return None;
         }
     };
     kdebug!(LogSubsys::Nxl, "ELF entry=0x{:x}", result.entry);
 
-    // Mark each segment with appropriate page permissions based on ELF p_flags
-    for seg in &result.segments {
-        mark_segment_user_accessible(seg.vaddr, seg.memsz, seg.flags);
-    }
-
     // Uniform version validation: every NXL export table is version-first.
-    let abi_version = nxl_abi_version(base);
+    let abi_version = root_read_u32(kroot, base).unwrap_or(0);
     if abi_version == 0 {
         kerror!(LogSubsys::Nxl, "'{}' export table version is 0 (unset), refusing", path);
-        let mut registry = NXL_REGISTRY.lock();
-        registry[slot_idx].loaded = false;
+        release_failed_template_slot(slot_idx, base, None);
         return None;
     }
     kinfo!(LogSubsys::Nxl, "'{}' ABI version {}", path, abi_version);
+
+    // Store the pristine template metadata for per-process instantiation.
+    {
+        let mut modules = NXL_MODULES.lock();
+        modules[slot_idx] = Some(NxlModule {
+            segments: result.segments.clone(),
+            load_offset: 0,
+            image: data.to_vec(),
+        });
+    }
 
     // Update slot metadata under lock
     {
@@ -293,6 +600,25 @@ pub fn nxl_load(path: &str) -> Option<u64> {
     }
 
     kinfo!(LogSubsys::Nxl, "'{}' => 0x{:x} ({} bytes)", path, base, image_size);
+    Some(base)
+}
+
+/// Load or instantiate an NXL for the current execution context.  The global
+/// template lives in the kernel master, while a Ring-3 process receives an
+/// isolated mapping in its own root (immutable pages shared, writable data
+/// copied, dependency closure mapped before returning the export table).
+pub fn nxl_load(path: &str) -> Option<u64> {
+    let base = nxl_load_global(path)?;
+    let cur = crate::arch::x64::vmm::active_root();
+    let kroot = paging::kernel_pml4();
+    if cur != 0 && cur != kroot {
+        let idx = find_slot_by_export_base(base)?;
+        let mut visiting = 0u32;
+        if !map_nxl_slot_into_root(cur, idx, &mut visiting) {
+            kerror!(LogSubsys::Nxl, "failed to map '{}' into process root 0x{:x}", path, cur);
+            return None;
+        }
+    }
     Some(base)
 }
 
@@ -462,22 +788,57 @@ fn nxl_export_table_offset(data: &[u8]) -> Option<u64> {
 }
 
 /// Register every defined symbol exported by a PIE NXL under `load_offset`.
-fn register_nxl_symbols(data: &[u8], load_offset: u64) {
+///
+/// #964: an export whose runtime address falls outside the image segments is
+/// rejected for the whole file before any symbol is published, so a malformed
+/// `.dynsym` cannot leak an out-of-image function pointer into the registry.
+fn register_nxl_symbols(
+    data: &[u8],
+    load_offset: u64,
+    segments: &[SegmentInfo],
+) -> Result<(), &'static str> {
     use core::mem::size_of;
 
     let (_, dynsym_off, dynsym_size, dynsym_ent) =
-        match find_section(data, b".dynsym") { Some(s) => s, None => return };
+        match find_section(data, b".dynsym") { Some(s) => s, None => return Ok(()) };
     let (_, dynstr_off, dynstr_size, _) =
-        match find_section(data, b".dynstr") { Some(s) => s, None => return };
+        match find_section(data, b".dynstr") { Some(s) => s, None => return Ok(()) };
     if dynsym_ent < size_of::<Elf64Sym>() {
-        return;
+        return Ok(());
     }
     let strtab = match data.get(dynstr_off..dynstr_off.saturating_add(dynstr_size)) {
         Some(s) => s,
-        None => return,
+        None => return Ok(()),
     };
     let count = dynsym_size / dynsym_ent;
 
+    // First pass: validate every candidate export. Absolute/common symbols
+    // (SHN_ABS/SHN_COMMON and above) are not image addresses and are skipped.
+    for i in 1..count {
+        let off = dynsym_off + i * dynsym_ent;
+        if off + size_of::<Elf64Sym>() > data.len() {
+            break;
+        }
+        let sym: &Elf64Sym = unsafe { &*(data.as_ptr().add(off) as *const Elf64Sym) };
+        if sym.st_shndx == 0 || sym.st_shndx >= 0xFF00 {
+            continue;
+        }
+        let addr = load_offset
+            .checked_add(sym.st_value)
+            .ok_or("NXL export address overflow")?;
+        // Zero-sized markers such as `__nxl_end` legitimately sit one past
+        // the last byte of a segment; sized symbols must fit entirely.
+        let inside = if sym.st_size == 0 {
+            nxl_image_contains(segments, addr, 0)
+        } else {
+            nxl_image_contains(segments, addr, sym.st_size)
+        };
+        if !inside {
+            return Err("NXL export outside the image");
+        }
+    }
+
+    // Second pass: publish only after the whole table validated.
     let mut reg = NXL_SYMBOLS.lock();
     for i in 1..count {
         let off = dynsym_off + i * dynsym_ent;
@@ -485,8 +846,8 @@ fn register_nxl_symbols(data: &[u8], load_offset: u64) {
             break;
         }
         let sym: &Elf64Sym = unsafe { &*(data.as_ptr().add(off) as *const Elf64Sym) };
-        if sym.st_shndx == 0 {
-            continue; // SHN_UNDEF
+        if sym.st_shndx == 0 || sym.st_shndx >= 0xFF00 {
+            continue;
         }
         let name = match strtab_name(strtab, sym.st_name as usize) {
             Some(n) => n,
@@ -499,6 +860,7 @@ fn register_nxl_symbols(data: &[u8], load_offset: u64) {
             reg.push((name.to_vec(), addr));
         }
     }
+    Ok(())
 }
 
 /// Look up an exported NXL symbol by name.
@@ -511,21 +873,38 @@ fn nxl_lookup_symbol_bytes(name: &[u8]) -> Option<u64> {
     reg.iter().find(|(n, _)| n.as_slice() == name).map(|(_, a)| *a)
 }
 
-/// Resolve `R_X86_64_64/GLOB_DAT/JUMP_SLOT` imports of a PIE NXL against the
-/// registry of already-loaded NXEs, patching the target slots in place.
-fn resolve_nxl_imports(data: &[u8], load_offset: u64) {
+/// True when `[addr, addr + len)` fits inside one loaded image segment.
+fn nxl_image_contains(segments: &[SegmentInfo], addr: u64, len: u64) -> bool {
+    let Some(end) = addr.checked_add(len) else { return false };
+    segments.iter().any(|seg| {
+        let seg_end = seg.vaddr.saturating_add(seg.memsz);
+        addr >= seg.vaddr && end <= seg_end
+    })
+}
+
+/// Walk every resolved import relocation, calling `emit(name, slot, value)`.
+/// Shared by the validation and write passes so both see the same table.
+fn walk_nxl_imports<F>(
+    data: &[u8],
+    load_offset: u64,
+    log_unresolved: bool,
+    mut emit: F,
+) -> Result<(), &'static str>
+where
+    F: FnMut(&[u8], u64, u64) -> Result<(), &'static str>,
+{
     use core::mem::size_of;
 
     let (_, dynstr_off, dynstr_size, _) =
-        match find_section(data, b".dynstr") { Some(s) => s, None => return };
+        match find_section(data, b".dynstr") { Some(s) => s, None => return Ok(()) };
     let (_, dynsym_off, dynsym_size, dynsym_ent) =
-        match find_section(data, b".dynsym") { Some(s) => s, None => return };
+        match find_section(data, b".dynsym") { Some(s) => s, None => return Ok(()) };
     if dynsym_ent < size_of::<Elf64Sym>() {
-        return;
+        return Ok(());
     }
     let strtab = match data.get(dynstr_off..dynstr_off.saturating_add(dynstr_size)) {
         Some(s) => s,
-        None => return,
+        None => return Ok(()),
     };
     let sym_count = dynsym_size / dynsym_ent;
 
@@ -565,19 +944,53 @@ fn resolve_nxl_imports(data: &[u8], load_offset: u64) {
                 Some(target) => {
                     // S + A for R_X86_64_64; A is normally 0 for GLOB_DAT/JUMP_SLOT.
                     let value = target.wrapping_add(rela.r_addend as u64);
-                    let slot = load_offset.wrapping_add(rela.r_offset);
-                    // GOT slots are in the USER_ACCESSIBLE NXL image (#639).
-                    crate::hal::safe::with_user_access(|| unsafe {
-                        core::ptr::write_volatile(slot as *mut u64, value)
-                    });
-                    kdebug!(LogSubsys::Nxl, "resolved NXL import {:?} -> 0x{:x}", name, value);
+                    let slot = load_offset
+                        .checked_add(rela.r_offset)
+                        .ok_or("NXL import offset overflow")?;
+                    emit(name, slot, value)?;
                 }
                 None => {
-                    kwarn!(LogSubsys::Nxl, "unresolved NXL import {:?}", name);
+                    if log_unresolved {
+                        kwarn!(LogSubsys::Nxl, "unresolved NXL import {:?}", name);
+                    }
                 }
             }
         }
     }
+    Ok(())
+}
+
+/// Resolve `R_X86_64_64/GLOB_DAT/JUMP_SLOT` imports of a PIE NXL against the
+/// registry of already-loaded NXEs, patching the target slots in place.
+///
+/// #964: every destination is validated against the loaded segments before
+/// anything is written; an out-of-image or misaligned slot rejects the load
+/// instead of becoming an arbitrary Ring-0 write.
+fn resolve_nxl_imports(
+    data: &[u8],
+    load_offset: u64,
+    segments: &[SegmentInfo],
+) -> Result<(), &'static str> {
+    // Pass 1: validate without writing.
+    walk_nxl_imports(data, load_offset, false, |_name, slot, _value| {
+        if slot & 7 != 0 || !nxl_image_contains(segments, slot, 8) {
+            return Err("NXL import target outside the image");
+        }
+        Ok(())
+    })?;
+
+    // Pass 2: apply. Re-check defensively even though pass 1 validated.
+    walk_nxl_imports(data, load_offset, true, |name, slot, value| {
+        if slot & 7 != 0 || !nxl_image_contains(segments, slot, 8) {
+            return Err("NXL import target outside the image");
+        }
+        // GOT slots are in the USER_ACCESSIBLE NXL image (#639).
+        crate::hal::safe::with_user_access(|| unsafe {
+            core::ptr::write_volatile(slot as *mut u64, value)
+        });
+        kdebug!(LogSubsys::Nxl, "resolved NXL import {:?} -> 0x{:x}", name, value);
+        Ok(())
+    })
 }
 
 /// Load a position-independent (PIE/ET_DYN) NXL into any free slot.
@@ -620,27 +1033,31 @@ fn nxl_load_pie(data: &[u8], image_size: usize, path: &str) -> Option<u64> {
     kinfo!(LogSubsys::Nxl, "Loading PIE '{}' @ slot {} => 0x{:x} (link 0x{:x}, offset 0x{:x})",
         path, slot_idx, base, min_vaddr, load_offset);
 
+    let kroot = paging::kernel_pml4();
     let region = crate::elf::LoadRegion::new(base, NXL_SLOT_SIZE);
-    let result = match crate::elf::load_elf(data, region, None, load_offset) {
-        Ok(r) => r,
+    let result = match crate::elf::load_elf_in_root(data, region, None, load_offset, kroot) {
+        Ok(r) => {
+            strip_kernel_template_user(kroot, base, base + NXL_SLOT_SIZE);
+            r
+        }
         Err(e) => {
             kerror!(LogSubsys::Nxl, "PIE ELF load failed for '{}': {:?}", path, e);
-            let mut registry = NXL_REGISTRY.lock();
-            registry[slot_idx].loaded = false;
+            release_failed_template_slot(slot_idx, base, None);
             return None;
         }
     };
     kdebug!(LogSubsys::Nxl, "PIE entry=0x{:x}", result.entry);
 
-    // B2: publish exports and resolve imports *before* finalizing page
-    // permissions. GOT/RELRO segments are writable at load time and must be
-    // patched before `mark_segment_user_accessible` applies PF_W (otherwise a
-    // read-only GOT page faults on the write).
-    register_nxl_symbols(data, load_offset);
-    resolve_nxl_imports(data, load_offset);
-
-    for seg in &result.segments {
-        mark_segment_user_accessible(seg.vaddr, seg.memsz, seg.flags);
+    // B2: publish exports and resolve imports in the global template.
+    if let Err(e) = register_nxl_symbols(data, load_offset, &result.segments) {
+        kerror!(LogSubsys::Nxl, "PIE '{}' export validation failed: {}", path, e);
+        release_failed_template_slot(slot_idx, base, None);
+        return None;
+    }
+    if let Err(e) = resolve_nxl_imports_in_root(data, load_offset, &result.segments, kroot) {
+        kerror!(LogSubsys::Nxl, "PIE '{}' import validation failed: {}", path, e);
+        release_failed_template_slot(slot_idx, base, Some(&result.segments));
+        return None;
     }
 
     // Consumers read `returned_base + 0` as the export table. Find the real
@@ -655,15 +1072,22 @@ fn nxl_load_pie(data: &[u8], image_size: usize, path: &str) -> Option<u64> {
     // ABI convention for relocatable (PIE) NXLs: the export table starts with
     // `version: u32`. Reject an unset version (0) so an incompatible library
     // fails closed instead of being used blindly (#584).
-    let abi_version = nxl_abi_version(export_addr);
+    let abi_version = root_read_u32(kroot, export_addr).unwrap_or(0);
     if abi_version == 0 {
         kerror!(LogSubsys::Nxl, "PIE '{}' export table version is 0 (unset), refusing", path);
-        let mut registry = NXL_REGISTRY.lock();
-        registry[slot_idx].loaded = false;
+        release_failed_template_slot(slot_idx, base, Some(&result.segments));
         return None;
     }
     kinfo!(LogSubsys::Nxl, "PIE '{}' ABI version {}", path, abi_version);
 
+    {
+        let mut modules = NXL_MODULES.lock();
+        modules[slot_idx] = Some(NxlModule {
+            segments: result.segments.clone(),
+            load_offset,
+            image: data.to_vec(),
+        });
+    }
     {
         let mut registry = NXL_REGISTRY.lock();
         registry[slot_idx] = NxlSlot {
@@ -771,41 +1195,24 @@ fn search_directory(
     None
 }
 
-/// Mark pages for an ELF segment with USER_ACCESSIBLE and WRITABLE (if PF_W).
-/// ELF p_flags: PF_R=4, PF_W=2, PF_X=1
-fn mark_segment_user_accessible(vaddr: u64, memsz: u64, p_flags: u32) {
-    let start = vaddr & !(paging::PAGE_4K - 1);
-    let end = (vaddr + memsz + paging::PAGE_4K - 1) & !(paging::PAGE_4K - 1);
-    let writable = (p_flags & 2) != 0;
-
-    let mut addr = start;
-    while addr < end {
-        if let Some(entry) = crate::hal::walk_ptes_4k(addr) {
-            use x86_64::structures::paging::PageTableFlags;
-            let phys = entry.addr();
-            let mut flags = entry.flags();
-            flags |= PageTableFlags::USER_ACCESSIBLE;
-            if writable {
-                flags |= PageTableFlags::WRITABLE;
-            } else {
-                flags.remove(PageTableFlags::WRITABLE);
-            }
-            entry.set_addr(phys, flags);
-            crate::hal::flush_tlb(addr);
-        }
-        addr += paging::PAGE_4K;
-    }
-
-    kdebug!(LogSubsys::Nxl, "Marked 0x{:x}..0x{:x} USER_ACCESSIBLE{}",
-        start, end, if writable { " + WRITABLE" } else { "" });
-}
-
 /// Build a minimal PIE ELF (in memory) with one undefined symbol referenced by
 /// a `R_X86_64_GLOB_DAT` relocation at `r_offset = 0`. Used to exercise
 /// `resolve_nxl_imports` deterministically without shipping a second NXL.
 ///
 /// Sections: null, `.dynsym`, `.dynstr`, `.rela.dyn`, `.shstrtab`.
 fn build_synthetic_import_elf(sym_name: &[u8]) -> alloc::vec::Vec<u8> {
+    build_synthetic_import_elf_at(sym_name, 0, 0, 0)
+}
+
+/// Same as [`build_synthetic_import_elf`] but lets the test choose the
+/// relocation offset and the symbol's section/value (to build defined exports
+/// and out-of-image targets).
+fn build_synthetic_import_elf_at(
+    sym_name: &[u8],
+    r_offset: u64,
+    st_shndx: u16,
+    st_value: u64,
+) -> alloc::vec::Vec<u8> {
     fn put16(b: &mut [u8], o: usize, v: u16) { b[o..o + 2].copy_from_slice(&v.to_le_bytes()); }
     fn put32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
     fn put64(b: &mut [u8], o: usize, v: u64) { b[o..o + 8].copy_from_slice(&v.to_le_bytes()); }
@@ -850,14 +1257,15 @@ fn build_synthetic_import_elf(sym_name: &[u8]) -> alloc::vec::Vec<u8> {
     // .dynstr
     b[DYNSTR_OFF..DYNSTR_OFF + dynstr.len()].copy_from_slice(&dynstr);
 
-    // .dynsym[1]: undefined global "sym_name"
+    // .dynsym[1]: "sym_name" (undefined by default; callers can define it)
     let e1 = dynsym_off + 24;
     put32(&mut b, e1, 1);        // st_name -> dynstr offset 1
     b[e1 + 4] = 0x10;            // st_info = GLOBAL NOTYPE
-    put16(&mut b, e1 + 6, 0);    // st_shndx = SHN_UNDEF
+    put16(&mut b, e1 + 6, st_shndx);
+    put64(&mut b, e1 + 8, st_value);
 
-    // .rela.dyn[0]: GLOB_DAT on symbol 1, at r_offset 0
-    put64(&mut b, rela_off, 0);                 // r_offset
+    // .rela.dyn[0]: GLOB_DAT on symbol 1, at `r_offset`
+    put64(&mut b, rela_off, r_offset);          // r_offset
     put64(&mut b, rela_off + 8, (1u64 << 32) | 6); // r_info = sym 1, type 6
     put64(&mut b, rela_off + 16, 0);            // r_addend
 
@@ -961,21 +1369,63 @@ pub fn register_nxl_tests() {
 
     // B2: import resolution writes the registry address into the target slot.
     test_case!("nxl_resolve_import_glob_dat", {
+        use crate::memory::address_space::SegmentInfo;
         NXL_SYMBOLS.lock().push((b"fake_target".to_vec(), 0x1234_5678_9ABC_DEF0));
         let blob = build_synthetic_import_elf(b"fake_target");
         let mut slot: u64 = 0;
-        let load_offset = &mut slot as *mut u64 as u64;
-        resolve_nxl_imports(&blob, load_offset);
+        let base = &mut slot as *mut u64 as u64;
+        let segs = [SegmentInfo { vaddr: base, memsz: 8, flags: 6 }];
+        test_true!(resolve_nxl_imports(&blob, base, &segs).is_ok());
         test_eq!(slot, 0x1234_5678_9ABC_DEF0);
     });
 
     // B2: an unresolved import leaves the slot untouched (and only warns).
     test_case!("nxl_resolve_import_unresolved", {
+        use crate::memory::address_space::SegmentInfo;
         let blob = build_synthetic_import_elf(b"missing_symbol_xyz");
         let mut slot: u64 = 0xAAAA_AAAA_AAAA_AAAA;
-        let load_offset = &mut slot as *mut u64 as u64;
-        resolve_nxl_imports(&blob, load_offset);
+        let base = &mut slot as *mut u64 as u64;
+        let segs = [SegmentInfo { vaddr: base, memsz: 8, flags: 6 }];
+        test_true!(resolve_nxl_imports(&blob, base, &segs).is_ok());
         test_eq!(slot, 0xAAAA_AAAA_AAAA_AAAA);
+    });
+
+    // #964: an import whose r_offset lands outside the image must be rejected
+    // before the write, leaving the target variable untouched.
+    test_case!("nxl_resolve_import_rejects_out_of_image", {
+        use crate::memory::address_space::SegmentInfo;
+        NXL_SYMBOLS.lock().push((b"fake_oob".to_vec(), 0x1234));
+        let blob = build_synthetic_import_elf_at(b"fake_oob", 0x1000, 0, 0);
+        let mut slot: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+        let base = &mut slot as *mut u64 as u64;
+        let segs = [SegmentInfo { vaddr: base, memsz: 8, flags: 6 }];
+        test_true!(resolve_nxl_imports(&blob, base, &segs).is_err());
+        test_eq!(slot, 0xAAAA_AAAA_AAAA_AAAA);
+    });
+
+    // #964: a misaligned r_offset is rejected too (write_volatile<u64> needs
+    // an aligned destination).
+    test_case!("nxl_resolve_import_rejects_misaligned_target", {
+        use crate::memory::address_space::SegmentInfo;
+        NXL_SYMBOLS.lock().push((b"fake_unaligned".to_vec(), 0x1234));
+        let blob = build_synthetic_import_elf_at(b"fake_unaligned", 1, 0, 0);
+        let mut slot: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+        let base = &mut slot as *mut u64 as u64;
+        let segs = [SegmentInfo { vaddr: base, memsz: 16, flags: 6 }];
+        test_true!(resolve_nxl_imports(&blob, base, &segs).is_err());
+        test_eq!(slot, 0xAAAA_AAAA_AAAA_AAAA);
+    });
+
+    // #964: an export whose address falls outside the image is rejected for
+    // the whole table and never reaches NXL_SYMBOLS.
+    test_case!("nxl_register_export_rejects_out_of_image", {
+        use crate::memory::address_space::SegmentInfo;
+        let blob = build_synthetic_import_elf_at(b"evil_export_964", 0, 1, 0x1000);
+        let mut slot: u64 = 0;
+        let base = &mut slot as *mut u64 as u64;
+        let segs = [SegmentInfo { vaddr: base, memsz: 8, flags: 6 }];
+        test_true!(register_nxl_symbols(&blob, base, &segs).is_err());
+        test_eq!(nxl_lookup_symbol("evil_export_964"), None);
     });
 
     // B2 end-to-end: load a real PIE NXL that imports `math_add` from

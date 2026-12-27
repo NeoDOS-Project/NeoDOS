@@ -292,42 +292,47 @@ impl NeoKbd {
             }
         }
 
-        if let Some(layout) = self.active_layout() {
-            if let Some(codepoint) = layout::lookup_codepoint(layout, code, mods) {
-                if layout::is_dead_key(layout, code, mods) {
-                    self.dead_key = Some(codepoint);
-                    return;
-                }
-
-                let final_cp = if let Some(dk) = self.dead_key {
-                    self.dead_key = None;
-                    layout::compose(dk, codepoint)
-                } else {
-                    codepoint
-                };
-
-                let utf8 = unicode::unicode_to_utf8(final_cp);
-                for &b in utf8.iter() {
-                    if b == 0 { break; }
-                    // Ctrl+C: request deferred termination of the foreground
-                    // process instead of queueing ETX for whoever is reading.
-                    // Only atomics + the IRQ-safe work queue run here.
-                    if b == 0x03 && crate::input::manager::request_foreground_interrupt() {
-                        crate::scheduler::request_resched();
-                        continue;
-                    }
-                    if crate::input::push_byte(b).is_err() {
-                        crate::serial_println!("[KBD] VT input queue full (4096), byte 0x{:02x} dropped", b);
-                    }
-                }
-                crate::syscall::wake_blocked_readers();
-
-                let _ = crate::eventbus::EVENT_BUS.push_event(
-                    crate::eventbus::EVENT_KEY_CHAR,
-                    crate::eventbus::SOURCE_KERNEL,
-                    3, final_cp as u64, code as u64, 0,
-                );
+        let mapped = self.active_layout().and_then(|layout| {
+            layout::lookup_codepoint(layout, code, mods)
+                .map(|cp| (cp, layout::is_dead_key(layout, code, mods)))
+        });
+        if let Some((codepoint, is_dead)) = mapped {
+            if is_dead {
+                self.dead_key = Some(codepoint);
+                return;
             }
+
+            // #967: compose with the layout we already hold. Calling the
+            // global-lock helper here re-entered KBD and deadlocked IRQ 33.
+            let final_cp = match self.dead_key.take() {
+                Some(dk) => match self.active_layout() {
+                    Some(layout) => layout::compose_in(layout, dk, codepoint),
+                    None => if dk == codepoint { dk } else { b'?' as u32 },
+                },
+                None => codepoint,
+            };
+
+            let utf8 = unicode::unicode_to_utf8(final_cp);
+            for &b in utf8.iter() {
+                if b == 0 { break; }
+                // Ctrl+C: request deferred termination of the foreground
+                // process instead of queueing ETX for whoever is reading.
+                // Only atomics + the IRQ-safe work queue run here.
+                if b == 0x03 && crate::input::manager::request_foreground_interrupt() {
+                    crate::scheduler::request_resched();
+                    continue;
+                }
+                if crate::input::push_byte(b).is_err() {
+                    crate::serial_println!("[KBD] VT input queue full (4096), byte 0x{:02x} dropped", b);
+                }
+            }
+            crate::syscall::wake_blocked_readers();
+
+            let _ = crate::eventbus::EVENT_BUS.push_event(
+                crate::eventbus::EVENT_KEY_CHAR,
+                crate::eventbus::SOURCE_KERNEL,
+                3, final_cp as u64, code as u64, 0,
+            );
         }
     }
 }
@@ -641,6 +646,26 @@ pub fn register_tests() {
         let composed = layout::compose_in(&lay, dead, base);
         test_eq!(composed, 0x1F600);
         test_eq!(unicode::unicode_to_utf8(composed), [0xF0, 0x9F, 0x98, 0x80]);
+    });
+
+    // #967: the IRQ path already holds KBD. Composing a dead key must not
+    // re-enter the global lock (that used to spin forever with IF=0).
+    test_case!("kbd_dead_key_compose_does_not_reenter_lock", {
+        let mut kbd = KBD.try_lock().ok_or("KBD lock busy")?;
+        let saved_layout = kbd.state.active_layout_index;
+        // Prefer es-ES (it carries the acute dead key); any layout with 'a'
+        // exercises the same path.
+        if let Some(idx) = kbd.find_layout_index("es-ES") {
+            kbd.state.active_layout_index = idx;
+        }
+        kbd.dead_key = Some(0x00B4); // acute
+        kbd.process_scancode(0x1E, true); // 'a'
+        test_eq!(kbd.dead_key, None);
+        // The composition pushes the resulting bytes into the active VT queue;
+        // drain them so later input tests start from a clean state.
+        let vt = crate::input::active_vt();
+        while crate::input::pop_byte_from_vt(vt).is_some() {}
+        kbd.state.active_layout_index = saved_layout;
     });
 
     // Unknown `.kbd` versions are rejected rather than misparsed.

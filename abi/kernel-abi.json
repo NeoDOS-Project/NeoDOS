@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "tools/abi-manifest",
-  "kernel_version": "0.56.4",
+  "kernel_version": "0.57.0",
   "abi": {
     "syscall": 8,
     "nem": {
@@ -14,8 +14,8 @@
   "counts": {
     "syscalls": 37,
     "ob_types": 24,
-    "ob_info_classes": 56,
-    "ob_set_info_classes": 57
+    "ob_info_classes": 62,
+    "ob_set_info_classes": 64
   },
   "syscalls": [
     { "rax": 0, "name": "exit", "handler": "handler_exit", "permission": "user" },
@@ -138,7 +138,13 @@
     { "value": 52, "name": "SessionInfo" },
     { "value": 53, "name": "SamUsers" },
     { "value": 54, "name": "PowerPlanInfo" },
-    { "value": 55, "name": "FsckStatusDeep" }
+    { "value": 55, "name": "FsckStatusDeep" },
+    { "value": 56, "name": "Xattr" },
+    { "value": 57, "name": "IoCompletion" },
+    { "value": 58, "name": "StorageDisks" },
+    { "value": 59, "name": "StoragePartitions" },
+    { "value": 60, "name": "StorageVolumes" },
+    { "value": 61, "name": "StorageMounts" }
   ],
   "ob_set_info_classes": [
     { "value": 0, "name": "ProcessPriority" },
@@ -197,6 +203,13 @@
     { "value": 60, "name": "SamCreateUser" },
     { "value": 61, "name": "SamDeleteUser" },
     { "value": 62, "name": "SamSetUser" },
-    { "value": 63, "name": "FlushFile" }
+    { "value": 63, "name": "FlushFile" },
+    { "value": 64, "name": "DosDeviceMap" },
+    { "value": 65, "name": "Xattr" },
+    { "value": 66, "name": "AsyncRead" },
+    { "value": 67, "name": "AsyncWrite" },
+    { "value": 68, "name": "StorageMount" },
+    { "value": 69, "name": "StorageFormat" },
+    { "value": 70, "name": "StoragePartition" }
   ]
 }

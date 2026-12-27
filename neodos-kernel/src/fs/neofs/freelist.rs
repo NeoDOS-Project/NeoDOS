@@ -241,9 +241,15 @@ impl FreeList {
 
     /// Deserializar freelist desde un nodo.
     pub fn deserialize(buf: &[u8; NODE_SIZE]) -> Option<(FreeList, u64)> {
+        // A zeroed block is not a valid empty freelist: require the node type
+        // and a real (non-zero) CRC. Mounting with 0 free blocks hides
+        // corruption behind a "valid" volume that cannot allocate (#1116).
+        if u16::from_le_bytes(buf[0..2].try_into().ok()?) != 3 {
+            return None;
+        }
         let cksum = crc32(&buf[8..]);
         let stored = u32::from_le_bytes(buf[4..8].try_into().ok()?);
-        if stored != 0 && stored != cksum {
+        if stored == 0 || stored != cksum {
             return None;
         }
         let count = u16::from_le_bytes(buf[2..4].try_into().ok()?) as usize;
@@ -349,6 +355,11 @@ pub fn register_freelist_tests() {
         crate::test_eq!(loaded.regions[0].length, 500);
         crate::test_eq!(loaded.regions[1].start_lba, 2000);
         crate::test_eq!(loaded.regions[1].length, 300);
+    });
+
+    crate::test_case!("freelist_rejects_zeroed_node", {
+        let zero = [0u8; NODE_SIZE];
+        crate::test_true!(FreeList::deserialize(&zero).is_none());
     });
 
     crate::test_case!("freelist_alloc_blocks", {

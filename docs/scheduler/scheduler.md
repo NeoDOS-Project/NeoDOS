@@ -116,12 +116,17 @@ spawn_kthread()          add_ring3_process()
        global priority scan
 ```
 
-**Kernel threads** (`spawn_kthread`) do NOT enqueue themselves. They enter the
-scheduling pool via the global priority scan, avoiding starvation of TID 1
-(the idle thread) during early boot.
+**Kernel threads** (`spawn_kthread_named`) are made `Ready` and enqueued in the
+run queue of the current CPU, just like Ring 3 threads, so they use the O(1)
+fast path. The boot thread (TID 0) is never enqueued; the global priority scan
+remains the fairness backstop for threads not present in a per-CPU queue.
 
 **Ring 3 threads** (`add_ring3_process`) DO enqueue themselves. This sends an
-IPI to the target CPU on SMP systems, notifying it of new work.
+`IPI_RESCHEDULE` to the target CPU on SMP systems. The IPI handler marks the
+CPU for reschedule and, when the target is running its idle thread, publishes
+the idle thread `Ready` with a zero slice so the next timer tick (<=1 ms)
+takes the idle-preemption path instead of waiting for the 10-tick idle slice
+to expire.
 
 ---
 
@@ -146,7 +151,7 @@ pub const IDLE_TIME_SLICE: u16 = 10;   // idle thread: brief CPU then yield
 
 ### `schedule()`
 
-1. Increment `schedule_count` (for idle boost backstop)
+1. Increment `schedule_count` (diagnostic counter; the backstops are the global priority scan and aging — there is no periodic forced-idle rule)
 2. **Run queue**: `try_dequeue_local()` → O(1) bitmap pick from this CPU's
    priority sub-queues, gated by `highest_ready_priority()` (#382)
 3. **Work stealing**: `try_work_steal()` → steal from a remote CPU priority queue
@@ -310,7 +315,7 @@ CPU, `IPI_RESCHEDULE` (vector 0xF0) is sent.
 | `add_thread_to_process` | Yes | Additional Ring 3 thread |
 | `wake_waiters` | Yes | Unblocked thread, may be on remote CPU |
 | `wake_blocked_on_magic` | Yes | KWait unblock, may be on remote CPU |
-| `spawn_kthread` | **No** | Kernel threads found by global scan |
+| `spawn_kthread_named` | Yes | Kernel thread becomes `Ready` via `make_thread_ready` and enters the current CPU's run queue; TID 0 is never enqueued and the global scan remains the fallback |
 | `on_timer_tick` (expiry) | Yes | Re-enqueued into the owning CPU's level |
 
 ---
@@ -358,7 +363,9 @@ Kernel threads are created with:
 
 - A **heap-allocated stack** (`Box<AlignedKStack>` of 16 KB, 16-byte aligned)
 - An EPROCESS marked as kernel (`Eprocess::new_kernel`)
-- State `Ready`, enqueued in `kthreads` table but **not** in the per-CPU run queue
+- State `Ready`, published through `make_thread_ready` and enqueued in the
+  per-CPU run queue like any other thread; the boot thread (TID 0) is never
+  enqueued, and the global priority scan remains the fairness fallback
 - Priority `PRIORITY_NORMAL` by default, overridable
 
 The kernel stack is freed when the Kthread is dropped (via `kill_pid` or
@@ -592,3 +599,16 @@ Current kernel tests cover:
 - Aging boost after starvation
 - Thread state transitions
 - New process creation and cleanup
+
+## v0.57.0 baseline
+
+- `ONLINE_MASK` es la fuente de verdad operativa (no un contador contiguo):
+  máscaras IPI/TLB, work stealing y scans usan el bitmap.
+- `kill_pid` difiere recursos, notificaciones a waiters y Service Manager hasta
+  que la víctima deja todas las CPUs (`Eprocess.kill_pending`); el reaper corre
+  también desde el idle del BSP.
+- `TIMER_MANAGER` y `SEMAPHORE_MANAGER` liberan sus locks antes de tocar
+  `SCHEDULER` (`tick_collect`/`release_prepare` + `kwait_wake[_n]`) y están
+  cubiertos por `lock_order`.
+- `IPI_RESCHEDULE` marca `need_resched` y publica el idle `Ready` con slice 0
+  para que el siguiente tick lo preemplace; el watchdog NMI no depende del tick.

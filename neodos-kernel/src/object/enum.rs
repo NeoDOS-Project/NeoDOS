@@ -44,9 +44,8 @@ pub fn ob_enum_directory(path: &str) -> Result<alloc::vec::Vec<ObEnumEntry>, ObE
 
         // Subpath with drive letter → use VFS readdir
         if vfs_path.contains(':') {
-            let (drive_idx, node) = crate::globals::with_vfs(|vfs| {
-                vfs.resolve_path(vfs_path)
-            }).map_err(|_| ObError::NotFound)?;
+            let (drive_idx, node) =
+                crate::globals::resolve_path(vfs_path).map_err(|_| ObError::NotFound)?;
 
             if (node.mode & MODE_DIR) == 0 {
                 return Err(ObError::InvalidParam);
@@ -56,9 +55,7 @@ pub fn ob_enum_directory(path: &str) -> Result<alloc::vec::Vec<ObEnumEntry>, ObE
             let mut entries = alloc::vec::Vec::new();
             let mut idx = 0usize;
             loop {
-                let result = crate::globals::with_vfs(|vfs| {
-                    vfs.readdir(drive_idx, dir_inode, idx)
-                });
+                let result = crate::globals::readdir(drive_idx, dir_inode, idx);
                 match result {
                     Ok(Some(dir_entry)) => {
                         let mut name = [0u8; 32];

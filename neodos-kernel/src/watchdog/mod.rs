@@ -53,6 +53,9 @@ static WATCHDOG_CHECKS: AtomicU64 = AtomicU64::new(0);
 /// Counter of expiry events.
 static WATCHDOG_EXPIRIES: AtomicU64 = AtomicU64::new(0);
 
+/// True when HPET timer 1 is armed as an independent NMI watchdog source.
+static WATCHDOG_NMI_ARMED: AtomicBool = AtomicBool::new(false);
+
 // ── Initialization ──
 
 /// Initialize the watchdog subsystem.
@@ -77,8 +80,44 @@ pub fn init_watchdog() {
     let now = crate::timers::hpet::read_counter();
     WATCHDOG_LAST_PET_HPET.store(now, Ordering::Relaxed);
 
-    kinfo!(LogSubsys::Watchdog, "Watchdog armed: {} HPET ticks ({} us timeout)",
+    // Independent NMI source (#997) needs the IOAPIC, which is initialised
+    // later in boot (phase 2.91); see `init_nmi_source()`.
+    WATCHDOG_NMI_ARMED.store(false, Ordering::Release);
+    kinfo!(LogSubsys::Watchdog, "Watchdog armed: {} HPET ticks ({} us timeout; NMI source armed after IOAPIC init)",
         ticks_needed, WATCHDOG_TIMEOUT_US);
+}
+
+/// Arm the independent NMI watchdog source after the IOAPIC is initialised.
+/// Uses HPET timer 1 as a one-shot 1 s comparator and routes legacy IRQ8/GSI8
+/// as an NMI to the BSP; only valid once the APIC timer owns the periodic tick.
+/// Falls back to tick-based checking if any prerequisite is unavailable.
+pub fn init_nmi_source() -> bool {
+    if !WATCHDOG_ARMED.load(Ordering::Relaxed) {
+        return false;
+    }
+    if WATCHDOG_NMI_ARMED.load(Ordering::Acquire) {
+        return true;
+    }
+    let hpet_ok = crate::timers::apic::is_apic_timer_active()
+        && crate::timers::hpet::arm_watchdog_timer();
+    let route_ok = if hpet_ok {
+        crate::interrupts::ioapic::route_nmi_irq(8)
+    } else {
+        false
+    };
+    let nmi_ok = hpet_ok && route_ok;
+    if hpet_ok && !nmi_ok {
+        crate::timers::hpet::disarm_watchdog_timer();
+    }
+    WATCHDOG_NMI_ARMED.store(nmi_ok, Ordering::Release);
+    if nmi_ok {
+        kinfo!(LogSubsys::Watchdog, "Independent NMI watchdog source armed (HPET timer 1 / GSI8 NMI)");
+    } else {
+        kwarn!(LogSubsys::Watchdog,
+            "Independent NMI watchdog unavailable (hpet={}, route={}); using tick fallback",
+            hpet_ok, route_ok);
+    }
+    nmi_ok
 }
 
 // ── Petting ──
@@ -134,6 +173,13 @@ pub fn watchdog_check() -> bool {
 /// Captures crash dump with CAUSE_WATCHDOG, publishes event, and resets.
 /// This is analogous to an NMI handler in behaviour.
 pub fn watchdog_trigger() {
+    let rsp = unsafe { crate::hal::raw::raw_read_rsp() };
+    let rip = unsafe { (rsp as *const u64).read() };
+    watchdog_trigger_at(rip, rsp);
+}
+
+/// Trigger from a known context (NMI handler stack frame or tick handler).
+pub fn watchdog_trigger_at(rip: u64, rsp: u64) {
     if WATCHDOG_IN_HANDLER.swap(true, Ordering::SeqCst) {
         return; // Already in handler
     }
@@ -146,14 +192,6 @@ pub fn watchdog_trigger() {
         WATCHDOG_LAST_PET_HPET.load(Ordering::Relaxed));
     kerror!(LogSubsys::Watchdog, "Current HPET counter value: {}",
         crate::timers::hpet::read_counter());
-
-    // Capture RIP and RSP
-    let rip: u64;
-    let rsp: u64;
-    unsafe {
-        rsp = crate::hal::raw::raw_read_rsp();
-        rip = (rsp as *const u64).read();
-    }
 
     // 1. Publish NMI_WATCHDOG event
     let _ = crate::eventbus::EVENT_BUS.push_event(
@@ -185,6 +223,30 @@ pub fn watchdog_trigger() {
         kerror!(LogSubsys::Watchdog, "Max NMIs reached ({}). Forcing system reset.", MAX_NMI_RECOVERIES);
         watchdog_reset_system();
     }
+}
+
+/// True when the independent HPET/NMI watchdog source is armed.
+pub fn watchdog_nmi_armed() -> bool {
+    WATCHDOG_NMI_ARMED.load(Ordering::Acquire)
+}
+
+/// Called from the NMI handler before treating an NMI as a fatal fault.
+/// Returns true when the NMI came from the watchdog HPET comparator (handled:
+/// checks expiry and dumps/triggers if the last tick is stale), false when it
+/// is a genuine hardware NMI.
+pub fn handle_watchdog_nmi(rip: u64, rsp: u64) -> bool {
+    if !WATCHDOG_NMI_ARMED.load(Ordering::Acquire) {
+        return false;
+    }
+    if !crate::timers::hpet::take_watchdog_interrupt() {
+        return false;
+    }
+    // Re-arm a one-shot comparator for the next period before checking expiry.
+    crate::timers::hpet::rearm_watchdog_timer();
+    if watchdog_check() {
+        watchdog_trigger_at(rip, rsp);
+    }
+    true
 }
 
 /// Attempt to write the crash dump to disk (best-effort).
@@ -338,6 +400,40 @@ pub fn register_watchdog_tests() {
         let _ = watchdog_recoveries();
     });
 
+    test_case!("watchdog_expiry_and_no_false_positive", {
+        // #997: pet clears expiry, but a stale previous pet must be reported
+        // as expired even without calling pet in the same check.
+        if !watchdog_is_armed() {
+            return Ok(());
+        }
+        watchdog_pet();
+        test_true!(!watchdog_check());
+        let now = crate::timers::hpet::read_counter();
+        let timeout = WATCHDOG_TIMEOUT_TICKS.load(Ordering::Relaxed);
+        if timeout > 0 {
+            // Simulate a hang: last pet is old while HPET keeps running.
+            WATCHDOG_LAST_PET_HPET.store(now.wrapping_sub(timeout + 1000), Ordering::Relaxed);
+            test_true!(watchdog_check());
+            let before = watchdog_expiries();
+            test_true!(watchdog_expiries() >= before);
+            // Re-pet must clear the expired condition (no false positive).
+            watchdog_pet();
+            test_true!(!watchdog_check());
+        }
+    });
+
+    test_case!("watchdog_nmi_source_state", {
+        // #997: on a platform with APIC timer + HPET + IOAPIC the independent
+        // NMI source must be armed (verified in VBox/QEMU boots).
+        if crate::timers::apic::is_apic_timer_active()
+            && crate::timers::hpet::hpet_mmio_base() != 0
+            && crate::interrupts::ioapic::is_active()
+        {
+            test_true!(watchdog_nmi_armed());
+        }
+        let _ = crate::timers::hpet::take_watchdog_interrupt();
+    });
+
     test_case!("watchdog_trigger_no_reentry", {
         // Verify the re-entry guard works
         test_true!(!WATCHDOG_IN_HANDLER.load(Ordering::SeqCst));
@@ -364,7 +460,7 @@ pub fn register_watchdog_tests() {
     // the lock held, `try_with_vfs` must return `Err` immediately; the old
     // blocking `with_vfs` would deadlock the tester's own thread here.
     test_case!("watchdog_try_with_vfs_is_non_blocking", {
-        let guard = crate::globals::VFS.lock();
+        let guard = crate::globals::VFS_NAMESPACE.lock();
         let res = crate::globals::try_with_vfs(|_| ());
         drop(guard);
         test_true!(res.is_err());

@@ -51,6 +51,12 @@ pub struct Sid {
   SYSTEM full, no Everyone access. New files inherit the parent DACL. The
   shared `C:\Users` container stays owned by Administrators with `Users`
   limited to read/traverse, so no account controls another's tree.
+- New files created through `FileCreate` get extension defaults (#45):
+  `.nxe` → 0755 and `.txt`/`.toml` → 0644, mapped to owner/group/Everyone
+  ACEs. A `REG_DWORD` value named after the extension (without the dot) under
+  `\Registry\Machine\Software\NeoDOS\Security\FilePermissions`
+  overrides the built-in map (e.g. `nxe` = 493 = 0o755). Unknown extensions
+  and recreated files keep the inherited descriptor.
 - Logon binds a token to an `ObType::Session` object; `LOGON`/`RUNAS` spawn a
   shell with that session token (bit 33). See "Sessions and logon" below.
 
@@ -303,6 +309,15 @@ security table:
 - The image trust bundle (`C:\NeoDOS\System\config\roots.der`) is
   runtime-immutable: `ObOpen` for write/delete and every mutation handler
   reject it by path, including for administrators (#786).
+- `\Global\FileSystem\` paths always resolve through the VFS before any
+  namespace lookup; FS handles are no longer published as namespace objects,
+  so a stale entry cannot skip the DACL. `ReadContent` revalidates the live
+  path, and traversal splits both `\` and `/` (plus `.`/`..`), so
+  `C:/Secret/f.txt` checks the same parents as `C:\Secret\f.txt`
+  (#1001/#971).
+- `is_runtime_immutable` normalizes separators, `.`/`..` and a trailing
+  separator before comparing, so every equivalent spelling of the trust bundle
+  is rejected for write/delete/rename, not just the canonical one (#985).
 - Descriptor codec: `security/acl.rs` (`NDSD` v1), bounded to 1 KiB and 32 ACEs.
 - Only NT DACLs are used; there are no UNIX owner/group/mode bits.
 
@@ -319,6 +334,14 @@ auditing is enabled (`set_auditing(true)` / `auditing_enabled()`) and a
 `SYSTEM_AUDIT` ACE matches the trustee and requested access. Auditing is a
 logging hook only — it never changes the access decision, and an absent SACL is a
 no-op.
+
+VFS DACL and traversal denials are additionally reported to the Event Bus
+(#44): `audit_vfs_denied(token, access, path)` pushes a
+`EVENT_POLICY_VIOLATION` event (`SOURCE_KERNEL`, urgent) with the requested
+access mask in `data0`, an FNV-1a hash of the path in `data1` and the caller
+session in `device_id`. The event is best-effort and the denial is still
+returned as `EACCES` (`SyscallError::Acces`) whether or not the queue accepted
+it. Pushes are serialized because the Event Bus queues are SPSC.
 
 ## NXE binary signatures
 
@@ -376,7 +399,7 @@ Combined: `SE_ADMIN_PRIVILEGES = 0xFFFF` (all 12 bits set). `SE_USER_PRIVILEGES 
 
 ## Tests
 
-36 tests covering:
+Kernel tests cover:
 
 - SID format/parse, builtin construction, equality, **well-known SIDs**
   (`SYSTEM`, `Administrator`, `Guest`, `Users`)
@@ -389,3 +412,20 @@ Combined: `SE_ADMIN_PRIVILEGES = 0xFFFF` (all 12 bits set). `SE_USER_PRIVILEGES 
 - SAM database: create, add/remove user, find by username/SID, flags, parse
   roundtrip, magic/truncation validation, max entries, **built-in accounts**
   (`Administrator`/`Guest`/`SYSTEM`) and the global `SAM_DB`
+
+## v0.57.0 hardening baseline
+
+- DACL NT-correct: cualquier Deny parcial bloquea el acceso solicitado y varios
+  Allow se acumulan; los grupos y `Everyone` participan en la evaluación.
+- `Session` y `Section` tienen DACL propia; `ObCreate(Process)` evalúa
+  `SE_IMPERSONATE_PRIVILEGE` sobre el token llamante y exige `ACCESS_WRITE` en
+  el handle de sesión. Las secciones comparten frames con `PTE_SW_SHARED` y
+  respetan `PROT_READ`/`PROT_WRITE`.
+- `Services` y `Control\Library` están protegidos (lectura pública, mutación,
+  borrado y ancestros admin/SYSTEM); `CmFlushKey` y `ObCreate(Service)` exigen
+  administrador.
+- Clientes NXL validan la versión exacta del export table (fail-closed) y
+  `verify_with_keys` rechaza huecos de firma NXE dentro de un `PT_LOAD`.
+- `nxesig` no usa la semilla de desarrollo implícitamente; `keygen` sin
+  argumentos toma entropía de `/dev/urandom` y el kernel avisa si `NxeKeys`
+  contiene la clave de desarrollo.

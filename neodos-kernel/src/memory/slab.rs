@@ -599,9 +599,13 @@ unsafe fn audit_free(ptr: *mut u8, layout: Layout) -> Result<(), FreeBadKind> {
     if offset / slot_size >= capacity {
         return Err(FreeBadKind::InvalidMetadata);
     }
-    // Already sitting in this CPU's hot cache => double free.
+    // Already sitting in this or another CPU's hot cache => double free
+    // (migration can leave the object in the original CPU's cache).
     if let Some(idx) = SlabAllocator::cache_index(layout.size()) {
         if cpu_local::this_cpu_slab_cache_contains(idx, ptr) {
+            return Err(FreeBadKind::AlreadyFree);
+        }
+        if cpu_local::any_cpu_slab_cache_contains(idx, ptr).is_some() {
             return Err(FreeBadKind::AlreadyFree);
         }
     }

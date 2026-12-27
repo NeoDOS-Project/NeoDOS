@@ -134,6 +134,9 @@ pub enum NxeSigError {
     MalformedSignature,
     /// More than one `NEM_SIGNATURE` tag in the note.
     DuplicateSignature,
+    /// The 64 signature bytes lie inside a `PT_LOAD` file range, so the
+    /// unsigned hole would be mapped/executed (#1041).
+    SignatureInsideLoad,
     /// The image has no signature tag.
     Unsigned,
     /// The signature is well formed but no trusted key verifies it (tampered
@@ -148,6 +151,7 @@ impl NxeSigError {
             NxeSigError::MalformedMetadata => "malformed .note.neodos metadata",
             NxeSigError::MalformedSignature => "malformed NXE signature tag (expected 64 bytes)",
             NxeSigError::DuplicateSignature => "duplicate NXE signature tag",
+            NxeSigError::SignatureInsideLoad => "NXE signature overlaps a PT_LOAD segment",
             NxeSigError::Unsigned => "NXE image is not signed",
             NxeSigError::UntrustedKey => "NXE signature does not match any trusted key",
         }
@@ -160,6 +164,7 @@ impl NxeSigError {
             NxeSigError::MalformedMetadata
                 | NxeSigError::MalformedSignature
                 | NxeSigError::DuplicateSignature
+                | NxeSigError::SignatureInsideLoad
         )
     }
 }
@@ -371,6 +376,51 @@ fn parse_signature(note_offset: usize, note: &[u8]) -> Result<Option<SignatureRe
 
 // ── Verification ───────────────────────────────────────────────────────
 
+/// True when the 64-byte signature hole overlaps any `PT_LOAD` file range.
+/// Those bytes are excluded from the signed message, so allowing them inside a
+/// loadable segment would let an attacker modify mapped/executed code without
+/// invalidating the signature (#1041).
+fn signature_overlaps_load(data: &[u8], sig_start: usize, sig_end: usize) -> bool {
+    if data.len() < 64 || data[0..4] != [0x7f, b'E', b'L', b'F'] {
+        return false;
+    }
+    let phoff = u64_at(data, 32).unwrap_or(0) as usize;
+    let phentsize = u16_at(data, 54).unwrap_or(0) as usize;
+    let phnum = u16_at(data, 56).unwrap_or(0) as usize;
+    if phentsize < 56 || phnum == 0 {
+        return false;
+    }
+    for i in 0..phnum {
+        let off = match phoff.checked_add(i.saturating_mul(phentsize)) {
+            Some(v) => v,
+            None => break,
+        };
+        if off.checked_add(56).map_or(true, |end| end > data.len()) {
+            break;
+        }
+        if u32_at(data, off) != Some(1) {
+            continue;
+        }
+        let p_offset = u64_at(data, off + 8).unwrap_or(0);
+        let p_filesz = u64_at(data, off + 32).unwrap_or(0);
+        let start = match usize::try_from(p_offset) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let end = match usize::try_from(p_filesz)
+            .ok()
+            .and_then(|len| start.checked_add(len))
+        {
+            Some(v) => v,
+            None => continue,
+        };
+        if sig_start < end && start < sig_end {
+            return true;
+        }
+    }
+    false
+}
+
 /// Verify `data` against `keys`, returning the matching trusted key.
 ///
 /// The 64 signature bytes are not part of the message; everything else is,
@@ -392,6 +442,9 @@ pub fn verify_with_keys(data: &[u8], keys: &[[u8; 32]]) -> Result<[u8; 32], NxeS
         .checked_add(SIGNATURE_LEN)
         .filter(|end| *end <= data.len())
         .ok_or(NxeSigError::MalformedMetadata)?;
+    if signature_overlaps_load(data, signature.offset, sig_end) {
+        return Err(NxeSigError::SignatureInsideLoad);
+    }
 
     let mut message = Vec::with_capacity(SIGNATURE_DOMAIN.len() + data.len() - SIGNATURE_LEN);
     message.extend_from_slice(SIGNATURE_DOMAIN);
@@ -536,6 +589,15 @@ pub fn trusted_keys() -> Vec<[u8; 32]> {
         }
         let mut public_key = [0u8; 32];
         public_key.copy_from_slice(&value.data);
+        if public_key == NXE_DEV_PUBLIC_KEY
+            && first_warning("<registry-dev-public-key>")
+        {
+            kwarn!(
+                LogSubsys::Security,
+                "NXE key store '{}' contains the public development key; provision a production key before enabling enforce",
+                name
+            );
+        }
         if !keys.contains(&public_key) {
             keys.push(public_key);
         }
@@ -729,6 +791,30 @@ pub fn register_nxe_sign_tests() {
             verify_with_keys(&image, &[NXE_DEV_PUBLIC_KEY]),
             Err(NxeSigError::DuplicateSignature)
         );
+    });
+
+    test_case!("nxe_sig_rejects_hole_inside_pt_load", {
+        // #1041: take a valid signed image with section headers, then add a
+        // PT_LOAD whose file range covers the 64-byte signature hole; signing
+        // the modified image must still be rejected before verification.
+        let mut image = build_image(&signed_desc());
+        let phoff = image.len();
+        image.resize(phoff + 56, 0);
+        // e_phoff / e_phentsize / e_phnum.
+        image[0x20..0x28].copy_from_slice(&(phoff as u64).to_le_bytes());
+        image[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        image[0x38..0x3A].copy_from_slice(&1u16.to_le_bytes());
+        image[phoff..phoff + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        image[phoff + 8..phoff + 16].copy_from_slice(&0u64.to_le_bytes());
+        let total_len = image.len() as u64;
+        image[phoff + 32..phoff + 40].copy_from_slice(&total_len.to_le_bytes());
+        image[phoff + 40..phoff + 48].copy_from_slice(&total_len.to_le_bytes());
+        let image = sign_image(image);
+        test_eq!(
+            verify_with_keys(&image, &[NXE_DEV_PUBLIC_KEY]),
+            Err(NxeSigError::SignatureInsideLoad)
+        );
+        test_true!(NxeSigError::SignatureInsideLoad.is_structural());
     });
 
     test_case!("nxe_sig_policy_parsing", {

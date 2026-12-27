@@ -53,7 +53,7 @@ separado y opcional.
 Definición de hecho para Tier 2:
 
 - Kernel y bootloader producen ELF/PE con la máquina correcta.
-- `libneodos`, 6 NXL, 64 userbin y 10 drivers compilan para aarch64.
+- `libneodos`, las bibliotecas NXL, los binarios de usuario y los drivers compilan para aarch64.
 - x86_64 sigue arrancando y pasando tests sin regresiones.
 - CI compila ambas arquitecturas.
 - La documentación y el manifiesto ABI reflejan la realidad.
@@ -79,7 +79,7 @@ Definición de hecho para Tier 2:
 | Drivers NEM | 10, con `build_nem.py` |
 | Syscalls asignadas | 37; `MAX_VALID = 99`; tabla de 256 |
 | ABI | v8; `INT 0x80`; RAX/RBX/RCX/RDX/R8/R9 |
-| Toolchain | `nightly-2026-07-14`; targets aarch64 disponibles |
+| Toolchain | `nightly-2026-12-06`; targets aarch64 disponibles |
 | CI | Solo kernel x86; sin bootloader/userbin/NXL/drivers |
 
 El árbol de trabajo puede contener cambios locales ajenos a esta auditoría. El
@@ -222,7 +222,7 @@ Opciones:
 | PLT/trampolines cerca de los drivers | Funciona, pero añade mecanismo al loader |
 | Reposicionar `DRIVER_ISO_BASE` | No escala y toca layout existente |
 
-Para Tier 2 basta compilar los 10 drivers como librerías. El modelo de llamada
+Para Tier 2 basta compilar los drivers como librerías. El modelo de llamada
 y NEM v4 se deciden en la fase 6.
 
 ### 6.6 ACPI-first para el runtime
@@ -373,7 +373,7 @@ ELF con `e_machine=183`.
 - `neocfg`/`neolocale`: arquitectura desde `cfg!(target_arch)`.
 - Emitir y validar `.note.neodos` con `NEM_ARCH`.
 
-**Salida:** 64 NXE + 6 NXL compilan para aarch64; sin `int 0x80`/`rdtsc` fuera
+**Salida:** todos los NXE y NXL compilan para aarch64; sin `int 0x80`/`rdtsc` fuera
 de `arch/`.
 
 ### Fase 6 — ELF/NXE/NXL y drivers (2 semanas, paralela)
@@ -437,8 +437,8 @@ de `v0.57 — Executive Manager`.
       produce un ELF `EM_AARCH64`.
 - [ ] `neodos-bootloader`: `cargo build --release --target aarch64-unknown-uefi`
       produce PE32+ `AA64`.
-- [ ] `libneodos` + 6 NXL + 64 userbin compilan para aarch64.
-- [ ] Los 10 drivers compilan como librerías para aarch64.
+- [ ] `libneodos` + bibliotecas NXL + binarios de usuario compilan para aarch64.
+- [ ] Los drivers compilan como librerías para aarch64.
 - [ ] x86: `neodev build --image` y `neodev test` siguen pasando.
 - [ ] `scripts/check-arch-boundaries.sh` verde.
 - [ ] CI dual verde; docs y ABI actualizados.
@@ -509,7 +509,7 @@ KVM no acelera aarch64 en un host x86. Usar TCG. Serial en PL011
 | ABI v8 "congelada" | Enmienda documentada: mismos números, distinto transporte |
 | Modelo de memoria débil | Auditoría de barreras en Fase 3 |
 | CI lento por 70+ builds | `CARGO_TARGET_DIR` compartido y caché |
-| Toolchain nightly cambia | Pin `nightly-2026-07-14` + targets |
+| Toolchain nightly cambia | Pin `nightly-2026-12-06` + targets |
 | Bootloader carga en dirección fija | Verificar `AllocateAddress` en AAVMF; fallback actual no sirve |
 
 ---

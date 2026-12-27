@@ -251,10 +251,10 @@ pub struct Scheduler {
     pub next_pid: u32,
     pub next_tid: u32,
     timer_ticks: u64,
-    /// Schedule backstop: every 20 schedule() calls the idle thread
-    /// is force-picked regardless of priority-scan outcome.  This ensures
-    /// TID 0 always gets CPU even when higher-priority threads dominate
-    /// the Ready queue.
+    /// Total schedule decisions (diagnostic counter).  The actual fairness
+    /// backstops are the global priority scan (which includes boot/kernel TIDs
+    /// even when they are not in a per-CPU run queue) and aging; there is no
+    /// magic "every Nth call picks idle" rule (S2 doc-drift fix).
     schedule_count: u64,
     /// NEODOS-05 (#635): `pid -> slot` / `tid -> slot` indexes so
     /// `find_eprocess`/`find_kthread` are O(log n), not O(n). Maintained by the
@@ -426,6 +426,25 @@ impl Scheduler {
         self.current_tid_checked("current_tid_for_this_cpu")
     }
 
+    /// Physical CR3 root for `pid`: the process's private root when it owns one,
+    /// otherwise the shared kernel root (idle/kernel threads).
+    pub fn address_space_root_for_pid(&self, pid: u32) -> u64 {
+        if pid == 0 {
+            return crate::arch::x64::paging::kernel_pml4();
+        }
+        self.find_eprocess(pid)
+            .map(|ep| ep.address_space.root)
+            .filter(|r| *r != 0)
+            .unwrap_or_else(crate::arch::x64::paging::kernel_pml4)
+    }
+
+    /// True when this process has a private address-space root.
+    pub fn eprocess_has_root(&self, pid: u32) -> bool {
+        self.find_eprocess(pid)
+            .map(|ep| ep.address_space.root != 0)
+            .unwrap_or(false)
+    }
+
     pub fn current_eprocess_mut(&mut self) -> Option<&mut Eprocess> {
         let tid = self.current_tid_checked("current_eprocess_mut");
         let pid = self.find_kthread(tid).map(|t| t.pid)?;
@@ -593,6 +612,17 @@ lazy_static! {
     static ref SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler::new());
 }
 
+/// True when any live process holds an open handle on `drive`.
+pub fn drive_has_open_handles(drive: u8) -> bool {
+    let sched = current_scheduler();
+    let sched = sched.lock();
+    sched
+        .eprocesses
+        .iter()
+        .flatten()
+        .any(|ep| ep.handle_table.any_on_drive(drive))
+}
+
 pub fn current_scheduler() -> &'static Mutex<Scheduler> {
     &SCHEDULER
 }
@@ -693,8 +723,10 @@ pub fn sched_dump() {
 /// Phase 13 evidence: dump each online CPU's KPRCB current identity and its
 /// run queue length. One-shot diagnostic (not a hot path).
 pub fn dump_per_cpu_current() {
-    let count = crate::arch::x64::cpu_local::cpu_count();
-    for cpu in 0..count as usize {
+    for cpu in 0..crate::arch::x64::cpu_local::MAX_CPUS {
+        if !crate::arch::x64::cpu_local::cpu_is_online(cpu) {
+            continue;
+        }
         let kprcb = unsafe { crate::arch::x64::cpu_local::KPRCB_PAGES[cpu] };
         if kprcb == 0 { continue; }
         let cur_ptr = unsafe {
@@ -962,4 +994,25 @@ pub static NEED_RESCHED: core::sync::atomic::AtomicBool =
 pub fn request_resched() {
     NEED_RESCHED.store(true, core::sync::atomic::Ordering::SeqCst);
     unsafe { crate::arch::x64::cpu_local::this_cpu_set_need_resched(true); }
+}
+
+/// Handle a remote `IPI_RESCHEDULE` (#S1): mark this CPU for reschedule and,
+/// when it is currently running an idle thread, publish that idle thread as
+/// `Ready` with a zero slice immediately. The next APIC timer tick (<=1 ms)
+/// then takes the idle-preemption branch instead of waiting up to
+/// `IDLE_TIME_SLICE` (10) ticks for the normal slice expiry. Uses try_lock so
+/// the IPI handler can never deadlock on a contended scheduler lock; if the
+/// lock is busy, the tick path still observes NEED_RESCHED.
+pub fn handle_resched_ipi() {
+    unsafe { crate::arch::x64::cpu_local::this_cpu_set_need_resched(true); }
+    if let Some(mut sched) = current_scheduler().try_lock() {
+        let tid = crate::arch::x64::cpu_local::try_per_cpu_tid()
+            .unwrap_or(sched.current_tid);
+        if let Some(k) = sched.kthreads.iter_mut().flatten().find(|k| k.tid == tid) {
+            if k.is_idle && k.state == ThreadState::Running {
+                k.time_slice_remaining = 0;
+                k.state = ThreadState::Ready;
+            }
+        }
+    }
 }

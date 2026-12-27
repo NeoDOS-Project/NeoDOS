@@ -97,6 +97,15 @@ pub enum ObInfoClass {
     PowerPlanInfo = 54,
     /// FSCK report with file-content CRC verification (`fsck --deep`) (#758).
     FsckStatusDeep = 55,
+    /// Extended attributes (#80). Payload: `u8 op` (0 = get, 1 = list),
+    /// then the xattr name for `get`. Returns the value / NUL-separated names.
+    Xattr = 56,
+    /// Async VFS completion (#82). Payload: `u64 request_id`.
+    IoCompletion = 57,
+    StorageDisks = 58,
+    StoragePartitions = 59,
+    StorageVolumes = 60,
+    StorageMounts = 61,
 }
 
 pub mod ob_type {
@@ -202,6 +211,30 @@ pub enum ObSetInfoClass {
     SamSetUser = 62,
     /// Flush a file handle's dirty data to the device (NT `FlushFileBuffers`).
     FlushFile = 63,
+    /// Create/update or delete a subst drive alias (#77). Payload:
+    /// `u8 letter`, `u8 flags` (bit0 = delete), then the target drive as
+    /// ASCII (`C:` or `C`). Admin/SYSTEM only.
+    DosDeviceMap = 64,
+    /// Set/remove an extended attribute (#80). Payload:
+    /// `u8 op` (0 = set, 1 = remove), `u8 name_len`, name, value.
+    Xattr = 65,
+    /// Queue an async read (#82): `u8 priority`, `u64 offset`, `u32 len`.
+    AsyncRead = 66,
+    /// Queue an async write (#82): `u8 priority`, `u64 offset`, `u32 len`,
+    /// then the payload.
+    AsyncWrite = 67,
+    /// Storage mount operation (#497). Payload:
+    /// `u8 op` (0 mount, 1 unmount, 2 assign), `u8 letter`, `u8 target`,
+    /// `u32 disk`, `u32 partition`. Admin/SYSTEM only.
+    StorageMount = 68,
+    /// Format a GPT partition (#498). Payload:
+    /// `u32 disk`, `u32 partition`, `u8 fs` (0 NE2, 1 FAT32),
+    /// `u8 label_len`, `label[32]`. Admin/SYSTEM only; destructive.
+    StorageFormat = 69,
+    /// Create/delete a GPT partition (#499). Payload:
+    /// `u8 op` (0 create, 1 delete), `u8 type`, `u8 force`, `u8 pad`,
+    /// `u32 disk`, `u32 partition`, `u64 size_sectors`.
+    StoragePartition = 70,
 }
 
 /// Backward-compatible constants for `ObSetInfoClass`.

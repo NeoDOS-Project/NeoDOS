@@ -76,7 +76,9 @@ impl Scheduler {
             crate::serial_println!("[SMPSCHED] WAKE_NOTIFY from_cpu={} target_cpu={} pid={} tid={} action=same_cpu_no_ipi", my_cpu, cpu, k.pid, k.tid);
         }
 
-        if cpu != my_cpu {
+        if cpu != my_cpu
+            && crate::arch::x64::cpu_local::cpu_is_online(cpu as usize)
+        {
             unsafe {
                 let kprcb = crate::arch::x64::cpu_local::kprcb_page(cpu);
                 if let Some(kprcb_addr) = kprcb {
@@ -96,7 +98,8 @@ impl Scheduler {
     /// Safe to call if thread is already Ready (no-op, avoids duplicate enqueue).
     /// Must be called under scheduler lock + interrupts disabled.
     pub fn make_thread_ready(k: &mut Kthread) {
-        if k.state == ThreadState::Ready {
+        // A Terminated thread must never be revived by a late wake (#945).
+        if k.state == ThreadState::Ready || k.state == ThreadState::Terminated {
             return;
         }
         crate::scheduler::diag::ev(
@@ -115,7 +118,9 @@ impl Scheduler {
         // HLT otherwise sleeps until its next timer, and the woken thread
         // (e.g. a child activated by ObWait) never runs (#902).
         let current = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
-        if k.cpu != current {
+        if k.cpu != current
+            && crate::arch::x64::cpu_local::cpu_is_online(k.cpu as usize)
+        {
             if let Some(apic) = crate::arch::x64::cpu_local::apic_id(k.cpu as usize) {
                 unsafe {
                     crate::arch::x64::ipi::send_ipi(

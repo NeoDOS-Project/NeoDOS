@@ -77,7 +77,11 @@ impl TimerManager {
         false
     }
 
-    pub fn tick(&mut self) {
+    /// Advance timers and collect expired timer ids.  Never wakes waiters while
+    /// holding TIMER_MANAGER: the caller must call `kwait_wake` after dropping
+    /// the manager lock so TIMER_MANAGER -> SCHEDULER cannot deadlock (#938).
+    pub fn tick_collect(&mut self, expired: &mut [u32; MAX_TIMERS]) -> usize {
+        let mut count = 0usize;
         for (i, t) in self.timers.iter_mut() {
             if t.state != TimerState::Running {
                 continue;
@@ -92,18 +96,35 @@ impl TimerManager {
                 t.state = TimerState::Running;
                 t.remaining_ms = t.period_ms;
             }
-            kwait::kwait_wake(&WaitReason::Timer { timer_id: i as u32 });
+            if count < MAX_TIMERS {
+                expired[count] = i as u32;
+                count += 1;
+            }
         }
+        count
+    }
+
+    /// State-only tick kept for local unit tests (no scheduler wakeups).
+    pub fn tick(&mut self) {
+        let mut expired = [0u32; MAX_TIMERS];
+        let _ = self.tick_collect(&mut expired);
     }
 }
 
 static TIMER_MANAGER: Mutex<TimerManager> = Mutex::new(TimerManager::new());
 
+/// Access TIMER_MANAGER through the lock-order checker.  The guard is always
+/// dropped before the caller wakes waiters (#938).
+fn with_timer<R>(f: impl FnOnce(&mut TimerManager) -> R) -> R {
+    let _order = crate::lock_order::Guard::new(crate::lock_order::TIMER_MANAGER);
+    f(&mut TIMER_MANAGER.lock())
+}
+
 pub struct TimerObOps;
 
 impl ObOperations for TimerObOps {
     fn on_destroy(&self, _id: ObId, native_id: u64) {
-        TIMER_MANAGER.lock().free(native_id as u32);
+        with_timer(|m| m.free(native_id as u32));
     }
 }
 
@@ -114,23 +135,27 @@ pub fn init_timer_manager() {
 }
 
 pub fn tick() {
-    TIMER_MANAGER.lock().tick();
+    let mut expired = [0u32; MAX_TIMERS];
+    let count = with_timer(|m| m.tick_collect(&mut expired));
+    for &timer_id in &expired[..count] {
+        kwait::kwait_wake(&WaitReason::Timer { timer_id });
+    }
 }
 
 pub fn alloc_timer(ob_id: ObId, period_ms: u64, periodic: bool) -> Result<u32, ObError> {
-    TIMER_MANAGER.lock().alloc(ob_id, period_ms, periodic)
+    with_timer(|m| m.alloc(ob_id, period_ms, periodic))
 }
 
 pub fn free_timer(timer_id: u32) {
-    TIMER_MANAGER.lock().free(timer_id);
+    with_timer(|m| m.free(timer_id));
 }
 
 pub fn start_timer(timer_id: u32) -> bool {
-    TIMER_MANAGER.lock().start(timer_id)
+    with_timer(|m| m.start(timer_id))
 }
 
 pub fn cancel_timer(timer_id: u32) -> bool {
-    TIMER_MANAGER.lock().cancel(timer_id)
+    with_timer(|m| m.cancel(timer_id))
 }
 
 pub fn register_timer_tests() {

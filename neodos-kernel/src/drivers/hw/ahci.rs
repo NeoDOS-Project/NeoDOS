@@ -10,12 +10,27 @@ use crate::irp::{self, IrpId, IrpOp, IrpTagMap, NCQ_MAX_TAGS};
 use crate::log::LogSubsys;
 /// Saved AHCI port info so we can reclaim the port after NEM AHCI driver overrides it.
 /// Stores (abar, port, clb, fb) — the DMA buffer addresses needed to restore the port.
-static BOOT_AHCI_INFO: spin::Mutex<Option<(u64, usize, u32, u32)>> = spin::Mutex::new(None);
+static BOOT_AHCI_PORTS: spin::Mutex<[Option<(u64, usize, u32, u32)>; MAX_PORTS]> =
+    spin::Mutex::new([None, None]);
 
 const MAX_PORTS: usize = 2;
 const MAX_CMD_SLOTS: usize = 32;
 const MAX_PRD_ENTRIES: usize = 8;
 const DMA_BUF_SIZE: usize = 4096;
+
+/// Validate a DMA transfer against the caller buffer and the per-port bounce
+/// buffer. Rejects empty transfers and any count whose byte length does not
+/// fit both (#965).
+fn validated_xfer_len(count: u8, buf_len: usize) -> Result<usize, ()> {
+    if count == 0 {
+        return Err(());
+    }
+    let len = (count as usize) * 512;
+    if len > DMA_BUF_SIZE || buf_len < len {
+        return Err(());
+    }
+    Ok(len)
+}
 
 const HBA_GHC: u64 = 0x04;
 const HBA_PI: u64 = 0x0C;
@@ -329,8 +344,8 @@ impl Drop for BootAhci {
 unsafe impl Send for BootAhci {}
 
 impl BootAhci {
-    pub fn probe() -> Option<Self> {
-        let mut found = None;
+    /// Locate the first AHCI controller and enable bus mastering.
+    fn find_controller() -> Option<u64> {
         for bus in 0..=0 {
             for dev in 0..32 {
                 for func in 0..8 {
@@ -345,75 +360,68 @@ impl BootAhci {
                     if class == 0x01 && subclass == 0x06 {
                         let bar5 = pci_config_read_dword(bus, dev, func, 0x24);
                         let abar = (bar5 & 0xFFFF_FFF0) as u64;
-                        if abar == 0 {
-                            continue;
-                        }
+                        if abar == 0 { continue; }
                         let cmd = pci_config_read_word(bus, dev, func, 0x04);
                         pci_config_write_word(bus, dev, func, 0x04, cmd | 0x06);
-                        found = Some((abar, bus, dev, func));
-                        break;
+                        kinfo!(LogSubsys::Ahci, "Found AHCI controller at PCI {:02x}:{:02x}.{:01x} ABAR=0x{:x}", bus, dev, func, abar);
+                        return Some(abar);
                     }
                 }
-                if found.is_some() { break; }
             }
-            if found.is_some() { break; }
         }
+        None
+    }
 
-        let (abar, bus, dev, func) = found?;
-        kinfo!(LogSubsys::Ahci, "Found AHCI controller at PCI {:02x}:{:02x}.{:01x} ABAR=0x{:x}", bus, dev, func, abar);
-
-        let pi = mmio_read32(abar, HBA_PI);
-        kinfo!(LogSubsys::Ahci, "Ports implemented: 0x{:08x}", pi);
-
+    fn enable_ahci(abar: u64) {
         let ghc = mmio_read32(abar, HBA_GHC);
         if (ghc & HBA_GHC_AE) == 0 {
             mmio_write32(abar, HBA_GHC, ghc | HBA_GHC_AE);
             fence(Ordering::SeqCst);
         }
+    }
 
-        let mut active_port = None;
+    /// First active ATA/ATAPI port, optionally skipping the boot port.
+    fn active_port(abar: u64, skip: Option<usize>) -> Option<usize> {
+        let pi = mmio_read32(abar, HBA_PI);
         for p in 0..MAX_PORTS {
-            if (pi & (1 << p)) == 0 {
+            if skip == Some(p) || (pi & (1 << p)) == 0 {
                 continue;
             }
             let ssts = port_read32(abar, p, PORT_SSTS);
-            let det = ssts & 0x0F;
-            if det != 0x03 {
+            if (ssts & 0x0F) != 0x03 {
                 continue;
             }
             let sig = port_read32(abar, p, PORT_SIG);
-            if sig != SATA_SIG_ATA && sig != SATA_SIG_ATAPI {
-                continue;
+            if sig == SATA_SIG_ATA || sig == SATA_SIG_ATAPI {
+                return Some(p);
             }
-            active_port = Some(p);
-            break;
         }
+        None
+    }
 
-        let port = active_port?;
+    /// Bring up one port and return a block device for it. Buffers are
+    /// per-device; two ports of the same controller get independent DMA rings.
+    fn init_port(abar: u64, port: usize) -> Option<Self> {
+        if port >= MAX_PORTS {
+            return None;
+        }
         let sig = port_read32(abar, port, PORT_SIG);
         let is_atapi = sig == SATA_SIG_ATAPI;
         kinfo!(LogSubsys::Ahci, "Using port {} sig=0x{:08x} {}", port, sig, if is_atapi { "ATAPI" } else { "ATA" });
 
-        // ── Allocate heap buffers for DMA (v0.40, replaces static buffers) ──
         let (cmd_list, recv_fis, cmd_table, dma_buf) = ahci_alloc_buffers();
         if cmd_list.is_null() || recv_fis.is_null() || cmd_table.is_null() || dma_buf.is_null() {
             kerror!(LogSubsys::Ahci, "Failed to allocate DMA buffers from heap");
             return None;
         }
-        kdebug!(LogSubsys::Ahci, "DMA buffers allocated: cmd_list=0x{:p} recv_fis=0x{:p} cmd_table=0x{:p} dma_buf=0x{:p}", cmd_list, recv_fis, cmd_table, dma_buf
-        );
 
         let (clb_val, fb_val) = unsafe {
             let clb = &*cmd_list.add(port) as *const CmdList as u32;
-            let clbu = 0u32;
             port_write32(abar, port, PORT_CLB, clb);
-            port_write32(abar, port, PORT_CLBU, clbu);
-
+            port_write32(abar, port, PORT_CLBU, 0);
             let fb = &*recv_fis.add(port) as *const RecvFis as u32;
-            let fbu = 0u32;
             port_write32(abar, port, PORT_FB, fb);
-            port_write32(abar, port, PORT_FBU, fbu);
-
+            port_write32(abar, port, PORT_FBU, 0);
             port_write32(abar, port, PORT_SERR, port_read32(abar, port, PORT_SERR));
             (clb, fb)
         };
@@ -423,7 +431,6 @@ impl BootAhci {
             return None;
         }
 
-        // ── Allocate NCQ per-slot buffers (32 slots) ──
         let ncq_ct_layout = Layout::from_size_align(
             core::mem::size_of::<CmdTable>() * NCQ_MAX_TAGS, 128).unwrap();
         let ncq_db_layout = Layout::from_size_align(
@@ -437,7 +444,6 @@ impl BootAhci {
             return None;
         }
 
-        // ── Detect NCQ support via IDENTIFY DEVICE ──
         let ncq_supported = self_detect_ncq(abar, port, is_atapi, cmd_list, cmd_table, dma_buf);
         if ncq_supported {
             kinfo!(LogSubsys::Ahci, "Device supports NCQ (32 tags)");
@@ -447,7 +453,10 @@ impl BootAhci {
 
         let num_sectors = 0x0012_4F00u64;
         kinfo!(LogSubsys::Ahci, "Boot AHCI ready on port {}", port);
-        *BOOT_AHCI_INFO.lock() = Some((abar, port, clb_val, fb_val));
+        let mut ports = BOOT_AHCI_PORTS.lock();
+        if let Some(slot) = ports.iter_mut().find(|p| p.is_none()) {
+            *slot = Some((abar, port, clb_val, fb_val));
+        }
 
         Some(BootAhci {
             abar, port, base_lba: 0, num_sectors, is_atapi,
@@ -460,12 +469,46 @@ impl BootAhci {
         })
     }
 
+    pub fn probe() -> Option<Self> {
+        let abar = Self::find_controller()?;
+        Self::enable_ahci(abar);
+        let pi = mmio_read32(abar, HBA_PI);
+        kinfo!(LogSubsys::Ahci, "Ports implemented: 0x{:08x}", pi);
+        let port = Self::active_port(abar, None)?;
+        Self::init_port(abar, port)
+    }
+
+    /// Expose the next active port of the boot controller as a second block
+    /// device (new disk attached to the same AHCI controller, #1114).
+    pub fn probe_secondary() -> Option<Self> {
+        let (abar, boot_port) = {
+            let ports = BOOT_AHCI_PORTS.lock();
+            let (abar, port, _, _) = (*ports.iter().flatten().next()?);
+            (abar, port)
+        };
+        let port = Self::active_port(abar, Some(boot_port))?;
+        Self::init_port(abar, port)
+    }
+
+    /// Physical port owned by the early-boot AHCI stub, if any. NEM AHCI
+    /// must not register a second block device for this port: the boot stub
+    /// keeps its own command list/FIS and I/O through the NEM path would be
+    /// broken after `reclaim_ahci_port` (#1118).
+    pub fn boot_ports() -> [Option<usize>; MAX_PORTS] {
+        let ports = BOOT_AHCI_PORTS.lock();
+        [ports[0].map(|p| p.1), ports[1].map(|p| p.1)]
+    }
+
     /// Reclaim the AHCI port after a NEM AHCI driver overrides PORT_CLB/PORT_FB.
     /// Must be called after boot_load_all() but before any further DMA via BootAhci.
     pub fn reclaim_ahci_port() {
-        let info = BOOT_AHCI_INFO.lock();
-        let Some((abar, port, saved_clb, saved_fb)) = *info else { return };
+        let snapshot = *BOOT_AHCI_PORTS.lock();
+        for entry in snapshot.into_iter().flatten() {
+            Self::reclaim_one(entry);
+        }
+    }
 
+    fn reclaim_one((abar, port, saved_clb, saved_fb): (u64, usize, u32, u32)) {
         kinfo!(LogSubsys::Ahci, "Reclaiming port {} after NEM driver init", port);
 
         // Stop the port so we can safely change CLB/FB
@@ -498,7 +541,95 @@ impl BootAhci {
         kinfo!(LogSubsys::Ahci, "Port reclaimed successfully (BootAhci buffers restored)");
     }
 
-    fn dma_xfer(&mut self, lba: u64, count: u8, buf: *const u8, is_write: bool) -> Result<(), ()> {
+    /// Issue ATA FLUSH CACHE EXT and wait for completion (#975).
+    fn flush_dev(&mut self) -> Result<(), ()> {
+        if self.is_atapi {
+            return Err(());
+        }
+        let port = self.port;
+        let abar = self.abar;
+        let slot = self.next_slot;
+        self.next_slot = (self.next_slot + 1) % 2;
+        let ci_mask = 1u32 << slot;
+
+        for attempt in 0..2 {
+            unsafe {
+                let ct = &mut *self.cmd_table.add(port);
+                let ct_inner = &mut ct.0;
+                ct_inner.cfis = [0; 64];
+                // H2D register FIS, command = FLUSH CACHE EXT (0xEA).
+                ct_inner.cfis[0] = 0x27;
+                ct_inner.cfis[1] = 0x80;
+                ct_inner.cfis[2] = 0xEA;
+                for entry in ct_inner.prdt.iter_mut() {
+                    *entry = EMPTY_PRD;
+                }
+                let cl = &mut *self.cmd_list.add(port);
+                cl.0[slot as usize] = CmdHeader {
+                    opts: 5 | (1 << 6),
+                    prdtl: 0,
+                    prdbc: 0,
+                    ctba: ct as *mut CmdTable as u32,
+                    ctba_hi: 0,
+                    reserved: [0; 4],
+                };
+            }
+            fence(Ordering::SeqCst);
+            let start = crate::hal::rdtsc();
+            port_write32(abar, port, PORT_CI, ci_mask);
+
+            let mut cleared = false;
+            let mut poll: u64 = 0;
+            for _ in 0..2_000_000 {
+                if port_read32(abar, port, PORT_CI) & ci_mask == 0 {
+                    cleared = true;
+                    break;
+                }
+                poll += 1;
+                if poll.is_multiple_of(10_000)
+                    && crate::hal::elapsed_ms(start, crate::hal::rdtsc()) > 5000
+                {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            let is = port_read32(abar, port, PORT_IS);
+            if is != 0 {
+                port_write32(abar, port, PORT_IS, is);
+            }
+            let _ = port_read32(abar, port, PORT_TFD);
+            let tfd = port_read32(abar, port, PORT_TFD);
+            let serr = port_read32(abar, port, PORT_SERR);
+            if cleared && (tfd & (TFD_BSY | TFD_DRQ | 1)) == 0 {
+                return Ok(());
+            }
+            kerror!(LogSubsys::Ahci,
+                "[AHCI_FLUSH] attempt={} tfd=0x{:02x} serr=0x{:08x}",
+                attempt, tfd, serr);
+            if serr != 0 {
+                port_write32(abar, port, PORT_SERR, serr);
+            }
+            // Reset the command engine before the single retry.
+            let cmd = port_read32(abar, port, PORT_CMD);
+            port_write32(abar, port, PORT_CMD, cmd & !(CMD_ST | CMD_FRE));
+            for _ in 0..10_000 {
+                if port_read32(abar, port, PORT_CMD) & (CMD_CR | CMD_FR) == 0 {
+                    break;
+                }
+            }
+            port_write32(abar, port, PORT_CMD, CMD_ST | CMD_FRE | CMD_POD | CMD_SUD);
+            for _ in 0..10_000 {
+                if port_read32(abar, port, PORT_CMD) & CMD_CR == 0 {
+                    break;
+                }
+            }
+        }
+        Err(())
+    }
+
+    fn dma_xfer(&mut self, lba: u64, count: u8, buf: *const u8, buf_len: usize, is_write: bool) -> Result<(), ()> {
+        // #965: never copy more than the caller's slice or the bounce buffer.
+        let xfer_len = validated_xfer_len(count, buf_len)?;
         let port = self.port;
         let abar = self.abar;
         let abs_lba = self.base_lba.wrapping_add(lba);
@@ -540,7 +671,7 @@ impl BootAhci {
                 ct_inner.cfis[13] = 0;
 
                 if is_write {
-                    core::ptr::copy_nonoverlapping(buf, dbuf, (count as usize) * 512);
+                    core::ptr::copy_nonoverlapping(buf, dbuf, xfer_len);
                 }
 
                 let nprd = 1;
@@ -549,7 +680,7 @@ impl BootAhci {
                 }
                 ct_inner.prdt[0].data_base = dbuf_phys;
                 ct_inner.prdt[0].data_base_hi = 0;
-                ct_inner.prdt[0].count = ((count as u32) * 512 - 1) | (1 << 31);
+                ct_inner.prdt[0].count = (xfer_len as u32 - 1) | (1 << 31);
 
                 let cl = &mut *self.cmd_list.add(port);
                 cl.0[slot as usize] = CmdHeader {
@@ -614,7 +745,7 @@ impl BootAhci {
                 if !is_write {
                     unsafe {
                         let dbuf = self.dma_buf.add(DMA_BUF_SIZE * port);
-                        core::ptr::copy_nonoverlapping(dbuf, buf as *mut u8, (count as usize) * 512);
+                        core::ptr::copy_nonoverlapping(dbuf, buf as *mut u8, xfer_len);
                     }
                 }
                 return Ok(());
@@ -822,6 +953,12 @@ impl BootAhci {
                 Some(p) => p,
                 None => continue,
             };
+            // #965: never queue a command that would overrun the IRP buffer
+            // or the per-tag NCQ DMA buffer.
+            if validated_xfer_len(params.count, params.buf_len).is_err() {
+                kerror!(LogSubsys::Ahci, "NCQ batch: invalid length count={} len={}", params.count, params.buf_len);
+                continue;
+            }
             let tag = match self.tag_map.alloc_tag() {
                 Some(t) => t,
                 None => continue,
@@ -857,12 +994,20 @@ impl BootAhci {
 }
 
 impl BlockDevice for BootAhci {
+    fn stable_id(&self) -> u64 {
+        0x4148_4349_0000_0000 | ((self.abar & 0xFFFF_FFFF) << 8) | self.port as u64
+    }
+
     fn submit_irp(&mut self, irp_id: IrpId) -> Result<(), ()> {
         let params = irp::irp_get_params(irp_id).ok_or(())?;
         match params.op {
             IrpOp::Read => {
                 // Use NCQ if supported (single command via NCQ slot 0)
                 if self.ncq_supported {
+                    if validated_xfer_len(params.count, params.buf_len).is_err() {
+                        irp::irp_complete_result(irp_id, Err(()));
+                        return Ok(());
+                    }
                     let tag = self.tag_map.alloc_tag().unwrap_or(0);
                     self.tag_map.assign(tag, irp_id);
                     let cmds = [(params.lba, params.count, params.buf, false)];
@@ -895,11 +1040,15 @@ impl BlockDevice for BootAhci {
     }
 
     fn read_blocks(&mut self, lba: u64, count: u8, buf: &mut [u8]) -> Result<(), ()> {
-        self.dma_xfer(lba, count, buf.as_ptr(), false)
+        self.dma_xfer(lba, count, buf.as_ptr(), buf.len(), false)
     }
 
     fn write_blocks(&mut self, lba: u64, count: u8, buf: &[u8]) -> Result<(), ()> {
-        self.dma_xfer(lba, count, buf.as_ptr(), true)
+        self.dma_xfer(lba, count, buf.as_ptr(), buf.len(), true)
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        self.flush_dev()
     }
 
     fn num_sectors(&self) -> Option<u64> {
@@ -932,4 +1081,24 @@ impl BlockDevice for BootAhci {
         }
         irp::irp_get_status(irp_id)
     }
+}
+
+/// #965: the AHCI transfer length must fit both the caller slice and the
+/// per-port bounce buffer; zero-sector commands are rejected too.
+pub fn register_tests() {
+    use crate::{test_case, test_eq, test_true};
+
+    test_case!("ahci_xfer_len_rejects_invalid_buffers", {
+        // Zero sectors cannot be encoded (PRDT count would underflow).
+        test_true!(validated_xfer_len(0, 512).is_err());
+        // A 1-byte caller slice must never receive 8 sectors.
+        test_true!(validated_xfer_len(8, 1).is_err());
+        test_true!(validated_xfer_len(1, 511).is_err());
+        // Exactly one/full bounce buffer is valid.
+        test_true!(validated_xfer_len(1, 512).is_ok());
+        test_true!(validated_xfer_len(8, 4096).is_ok());
+        // More than the 4 KiB bounce buffer is rejected.
+        test_true!(validated_xfer_len(9, 4608).is_err());
+        test_eq!(validated_xfer_len(2, 1024).unwrap(), 1024);
+    });
 }

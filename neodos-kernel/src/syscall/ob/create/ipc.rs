@@ -139,8 +139,11 @@ pub(super) fn dispatch(
             if size == 0 || size > 0x100000 || prot == 0 || prot > 3 {
                 return err_to_u64(SyscallError::Inval);
             }
+            // Section ids start at 0; publish a sentinel until alloc_section
+            // succeeds so a failed namespace create/alloc cannot free the live
+            // section in slot 0 through SectionObOps::on_destroy (#956).
             let ob_id = match crate::object::ob_create_object_path(
-                &path_str, obj_type, 0,
+                &path_str, obj_type, u32::MAX,
                 Some(&crate::object::section::SECTION_OPS),
             ) {
                 Ok(id) => id,
@@ -159,7 +162,30 @@ pub(super) fn dispatch(
                     obj.native_id = section_id as u64;
                 }
             }
-            let entry = crate::handle::HandleEntry::ob_object(ob_id, 0);
+            // Owner/admin-only DACL for process shared memory; the creator
+            // gets full handle rights.  ObOpen now evaluates this descriptor
+            // (#956).
+            let token = crate::security::current_token();
+            let mut dacl = crate::security::acl::Acl::new();
+            dacl.insert_ace_canonical(crate::security::acl::Ace::allow(
+                token.sid.clone(),
+                crate::security::acl::ACCESS_ALL,
+            ));
+            dacl.insert_ace_canonical(crate::security::acl::Ace::allow(
+                crate::security::sid::sid_builtin_administrators(),
+                crate::security::acl::ACCESS_ALL,
+            ));
+            let mut descriptor = crate::security::acl::SecurityDescriptor::new()
+                .with_dacl(dacl);
+            descriptor.set_owner(token.sid.clone());
+            if crate::object::ob_set_security(ob_id, descriptor).is_err() {
+                let _ = crate::object::ob_destroy_object(ob_id);
+                return err_to_u64(SyscallError::NoMem);
+            }
+            let entry = crate::handle::HandleEntry::ob_object(
+                ob_id,
+                crate::security::acl::ACCESS_ALL,
+            );
             let fd = crate::hal::without_interrupts(|| {
                 let s = scheduler::current_scheduler();
                 let mut lock = s.lock();

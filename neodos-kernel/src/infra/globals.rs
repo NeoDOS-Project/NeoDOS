@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 use lazy_static::lazy_static;
 pub use crate::buffer::page_cache::PageCache;
@@ -11,11 +11,15 @@ lazy_static! {
     pub static ref BLOCK_DEVICES: Mutex<crate::drivers::block::BlockDeviceManager> = Mutex::new(crate::drivers::block::BlockDeviceManager::new());
 }
 pub static PAGE_CACHE: Mutex<PageCache> = Mutex::new(PageCache::new());
-pub static VFS: Mutex<crate::fs::vfs::Vfs> = Mutex::new(crate::fs::vfs::Vfs::new());
+pub static VFS_NAMESPACE: Mutex<crate::fs::vfs::Vfs> = Mutex::new(crate::fs::vfs::Vfs::new());
 
 pub static NEED_CACHE_FLUSH: AtomicBool = AtomicBool::new(false);
 pub static LAST_FLUSH_TICK: AtomicU64 = AtomicU64::new(0);
 pub const FLUSH_INTERVAL_TICKS: u64 = 180;
+/// Write-back interval in timer ticks (#78); configurable via the Registry.
+pub static WRITEBACK_INTERVAL_TICKS: AtomicU64 = AtomicU64::new(FLUSH_INTERVAL_TICKS);
+/// Dirty-page ratio (1..=100) that triggers throttling (#78).
+pub static WRITEBACK_DIRTY_RATIO: AtomicU32 = AtomicU32::new(75);
 
 /// Partition base LBA for primary block device (set during boot from GPT scan).
 pub static PRIMARY_PARTITION_BASE: AtomicU64 = AtomicU64::new(0);
@@ -62,11 +66,11 @@ where
     // lock would be held forever.
     crate::scheduler::preempt_disable();
     // Canonical order VFS -> PAGE_CACHE -> BLOCK_DEVICES (#343).
-    let _order = crate::lock_order::Guard::new(crate::lock_order::VFS);
+    let _order = crate::lock_order::Guard::new(crate::lock_order::VFS_NAMESPACE);
     let res = if diag_enabled() {
         let tid = crate::scheduler::current_tid();
         let _ = tid;
-        if let Some(mut lock) = VFS.try_lock() {
+        if let Some(mut lock) = VFS_NAMESPACE.try_lock() {
             crate::scheduler::diag::vfs_owner_acquired(site);
             let res = f(&mut lock);
             crate::scheduler::diag::vfs_owner_released();
@@ -75,7 +79,7 @@ where
             lock_wait("VFS");
             // #345 Phase 2B: record the waiter + a bounded snapshot of the owner.
             let start = crate::scheduler::diag::vfs_waiter_begin(site);
-            let mut lock = VFS.lock();
+            let mut lock = VFS_NAMESPACE.lock();
             crate::scheduler::diag::vfs_wait_end(start, site);
             crate::scheduler::diag::vfs_owner_acquired(site);
             lock_acquire("VFS");
@@ -85,7 +89,7 @@ where
             res
         }
     } else {
-        let mut lock = VFS.lock();
+        let mut lock = VFS_NAMESPACE.lock();
         crate::scheduler::diag::vfs_owner_acquired(site);
         let res = f(&mut lock);
         crate::scheduler::diag::vfs_owner_released();
@@ -93,6 +97,218 @@ where
     };
     crate::scheduler::preempt_enable();
     res
+}
+
+/// Run `f` against one drive without holding the global VFS lock (#83 phase 1).
+///
+/// The `Arc<DriveHandle>` is cloned under a short `VFS` critical section and
+/// the filesystem is then locked independently. This is the building block for
+/// the phased lookup/read paths; callers must still revalidate the namespace
+/// generation when the result depends on the drive table (phase 2).
+pub fn with_drive<F, R>(drive: char, f: F) -> Result<R, crate::fs::vfs::VfsError>
+where
+    F: FnOnce(&mut dyn crate::fs::vfs::FileSystem) -> R,
+{
+    let idx = crate::fs::vfs::Vfs::drive_index(drive)
+        .ok_or(crate::fs::vfs::VfsError::InvalidPath)?;
+    let handle = with_vfs(|vfs| {
+        let idx = vfs
+            .physical_drive(idx)
+            .ok_or(crate::fs::vfs::VfsError::NotFound)?;
+        vfs.drive_handle(idx)
+            .cloned()
+            .ok_or(crate::fs::vfs::VfsError::NotFound)
+    })?;
+    let mut guard = handle.lock();
+    if handle.is_retired() {
+        return Err(crate::fs::vfs::VfsError::Busy);
+    }
+    Ok(f(&mut *guard))
+}
+
+/// Phased path resolution (#83 phase 2): the drive is walked without the
+/// global VFS lock. Exposed through `globals` so layers that may not depend on
+/// `fs::vfs` directly (e.g. `object`) can use it.
+pub fn resolve_path(
+    path: &str,
+) -> Result<(usize, crate::fs::vfs::VfsNode), crate::fs::vfs::VfsError> {
+    crate::fs::vfs::resolve_path(path)
+}
+
+pub fn drive_handle_for(
+    drive_idx: usize,
+) -> Result<(usize, alloc::sync::Arc<crate::fs::vfs::DriveHandle>), crate::fs::vfs::VfsError> {
+    with_vfs(|vfs| {
+        let idx = vfs
+            .physical_drive(drive_idx)
+            .ok_or(crate::fs::vfs::VfsError::NotFound)?;
+        let handle = vfs
+            .drive_handle(idx)
+            .cloned()
+            .ok_or(crate::fs::vfs::VfsError::NotFound)?;
+        Ok((idx, handle))
+    })
+}
+
+/// Read with the per-drive lock and a shared inode lock (#83 phase 3). The
+/// global VFS lock is only used to clone the drive handle.
+pub fn read(
+    drive_idx: usize,
+    inode: u32,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<usize, crate::fs::vfs::VfsError> {
+    let (_, handle) = drive_handle_for(drive_idx)?;
+    let fs = handle.lock_read();
+    if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
+    let _inode = handle.inode_read(inode);
+    fs.read(inode, offset, buf)
+}
+
+/// Write with the per-drive lock and an exclusive inode lock. Cache
+/// invalidation happens after both locks are dropped.
+pub fn write(
+    drive_idx: usize,
+    inode: u32,
+    offset: u64,
+    buf: &[u8],
+) -> Result<usize, crate::fs::vfs::VfsError> {
+    let (idx, handle) = drive_handle_for(drive_idx)?;
+    let result = {
+        let mut fs = handle.lock();
+        if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
+        let _inode = handle.inode_write(inode);
+        fs.write(inode, offset, buf)
+    };
+    if result.is_ok() {
+        with_vfs(|vfs| {
+            vfs.invalidate_lookup_drive(idx);
+            vfs.invalidate_path_cache();
+        });
+    }
+    result
+}
+
+pub fn stat(
+    drive_idx: usize,
+    inode: u32,
+) -> Result<crate::fs::vfs::VfsNode, crate::fs::vfs::VfsError> {
+    let (_, handle) = drive_handle_for(drive_idx)?;
+    let fs = handle.lock_read();
+    if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
+    let _inode = handle.inode_read(inode);
+    fs.stat(inode)
+}
+
+pub fn readdir(
+    drive_idx: usize,
+    inode: u32,
+    index: usize,
+) -> Result<Option<crate::fs::vfs::DirEntry>, crate::fs::vfs::VfsError> {
+    let (_, handle) = drive_handle_for(drive_idx)?;
+    let mut fs = handle.lock();
+    if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
+    let _inode = handle.inode_read(inode);
+    fs.readdir(inode, index)
+}
+
+pub fn get_xattr(
+    drive_idx: usize,
+    inode: u32,
+    name: &str,
+    buf: &mut [u8],
+) -> Result<usize, crate::fs::vfs::VfsError> {
+    let (_, handle) = drive_handle_for(drive_idx)?;
+    let fs = handle.lock_read();
+    if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
+    let _inode = handle.inode_read(inode);
+    fs.get_xattr(inode, name, buf)
+}
+
+pub fn list_xattr(
+    drive_idx: usize,
+    inode: u32,
+    buf: &mut [u8],
+) -> Result<usize, crate::fs::vfs::VfsError> {
+    let (_, handle) = drive_handle_for(drive_idx)?;
+    let fs = handle.lock_read();
+    if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
+    let _inode = handle.inode_read(inode);
+    fs.list_xattr(inode, buf)
+}
+
+pub fn set_xattr(
+    drive_idx: usize,
+    inode: u32,
+    name: &str,
+    value: &[u8],
+) -> Result<(), crate::fs::vfs::VfsError> {
+    let (idx, handle) = drive_handle_for(drive_idx)?;
+    let result = {
+        let mut fs = handle.lock();
+        if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
+        let _inode = handle.inode_write(inode);
+        fs.set_xattr(inode, name, value)
+    };
+    if result.is_ok() {
+        with_vfs(|vfs| {
+            vfs.invalidate_lookup_drive(idx);
+            vfs.invalidate_path_cache();
+        });
+    }
+    result
+}
+
+pub fn remove_xattr(
+    drive_idx: usize,
+    inode: u32,
+    name: &str,
+) -> Result<(), crate::fs::vfs::VfsError> {
+    let (idx, handle) = drive_handle_for(drive_idx)?;
+    let result = {
+        let mut fs = handle.lock();
+        if handle.is_retired() { return Err(crate::fs::vfs::VfsError::Busy); }
+        let _inode = handle.inode_write(inode);
+        fs.remove_xattr(inode, name)
+    };
+    if result.is_ok() {
+        with_vfs(|vfs| {
+            vfs.invalidate_lookup_drive(idx);
+            vfs.invalidate_path_cache();
+        });
+    }
+    result
+}
+
+pub fn mkdir_path(path: &str) -> Result<crate::fs::vfs::VfsNode, crate::fs::vfs::VfsError> {
+    crate::fs::vfs::mkdir_path(path)
+}
+
+pub fn create_path(path: &str) -> Result<crate::fs::vfs::VfsNode, crate::fs::vfs::VfsError> {
+    crate::fs::vfs::create_path(path)
+}
+
+pub fn remove_file_path(path: &str) -> Result<(), crate::fs::vfs::VfsError> {
+    crate::fs::vfs::remove_file_path(path)
+}
+
+pub fn remove_dir_path(path: &str) -> Result<(), crate::fs::vfs::VfsError> {
+    crate::fs::vfs::remove_dir_path(path)
+}
+
+pub fn rename_path(path: &str, new_name: &str) -> Result<(), crate::fs::vfs::VfsError> {
+    crate::fs::vfs::rename_path(path, new_name)
+}
+
+pub fn sync_inode(drive_idx: usize, inode: u32) -> Result<(), crate::fs::vfs::VfsError> {
+    crate::fs::vfs::sync_inode(drive_idx, inode)
+}
+
+pub fn set_volume_label_path(
+    drive: char,
+    label: &str,
+) -> Result<(), crate::fs::vfs::VfsError> {
+    crate::fs::vfs::set_volume_label_path(drive, label)
 }
 
 /// Non-blocking, best-effort VFS access for IRQ / terminal paths
@@ -103,8 +319,8 @@ where
     F: FnOnce(&mut crate::fs::vfs::Vfs) -> R,
 {
     crate::scheduler::preempt_disable();
-    let _order = crate::lock_order::Guard::new(crate::lock_order::VFS);
-    let res = match VFS.try_lock() {
+    let _order = crate::lock_order::Guard::new(crate::lock_order::VFS_NAMESPACE);
+    let res = match VFS_NAMESPACE.try_lock() {
         Some(mut lock) => {
             crate::scheduler::diag::vfs_owner_acquired(crate::scheduler::diag::VFS_SITE_OTHER);
             let r = f(&mut lock);
@@ -195,7 +411,7 @@ pub fn flush_cache_if_needed() {
                 bdev_lock.for_each_present(|i, dev| {
                     if flushed > 0 { return; }
                     // Flush only this device's dirty pages (per-device tag).
-                    flushed += pc_lock.flush_batch(i as u64, dev, 1);
+                    flushed += pc_lock.flush_oldest_batch(i as u64, dev, 1);
                 });
                 flushed
             })
@@ -213,4 +429,42 @@ pub fn flush_cache_if_needed() {
     }
     let current = crate::hal::get_ticks();
     LAST_FLUSH_TICK.store(current, Ordering::Relaxed);
+}
+
+/// Write back up to `budget` of the oldest dirty pages across all devices.
+/// Returns the number of pages flushed.
+pub fn flush_some_pages(budget: usize) -> usize {
+    let mut total = 0usize;
+    while total < budget {
+        let want = budget - total;
+        let flushed = with_page_cache(|pc| {
+            with_block_devices(|bdev| {
+                let mut n = 0usize;
+                bdev.for_each_present(|i, dev| {
+                    if n < want {
+                        n += pc.flush_oldest_batch(i as u64, dev, want - n);
+                    }
+                });
+                n
+            })
+        });
+        if flushed == 0 {
+            break;
+        }
+        total += flushed;
+    }
+    total
+}
+
+/// Force every dirty page out. Used before unmount and on shutdown/reboot
+/// even when the periodic flush flag is not armed (#78).
+pub fn flush_all_pages() {
+    let mut rounds = 0usize;
+    while with_page_cache(|pc| pc.dirty_count()) > 0 && rounds < 64 {
+        if flush_some_pages(32) == 0 {
+            break;
+        }
+        rounds += 1;
+    }
+    LAST_FLUSH_TICK.store(crate::hal::get_ticks(), Ordering::Relaxed);
 }

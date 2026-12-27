@@ -188,12 +188,19 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
         kdebug!(LogSubsys::Syscall, "resched called from timer IRQ context!");
     }
 
-    let has_non_idle = crate::hal::without_interrupts(|| {
+    let (has_non_idle, current_terminated) = crate::hal::without_interrupts(|| {
         let scheduler = scheduler::current_scheduler().lock();
-        scheduler.has_non_idle_threads()
+        let tid = scheduler.current_tid_for_this_cpu();
+        let terminated = scheduler
+            .find_kthread(tid)
+            .is_some_and(|k| k.state == ThreadState::Terminated);
+        (scheduler.has_non_idle_threads(), terminated)
     });
 
-    if !has_non_idle {
+    // F-05 / #945 D945-7: a Terminated current thread must never iretq back to
+    // Ring 3 just because no other non-idle thread is currently Ready.  Continue
+    // into the reschedule path so it switches to idle and gets reaped.
+    if !has_non_idle && !current_terminated {
         return current_rsp;
     }
 
@@ -348,6 +355,12 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
                         crate::arch::x64::cpu_local::sync_per_cpu_current(cur_ptr, cur_pid);
                     }
                 }
+                // schedule() may have installed the rejected candidate's root;
+                // restore the root of the thread we are actually resuming.
+                let cur_root = scheduler.address_space_root_for_pid(cur_pid);
+                if cur_root != 0 {
+                    crate::arch::x64::vmm::install_root(cur_root);
+                }
                 unsafe { crate::arch::x64::gdt::prepare_ring3_return(old_ks_top, tid, pid); }
                 return current_rsp;
             }
@@ -398,6 +411,10 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
                         let kptr = &**scheduler.kthreads[chosen_idx].as_ref().unwrap() as *const scheduler::Kthread;
                         audit_iretq(&scheduler, chosen_rsp, kptr, "resched_chosen");
                     }
+                    let chosen_root = scheduler.address_space_root_for_pid(chosen_pid);
+                    if chosen_root != 0 {
+                        crate::arch::x64::vmm::install_root(chosen_root);
+                    }
                     crate::trace_cswitch!(tid as u64, chosen_tid as u64);
                     return chosen_rsp;
                 } else {
@@ -432,6 +449,10 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
                                     idle_ptr, crate::scheduler::diag::SITE_SET_RESCHED_IDLE_FALLBACK);
                                 crate::arch::x64::cpu_local::this_cpu_set_current_pid((*idle_ptr).pid);
                                 crate::arch::x64::cpu_local::this_cpu_inc_context_switch_count();
+                                let kroot = crate::arch::x64::paging::kernel_pml4();
+                                if kroot != 0 {
+                                    crate::arch::x64::vmm::install_root(kroot);
+                                }
                                 audit_iretq(&scheduler, idle.rsp, idle_ptr, "resched_idle_fallback");
                                 return idle.rsp;
                             }
@@ -504,6 +525,12 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
             crate::serial_println!(
                 "[SYSCALL_RESCHED] after old_pid={} old_tid={} next_pid={} next_tid={} next_rsp=0x{:x} next_rip=0x{:x} next_cs=0x{:x}",
                 pid, tid, next_pid, next_tid, next_rsp, next_rip, next_cs);
+        }
+        // Ensure the selected thread's root is installed even if the scheduler
+        // path did not already do it (idempotent when CR3 already matches).
+        let next_root = scheduler.address_space_root_for_pid(next_pid);
+        if next_root != 0 {
+            crate::arch::x64::vmm::install_root(next_root);
         }
         audit_iretq(&scheduler, next_rsp, next, "resched_next");
         crate::trace_cswitch!(tid as u64, unsafe { (*next).tid } as u64);

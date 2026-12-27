@@ -822,6 +822,50 @@ pub fn register_cm_tests() {
         test_true!(authorize_delete_token(&admin, NXE_SIGNING_KEY));
     });
 
+    test_case!("cm_services_and_library_acl", {
+        // #937: service definitions and NXL library path mapping are executable
+        // system configuration; non-admin users can read but never mutate or
+        // delete them (including via an ancestor key).
+        use crate::cm::security::{
+            authorize_delete_token, authorize_token, path_contains_library, path_contains_services,
+            path_is_library, path_is_services, LIBRARY_KEY, SERVICES_KEY,
+        };
+        use crate::security::acl::{ACCESS_READ, ACCESS_WRITE};
+        use crate::security::token::Token;
+
+        let admin = Token::new_admin();
+        let user = Token::new_user();
+        let svc = alloc::format!("{}\\Spooler", SERVICES_KEY);
+        let lib = alloc::format!("{}\\net", LIBRARY_KEY);
+        let ancestor = "\\Registry\\Machine\\System\\CurrentControlSet\\Control";
+
+        test_true!(path_is_services(SERVICES_KEY));
+        test_true!(path_is_services(&svc));
+        test_true!(!path_is_services(
+            "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Session Manager"
+        ));
+        test_true!(path_is_library(&lib));
+        // Control is a sibling of Services, not its ancestor; it still
+        // contains the protected Library mapping key.
+        test_true!(!path_contains_services(ancestor));
+        test_true!(path_contains_services(
+            "\\Registry\\Machine\\System\\CurrentControlSet"
+        ));
+        test_true!(path_contains_services("\\Registry\\Machine"));
+        test_true!(path_contains_library(ancestor));
+
+        test_true!(authorize_token(&user, &svc, ACCESS_READ));
+        test_true!(!authorize_token(&user, &svc, ACCESS_WRITE));
+        test_true!(!authorize_token(&user, &lib, ACCESS_WRITE));
+        test_true!(authorize_token(&admin, &svc, ACCESS_WRITE));
+        test_true!(authorize_token(&admin, &lib, ACCESS_WRITE));
+
+        test_true!(!authorize_delete_token(&user, SERVICES_KEY));
+        test_true!(!authorize_delete_token(&user, ancestor));
+        test_true!(authorize_delete_token(&admin, SERVICES_KEY));
+        test_true!(authorize_delete_token(&admin, ancestor));
+    });
+
     test_case!("cm_locale_path_matching_and_acl", {
         use crate::cm::security::{
             authorize_delete_token, authorize_token, path_contains_locale, path_is_locale,

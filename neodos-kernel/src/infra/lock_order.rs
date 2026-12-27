@@ -4,14 +4,18 @@
 //! order:
 //!
 //! ```text
-//! VFS  ->  MOUNT_MANAGER  ->  PAGE_CACHE  ->  BLOCK_DEVICES
+//! VFS_NAMESPACE -> DRIVE -> MOUNT_MANAGER -> INODE -> PAGE_CACHE
+//!               -> BLOCK_DEVICES
+//!
+//! `PATH_CACHE` and `LOOKUP_CACHE` are leaf locks: they never acquire another
+//! lock and may be taken with or without `VFS_NAMESPACE` (#83 phase 4c).
 //! ```
 //!
 //! `MOUNT_MANAGER` protects the `MountManager` (drive mount points + their Ob
 //! namespace entries) and is only ever acquired while `VFS` is already held
 //! (`vfs_mount_filesystem` / `vfs_unmount_filesystem`) or on its own, so it
 //! ranks directly below `VFS`. Before this rank existed, the unified mount and
-//! unmount paths took `VFS` and `MOUNT_MANAGER` without any lock-order
+//! unmount paths took `VFS_NAMESPACE` and `MOUNT_MANAGER` without any lock-order
 //! bookkeeping (issue #519), so an inversion involving them would have been
 //! invisible to this checker.
 //!
@@ -38,24 +42,35 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// SCHEDULER -> USER_MEMORY_LOCK
 ///           -> ZOMBIE_QUEUE / KSTACK_QUARANTINE            (siblings)
 ///           -> OB_TABLE -> OB_NAMESPACE
-///           -> VFS -> MOUNT_MANAGER -> PAGE_CACHE -> BLOCK_DEVICES
+///           -> VFS_NAMESPACE -> DRIVE -> MOUNT_MANAGER -> INODE -> PAGE_CACHE
+///           -> BLOCK_DEVICES
 /// ```
 ///
 /// `ZOMBIE_QUEUE`, `KSTACK_QUARANTINE` and `OB_TABLE` are never nested with
 /// each other: the reaper drops the zombie lock before `recycle_terminated`
 /// takes the Ob locks, and drains the kstack quarantine before locking the
 /// queue. Their relative rank is therefore only a tie-breaker.
-pub const SCHEDULER: u8 = 10;
-pub const USER_MEMORY_LOCK: u8 = 9;
-pub const ZOMBIE_QUEUE: u8 = 8;
-pub const KSTACK_QUARANTINE: u8 = 7;
-pub const OB_TABLE: u8 = 6;
-pub const OB_NAMESPACE: u8 = 5;
-pub const VFS: u8 = 4;
-/// The `MountManager` (drive mount points). Acquired under `VFS`.
-pub const MOUNT_MANAGER: u8 = 3;
-pub const PAGE_CACHE: u8 = 2;
-pub const BLOCK_DEVICES: u8 = 1;
+pub const SCHEDULER: u8 = 14;
+pub const USER_MEMORY_LOCK: u8 = 13;
+pub const ZOMBIE_QUEUE: u8 = 12;
+pub const KSTACK_QUARANTINE: u8 = 11;
+pub const OB_TABLE: u8 = 10;
+pub const OB_NAMESPACE: u8 = 9;
+pub const VFS_NAMESPACE: u8 = 8;
+/// One mounted filesystem (#83 phase 1). Acquired under `VFS_NAMESPACE` when a caller
+/// already holds the namespace, or standalone through `with_drive`.
+pub const DRIVE: u8 = 7;
+/// The `MountManager` (drive mount points). Acquired under `VFS_NAMESPACE`.
+pub const MOUNT_MANAGER: u8 = 6;
+/// Per-inode read/write lock (phase 3 of #83).
+pub const INODE: u8 = 5;
+pub const PAGE_CACHE: u8 = 4;
+pub const BLOCK_DEVICES: u8 = 3;
+/// Object-manager timer/semaphore leaf locks (#938/#957). They are taken
+/// under SCHEDULER/OB_TABLE during teardown but must never acquire SCHEDULER:
+/// wakeups run after dropping them.
+pub const TIMER_MANAGER: u8 = 2;
+pub const SEMAPHORE_MANAGER: u8 = 1;
 
 const SLOTS: usize = 16;
 
@@ -122,8 +137,10 @@ pub fn register_tests() {
         // Reset and snapshot; other contexts are parked during tests.
         VIOLATIONS.store(0, Ordering::Relaxed);
         {
-            let _v = Guard::new(VFS);
+            let _v = Guard::new(VFS_NAMESPACE);
+            let _d = Guard::new(DRIVE);
             let _m = Guard::new(MOUNT_MANAGER);
+            let _i = Guard::new(INODE);
             let _p = Guard::new(PAGE_CACHE);
             let _b = Guard::new(BLOCK_DEVICES);
         }
@@ -151,7 +168,7 @@ pub fn register_tests() {
         VIOLATIONS.store(0, Ordering::Relaxed);
         {
             let _p = Guard::new(PAGE_CACHE);
-            let _v = Guard::new(VFS);
+            let _v = Guard::new(VFS_NAMESPACE);
         }
         test_true!(violations() >= 1);
     });
@@ -162,13 +179,13 @@ pub fn register_tests() {
         VIOLATIONS.store(0, Ordering::Relaxed);
         {
             let _m = Guard::new(MOUNT_MANAGER);
-            let _v = Guard::new(VFS);
+            let _v = Guard::new(VFS_NAMESPACE);
         }
         test_true!(violations() >= 1);
         // VFS -> MOUNT_MANAGER is the canonical order and must stay clean.
         VIOLATIONS.store(0, Ordering::Relaxed);
         {
-            let _v = Guard::new(VFS);
+            let _v = Guard::new(VFS_NAMESPACE);
             let _m = Guard::new(MOUNT_MANAGER);
         }
         test_eq!(violations(), 0);
@@ -209,6 +226,49 @@ pub fn register_tests() {
         {
             let _s = Guard::new(SCHEDULER);
             let _o = Guard::new(OB_TABLE);
+        }
+        test_eq!(violations(), 0);
+    });
+
+    test_case!("lock_order_timer_and_semaphore_leaves", {
+        // #938/#957: timer/semaphore managers are leaves below OB_TABLE and
+        // never take SCHEDULER while held. Taking one then SCHEDULER is an
+        // inversion and must be flagged; canonical descent stays clean.
+        VIOLATIONS.store(0, Ordering::Relaxed);
+        {
+            let _s = Guard::new(SCHEDULER);
+            let _t = Guard::new(TIMER_MANAGER);
+            let _m = Guard::new(SEMAPHORE_MANAGER);
+        }
+        test_eq!(violations(), 0);
+        VIOLATIONS.store(0, Ordering::Relaxed);
+        {
+            let _t = Guard::new(TIMER_MANAGER);
+            let _s = Guard::new(SCHEDULER);
+        }
+        test_true!(violations() >= 1);
+        VIOLATIONS.store(0, Ordering::Relaxed);
+        {
+            let _m = Guard::new(SEMAPHORE_MANAGER);
+            let _s = Guard::new(SCHEDULER);
+        }
+        test_true!(violations() >= 1);
+    });
+
+    test_case!("lock_order_detects_inode_then_drive", {
+        // #83 phase 1: DRIVE ranks above INODE; taking INODE first is an
+        // inversion, while VFS -> DRIVE -> INODE stays clean.
+        VIOLATIONS.store(0, Ordering::Relaxed);
+        {
+            let _i = Guard::new(INODE);
+            let _d = Guard::new(DRIVE);
+        }
+        test_true!(violations() >= 1);
+        VIOLATIONS.store(0, Ordering::Relaxed);
+        {
+            let _v = Guard::new(VFS_NAMESPACE);
+            let _d = Guard::new(DRIVE);
+            let _i = Guard::new(INODE);
         }
         test_eq!(violations(), 0);
     });

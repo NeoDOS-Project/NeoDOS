@@ -47,8 +47,8 @@ pub struct BootInfo {
 | Constant | Value | Description |
 | ---------- | ------- | ------------- |
 | `BOOTINFO_MAGIC` | `0x4E444F53` | "NDOS" magic |
-| `KERNEL_VERSION_CODE` | `(52 << 8) \| 0` = `0x3400` | v0.52.0, synced with `AGENTS.md` on release (CH-11 closed) |
-| `BOOT_VERSION` | `(10 << 8) \| 5` | Must match `KERNEL_VERSION_CODE` (currently identical → no warning) |
+| `KERNEL_VERSION_CODE` | `(57 << 8) \| 0` = `0x3900` | v0.57.0, synced with `AGENTS.md` on release (CH-11 closed) |
+| `BOOT_VERSION` | `(57 << 8) \| 0` = `0x3900` | Must match `KERNEL_VERSION_CODE` (currently identical → no warning) |
 
 The bootloader writes `boot_info.version`; the kernel compares it to
 `KERNEL_VERSION_CODE` at entry. A mismatch is non-fatal but logs a kernel warning.

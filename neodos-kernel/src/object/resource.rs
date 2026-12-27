@@ -128,7 +128,7 @@ pub fn resolve_resource_file(path: &str) -> Result<(usize, u32), ObError> {
 
     for dir in RESOURCE_DIRS {
         let candidate = format!("{}\\{}\\{}\\{}", APP_ROOT, app, dir, relative);
-        if let Ok((drive, node)) = crate::globals::with_vfs(|vfs| vfs.resolve_path(&candidate)) {
+        if let Ok((drive, node)) = crate::globals::resolve_path(&candidate) {
             if node.mode & MODE_FILE != 0 {
                 return Ok((drive, node.inode));
             }
@@ -138,7 +138,7 @@ pub fn resolve_resource_file(path: &str) -> Result<(usize, u32), ObError> {
     // Package-level layout (config/, icons/) and custom `NEM_RES_DIR` values
     // appear directly below the app root.
     let candidate = format!("{}\\{}\\{}", APP_ROOT, app, relative);
-    if let Ok((drive, node)) = crate::globals::with_vfs(|vfs| vfs.resolve_path(&candidate)) {
+    if let Ok((drive, node)) = crate::globals::resolve_path(&candidate) {
         if node.mode & MODE_FILE != 0 {
             return Ok((drive, node.inode));
         }
@@ -168,6 +168,7 @@ pub fn open_resource(path: &str, token: &Token, desired_access: u32) -> Result<O
     let (drive_idx, inode) = resolve_resource_file(path)?;
     let descriptor = crate::globals::with_vfs(|vfs| vfs.security_bytes(drive_idx, inode));
     if !crate::security::access::vfs_access_check(token, descriptor.as_deref(), ACCESS_READ) {
+        crate::security::access::audit_vfs_denied(token, ACCESS_READ, path);
         return Err(ObError::AccessDenied);
     }
 
@@ -216,8 +217,8 @@ fn install_test_resource(app: &str, relative: &str, data: Option<&[u8]>) -> bool
         current.push_str(component);
         // AlreadyExists (a reused test path) is fine; anything else means the
         // test layout could not be created.
-        if crate::globals::with_vfs(|vfs| vfs.mkdir(&current)).is_err()
-            && crate::globals::with_vfs(|vfs| vfs.resolve_path(&current)).is_err()
+        if crate::globals::mkdir_path(&current).is_err()
+            && crate::globals::resolve_path(&current).is_err()
         {
             return false;
         }
@@ -229,12 +230,12 @@ fn install_test_resource(app: &str, relative: &str, data: Option<&[u8]>) -> bool
 
     // `create` also reports `AlreadyExists` for a reused test path; resolving
     // afterwards covers both cases.
-    let _ = crate::globals::with_vfs(|vfs| vfs.create(&full));
-    let (drive, node) = match crate::globals::with_vfs(|vfs| vfs.resolve_path(&full)) {
+    let _ = crate::globals::create_path(&full);
+    let (drive, node) = match crate::globals::resolve_path(&full) {
         Ok((drive, node)) => (drive, node),
         Err(_) => return false,
     };
-    crate::globals::with_vfs(|vfs| vfs.write(drive, node.inode, 0, data.unwrap())).is_ok()
+    crate::globals::write(drive, node.inode, 0, data.unwrap()).is_ok()
 }
 
 /// Remove the test app directory recursively (files first, then directories).
@@ -248,7 +249,7 @@ fn uninstall_test_resource(app: &str, relative: &str) {
         full.push('\\');
         full.push_str(component);
     }
-    let _ = crate::globals::with_vfs(|vfs| vfs.remove_file(&full));
+    let _ = crate::globals::remove_file_path(&full);
 
     // Remove directories deepest first, including the app root.
     let mut current = full.clone();
@@ -258,7 +259,7 @@ fn uninstall_test_resource(app: &str, relative: &str) {
         } else {
             break;
         }
-        let _ = crate::globals::with_vfs(|vfs| vfs.remove_dir(&current));
+        let _ = crate::globals::remove_dir_path(&current);
         if current.eq_ignore_ascii_case(&base) {
             break;
         }
@@ -394,10 +395,9 @@ pub fn register_resource_tests() {
         test_eq!(obj.name_str(), path.as_str());
 
         let mut buf = [0u8; 32];
-        let read = crate::globals::with_vfs(|vfs| {
-            vfs.read(obj.flags as usize, obj.native_id as u32, 0, &mut buf)
-        })
-        .expect("backing file readable");
+        let read =
+            crate::globals::read(obj.flags as usize, obj.native_id as u32, 0, &mut buf)
+                .expect("backing file readable");
         test_eq!(read, payload.len());
         test_eq!(&buf[..read], payload);
 

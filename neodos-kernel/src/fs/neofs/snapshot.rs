@@ -101,9 +101,15 @@ impl SnapshotTable {
 
     /// Deserializar desde nodo type 4.
     pub fn deserialize(buf: &[u8; NODE_SIZE]) -> Option<Self> {
+        // A torn or zeroed block must not be accepted as an empty table: the
+        // node type and the checksum are both mandatory (#1044).
+        let node_type = u16::from_le_bytes(buf[0..2].try_into().ok()?);
+        if node_type != 4 {
+            return None;
+        }
         let cksum = crc32(&buf[8..]);
         let stored = u32::from_le_bytes(buf[4..8].try_into().ok()?);
-        if stored != 0 && stored != cksum {
+        if stored != cksum {
             return None;
         }
         let count = u16::from_le_bytes(buf[2..4].try_into().ok()?) as usize;
@@ -212,5 +218,26 @@ pub fn register_snapshot_tests() {
         crate::test_eq!(loaded.list()[2].0, 2);
         let mut loaded = loaded;
         crate::test_eq!(loaded.create(444, 400), 3);
+    });
+
+    // #1044: zeroed/torn blocks and wrong node types are rejected, not
+    // interpreted as an empty table.
+    crate::test_case!("snapshot_deserialize_rejects_corrupt_block", {
+        let mut buf = [0u8; NODE_SIZE];
+        crate::test_true!(SnapshotTable::deserialize(&buf).is_none());
+
+        let mut st = SnapshotTable::new();
+        st.create(1, 1);
+        st.serialize(&mut buf);
+        crate::test_true!(SnapshotTable::deserialize(&buf).is_some());
+
+        // Wrong node type (e.g. reused block).
+        buf[0] = 0;
+        crate::test_true!(SnapshotTable::deserialize(&buf).is_none());
+
+        // Valid type but corrupted payload -> CRC mismatch.
+        st.serialize(&mut buf);
+        buf[8] ^= 0xFF;
+        crate::test_true!(SnapshotTable::deserialize(&buf).is_none());
     });
 }

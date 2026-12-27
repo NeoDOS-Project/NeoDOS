@@ -1,0 +1,25 @@
+[meta]
+app = "subst"
+language = "en-US"
+
+[ids]
+"usage" = 1001
+"usage.line2" = 1002
+"usage.line3" = 1003
+"map.ok" = 1004
+"del.ok" = 1005
+"err.map" = 1006
+"err.del" = 1007
+"err.perm" = 1008
+"err.usage" = 1009
+
+[strings]
+"usage" = "SUBST [X: target:] | SUBST /D X: | SUBST /?"
+"usage.line2" = "  Map drive X: to an existing mounted drive (persisted)."
+"usage.line3" = "  /D X:  removes the alias"
+"map.ok" = "Drive mapped: "
+"del.ok" = "Drive alias removed: "
+"err.map" = "subst: could not create the drive alias."
+"err.del" = "subst: could not remove the drive alias."
+"err.perm" = "subst: permission denied (administrator required)."
+"err.usage" = "subst: expected 'X: target:' or '/D X:'."

@@ -82,7 +82,7 @@ Sequence from `src/boot/mod.rs` `init()`:
 | 3.881 | Registry init (Cm): create `\Registry` namespace tree, mount SYSTEM hive | `:488` |
 | 3.881b | Default registry values: `CurrentControlSet\Services\NeoInit\DefaultShell`, `Network\Interfaces\0\DHCPEnabled`, `Control\WaitForNetwork` | `:497` |
 | 3.9 | ABI freeze validation: `syscall::validate_abi()` asserts SSDT completeness, `abi_freeze::verify_all_frozen_abis()` checks frozen ABI structs | `:503-507` |
-| 4 | Kernel self-tests (1,042 tests), netpump kernel-thread spawn, benchmarks, NeoInit launch (PID 1, Ring 3) | `:513-663` |
+| 4 | Kernel self-tests, netpump kernel-thread spawn, benchmarks, NeoInit launch (PID 1, Ring 3) | `:513-663` |
 
 ## Unified GPT Disk Layout
 
@@ -100,15 +100,15 @@ partition 2.
 | Constant | Value | Description |
 | ---------- | ------- | ------------- |
 | `BOOTINFO_MAGIC` | `0x4E444F53` | "NDOS" magic in BootInfo |
-| `KERNEL_VERSION_CODE` | `(56 << 8) \| 4` = `0x3804` | v0.56.4 |
-| `BOOT_VERSION` | `(56 << 8) \| 4` = `0x3804` | Bootloader version (v0.56.4); must equal `KERNEL_VERSION_CODE` |
+| `KERNEL_VERSION_CODE` | `(57 << 8) \| 0` = `0x3900` | v0.57.0 |
+| `BOOT_VERSION` | `(57 << 8) \| 0` = `0x3900` | Bootloader version (v0.57.0); must equal `KERNEL_VERSION_CODE` |
 
 The bootloader version (`boot_info.version`) is compared against
 `KERNEL_VERSION_CODE` at kernel entry (`neodos-kernel/src/boot/mod.rs`). A
 mismatch is non-fatal but produces a `kwarn!(Kernel, "Version mismatch...")` on
 the serial console. Both values follow the project version and must be bumped
 together, as described in `skills/release/SKILL.md`. Current state:
-kernel and bootloader both use `0x3804` (v0.56.4); keep
+kernel and bootloader both use `0x3900` (v0.57.0); keep
 `BOOT_VERSION`, `KERNEL_VERSION_CODE` and both `Cargo.toml` versions in sync.
 
 ## RAM Disk

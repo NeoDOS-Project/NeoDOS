@@ -209,6 +209,20 @@ pub enum ObInfoClass {
     /// `FsckStatsRaw` payload as `FsckStatus`, but reads file content and
     /// compares the stored CRC32 (#758).
     FsckStatusDeep = 55,
+    /// Extended attributes (#80). Payload: `u8 op` (0 = get, 1 = list),
+    /// then the xattr name for `get`. Returns the value / NUL-separated names.
+    Xattr = 56,
+    /// Async VFS completion (#82). Payload: `u64 request_id`. Writes
+    /// `{id u64, status i32, bytes u32}` followed by read data.
+    IoCompletion = 57,
+    /// Storage read model (#493/#494): disk entries.
+    StorageDisks = 58,
+    /// Storage partitions. Input: `u32 disk`; output: partition entries.
+    StoragePartitions = 59,
+    /// Mounted volumes (letter, fs type, label, total sectors).
+    StorageVolumes = 60,
+    /// Mount table projection (letter, fs type, device path).
+    StorageMounts = 61,
 }
 
 /// Info classes for sys_ob_set_info (RAX=43).
@@ -294,6 +308,31 @@ pub enum ObSetInfoClass {
     SamSetUser = 62,
     /// Flush a file handle's dirty data to the device (NT `FlushFileBuffers`).
     FlushFile = 63,
+    /// Create/update or delete a subst drive alias (#77). Payload:
+    /// `u8 letter`, `u8 flags` (bit0 = delete), then the target drive as
+    /// ASCII (`C:` or `C`). Admin/SYSTEM only.
+    DosDeviceMap = 64,
+    /// Set/remove an extended attribute (#80). Payload:
+    /// `u8 op` (0 = set, 1 = remove), `u8 name_len`, name, value.
+    Xattr = 65,
+    /// Queue an async read (#82): `u8 priority`, `u64 offset`, `u32 len`;
+    /// returns the request id.
+    AsyncRead = 66,
+    /// Queue an async write (#82): `u8 priority`, `u64 offset`, `u32 len`,
+    /// then the payload; returns the request id.
+    AsyncWrite = 67,
+    /// Storage mount operation (#497). Payload:
+    /// `u8 op` (0 mount, 1 unmount, 2 assign), `u8 letter`, `u8 target`,
+    /// `u32 disk`, `u32 partition`. Admin/SYSTEM only.
+    StorageMount = 68,
+    /// Format a GPT partition (#498). Payload:
+    /// `u32 disk`, `u32 partition`, `u8 fs` (0 NE2, 1 FAT32),
+    /// `u8 label_len`, `label[32]`. Admin/SYSTEM only; destructive.
+    StorageFormat = 69,
+    /// Create/delete a GPT partition (#499). Payload:
+    /// `u8 op` (0 create, 1 delete), `u8 type`, `u8 force`, `u8 pad`,
+    /// `u32 disk`, `u32 partition`, `u64 size_sectors`. Admin/SYSTEM only.
+    StoragePartition = 70,
 }
 
 // ═══════════════════════════════════════════════════════════════════════

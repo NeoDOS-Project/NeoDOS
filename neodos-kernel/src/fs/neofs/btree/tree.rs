@@ -1,5 +1,6 @@
 //! B-tree operations (insert, lookup, delete, walk, split/merge).
 
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use super::*;
 
@@ -12,7 +13,9 @@ impl BTree {
     pub fn lookup(io: &impl BTreeIO, root_lba: u64, key: &[u8]) -> Option<Vec<u8>> {
         if root_lba == 0 { return None; }
         let mut node = io.read_node(root_lba)?;
+        let mut depth = 0usize;
         loop {
+            if depth > WALK_MAX_DEPTH { return None; }
             if node.is_leaf() {
                 return match node.find_pos(key) {
                     Ok(pos) => Some(node.entries[pos].value.clone()),
@@ -25,6 +28,7 @@ impl BTree {
             let child_idx = child_index(&node, key);
             let child_lba = u64_from_value(&node.entries[child_idx].value)?;
             node = io.read_node(child_lba)?;
+            depth += 1;
         }
     }
 
@@ -371,45 +375,96 @@ impl BTree {
     }
 
     /// Recorrer todas las entradas en orden.
-    pub fn walk(io: &impl BTreeIO, root_lba: u64, f: &mut impl FnMut(&BTreeEntry)) {
-        if root_lba == 0 { return; }
-        let node = match io.read_node(root_lba) { Some(n) => n, None => return };
-        walk_recursive(&node, io, f);
+    ///
+    /// Devuelve [`WalkError`] si el árbol contiene un ciclo o supera la
+    /// profundidad máxima: una imagen corrupta no puede desbordar la pila
+    /// (#986). Las entradas visitadas antes de la corrupción ya se han
+    /// entregado a `f`.
+    pub fn walk(
+        io: &impl BTreeIO,
+        root_lba: u64,
+        f: &mut impl FnMut(&BTreeEntry),
+    ) -> Result<(), WalkError> {
+        if root_lba == 0 { return Ok(()); }
+        let node = match io.read_node(root_lba) { Some(n) => n, None => return Ok(()) };
+        let mut visited = BTreeSet::new();
+        visited.insert(root_lba);
+        walk_recursive(&node, io, f, 0, &mut visited)
     }
 
     /// Visitar el LBA de cada nodo del árbol (raíz incluida, nodos internos
     /// y hojas). Se usa para reconstruir la free list recorriendo qué bloques
     /// de metadatos están realmente en uso.
-    pub fn walk_lbas(io: &impl BTreeIO, root_lba: u64, f: &mut impl FnMut(u64)) {
-        walk_lbas_recursive(io, root_lba, f);
+    ///
+    /// Un ciclo o una profundidad anómala devuelven [`WalkError`] en lugar de
+    /// recursar sin fin (#986).
+    pub fn walk_lbas(
+        io: &impl BTreeIO,
+        root_lba: u64,
+        f: &mut impl FnMut(u64),
+    ) -> Result<(), WalkError> {
+        let mut visited = BTreeSet::new();
+        walk_lbas_recursive(io, root_lba, f, 0, &mut visited)
     }
 }
 
-fn walk_lbas_recursive(io: &impl BTreeIO, lba: u64, f: &mut impl FnMut(u64)) {
-    if lba == 0 { return; }
+/// Motivo por el que un recorrido del B-tree se detiene antes de terminar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkError {
+    /// Un nodo aparece dos veces (el árbol tiene un ciclo).
+    Cycle,
+    /// El árbol es más profundo que [`WALK_MAX_DEPTH`].
+    TooDeep,
+}
+
+/// Cota de profundidad: un B-tree de 4 KB con dos hijos por nodo necesitaría
+/// más bloques que 2^64 para superarla, así que solo la alcanza una imagen
+/// corrupta.
+const WALK_MAX_DEPTH: usize = 64;
+
+fn walk_lbas_recursive(
+    io: &impl BTreeIO,
+    lba: u64,
+    f: &mut impl FnMut(u64),
+    depth: usize,
+    visited: &mut BTreeSet<u64>,
+) -> Result<(), WalkError> {
+    if lba == 0 { return Ok(()); }
+    if depth > WALK_MAX_DEPTH { return Err(WalkError::TooDeep); }
+    if !visited.insert(lba) { return Err(WalkError::Cycle); }
     f(lba);
-    let node = match io.read_node(lba) { Some(n) => n, None => return };
+    let node = match io.read_node(lba) { Some(n) => n, None => return Ok(()) };
     if !node.is_leaf() {
         for entry in &node.entries {
             if let Some(child) = u64_from_value(&entry.value) {
-                walk_lbas_recursive(io, child, f);
+                walk_lbas_recursive(io, child, f, depth + 1, visited)?;
             }
         }
     }
+    Ok(())
 }
 
-fn walk_recursive(node: &BTreeNode, io: &impl BTreeIO, f: &mut impl FnMut(&BTreeEntry)) {
+fn walk_recursive(
+    node: &BTreeNode,
+    io: &impl BTreeIO,
+    f: &mut impl FnMut(&BTreeEntry),
+    depth: usize,
+    visited: &mut BTreeSet<u64>,
+) -> Result<(), WalkError> {
     if node.is_leaf() {
         for entry in &node.entries { f(entry); }
-    } else {
-        for entry in &node.entries {
-            if let Some(child_lba) = u64_from_value(&entry.value) {
-                if let Some(child) = io.read_node(child_lba) {
-                    walk_recursive(&child, io, f);
-                }
+        return Ok(());
+    }
+    if depth > WALK_MAX_DEPTH { return Err(WalkError::TooDeep); }
+    for entry in &node.entries {
+        if let Some(child_lba) = u64_from_value(&entry.value) {
+            if !visited.insert(child_lba) { return Err(WalkError::Cycle); }
+            if let Some(child) = io.read_node(child_lba) {
+                walk_recursive(&child, io, f, depth + 1, visited)?;
             }
         }
     }
+    Ok(())
 }
 
 // ── Helpers ────────────────────────────────────────────────────────

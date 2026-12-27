@@ -108,17 +108,16 @@ pub const TEB_VADDR: u64 = 0x7000;
 /// but before any Ring 3 process is created.
 pub fn init_teb_paging() {
     use crate::arch::x64::paging::PAGE_4K;
-    // Split the first 2 MB huge page (covers 0x0..0x200000)
-    // so we can map a 4 KB page at 0x7000 separately
+    // Split the first 2 MB huge page (covers 0x0..0x200000) so the kernel low
+    // PT exists and can be cloned per process.  The TEB itself is per-process
+    // (private frame mapped at 0x7000 inside each address-space root), never a
+    // global user page.
     let aligned = TEB_VADDR & !(PAGE_4K - 1);
-
-    // Check if we need to split
     if crate::hal::walk_ptes_4k(aligned).is_none() {
         match crate::arch::x64::paging::split_2mb_page(aligned) {
             Ok(()) => {
-                // Flag the PD entry as USER_ACCESSIBLE so the 4 KB PTEs can be user-accessible
                 let _ = crate::arch::x64::paging::set_pd_user_accessible(aligned, true);
-                kdebug!(LogSubsys::Seh, "Split 2MB page @ 0x0 for TEB at 0x{:x}", TEB_VADDR);
+                kdebug!(LogSubsys::Seh, "Split 2MB page @ 0x0 for per-process TEB at 0x{:x}", TEB_VADDR);
             }
             Err(_) => {
                 kerror!(LogSubsys::Seh, "Failed to split 2MB page for TEB!");
@@ -126,33 +125,6 @@ pub fn init_teb_paging() {
             }
         }
     }
-
-    // Map the TEB page as USER_ACCESSIBLE + writable
-    let phys = crate::hal::alloc_page();
-    if phys.is_null() {
-        kerror!(LogSubsys::Seh, "Failed to allocate TEB page frame!");
-        return;
-    }
-
-    // Initialize the TEB structure
-    let teb_ptr = TEB_VADDR as *mut Teb;
-    unsafe {
-        core::ptr::write_bytes(phys, 0, 4096);
-        // Write initial TEB
-        core::ptr::write(teb_ptr, Teb::new());
-        // Set self-pointer
-        (*teb_ptr).teb_self = TEB_VADDR;
-    }
-
-    // Map it with USER_ACCESSIBLE | WRITABLE | PRESENT
-    let rc = crate::hal::map_page(phys as u64, TEB_VADDR, 0x7);
-    if rc != 0 {
-        kerror!(LogSubsys::Seh, "Failed to map TEB page!");
-        crate::hal::free_page(phys);
-        return;
-    }
-
-    kdebug!(LogSubsys::Seh, "TEB page mapped at 0x{:x}", TEB_VADDR);
 }
 
 // ── Invoke TEB exception chain ──
@@ -371,8 +343,12 @@ pub fn register_exception_tests() {
 pub fn init_teb_at(addr: u64) {
     let teb_ptr = addr as *mut Teb;
     // The TEB is mapped USER_ACCESSIBLE; initialise it under SMAP (#639).
+    // Preserve identity fields written by the paging layer: only create a
+    // fresh TEB when no self-pointer exists yet.
     crate::hal::safe::with_user_access(|| unsafe {
-        core::ptr::write(teb_ptr, Teb::new());
-        (*teb_ptr).teb_self = addr;
+        if (*teb_ptr).teb_self == 0 {
+            core::ptr::write(teb_ptr, Teb::new());
+            (*teb_ptr).teb_self = addr;
+        }
     });
 }

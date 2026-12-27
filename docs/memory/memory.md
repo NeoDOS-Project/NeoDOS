@@ -95,31 +95,42 @@ on overlap detection. `init_default()` defines the canonical layout:
 | crash_dump   | 0xF000000 | 16 MB    | Panic-time crash dump region    |
 | user_heap    | 0x10000000| 32 MB    | Per-process heap (2 MB x16)     |
 | nxl_region   | 0x1E000000| 2 MB     | NXL user libraries              |
-| mmap_region  | 0x20000000| 32 MB    | Anonymous + file-backed mmap    |
+| mmap_region  | 0x20000000| 32 MB    | 16 MB mmap + 16 MB section views |
 | driver_iso   | 0x30000000| 16 MB    | Isolated NEM driver slots       |
 
 `validate_layout_consistency()` asserts boot-time invariants: no overlap between
 any two reserved regions, all regions fit within detected physical memory, and
 critical regions (kernel_image, kernel_heap) are non-overlapping.
 
-### Ventana de usuario 4–36 MB (#761)
+### Ventana de usuario 4–36 MB (#761) y raíces por proceso
 
-`USER_BASE..USER_LIMIT` (0x0040_0000..0x0240_0000) is identity-mapped with
-`USER_ACCESSIBLE`; each process slot (code + stack) lives directly at its
-physical address. Because the kernel uses a single CR3, a frame allocated to the
-kernel inside that range would be readable and writable from Ring 3 — including
-page tables, which would allow arbitrary mappings.
+El kernel comparte un mapa de identidad **solo supervisor** en `KERNEL_PML4`
+(0..4 GiB con hojas de 2 MiB sin `USER_ACCESSIBLE`). Cada proceso Ring 3 posee
+una raíz PML4 privada (`Eprocess.address_space.root`) que clona únicamente los
+subárboles supervisor del kernel y crea tablas privadas para TEB, ventana de
+usuario, heap, NXL y mmap. El hardware instala esa raíz en cada cambio de
+contexto; nunca se ejecuta Ring 3 sobre `KERNEL_PML4`.
 
-At boot, `memory::init()` marks the whole window as used in the buddy bitmap and
-rebuilds the free lists, so `allocate_frame()`/`alloc_frames()` never return a
-frame there. The wrappers also keep a diagnostic counter and panic if the
-invariant is ever violated. The window remains reserved for user slots; it is
-not general-purpose memory.
+La ventana física `USER_BASE..USER_LIMIT` (y los rangos físicos de heap, mmap y
+NXL) siguen reservados en el buddy para que ninguna página del kernel pueda
+aliasarse en una dirección de usuario. La ventana global accesible desde Ring 3
+ya no existe: cada proceso solo traduce su propio slot, su TEB, su heap y sus
+regiones mmap/NXL. Un fallo de acceso fuera de su raíz no puede leer, escribir
+ni ejecutar memoria de otro proceso. Detalles, fases y reglas en
+[process address spaces](process-address-spaces.md).
 
-This closes the physical aliasing bug, but **not** process-to-process isolation:
-all slots are still mapped in the same address space and a process can read or
-write another process's slot. Per-process page tables remain tracked separately
-(the process-isolation work).
+Las páginas de usuario llevan bits software `PTE_SW_OWNED` / `PTE_SW_SHARED`:
+el teardown de la raíz libera ownership y omite las páginas inmutables de NXL
+compartidas. El heap y el mmap validan `heap_base..heap_break` / VMA y las
+copias de syscalls recorren todos los niveles (`PRESENT` + `USER` + `WRITE` para
+escrituras) antes de copiar, incluyendo el último byte del rango para no cruzar
+límites de ownership dentro de una misma página. El slot 0 queda reservado
+para la página legacy de argumentos `0x41F000`; los slots 1..24 son asignables.
+Las páginas de pila dejan una página de guarda no presente en su base.
+
+Las páginas no ejecutables (pila, TEB, heap, mmap y datos) llevan NX. Los
+scripts de enlazador alinean los segmentos R/RX/RW a 4 KiB y el loader rechaza
+cualquier página `W+X` (`ElfLoadError::WxViolation`), garantizando W^X estricto.
 
 ### SMEP/SMAP/NX y auditoría de `USER_ACCESSIBLE` (#639)
 
@@ -150,7 +161,7 @@ write another process's slot. Per-process page tables remain tracked separately
 - **doble free**: el bloque que contiene el frame ya está en alguna free list;
 - **free inválido**: el frame cae en una región reservada tras
   `init_from_regions` (imagen del kernel, pila de arranque, ventana de usuario,
-  tablas de firmware, bitmap).
+  heaps de proceso, ventana mmap, tablas de firmware, bitmap).
 
 Las violaciones se registran con `FREE_BAD` (`record_free_bad_at`) y el frame se
 **descarta** (nunca se marca libre), igual que hace el slab. Tests:
@@ -216,9 +227,18 @@ huge pages into 4 KB page tables.
 
 ### split_2mb_page
 
-Allocates one physical 4 KB frame for a new page table, fills 512 PTEs pointing at
-consecutive physical pages, and updates the Page Directory entry to point at the new
-table instead of a huge page.
+Allocates one physical 4 KB frame for a new page table and points the Page
+Directory entry at it instead of the huge page.
+
+- Kernel image / MMIO splits (`split_kernel_2mb_page`) keep present identity
+  leaves so `protect_kernel_image()` can apply per-page W^X (#650).
+- Low 2 MiB (TEB base / low memory) keeps its identity leaves when split.
+- Private demand-paging windows (heap, mmap, NXL, user) leave every leaf
+  **non-present** when splitting a huge page (#940). The first Ring 3 access
+  faults, allocates a private zero-filled frame (`phys != virt`), and maps it
+  with `USER|WRITABLE|NX`. `munmap` / `brk` shrink clear the owned leaves and
+  free the frames after remote TLB invalidation. This avoids present identity
+  mappings that would bypass demand paging, zero-fill, revocation and W^X.
 
 ### walk_ptes_4k
 
@@ -263,8 +283,19 @@ sys_exit -> heap_free_range(heap_base, heap_base + PROCESS_HEAP_SIZE)
 
 ## mmap (Lazy)
 
-Region: `0x20000000..0x22000000` (32 MB), initially split into 4 KB page table
-entries by `init_mmap_demand_paging()`.
+Region: `0x20000000..0x22000000` (32 MB: `0x20000000..0x21000000` para VMAs
+normales y `0x21000000..0x22000000` para vistas de sección). At boot
+`init_mmap_demand_paging()` splits each 2 MB huge page into an empty 4 KB page
+table (PDE present, **all leaves non-present**; #940). A process root starts
+with these private entries absent; the first Ring 3 access triggers a #PF,
+allocates a zero-filled frame and maps it with `USER|WRITABLE|NX`.
+
+The virtual window shares physical addresses reserved in the buddy bitmap, so
+`memory::init()` marks the whole range as used (like the user and process-heap
+windows, #939). Kernel page tables, slab objects and stacks therefore never land
+on frames that Ring 3 can rewrite. Tests:
+`memory_mmap_window_reserved`, `memory_mmap_split_tables_outside_window` and
+`mmap_anon_fault_allocates_zeroed_private_frame_and_unmaps`.
 
 ```rust
 pub struct MmapRegion {
@@ -278,7 +309,7 @@ pub struct MmapRegion {
 }
 ```
 
-- `sys_mmap(RAX=11)` -- registers the VMA and assigns its base; no physical
+- `sys_mmap(RAX=11)` -- registers the VMA in the lower 16 MB and assigns its base; no physical
   pages allocated. The scheduler picks the first free page in the window
   (`Eprocess::mmap_add`), rounds `len` to a page and returns `ENOMEM` when the
   window is exhausted or the range overlaps (#763).
@@ -289,16 +320,42 @@ pub struct MmapRegion {
 - File-backed faults: read from VFS (checking PageCache first) into a freshly
   allocated physical frame, then map USER_ACCESSIBLE
 
-`is_user_ptr_valid()` extends to cover both the user window (0x400000..0x2400000)
-and all registered mmap regions, ignoring base-0 entries. Process exit frees
-every mmap region.
+`is_user_ptr_valid()` y las copias de syscalls validan la raíz privada activa:
+ownership del slot/heap/mmap/TEB/NXL, `PRESENT|USER` en todos los niveles y
+`WRITABLE` para escrituras. `mmap` y `brk` operan sobre la raíz del proceso
+actual; el heap falla cerrado fuera de `heap_base..heap_break`. El teardown de
+la raíz libera todas las páginas propias y tablas privadas del proceso.
 
 Cross-CPU TLB shootdown: `shootdown_single_page()` / `shootdown_range()` builds a
 CPU bitmask of **all online CPUs except the caller** and sends IPI vector 0xF1.
 The mask builder (`build_tlb_target_mask()`) is deliberately **lock-free**: it
-is reached from `terminate_current()` / `recycle_terminated()` with the global
-`SCHEDULER` mutex already held, so querying the scheduler there would
-self-deadlock the CPU (see
-`docs/investigation/smp331-exit-tlb-shootdown-self-deadlock.md`). Because the
-kernel uses one shared address space (one CR3), every online CPU can cache a
-freed user page; spurious remote invalidations are harmless.
+is reached while scheduler locks may be held, so querying the scheduler there
+would self-deadlock the CPU (see
+`docs/investigation/smp331-exit-tlb-shootdown-self-deadlock.md`). Cada CPU
+emisora tiene su propio payload (`TLB_SHOOTDOWN[cpu]`) con `start`, `end`,
+`target_mask`, un `seq` seqlock (impar mientras se actualiza el rango, par
+cuando está publicado) y `ack_seq` por CPU objetivo; los shootdowns
+concurrentes no se pisan y un ACK tardío de una generación anterior no satisface
+la nueva. Las páginas se desmapean primero, se espera el ACK de todos los
+targets y **solo entonces** se devuelven al buddy; un timeout deja los frames en
+una cola `PENDING_FREES` para reintentar la invalidación (el idle del BSP los
+reintenta periódicamente). La espera de ACKs rehabilita IF si el llamante lo tenía
+desactivado y lo restaura al volver, evitando deadlocks entre shootdowns
+concurrentes. Los locks de metadatos VMM son IRQ-safe y nunca se sostienen durante
+la espera del shootdown. Un fallo de teardown
+de root por raíz aún activa conserva el EPROCESS y reencola el zombie para
+reintentar; los roots de proceso no activos se destruyen solo tras comprobar
+que ninguna CPU los tiene instalados.
+
+## v0.57.0 baseline
+
+- Cada proceso tiene su propio `PML4` privado; `KERNEL_PML4` solo contiene el
+  mapa supervisor compartido y nunca ejecuta Ring 3.
+- `PAGE_TABLE_LOCK` serializa creación/destrucción de raíces, splits y
+  modificación de PTEs; `FAULT_LOCK` serializa population de páginas de demanda
+  y la revalidación de VMA/brk evita mapeos huérfanos tras `munmap`/`brk`.
+- Los timeouts de shootdown cuarentenan frames en `PENDING_FREES`, reintentados
+  desde el idle del BSP; los locks VMM son `IfMutex` y no se sostienen durante
+  la espera de ACKs.
+- Las secciones comparten backing con `PTE_SW_SHARED` y liberan cada frame una
+  sola vez al destruir la sección.

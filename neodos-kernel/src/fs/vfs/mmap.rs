@@ -59,14 +59,28 @@ pub fn load_file_mmap_page(
         }
     }
 
-    let rc = crate::hal::map_page(
-        phys_addr,
-        virt,
-        crate::arch::x64::paging::mmap_pte_flags(prot & 2 != 0),
-    );
-    if rc != 0 {
-        crate::hal::free_page(phys);
-        return false;
+    // Serialize the final check-and-map so two CPUs faulting on the same
+    // file-backed page cannot leak the loser's frame (#943 C4).
+    {
+        let _fault = crate::arch::x64::paging::FAULT_LOCK.lock();
+        let root = crate::arch::x64::vmm::active_root();
+        if let Some(raw) = crate::arch::x64::vmm::walk_pte_raw_in_root(root, virt) {
+            if raw & crate::arch::x64::vmm::PTE_PRESENT != 0
+                && raw & crate::arch::x64::vmm::PTE_USER != 0
+            {
+                crate::hal::free_page(phys);
+                return true;
+            }
+        }
+        let rc = crate::hal::map_page(
+            phys_addr,
+            virt,
+            crate::arch::x64::paging::mmap_pte_flags(prot & 2 != 0),
+        );
+        if rc != 0 {
+            crate::hal::free_page(phys);
+            return false;
+        }
     }
 
     kdebug!(

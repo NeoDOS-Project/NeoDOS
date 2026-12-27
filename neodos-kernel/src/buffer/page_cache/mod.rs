@@ -58,6 +58,8 @@ pub struct PageCache {
     dirty_flushes: u64,
     readahead_hits: u64,
     dirty_count: u16,
+    /// Dirty-page throttle (#78): writes flush oldest pages / fail above this.
+    dirty_limit: u16,
     dirty_discards: u64,
 }
 
@@ -77,6 +79,7 @@ impl PageCache {
             dirty_flushes: 0,
             readahead_hits: 0,
             dirty_count: 0,
+            dirty_limit: CACHE_SIZE as u16,
             dirty_discards: 0,
         }
     }
@@ -95,6 +98,7 @@ impl PageCache {
         let sector_bit = 1u8 << ((lba as u64) & 7);
         let offset = ((lba as u64) & 7) as usize * 512;
 
+        self.throttle_dirty(dev_tag, dev)?;
         let slot_id = self.get_or_load_slot(page_lba, dev_tag, 0, dev)?;
         let slot = &mut self.slots[slot_id as usize];
         slot.dirty_sectors |= sector_bit;
@@ -168,6 +172,7 @@ impl PageCache {
         dev: &mut dyn BlockDevice,
     ) -> Result<&mut [u8; 4096], ()> {
         self.counter = self.counter.wrapping_add(1);
+        self.throttle_dirty(dev_tag, dev)?;
         let key = page_key(dev_tag, data_lba);
         let slot_id = if let Some(id) = self.hash.get(key) {
             if self.slots[id as usize].valid && self.slots[id as usize].dev_tag == dev_tag {
@@ -480,6 +485,48 @@ impl PageCache {
 
     pub fn min_capacity(&self) -> usize {
         MIN_CACHE_SIZE
+    }
+
+    /// Dirty-page limit (pages). Writes above it flush oldest pages first.
+    pub fn set_dirty_limit(&mut self, pages: usize) {
+        self.dirty_limit = pages.clamp(8, CACHE_SIZE) as u16;
+    }
+
+    pub fn dirty_limit(&self) -> usize {
+        self.dirty_limit as usize
+    }
+
+    fn throttle_dirty(&mut self, dev_tag: u64, dev: &mut dyn BlockDevice) -> Result<(), ()> {
+        if self.dirty_count >= self.dirty_limit {
+            let _ = self.flush_oldest_batch(dev_tag, dev, 8);
+            if self.dirty_count >= self.dirty_limit {
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush the `max_flush` oldest dirty pages of `dev_tag` (dirty LRU order).
+    pub fn flush_oldest_batch(&mut self, dev_tag: u64, dev: &mut dyn BlockDevice, max_flush: usize) -> usize {
+        let mut flushed = 0usize;
+        while flushed < max_flush {
+            let mut oldest: Option<(usize, u64)> = None;
+            for i in 0..CACHE_SIZE {
+                let slot = &self.slots[i];
+                if slot.valid && slot.dirty && !slot.write_pending && slot.dev_tag == dev_tag {
+                    if oldest.map(|(_, t)| slot.dirty_since_tick < t).unwrap_or(true) {
+                        oldest = Some((i, slot.dirty_since_tick));
+                    }
+                }
+            }
+            let Some((i, _)) = oldest else { break; };
+            if self.write_slot_to(i, dev).is_ok() {
+                flushed += 1;
+            } else {
+                break;
+            }
+        }
+        flushed
     }
 
     pub fn flush_batch(&mut self, dev_tag: u64, dev: &mut dyn BlockDevice, max_flush: usize) -> usize {

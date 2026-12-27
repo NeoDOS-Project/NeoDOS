@@ -44,17 +44,19 @@ const USAGE: &str = "\
 NXESIG — Ed25519 signatures for .NXE binaries
 
 USAGE:
-    nxesig sign   <file.nxe> [--output <file>] [--key <hex-seed> | --key-file <path>]
+    nxesig sign   <file.nxe> [--output <file>] (--key <hex-seed> | --key-file <path> | --dev-key)
     nxesig verify <file.nxe> [--key <hex-pubkey>]...
     nxesig info   <file.nxe>
     nxesig keygen [--seed <hex-seed>]
 
   sign      Append/refresh the signature TLV and sign the file in place
-            (`--output` writes a new file instead).
+            (`--output` writes a new file instead). A key is mandatory;
+            `--dev-key` explicitly opts into the public development seed.
   verify    Check the signature against the given public keys; without
             `--key` the development public key is used.
   info      Show the metadata tags and whether a signature is present.
-  keygen    Print a seed and its public key (deterministic if `--seed`).
+  keygen    Print a seed and its public key. Without `--seed`, the seed is
+            fresh OS randomness (never the public development seed).
 
 The development seed is built in, so unsigned development images stay
 loadable; production images set NXE_PUBLIC_KEY at build time and provision
@@ -97,12 +99,14 @@ struct Parsed {
     path: PathBuf,
     output: Option<PathBuf>,
     keys: Vec<String>,
+    dev_key: bool,
 }
 
 fn parse_sign_args(args: &[String]) -> Result<Parsed, String> {
     let mut path: Option<PathBuf> = None;
     let mut output = None;
     let mut keys = Vec::new();
+    let mut dev_key = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -119,6 +123,7 @@ fn parse_sign_args(args: &[String]) -> Result<Parsed, String> {
                 let raw = fs::read(value).map_err(|e| format!("{value}: {e}"))?;
                 keys.push(parse_key_material(&raw)?);
             }
+            "--dev-key" => dev_key = true,
             flag if flag.starts_with('-') => return Err(format!("unknown option '{flag}'")),
             value => {
                 if path.is_some() {
@@ -128,10 +133,14 @@ fn parse_sign_args(args: &[String]) -> Result<Parsed, String> {
             }
         }
     }
+    if dev_key && !keys.is_empty() {
+        return Err("--dev-key cannot be combined with --key/--key-file".into());
+    }
     Ok(Parsed {
         path: path.ok_or("missing <file.nxe>")?,
         output,
         keys,
+        dev_key,
     })
 }
 
@@ -158,6 +167,7 @@ fn parse_verify_args(args: &[String]) -> Result<Parsed, String> {
         path: path.ok_or("missing <file.nxe>")?,
         output: None,
         keys,
+        dev_key: false,
     })
 }
 
@@ -569,9 +579,17 @@ fn verify_image(data: &[u8], keys: &[[u8; 32]]) -> Result<usize, String> {
 fn cmd_sign(args: &[String]) -> Result<(), String> {
     let parsed = parse_sign_args(args)?;
     let seed = if let Some(value) = parsed.keys.first() {
+        if parsed.keys.len() > 1 {
+            return Err("sign accepts only one key".into());
+        }
         parse_seed(value)?
-    } else {
+    } else if parsed.dev_key {
         DEV_SEED
+    } else {
+        return Err(
+            "signing requires a key: use --key <hex-seed>, --key-file <path>, or              --dev-key to explicitly opt into the public development seed"
+                .into(),
+        );
     };
     let data = fs::read(&parsed.path).map_err(|e| format!("{}: {e}", parsed.path.display()))?;
     let signed = sign_image(&data, &seed)?;
@@ -659,16 +677,33 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_keygen(args: &[String]) -> Result<(), String> {
-    let seed = match args.first().map(String::as_str) {
+fn read_random_seed() -> Result<[u8; 32], String> {
+    use std::io::Read;
+    let mut seed = [0u8; 32];
+    let mut file = fs::File::open("/dev/urandom")
+        .map_err(|e| format!("cannot open /dev/urandom for random keygen: {e}"))?;
+    file.read_exact(&mut seed)
+        .map_err(|e| format!("cannot read /dev/urandom for random keygen: {e}"))?;
+    Ok(seed)
+}
+
+fn keygen_seed(args: &[String]) -> Result<[u8; 32], String> {
+    match args.first().map(String::as_str) {
         Some("--seed") | Some("-s") => {
             let value = args.get(1).ok_or("--seed needs a value")?;
-            parse_seed(value)?
+            if args.len() > 2 {
+                return Err("keygen accepts only --seed <hex>".into());
+            }
+            parse_seed(value)
         }
-        Some(flag) if flag.starts_with('-') => return Err(format!("unknown option '{flag}'")),
-        Some(_) => return Err("keygen accepts only --seed <hex>".into()),
-        None => DEV_SEED,
-    };
+        Some(flag) if flag.starts_with('-') => Err(format!("unknown option '{flag}'")),
+        Some(_) => Err("keygen accepts only --seed <hex>".into()),
+        None => read_random_seed(),
+    }
+}
+
+fn cmd_keygen(args: &[String]) -> Result<(), String> {
+    let seed = keygen_seed(args)?;
     let public = libcrypto::ed25519::public_from_seed(&seed).ok_or("invalid seed")?;
     println!("seed:   {}", hex(&seed));
     println!("public: {}", hex(&public));
@@ -702,6 +737,31 @@ mod tests {
         put_u64(&mut out, hdr + 24, str_off as u64);
         put_u64(&mut out, hdr + 32, shstrtab.len() as u64);
         out
+    }
+
+    #[test]
+    fn keygen_without_seed_is_random_and_not_dev_seed() {
+        // #1038: no-args keygen must draw fresh entropy, never DEV_SEED.
+        let a = keygen_seed(&[]).unwrap();
+        let b = keygen_seed(&[]).unwrap();
+        assert_ne!(a, DEV_SEED);
+        assert_ne!(b, DEV_SEED);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn sign_without_key_is_rejected() {
+        // #1038: implicit dev signing is no longer accepted.
+        let tmp = std::env::temp_dir().join("nxesig_nokey_test.nxe");
+        fs::write(&tmp, base_elf()).unwrap();
+        let err = cmd_sign(&[tmp.to_string_lossy().into_owned()]).unwrap_err();
+        assert!(err.contains("requires a key"));
+        let err2 = cmd_sign(&[tmp.to_string_lossy().into_owned(), "--dev-key".into()]);
+        assert!(err2.is_ok());
+        let _ = fs::remove_file(&tmp);
+        // Explicit --seed still works.
+        let seed = parse_seed(&hex(&[0x11u8; 32])).unwrap();
+        assert_eq!(seed, [0x11u8; 32]);
     }
 
     #[test]

@@ -5,9 +5,9 @@
 //! - **Low-priority**: batch work processed in the idle loop (cache flushing, KOBJ cleanup, etc.)
 //!
 //! Each work item is a callback (`fn(*mut u8)`) with an opaque data pointer.
-//! Queues use a lock-free SPSC ring buffer (IRQ-safe push, consumer must disable interrupts).
+//! Queues use an IRQ-safe mutex-protected ring buffer (safe for multiple
+//! concurrent producers and consumers; callbacks execute outside the lock).
 
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, compiler_fence};
 use crate::{test_eq, test_true};
 
@@ -22,16 +22,21 @@ struct WorkEntry {
     data: *mut u8,
 }
 
-/// A single lock-free SPSC work queue.
+/// A lock-protected MPSC/MPMC ring buffer (IRQ-safe).
 ///
-/// # Safety
-/// - `push()` is IRQ-safe (lock-free, no interrupts disabled needed).
-/// - `pop()` must be called with interrupts disabled to prevent
-///   producer/consumer races on single-CPU systems.
+/// The original lock-free SPSC implementation lost items or double-ran them as
+/// soon as two producers pushed concurrently (IRQs, syscalls, timers) or the
+/// BSP/AP idle loops consumed together (#944).  A single IRQ-safe mutex around
+/// the ring makes each item pop exactly once while keeping push callable from
+/// IRQ context (the lock saves/restores IF).
+struct WorkQueueInner {
+    entries: [Option<WorkEntry>; CAPACITY],
+    head: usize,
+    tail: usize,
+}
+
 pub struct WorkQueue {
-    entries: UnsafeCell<[Option<WorkEntry>; CAPACITY]>,
-    head: AtomicUsize,
-    tail: AtomicUsize,
+    inner: crate::hal::x64::irql::IfMutex<WorkQueueInner>,
     pub pending: AtomicBool,
     overflows: AtomicU64,
 }
@@ -42,30 +47,32 @@ impl WorkQueue {
     pub const fn new() -> Self {
         const NONE: Option<WorkEntry> = None;
         WorkQueue {
-            entries: UnsafeCell::new([NONE; CAPACITY]),
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
+            inner: crate::hal::x64::irql::IfMutex::new(WorkQueueInner {
+                entries: [NONE; CAPACITY],
+                head: 0,
+                tail: 0,
+            }),
             pending: AtomicBool::new(false),
             overflows: AtomicU64::new(0),
         }
     }
 
-    /// Push a work item. IRQ-safe, lock-free.
+    /// Push a work item. IRQ-safe and safe from multiple producers.
     /// Returns false if the queue is full; the rejected item is counted in
     /// [`Self::overflow_count`].
     pub fn push(&self, func: WorkFn, data: *mut u8) -> bool {
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Acquire);
-        let next = (tail + 1) % CAPACITY;
-        if next == head {
+        let mut q = self.inner.lock();
+        let next = (q.tail + 1) % CAPACITY;
+        if next == q.head {
+            drop(q);
             self.overflows.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        unsafe {
-            (*self.entries.get())[tail] = Some(WorkEntry { func, data });
-        }
+        let tail = q.tail;
+        q.entries[tail] = Some(WorkEntry { func, data });
+        q.tail = next;
         compiler_fence(Ordering::Release);
-        self.tail.store(next, Ordering::Release);
+        drop(q);
         self.pending.store(true, Ordering::Release);
         true
     }
@@ -76,38 +83,40 @@ impl WorkQueue {
         self.overflows.load(Ordering::Relaxed)
     }
 
-    /// Pop a work item. Must be called with interrupts disabled.
+    /// Pop a work item. Safe from multiple consumers; callbacks run after the
+    /// lock is released so a handler may push more work or take other locks.
     fn pop(&self) -> Option<(WorkFn, *mut u8)> {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
-        if head == tail {
+        let mut q = self.inner.lock();
+        if q.head == q.tail {
+            drop(q);
             self.pending.store(false, Ordering::Release);
             return None;
         }
-        let entry = unsafe {
-            (*self.entries.get())[head]
-        };
-        compiler_fence(Ordering::Release);
+        let head = q.head;
+        let entry = q.entries[head].take();
         let new_head = (head + 1) % CAPACITY;
-        self.head.store(new_head, Ordering::Release);
-        if new_head == tail {
+        q.head = new_head;
+        compiler_fence(Ordering::Release);
+        let empty = new_head == q.tail;
+        drop(q);
+        if empty {
             self.pending.store(false, Ordering::Release);
         }
         entry.map(|e| (e.func, e.data))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.head.load(Ordering::Relaxed) == self.tail.load(Ordering::Relaxed)
+        let q = self.inner.lock();
+        q.head == q.tail
     }
 
     /// Number of pending items in the queue.
     pub fn pending_count(&self) -> usize {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Relaxed);
-        if tail >= head {
-            tail - head
+        let q = self.inner.lock();
+        if q.tail >= q.head {
+            q.tail - q.head
         } else {
-            CAPACITY - head + tail
+            CAPACITY - q.head + q.tail
         }
     }
 }
@@ -331,8 +340,93 @@ fn test_wq_pending_flag() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn test_wq_mp_concurrent() -> Result<(), &'static str> {
+    // Real 2-CPU producer concurrency test: a remote CPU pushes half of the
+    // items via call_function while the BSP pushes the other half (#944).
+    use core::sync::atomic::{AtomicU64 as A64, Ordering as O};
+    const N: usize = 16;
+    static WQ: WorkQueue = WorkQueue::new();
+    static RUN: [A64; N * 2] = [const { A64::new(0) }; N * 2];
+    unsafe extern "C" fn remote_handler(_: u64) {
+        for i in 0..N {
+            while !WQ.push(handler, (N + i) as *mut u8) {
+                core::hint::spin_loop();
+            }
+        }
+    }
+    fn handler(data: *mut u8) {
+        let v = data as usize;
+        if v < N * 2 {
+            RUN[v].fetch_add(1, O::SeqCst);
+        }
+    }
+    // Drain leftovers from any prior run.
+    while let Some((f, d)) = WQ.pop() {
+        let _ = (f, d);
+    }
+    let mask = crate::arch::x64::cpu_local::online_mask();
+    let remotes = mask & !1u64;
+    if remotes == 0 {
+        return Ok(());
+    }
+    let remote = 1u64 << remotes.trailing_zeros();
+    let expected = crate::arch::x64::ipi::call_function_async_start(remote_handler, 0, remote)
+        .map_err(|_| "call_function_async_start failed")?;
+    for i in 0..N {
+        while !WQ.push(handler, i as *mut u8) {
+            core::hint::spin_loop();
+        }
+    }
+    if expected > 0 {
+        crate::arch::x64::ipi::call_function_async_wait(expected)
+            .map_err(|_| "remote producer did not ack")?;
+    }
+    while let Some((f, d)) = WQ.pop() {
+        f(d);
+    }
+    for i in 0..N * 2 {
+        test_eq!(RUN[i].load(O::SeqCst), 1);
+    }
+    Ok(())
+}
+
+fn test_wq_concurrent_exactly_once() -> Result<(), &'static str> {
+    // #944: many producers pushing unique values, two consumers; every accepted
+    // push must run exactly once (no loss, no double-execution).
+    use core::sync::atomic::{AtomicU64 as A64, Ordering as O};
+    const MAX_TEST_ITEMS: usize = 64;
+    static RUN: [A64; MAX_TEST_ITEMS] = [const { A64::new(0) }; MAX_TEST_ITEMS];
+    fn handler(data: *mut u8) {
+        let v = data as u64 as usize;
+        RUN[v].fetch_add(1, O::SeqCst);
+    }
+    let wq = WorkQueue::new();
+    let producers = 4u64;
+    let per = 6u64;
+    for p in 0..producers {
+        for i in 0..per {
+            let v = (p * per + i) as usize;
+            while !wq.push(handler, v as *mut u8) {
+                // drain and consume on contention
+                if let Some((f, d)) = wq.pop() {
+                    f(d);
+                }
+            }
+        }
+    }
+    while let Some((f, d)) = wq.pop() {
+        f(d);
+    }
+    for v in 0..(producers * per) as usize {
+        test_eq!(RUN[v].load(O::SeqCst), 1);
+    }
+    Ok(())
+}
+
 pub fn register_tests() {
     crate::testing::register("wq_push_pop", test_wq_push_pop);
+    crate::testing::register("wq_concurrent_exactly_once", test_wq_concurrent_exactly_once);
+    crate::testing::register("wq_mp_concurrent", test_wq_mp_concurrent);
     crate::testing::register("wq_fifo_order", test_wq_fifo_order);
     crate::testing::register("wq_empty_queue", test_wq_empty_queue);
     crate::testing::register("wq_overflow", test_wq_overflow);

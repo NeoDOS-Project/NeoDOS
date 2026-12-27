@@ -68,22 +68,42 @@ pub const USERS_ROOT: &str = "C:\\Users";
 /// for administrators (#786). The trust bundle is replaced only by rebuilding
 /// the image; user CAs live in `SOFTWARE.hiv`.
 pub fn is_runtime_immutable(path: &str) -> bool {
-    let mut normalized = String::with_capacity(path.len());
-    let mut last_sep = false;
-    for ch in path.chars() {
-        let c = if ch == '/' { '\\' } else { ch };
-        if c == '\\' {
-            if last_sep {
-                continue;
-            }
-            last_sep = true;
-        } else {
-            last_sep = false;
-        }
-        normalized.push(c);
-    }
+    let normalized = normalize_components(path);
     let canonical = canonicalize(&normalized).unwrap_or(normalized);
     canonical.eq_ignore_ascii_case(TRUST_BUNDLE)
+}
+
+/// Normalize separators, collapse duplicates, resolve `.`/`..` and drop a
+/// trailing separator, matching how `Vfs::walk_components` resolves a path.
+/// The drive prefix (`C:`) is never popped by `..`.
+fn normalize_components(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for raw in path.split(['\\', '/']) {
+        match raw {
+            "" | "." => continue,
+            ".." => {
+                let can_pop = parts.len() > 1
+                    || (parts.len() == 1 && !is_drive_prefix(parts[0]));
+                if can_pop {
+                    parts.pop();
+                }
+            }
+            _ => parts.push(raw),
+        }
+    }
+    let mut out = String::with_capacity(path.len());
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push('\\');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+fn is_drive_prefix(part: &str) -> bool {
+    let b = part.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
 /// Legacy prefix → new prefix, longest first so `System\Libraries` is not
@@ -256,11 +276,17 @@ pub fn register_tests() {
         test_true!(is_runtime_immutable("c:\\neodos\\system\\config\\ROOTS.DER"));
         test_true!(is_runtime_immutable("C:/NeoDOS/System/config/roots.der"));
         test_true!(is_runtime_immutable("C:\\NeoDOS\\System\\config\\\\roots.der"));
+        // #985: resolve `.`/`..`, trailing separators and mixed separators.
+        test_true!(is_runtime_immutable("C:\\NeoDOS\\System\\config\\..\\config\\roots.der"));
+        test_true!(is_runtime_immutable("C:/NeoDOS/System/config/../config/roots.der"));
+        test_true!(is_runtime_immutable("C:\\NeoDOS\\System\\.\\config\\roots.der\\"));
+        test_true!(is_runtime_immutable("C:/NeoDOS\\System/config\\roots.der/"));
         // Legacy spelling resolves to the same file.
         test_true!(is_runtime_immutable("C:\\System\\config\\roots.der"));
         test_true!(!is_runtime_immutable("C:\\NeoDOS\\System\\config\\SYSTEM.hiv"));
         test_true!(!is_runtime_immutable("C:\\NeoDOS\\System\\config"));
         test_true!(!is_runtime_immutable("C:\\NeoDOS\\System\\config\\roots.der.bak"));
+        test_true!(!is_runtime_immutable("C:\\NeoDOS\\System\\config\\..\\..\\config\\roots.der"));
     });
 
     test_case!("paths_candidates_put_canonical_first", {

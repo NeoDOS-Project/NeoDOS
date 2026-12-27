@@ -69,6 +69,15 @@ pub const EVENT_KEY_CHAR: EventType = 29;
 pub const EVENT_KBD_MODIFIER: EventType = 30;
 #[allow(dead_code)] // reserved keyboard ABI slot
 pub const EVENT_KBD_REPEAT: EventType = 31;
+/// Filesystem change notifications (#81). `data0` = FNV path hash,
+/// `data1` = old-path hash for renames.
+pub const EVENT_FILE_CREATED: EventType = 34;
+pub const EVENT_FILE_MODIFIED: EventType = 35;
+pub const EVENT_FILE_DELETED: EventType = 36;
+pub const EVENT_FILE_RENAMED: EventType = 37;
+pub const EVENT_DIR_CHANGED: EventType = 38;
+/// Async VFS I/O completion (#82): data0 = request id, data1 = bytes.
+pub const EVENT_ASYNC_IO_COMPLETE: EventType = 39;
 pub const EVENT_USER: EventType = 0x2000;
 pub const EVENT_WILDCARD: EventType = 0xFFFFFFFF;
 
@@ -236,6 +245,16 @@ pub struct EventBus {
 
     /// Handlers with subscription filters (up to 64)
     handlers: Mutex<SlotTable<HandlerEntry, MAX_HANDLERS>>,
+    /// Protects the queue rings/head/tail against concurrent producers
+    /// (including IRQ handlers) and consumers.
+    queue_lock: Mutex<()>,
+    /// Serializes dispatch across CPUs so two consumers never pop the same
+    /// event or race loss of a follow-up event pushed by a callback.
+    dispatch_lock: Mutex<()>,
+    /// CPU token (cpu_id + 1, 0 = none) currently dispatching.  Recursive
+    /// dispatch on the same CPU returns immediately per Rule 9.3.3 instead of
+    /// deadlocking on `dispatch_lock`.
+    dispatch_owner: AtomicU64,
 }
 
 impl EventBus {
@@ -247,6 +266,9 @@ impl EventBus {
             high_queue: HighPriorityQueue::new(),
             next_id: AtomicU64::new(1),
             handlers: Mutex::new(SlotTable::new()),
+            queue_lock: Mutex::new(()),
+            dispatch_lock: Mutex::new(()),
+            dispatch_owner: AtomicU64::new(0),
         }
     }
 
@@ -283,21 +305,27 @@ impl EventBus {
             event_id, event_type, source, timestamp, device_id,
             driver_target: 0, data0, data1, flags,
         };
-        match priority {
-            EventPriority::High => {
-                if self.high_queue.push(&event) { Ok(event_id) } else { Err(()) }
+        // Interrupt handlers can push events: mask interrupts locally around
+        // the short queue critical section so an IRQ on this CPU cannot
+        // deadlock on queue_lock; other CPUs spin only briefly.
+        crate::hal::without_interrupts(|| {
+            let _q = self.queue_lock.lock();
+            match priority {
+                EventPriority::High => {
+                    if self.high_queue.push(&event) { Ok(event_id) } else { Err(()) }
+                }
+                EventPriority::Normal => {
+                    let tail = self.tail.load(Ordering::Relaxed);
+                    let head = self.head.load(Ordering::Acquire);
+                    let next = (tail + 1) % NORMAL_QUEUE_SIZE;
+                    if next == head { return Err(()); }
+                    unsafe { (*self.queue.get())[tail] = event; }
+                    compiler_fence(Ordering::Release);
+                    self.tail.store(next, Ordering::Release);
+                    Ok(event_id)
+                }
             }
-            EventPriority::Normal => {
-                let tail = self.tail.load(Ordering::Relaxed);
-                let head = self.head.load(Ordering::Acquire);
-                let next = (tail + 1) % NORMAL_QUEUE_SIZE;
-                if next == head { return Err(()); }
-                unsafe { (*self.queue.get())[tail] = event; }
-                compiler_fence(Ordering::Release);
-                self.tail.store(next, Ordering::Release);
-                Ok(event_id)
-            }
-        }
+        })
     }
 
     // ── Event consumption ──
@@ -314,7 +342,10 @@ impl EventBus {
 
     /// Pop highest-priority event available
     fn pop(&self) -> Option<Event> {
-        self.high_queue.pop().or_else(|| self.pop_normal())
+        crate::hal::without_interrupts(|| {
+            let _q = self.queue_lock.lock();
+            self.high_queue.pop().or_else(|| self.pop_normal())
+        })
     }
 
     // ── Handler registration ──
@@ -387,18 +418,56 @@ impl EventBus {
         drop(handlers);
     }
 
-    /// Pop and dispatch the next event (high priority first)
-    pub fn dispatch_one(&self) -> bool {
+    fn dispatch_one_serialized(&self) -> bool {
         self.pop().is_some_and(|e| { self.dispatch_one_event(&e); true })
     }
 
-    /// Drain and dispatch all pending events (high first, then normal)
-    pub fn dispatch_pending(&self) -> usize {
-        let mut count = 0;
-        while self.dispatch_one() {
-            count += 1;
+    #[inline]
+    fn current_dispatch_token() -> u64 {
+        if crate::hal::safe::GsBase::read() == 0 {
+            return 1;
         }
-        count
+        let cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as u64;
+        cpu.saturating_add(1)
+    }
+
+    /// Pop and dispatch the next event (high priority first)
+    pub fn dispatch_one(&self) -> bool {
+        let token = Self::current_dispatch_token();
+        loop {
+            if self.dispatch_owner.load(Ordering::Acquire) == token {
+                return false; // recursive dispatch forbidden (Rule 9.3.3)
+            }
+            if let Some(_guard) = self.dispatch_lock.try_lock() {
+                self.dispatch_owner.store(token, Ordering::Release);
+                let result = self.dispatch_one_serialized();
+                self.dispatch_owner.store(0, Ordering::Release);
+                return result;
+            }
+            unsafe { crate::hal::raw::raw_pause(); }
+        }
+    }
+
+    /// Drain and dispatch all pending events (high first, then normal).
+    /// Serialized across CPUs; handlers may push follow-up events (queue_lock
+    /// is not held while callbacks run).  Recursive dispatch returns 0.
+    pub fn dispatch_pending(&self) -> usize {
+        let token = Self::current_dispatch_token();
+        loop {
+            if self.dispatch_owner.load(Ordering::Acquire) == token {
+                return 0; // recursive dispatch forbidden (Rule 9.3.3)
+            }
+            if let Some(_guard) = self.dispatch_lock.try_lock() {
+                self.dispatch_owner.store(token, Ordering::Release);
+                let mut count = 0;
+                while self.dispatch_one_serialized() {
+                    count += 1;
+                }
+                self.dispatch_owner.store(0, Ordering::Release);
+                return count;
+            }
+            unsafe { crate::hal::raw::raw_pause(); }
+        }
     }
 
 }
@@ -582,6 +651,110 @@ fn tevent_handler_table_full() -> Result<(), &'static str> {
     Ok(())
 }
 
+// ── SMP dispatch serialization regression ──
+
+static EB_SMP_BUS: EventBus = EventBus::new();
+static EB_SMP_READY: AtomicU64 = AtomicU64::new(0);
+static EB_SMP_PUSHED: AtomicU64 = AtomicU64::new(0);
+static EB_SMP_HANDLED: AtomicU64 = AtomicU64::new(0);
+const EB_SMP_MAX_CPUS: usize = 16;
+const EB_SMP_LOOPS: u64 = 128;
+static EB_SMP_COUNTS: [AtomicU64; EB_SMP_MAX_CPUS * EB_SMP_LOOPS as usize] =
+    [const { AtomicU64::new(0) }; EB_SMP_MAX_CPUS * EB_SMP_LOOPS as usize];
+
+unsafe extern "C" fn eb_smp_worker(loops: u64) {
+    while EB_SMP_READY.load(Ordering::Acquire) == 0 {
+        unsafe { crate::hal::raw::raw_pause(); }
+    }
+    let cpu = crate::arch::x64::cpu_local::this_cpu_id() as u64;
+    let mut i = 0u64;
+    while i < loops {
+        let id = cpu * EB_SMP_LOOPS + i;
+        if EB_SMP_BUS
+            .push_event(EVENT_USER, SOURCE_KERNEL, 0, id, 0, EVENT_FLAG_NONE)
+            .is_ok()
+        {
+            EB_SMP_PUSHED.fetch_add(1, Ordering::Relaxed);
+            i += 1;
+        }
+        let _ = EB_SMP_BUS.dispatch_pending();
+        unsafe { crate::hal::raw::raw_pause(); }
+    }
+}
+
+fn eb_smp_handler(e: &Event) {
+    EB_SMP_HANDLED.fetch_add(1, Ordering::Relaxed);
+    let idx = e.data0 as usize;
+    if idx < EB_SMP_COUNTS.len() {
+        EB_SMP_COUNTS[idx].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn tevent_smp_dispatch_serialized() -> Result<(), &'static str> {
+    // Simulate multiple CPUs pushing and dispatching concurrently.  Every
+    // accepted event must be dispatched exactly once (no duplicate pop, no
+    // lost follow-up event).
+    struct ModeReset;
+    impl Drop for ModeReset {
+        fn drop(&mut self) {
+            crate::scheduler::SCHED_TEST_MODE.store(false, Ordering::Relaxed);
+            x86_64::instructions::interrupts::disable();
+        }
+    }
+    EB_SMP_BUS
+        .register_handler(EVENT_USER, eb_smp_handler, "smp_stress")
+        .map_err(|_| "register failed")?;
+    while EB_SMP_BUS.dispatch_pending() > 0 {}
+    EB_SMP_READY.store(0, Ordering::Release);
+    EB_SMP_PUSHED.store(0, Ordering::Relaxed);
+    EB_SMP_HANDLED.store(0, Ordering::Relaxed);
+    for c in EB_SMP_COUNTS.iter() {
+        c.store(0, Ordering::Relaxed);
+    }
+
+    let online = crate::arch::x64::cpu_local::online_mask();
+    let cpus = online.count_ones() as u64;
+    test_true!(cpus > 0 && cpus <= EB_SMP_MAX_CPUS as u64);
+    let mask = online;
+    let loops = EB_SMP_LOOPS;
+
+    crate::scheduler::SCHED_TEST_MODE.store(true, Ordering::Relaxed);
+    let _reset = ModeReset;
+    x86_64::instructions::interrupts::enable();
+
+    let expected = if cpus > 1 {
+        crate::arch::x64::ipi::call_function_async_start(eb_smp_worker, loops, mask)
+            .map_err(|_| "ipi start failed")?
+    } else {
+        0
+    };
+    EB_SMP_READY.store(1, Ordering::Release);
+    unsafe { eb_smp_worker(loops) };
+    crate::arch::x64::ipi::call_function_async_wait(expected)
+        .map_err(|_| "ipi wait timeout")?;
+
+    while EB_SMP_BUS.dispatch_pending() > 0 {}
+    let pushed = EB_SMP_PUSHED.load(Ordering::Relaxed);
+    let handled = EB_SMP_HANDLED.load(Ordering::Relaxed);
+    test_eq!(pushed, loops * cpus);
+    test_eq!(handled, pushed);
+    // Every accepted event must be handled exactly once: count each unique
+    // per-CPU/iteration id and reject both duplicates and losses.  Walk the
+    // online bitmap so a non-contiguous CPU set is also checked correctly.
+    for cpu in 0..EB_SMP_MAX_CPUS {
+        let is_online = (online & (1u64 << cpu)) != 0;
+        for i in 0..loops as usize {
+            let idx = cpu * loops as usize + i;
+            test_eq!(
+                EB_SMP_COUNTS[idx].load(Ordering::Relaxed),
+                if is_online { 1 } else { 0 }
+            );
+        }
+    }
+    test_true!(EB_SMP_BUS.unregister_handler(eb_smp_handler));
+    Ok(())
+}
+
 pub fn register_tests() {
     crate::testing::register("event_create", tevent_create);
     crate::testing::register("event_push_pop", tevent_push_pop);
@@ -597,4 +770,5 @@ pub fn register_tests() {
     crate::testing::register("ev_strict_filter", tevent_strict_filter);
     crate::testing::register("ev_filter_wildcard", tevent_filter_wildcard);
     crate::testing::register("ev_filter_source_mask", tevent_filter_source_mask);
+    crate::testing::register("event_smp_dispatch_serialized", tevent_smp_dispatch_serialized);
 }

@@ -153,8 +153,51 @@ pub enum ElfLoadError {
     NoLoadSegments,
     AddressSpaceViolation(i64),
     EntryNotInSegment,
+    OutOfMemory,
+    /// A segment or a shared 4 KiB page would be writable and executable.
+    WxViolation,
     RelocationError(&'static str),
 }
+
+/// Translate a kernel target virtual address in an explicit process root to
+/// its physical address (used to load images before the root is installed).
+fn root_virt_to_phys(root: u64, virt: u64) -> Option<u64> {
+    let raw = crate::arch::x64::vmm::walk_pte_raw_in_root(root, virt)?;
+    if raw & crate::arch::x64::vmm::PTE_PRESENT == 0 {
+        return None;
+    }
+    Some(crate::arch::x64::vmm::entry_addr(raw) + (virt & 0xfff))
+}
+
+fn copy_to_root(root: u64, dst_virt: u64, src: *const u8, len: usize) -> Result<(), ElfLoadError> {
+    let mut done = 0usize;
+    while done < len {
+        let va = dst_virt + done as u64;
+        let chunk = core::cmp::min(len - done, (PAGE_4K as usize) - (va as usize & 0xfff));
+        let phys = root_virt_to_phys(root, va).ok_or(ElfLoadError::OutOfMemory)?;
+        unsafe {
+            copy_nonoverlapping(src.add(done), phys as *mut u8, chunk);
+        }
+        done += chunk;
+    }
+    Ok(())
+}
+
+fn zero_in_root(root: u64, dst_virt: u64, len: usize) -> Result<(), ElfLoadError> {
+    let mut done = 0usize;
+    while done < len {
+        let va = dst_virt + done as u64;
+        let chunk = core::cmp::min(len - done, (PAGE_4K as usize) - (va as usize & 0xfff));
+        let phys = root_virt_to_phys(root, va).ok_or(ElfLoadError::OutOfMemory)?;
+        unsafe {
+            core::ptr::write_bytes(phys as *mut u8, 0, chunk);
+        }
+        done += chunk;
+    }
+    Ok(())
+}
+
+const PAGE_4K: u64 = 4096;
 
 // ── Result ──
 
@@ -254,6 +297,7 @@ fn apply_rela_relocations(
     phdrs: &[Elf64Phdr],
     segments: &[SegmentInfo],
     load_base: u64,
+    root: Option<u64>,
 ) -> Result<(), ElfLoadError> {
     let (rela_offset, rela_size) = match find_rela_dyn(data, phdrs) {
         Some(v) => v,
@@ -298,9 +342,17 @@ fn apply_rela_relocations(
                 }
 
                 // SAFETY: validated segment map; target lies in the image.
-                unsafe {
-                    let ptr = target_addr as *mut u64;
-                    core::ptr::write(ptr, value);
+                if let Some(r) = root {
+                    // A relocation may straddle a page boundary; translate and
+                    // copy chunk-by-chunk through the target root instead of
+                    // writing 8 bytes at the first byte's physical alias.
+                    let bytes = value.to_ne_bytes();
+                    copy_to_root(r, target_addr, bytes.as_ptr(), bytes.len())?;
+                } else {
+                    unsafe {
+                        let ptr = target_addr as *mut u64;
+                        core::ptr::write_unaligned(ptr, value);
+                    }
                 }
             }
             other => {
@@ -337,8 +389,32 @@ fn apply_rela_relocations(
 pub fn load_elf(
     data: &[u8],
     region: LoadRegion,
+    addr_space: Option<&mut AddressSpace>,
+    load_offset: u64,
+) -> Result<ElfLoadResult, ElfLoadError> {
+    load_elf_impl(data, region, addr_space, load_offset, None)
+}
+
+/// Parse and load an ELF64 image into an explicit process page-table root.
+/// The target root need not be installed on the current CPU: copies and
+/// relocations are written through the kernel's physical identity alias of the
+/// mapped user frames, and final page permissions follow the PT_LOAD flags.
+pub fn load_elf_in_root(
+    data: &[u8],
+    region: LoadRegion,
+    addr_space: Option<&mut AddressSpace>,
+    load_offset: u64,
+    root: u64,
+) -> Result<ElfLoadResult, ElfLoadError> {
+    load_elf_impl(data, region, addr_space, load_offset, Some(root))
+}
+
+fn load_elf_impl(
+    data: &[u8],
+    region: LoadRegion,
     mut addr_space: Option<&mut AddressSpace>,
     load_offset: u64,
+    root: Option<u64>,
 ) -> Result<ElfLoadResult, ElfLoadError> {
     if data.len() < size_of::<Elf64Hdr>() {
         return Err(ElfLoadError::InvalidHeader);
@@ -455,6 +531,59 @@ pub fn load_elf(
         kwarn!(LogSubsys::Elf, "entry 0x{:x} not contained in any PT_LOAD segment", entry);
     }
 
+    // Strict page-granular W^X for explicit-root loads (NXE/NXL production):
+    // reject both a single RWX segment and separate W/X segments that would
+    // share a 4 KiB page after page alignment.  `load_elf` (scratch/test path)
+    // keeps the legacy permissive behavior for synthetic buffers.
+    if root.is_some() {
+        const PF_X: u32 = 1;
+        const PF_W: u32 = 2;
+        for seg in &segments {
+            if seg.memsz != 0 && seg.flags & PF_W != 0 && seg.flags & PF_X != 0 {
+                return Err(ElfLoadError::WxViolation);
+            }
+        }
+        for w in segments.iter().filter(|s| s.memsz != 0 && s.flags & PF_W != 0) {
+            let ws = w.vaddr & !(PAGE_4K - 1);
+            let we = (w.vaddr.saturating_add(w.memsz).saturating_add(PAGE_4K - 1))
+                & !(PAGE_4K - 1);
+            for x in segments.iter().filter(|s| s.memsz != 0 && s.flags & PF_X != 0) {
+                let xs = x.vaddr & !(PAGE_4K - 1);
+                let xe = (x.vaddr.saturating_add(x.memsz).saturating_add(PAGE_4K - 1))
+                    & !(PAGE_4K - 1);
+                if ws < xe && xs < we {
+                    return Err(ElfLoadError::WxViolation);
+                }
+            }
+        }
+    }
+
+    // ── Map segment pages in the explicit root before any copy ──
+    if let Some(r) = root {
+        let nx = if crate::arch::x64::features::nx_enabled() { 1u64 << 63 } else { 0 };
+        for seg in &segments {
+            let start = seg.vaddr & !(PAGE_4K - 1);
+            let end = (seg.vaddr + seg.memsz + PAGE_4K - 1) & !(PAGE_4K - 1);
+            let mut page = start;
+            while page < end {
+                // A pre-existing kernel identity leaf (not owned by the
+                // loader) must be replaced by a freshly allocated frame; an
+                // already-owned page is an overlapping segment in the same
+                // load and is kept.
+                let already = crate::arch::x64::vmm::walk_pte_raw_in_root(r, page)
+                    .map(|e| e & crate::arch::x64::vmm::PTE_PRESENT != 0
+                        && e & crate::arch::x64::vmm::PTE_SW_OWNED != 0)
+                    .unwrap_or(false);
+                if !already {
+                    crate::arch::x64::paging::map_fresh_user_page_in_root(
+                        r, page, 0x6 | nx,
+                    ).ok_or(ElfLoadError::OutOfMemory)?;
+                }
+                page += PAGE_4K;
+            }
+        }
+    }
+
     // ── Load each PT_LOAD segment ──
     for ph in phdrs {
         if ph.p_type != PT_LOAD {
@@ -473,33 +602,74 @@ pub fn load_elf(
             return Err(ElfLoadError::SegmentDataOutOfBounds);
         }
 
-        // Copy file data to virtual address. The destination may be a page
-        // mapped USER_ACCESSIBLE (NXE user window, NXL slot), so the copy runs
-        // with RFLAGS.AC set when SMAP is active (#639).
-        if filesz > 0 {
-            // SAFETY: offsets validated above; caller guarantees vaddr is mapped+writable.
-            crate::hal::safe::with_user_access(|| unsafe {
-                let src = data.as_ptr().add(offset);
-                let dst = vaddr as *mut u8;
-                copy_nonoverlapping(src, dst, filesz);
-            });
-        }
+        if let Some(r) = root {
+            if filesz > 0 {
+                copy_to_root(r, vaddr, unsafe { data.as_ptr().add(offset) }, filesz)?;
+            }
+            if memsz > filesz {
+                zero_in_root(r, vaddr + filesz as u64, memsz - filesz)?;
+            }
+        } else {
+            // Copy file data to virtual address. The destination may be a page
+            // mapped USER_ACCESSIBLE (NXE user window, NXL slot), so the copy runs
+            // with RFLAGS.AC set when SMAP is active (#639).
+            if filesz > 0 {
+                // SAFETY: offsets validated above; caller guarantees vaddr is mapped+writable.
+                crate::hal::safe::with_user_access(|| unsafe {
+                    let src = data.as_ptr().add(offset);
+                    let dst = vaddr as *mut u8;
+                    copy_nonoverlapping(src, dst, filesz);
+                });
+            }
 
-        // Zero-fill .bss (memsz > filesz)
-        if memsz > filesz {
-            // SAFETY: caller guarantees vaddr..vaddr+memsz is mapped+writable.
-            crate::hal::safe::with_user_access(|| unsafe {
-                let zero_start = (vaddr + filesz as u64) as *mut u8;
-                core::ptr::write_bytes(zero_start, 0u8, memsz - filesz);
-            });
+            // Zero-fill .bss (memsz > filesz)
+            if memsz > filesz {
+                // SAFETY: caller guarantees vaddr..vaddr+memsz is mapped+writable.
+                crate::hal::safe::with_user_access(|| unsafe {
+                    let zero_start = (vaddr + filesz as u64) as *mut u8;
+                    core::ptr::write_bytes(zero_start, 0u8, memsz - filesz);
+                });
+            }
         }
     }
 
     // ── Apply RELA relocations (for PIE/DYN binaries) ──
     if load_offset != 0 {
-        crate::hal::safe::with_user_access(|| {
-            apply_rela_relocations(data, phdrs, &segments, load_offset)
-        })?;
+        if let Some(r) = root {
+            apply_rela_relocations(data, phdrs, &segments, load_offset, Some(r))?;
+        } else {
+            crate::hal::safe::with_user_access(|| {
+                apply_rela_relocations(data, phdrs, &segments, load_offset, None)
+            })?;
+        }
+    }
+
+    // ── Apply final W^X page permissions per segment union ──
+    if let Some(r) = root {
+        for seg in &segments {
+            let start = seg.vaddr & !(PAGE_4K - 1);
+            let end = (seg.vaddr + seg.memsz + PAGE_4K - 1) & !(PAGE_4K - 1);
+            let mut page = start;
+            while page < end {
+                // Union permissions of every segment that touches this page.
+                let mut writable = false;
+                let mut executable = false;
+                for s in &segments {
+                    let ps = s.vaddr & !(PAGE_4K - 1);
+                    let pe = (s.vaddr + s.memsz + PAGE_4K - 1) & !(PAGE_4K - 1);
+                    if page >= ps && page < pe {
+                        writable |= s.flags & 2 != 0;
+                        executable |= s.flags & 1 != 0;
+                    }
+                }
+                if !crate::arch::x64::paging::protect_user_page_in_root(
+                    r, page, writable, executable,
+                ) {
+                    return Err(ElfLoadError::OutOfMemory);
+                }
+                page += PAGE_4K;
+            }
+        }
     }
 
     Ok(ElfLoadResult { entry, segments })
@@ -1117,5 +1287,96 @@ pub fn register_elf_tests() {
             scratch.0[12], scratch.0[13], scratch.0[14], scratch.0[15],
         ]);
         test_eq!(value, base.wrapping_add(0x1234));
+    });
+
+    test_case!("elf_root_rejects_wx_pages", {
+        use crate::arch::x64::paging::{create_address_space, destroy_address_space,
+            MAX_BIN_SIZE, USER_BASE};
+        // Single RWX segment.
+        let root = create_address_space().expect("root");
+        let raw = build_valid_elf(USER_BASE, USER_BASE, &[0x90u8; 16]);
+        let region = LoadRegion::new(USER_BASE, MAX_BIN_SIZE);
+        test_eq!(
+            load_elf_in_root(&raw, region, None, 0, root),
+            Err(ElfLoadError::WxViolation)
+        );
+        test_true!(destroy_address_space(root));
+
+        // Separate W and X segments sharing a 4 KiB page.
+        let root = create_address_space().expect("root");
+        let mut raw = build_elf_two_segments(
+            0, USER_BASE, &[0x90u8; 8], USER_BASE + 8, &[0x90u8; 8],
+        );
+        // p_flags: RX for segment 1, RW for segment 2.
+        raw[64 + 4..64 + 8].copy_from_slice(&5u32.to_ne_bytes());
+        raw[64 + 56 + 4..64 + 56 + 8].copy_from_slice(&6u32.to_ne_bytes());
+        let region = LoadRegion::new(USER_BASE, 0x1000);
+        test_eq!(
+            load_elf_in_root(&raw, region, None, 0, root),
+            Err(ElfLoadError::WxViolation)
+        );
+        test_true!(destroy_address_space(root));
+
+        // Once the segments live on separate pages, the same load succeeds.
+        let root = create_address_space().expect("root");
+        let mut raw = build_elf_two_segments(
+            0, USER_BASE, &[0x90u8; 8], USER_BASE + 0x1000, &[0x90u8; 8],
+        );
+        raw[64 + 4..64 + 8].copy_from_slice(&5u32.to_ne_bytes());
+        raw[64 + 56 + 4..64 + 56 + 8].copy_from_slice(&6u32.to_ne_bytes());
+        let region = LoadRegion::new(USER_BASE, 0x2000);
+        test_true!(load_elf_in_root(&raw, region, None, 0, root).is_ok());
+        test_true!(destroy_address_space(root));
+    });
+
+    test_case!("elf_root_copy_handles_page_boundary", {
+        use crate::arch::x64::vmm;
+        use crate::arch::x64::paging::{create_address_space, destroy_address_space,
+            map_user_page_in_root, PAGE_4K, USER_BASE};
+        let root = create_address_space().expect("root");
+        let p1 = vmm::alloc_zero_table().expect("frame 1");
+        let mut extras = alloc::vec::Vec::new();
+        let mut q = vmm::alloc_zero_table().expect("frame q");
+        while q == p1 + PAGE_4K && extras.len() < 16 {
+            extras.push(q);
+            q = vmm::alloc_zero_table().expect("frame q");
+        }
+        if q == p1 + PAGE_4K {
+            // Extremely unlikely on a fragmented buddy; skip rather than test
+            // an adjacent pair that would mask the bug.
+            vmm::free_table(p1);
+            vmm::free_table(q);
+            for f in extras { vmm::free_table(f); }
+            destroy_address_space(root);
+            return Ok(());
+        }
+        unsafe {
+            core::ptr::write_bytes(p1 as *mut u8, 0xCC, PAGE_4K as usize);
+            core::ptr::write_bytes(q as *mut u8, 0xCC, PAGE_4K as usize);
+            for f in &extras {
+                core::ptr::write_bytes(*f as *mut u8, 0xCC, PAGE_4K as usize);
+            }
+        }
+        assert!(map_user_page_in_root(root, p1, USER_BASE, 0x6, true, false).is_ok());
+        assert!(map_user_page_in_root(root, q, USER_BASE + PAGE_4K, 0x6, true, false).is_ok());
+        let value: u64 = 0x1122_3344_5566_7788;
+        let bytes = value.to_ne_bytes();
+        // Relocation straddling the last 4 bytes of page 1 + first 4 of page 2.
+        assert!(copy_to_root(root, USER_BASE + PAGE_4K - 4, bytes.as_ptr(), 8).is_ok());
+        unsafe {
+            let tail = core::slice::from_raw_parts((p1 + PAGE_4K - 4) as *const u8, 4);
+            let head = core::slice::from_raw_parts(q as *const u8, 5);
+            for i in 0..4 {
+                test_eq!(tail[i], bytes[i]);
+                test_eq!(head[i], bytes[4 + i]);
+            }
+            test_eq!(head[4], 0xCC);
+        }
+        for f in extras {
+            let intact = (f + PAGE_4K - 1) as *const u8;
+            test_eq!(unsafe { *intact }, 0xCC);
+            vmm::free_table(f);
+        }
+        test_true!(destroy_address_space(root));
     });
 }

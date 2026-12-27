@@ -2,6 +2,74 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## v0.57.0 — 2026-12-27
+
+### NeoDOS v0.57.0 — Kernel Foundation
+
+Release de consolidación arquitectónica, estabilidad y seguridad. Sin cambios
+incompatibles de ABI: syscalls v8, NXL v8/v4/v1/v3/v1 y NEM ABI sin cambios.
+
+### Kernel
+
+- **Aislamiento real entre procesos**: cada proceso Ring 3 posee una raíz PML4
+  privada (TEB, ventana de usuario, heap, NXL y mmap) clonada solo en los
+  subárboles supervisor del kernel; CR3 se instala en cada cambio de contexto y
+  `destroy_address_space` reclama las tablas y frames privados tras confirmar
+  que ninguna CPU usa la raíz.
+- **Modelo de memoria virtual y TLB**: demanda bajo `FAULT_LOCK` con
+  revalidación de VMA/brk (TOCTOU), locks VMM IRQ-safe (`IfMutex`), shootdowns
+  con espera de ACKs que restaura IF, propagación de timeouts con cuarentena y
+  reintento desde idle, PDE/PT privados sin fugas, rangos alineados al alza y
+  invalidación remota en `map_mmio_4k`/`release_owned_pages_in_root`.
+- **SMP y scheduler**: `ONLINE_MASK` como fuente de verdad, bitmap de IPIs/TLB,
+  bring-up de APs con MADT y trampolín de 256 APIC IDs, `IPI_RESCHEDULE`
+  despierta idle en el siguiente tick, terminación remota diferida hasta que la
+  víctima deja todas las CPUs (`kill_pending`/reaper), notificaciones de
+  servicios sin pérdidas y locks de timer/semáforo integrados en el checker de
+  orden.
+- **Excepciones y watchdog**: IST independientes para #DF/NMI/#MC en BSP y APs,
+  handlers #GP que no habilitan interrupciones antes del panic, clasificación
+  CPU/kernel por CS y watchdog NMI con HPET timer 1/GSI8 tras inicializar el
+  IOAPIC (fallback por tick).
+- **Seguridad**: Deny parcial y Allow repartido en DACL, suplantación evaluada
+  sobre el token llamante, DACL en sesiones y `Section`, ACL de `Services` y
+  `Control\Library`, `CmFlushKey`/`ObCreate(Service)` admin-only, validación de
+  versión NXL en clientes (fail-closed) y rechazo de firmas NXE cuyo hueco
+  solape un `PT_LOAD`.
+- **Object Manager e IPC**: validación de tamaños por clase en
+  ObSetInfo/ObQueryInfo, `SocketClose` cierra handle y libera Ob, secciones con
+  frames compartidos reales y VA reutilizable, pipes con refcount/EOF/wake
+  correctos, y WorkQueue protegida por mutex IRQ-safe apta para múltiples
+  productores/consumidores.
+- **Drivers y almacenamiento**: lifecycle NEM con init/activate, enlace del slot
+  aislado al `driver_id` real y unload sin handlers colgados; DMA de virtio-blk
+  en 8 KiB con datos en offset 512; `file_write` preserva bloques sin copiar el
+  fichero al heap; bridge RTC con reintento ante cola de eventos llena; y el
+  trabajo de VFS/almacenamiento: bloqueo por drive, mutaciones por fases,
+  caches de lookup/path, write-back ordenado, xattrs, overlay, notificaciones,
+  I/O asíncrono, aliases de drives, formato/montaje GPT y NE2, `neodisk` y
+  endurecimiento de durabilidad/CRC/freelist.
+- **Herramientas**: `nxesig` exige clave explícita (`--key`, `--key-file` o
+  `--dev-key`), `keygen` sin argumentos usa `/dev/urandom` y el kernel avisa si
+  `NxeKeys` contiene la clave de desarrollo.
+
+### Validación
+
+- `cargo build` en `neodos-kernel/` y `neodev build --image` completos.
+- `neodev test` SMP1/SMP2/SMP4: 1423 tests de kernel + Command + NeoShell PASS.
+- `neodev check-deps`, `scripts/check-skills.sh`, `scripts/check-version.sh`,
+  `scripts/check-irq-locks.sh`, `scripts/check-dead-code.py`, manifiesto ABI y
+  markdownlint OK.
+
+### Limitaciones conocidas
+
+- La validación SMP cubre 1/2/4 vCPU; SMP8 no se ejecutó en el host de 4 CPUs.
+- Siguen abiertas incidencias conocidas de prioridad High/Medium fuera del
+  alcance de esta release (NVMe 4Kn/timeouts, selección de puerto BootAhci,
+  framebuffer 16/24 bpp y >4 GiB, estado por-VT, endurecimiento TCP/UDP/DHCP/
+  libdns/libtls y validación de hives del Registry); están trazadas en GitHub
+  Issues y no representan regresiones de esta release.
+
 ## v0.56.4 — 2026-12-06
 
 Cierre del milestone v0.56 (NXE/NXP Ecosystem) y del trabajo de entrada/FS:

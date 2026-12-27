@@ -60,8 +60,10 @@ pub extern "C" fn nxl_file_write(fd: u8, buf: *const u8, len: usize) -> i64 {
     nxl_sys_ob_set_info(fd, 7, buf, len) // 7 = WriteContent (used in NXL ABI, value stable)
 }
 
-/// File open via ob_open (RAX=60)
+/// File open via ob_open (RAX=60). Request read-write first so `File::write`
+/// works; fall back to read-only for files/tokens without write access (#1017).
 #[no_mangle]
 pub extern "C" fn nxl_file_open(path: *const u8) -> i64 {
-    nxl_sys_ob_open(path, 1) // READ access
+    let rw = nxl_sys_ob_open(path, 1 | 2);
+    if rw >= 0 { rw } else { nxl_sys_ob_open(path, 1) }
 }

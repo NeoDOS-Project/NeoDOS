@@ -1,4 +1,5 @@
 use crate::log::LogSubsys;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // ── MSRs ───────────────────────────────────────────────────────────
 const IA32_APIC_BASE: u32 = 0x1B;
@@ -34,6 +35,14 @@ static mut APIC_BASE: u64 = 0;
 
 /// Calibrated bus frequency in KHz (0 if not calibrated).
 pub static mut APIC_BUS_KHZ: u64 = 0;
+
+/// Set once the local APIC periodic timer is programmed; used to verify that
+/// HPET periodic IRQ0 interrupts were disabled in favor of the APIC timer.
+static APIC_TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_apic_timer_active() -> bool {
+    APIC_TIMER_ACTIVE.load(Ordering::Acquire)
+}
 
 // ── MSR helpers ────────────────────────────────────────────────────
 
@@ -122,16 +131,6 @@ pub fn init_apic_timer() -> bool {
         // to prevent HPET/PIT from sending interrupts via the PIC.
         crate::hal::outb(0x21, crate::hal::inb(0x21) | 0x01);
 
-        // Disable HPET legacy replacement so HPET doesn't drive IRQ0
-        // through the PIC while APIC timer is active
-        let hpet_base = crate::timers::hpet::hpet_mmio_base();
-        if hpet_base != 0 {
-            // Read current HPET config, clear legacy bit, keep enable
-            let hpet_config = crate::timers::hpet::read_hpet_config(hpet_base);
-            crate::timers::hpet::write_hpet_config(hpet_base,
-                hpet_config & !(1 << 1)); // clear HPET_CFG_LEGACY
-        }
-
         // Configure LVT Timer:
         //   - Periodic mode (bit 17 = 1)
         //   - Vector 32 (IRQ0 remap)
@@ -153,9 +152,16 @@ pub fn init_apic_timer() -> bool {
         kinfo!(LogSubsys::Apic, "Timer configured: {} ticks per interval ({} µs)",
             ticks, crate::timers::TICK_INTERVAL_US);
 
+        // Only one periodic interrupt source may remain active: stop HPET
+        // timer 0 interrupts and legacy IRQ0 routing now that the APIC timer
+        // is configured (#941).  The HPET main counter stays enabled for
+        // calibration/timing reads.
+        crate::timers::hpet::stop_periodic_interrupts();
+
         // Write EOI to clear any pending interrupts
         apic_write(APIC_EOI, 0);
     }
+    APIC_TIMER_ACTIVE.store(true, Ordering::Release);
 
     true
 }
@@ -221,6 +227,7 @@ pub fn init_apic_timer_ap() -> bool {
         apic_write(APIC_TIMER_INIT_COUNT, ticks as u32);
         apic_write(APIC_EOI, 0);
     }
+    APIC_TIMER_ACTIVE.store(true, Ordering::Release);
     true
 }
 

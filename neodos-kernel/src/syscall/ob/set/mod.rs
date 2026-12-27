@@ -56,6 +56,7 @@ pub fn set_class_handled(info_class: u32) -> bool {
 /// public ABI rejected them with `EINVAL` before the handler ran.
 pub fn set_info_allows_empty_payload(info_class: u32) -> bool {
     info_class == ObSetInfoClass::FileDelete as u32
+        || info_class == ObSetInfoClass::ProcessTerminate as u32
         || info_class == ObSetInfoClass::SetForegroundProcess as u32
         || info_class == ObSetInfoClass::SocketListen as u32
         || info_class == ObSetInfoClass::SocketClose as u32
@@ -64,6 +65,16 @@ pub fn set_info_allows_empty_payload(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::PowerShutdown as u32
         || info_class == ObSetInfoClass::PowerReboot as u32
         || info_class == ObSetInfoClass::FlushFile as u32
+        // Classes whose payload is optional/ignored (defaults documented in
+        // their handlers); an empty slice must reach the handler (#952).
+        || info_class == ObSetInfoClass::TimerStart as u32
+        || info_class == ObSetInfoClass::TimerCancel as u32
+        || info_class == ObSetInfoClass::SemaphoreRelease as u32
+        || info_class == ObSetInfoClass::SectionMapView as u32
+        || info_class == ObSetInfoClass::ServiceStart as u32
+        || info_class == ObSetInfoClass::ServiceStop as u32
+        || info_class == ObSetInfoClass::ServiceRestart as u32
+        || info_class == ObSetInfoClass::FsckRepair as u32
         // RegistryDeleteKey with an empty payload deletes the key itself.
         || info_class == ObSetInfoClass::RegistryDeleteKey as u32
 }
@@ -156,7 +167,7 @@ pub fn validate_datetime(second: u8, minute: u8, hour: u8, day: u8, month: u8, y
 // ═══════════════════════════════════════════════════════════════════════
 
 pub fn register_ob_set_tests() {
-    use crate::{test_case, test_true};
+    use crate::{test_case, test_eq, test_true};
 
     // #745: a range that starts inside the heap region but is not fully inside
     // this process's break must be rejected, not accepted through the USER
@@ -173,6 +184,62 @@ pub fn register_ob_set_tests() {
         }
     });
 
+    // #45: default permissions for newly created files.
+    test_case!("file_default_permissions_by_extension", {
+        use fs::default_file_mode;
+        test_eq!(default_file_mode("C:\\A.NXE"), Some(0o755));
+        test_eq!(default_file_mode("c:\\dir\\a.TxT"), Some(0o644));
+        test_eq!(default_file_mode("a.toml"), Some(0o644));
+        test_eq!(default_file_mode("a.bin"), None);
+        test_eq!(default_file_mode("noext"), None);
+        test_eq!(default_file_mode("a."), None);
+    });
+
+    test_case!("file_default_permissions_registry_override", {
+        fn permission_key() -> Option<u64> {
+            let mut key = crate::cm::cm_hive_root_native_id("\\Registry\\Machine\\Software")?;
+            for part in ["NeoDOS", "Security", "FilePermissions"] {
+                key = crate::cm::cm_open_key(key, part)
+                    .or_else(|_| crate::cm::cm_create_key(key, part))
+                    .ok()?;
+            }
+            Some(key)
+        }
+
+        // A unique extension keeps the override from affecting other tests.
+        if let Some(key) = permission_key() {
+            let mode = 0o600u32;
+            let ok = crate::cm::cm_set_value(
+                key,
+                "t45",
+                crate::cm::hive::REG_DWORD,
+                &mode.to_le_bytes(),
+            ).is_ok();
+            test_true!(ok);
+            test_eq!(fs::default_file_mode("X.T45"), Some(mode));
+            let _ = crate::cm::cm_delete_value(key, "t45");
+        }
+    });
+
+    test_case!("file_create_descriptor_selection", {
+        use crate::security::access::se_access_check;
+        use crate::security::acl::{ACCESS_EXECUTE, ACCESS_READ};
+        use crate::security::sid::sid_builtin_user;
+        use crate::security::token::Token;
+
+        let token = Token::new(sid_builtin_user(), false);
+        // New .txt: 0644 has no execute rights for the owner.
+        let txt = fs::new_file_descriptor("C:\\A.TXT", false, None, &token);
+        test_true!(se_access_check(&token, Some(&txt), ACCESS_READ));
+        test_true!(!se_access_check(&token, Some(&txt), ACCESS_EXECUTE));
+        // Unknown extension inherits the parent/default descriptor (full owner).
+        let bin = fs::new_file_descriptor("C:\\A.BIN", false, None, &token);
+        test_true!(se_access_check(&token, Some(&bin), ACCESS_EXECUTE));
+        // An existing .txt is not re-permissioned on truncate.
+        let existing = fs::new_file_descriptor("C:\\A.TXT", true, None, &token);
+        test_true!(se_access_check(&token, Some(&existing), ACCESS_EXECUTE));
+    });
+
     test_case!("ob_set_empty_payload_classes", {
         use crate::object::types::ObSetInfoClass as C;
         // No-payload classes accept a null/empty buffer (Ring 3 calls these
@@ -186,11 +253,60 @@ pub fn register_ob_set_tests() {
         // empty slice (#510).
         test_true!(set_info_allows_empty_payload(C::PowerShutdown as u32));
         test_true!(set_info_allows_empty_payload(C::PowerReboot as u32));
+        // #952: optional-payload classes must reach their handlers as well.
+        for c in [
+            C::TimerStart, C::TimerCancel, C::SemaphoreRelease,
+            C::SectionMapView, C::ServiceStart, C::ServiceStop,
+            C::ServiceRestart, C::FsckRepair,
+        ] {
+            test_true!(set_info_allows_empty_payload(c as u32));
+        }
         // Payload-carrying classes still require a non-empty, valid buffer.
+        test_true!(!set_info_allows_empty_payload(C::SectionUnmapView as u32));
+        test_true!(!set_info_allows_empty_payload(C::FileSeek as u32));
         test_true!(!set_info_allows_empty_payload(C::SocketSend as u32));
         test_true!(!set_info_allows_empty_payload(C::SocketConnect as u32));
         test_true!(!set_info_allows_empty_payload(C::SocketBind as u32));
         test_true!(!set_info_allows_empty_payload(C::SetNicIp as u32));
+    });
+
+    test_case!("socket_close_releases_handle_and_ob", {
+        use crate::handle::HandleEntry;
+        use crate::net::types::SocketType;
+        use crate::object::ObType;
+        // #1034: 300 open/close cycles must reuse the same fd slot and destroy
+        // the Ob object instead of leaking entries until the table is full.
+        for i in 0..300u32 {
+            let socket_id = crate::net::socket::socket_alloc(SocketType::Udp)
+                .ok_or("socket_alloc failed")?;
+            let name = alloc::format!("\\Socket\\__close_test_{}", i);
+            let ob_id = crate::object::ob_create_object(
+                ObType::Socket, &name, socket_id as u64, 0, None,
+            ).map_err(|_| "ob_create failed")?;
+            let (fd, entry) = {
+                let s = crate::scheduler::current_scheduler();
+                let mut lock = s.lock();
+                let ep = lock.find_eprocess_mut(0).ok_or("no boot eprocess")?;
+                let entry = HandleEntry::ob_object(ob_id, 0);
+                let fd = ep.handle_table.alloc_handle(entry).ok_or("fd table exhausted")?;
+                (fd, entry)
+            };
+            let rc = net::dispatch(
+                ObSetInfoClass::SocketClose as u32,
+                fd,
+                entry,
+                0,
+                0,
+            );
+            test_eq!(rc, 0);
+            {
+                let s = crate::scheduler::current_scheduler();
+                let lock = s.lock();
+                let ep = lock.find_eprocess(0).ok_or("no boot eprocess")?;
+                test_true!(!ep.handle_table.get(fd).is_open());
+            }
+            test_true!(crate::object::ob_lookup(ob_id).is_none());
+        }
     });
 
     test_case!("ob_set_datetime_accepts_valid", {

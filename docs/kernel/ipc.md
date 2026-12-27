@@ -246,6 +246,12 @@ Used for DPC dispatch, event bus delivery, background I/O completion callbacks.
 | `EVENT_KBD_MODIFIER` | 30 | Modifier state change (new mods byte in data0) |
 | `EVENT_KBD_REPEAT` | 31 | Key repeat event |
 | `EVENT_RTC_WRITE` | 32 | RTC write request (kernel → rtc.nem) |
+| `EVENT_FILE_CREATED` | 34 | File/dir created (data0 = path hash) |
+| `EVENT_FILE_MODIFIED` | 35 | File written (data0 = path hash) |
+| `EVENT_FILE_DELETED` | 36 | File/dir deleted (data0 = path hash) |
+| `EVENT_FILE_RENAMED` | 37 | Renamed (data0 = new hash, data1 = old hash) |
+| `EVENT_DIR_CHANGED` | 38 | Directory contents changed (data0 = dir hash) |
+| `EVENT_ASYNC_IO_COMPLETE` | 39 | Async VFS request completed (data0 = request id, data1 = bytes) |
 | `USER` | 0x1000+ | User-defined event types |
 
 ### Event Sources
@@ -257,7 +263,12 @@ Used for DPC dispatch, event bus delivery, background I/O completion callbacks.
 
 ### Delivery Queues
 
-Two lock-free SPSC ring buffers:
+Two priority ring buffers protected by `queue_lock` (interrupt-safe short critical sections;
+`push_event` runs with local IRQs masked so IRQ producers can never deadlock on it).
+Consumers are serialized across CPUs by `dispatch_lock` + `dispatch_owner`: any CPU may
+drain the bus, but each event is popped exactly once, and recursive dispatch on the CPU
+already dispatching returns 0 instead of deadlocking. `push_event` returns `Ok` only after
+the event is linked into the queue, so an accepted event is never lost:
 
 - **High priority**: 16 slots (for time-sensitive events like keyboard input)
 - **Normal priority**: 64 slots (for general events like disk completion)

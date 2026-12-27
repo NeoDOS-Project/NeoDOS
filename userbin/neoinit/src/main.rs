@@ -161,6 +161,20 @@ pub extern "C" fn _start() -> ! {
         0
     };
 
+    // ── Read EnableDurabilityTest ──
+    let enable_durability = if key_fd != 0xFF {
+        read_reg_dword(key_fd, "EnableDurabilityTest").unwrap_or(0) != 0
+    } else {
+        false
+    };
+
+    // ── Read EnableNeodiskTest ──
+    let enable_neodisk_test = if key_fd != 0xFF {
+        read_reg_dword(key_fd, "EnableNeodiskTest").unwrap_or(0) != 0
+    } else {
+        false
+    };
+
     // ── Read EnableNetworkTest ──
     let enable_net_test = if key_fd != 0xFF {
         read_reg_dword(key_fd, "EnableNetworkTest").unwrap_or(0)
@@ -172,6 +186,9 @@ pub extern "C" fn _start() -> ! {
     if key_fd != 0xFF {
         let _ = syscall::sys_close(key_fd);
     }
+    if enable_durability {
+        write_str(b"[neoinit] durability test enabled\r\n");
+    }
 
     // ── Wait for network if configured ──
     if wait_for_network != 0 {
@@ -180,18 +197,44 @@ pub extern "C" fn _start() -> ! {
             syscall::sys_yield();
         }
     }
-
-    // ── Run user-mode test binaries (if enabled) ──
     if enable_tests != 0 {
         // AUDIT-001 / #809 end-to-end probe: cmdtest runs once with the
         // unprivileged account (must be denied) and once as SYSTEM (must not be
         // blocked by the authorization gate).
+        if enable_neodisk_test {
+            try_spawn_test_with_args(
+                "C:\\Programs\\neodisk.nxe",
+                "NEODISK-FORMATTEST",
+                false,
+                b"/FORMATTEST",
+            );
+        }
+        if enable_durability {
+            write_str(b"[neoinit] spawning durability probe\r\n");
+            try_spawn_test_with_args(
+                "C:\\NeoDOS\\System\\Tools\\durability.nxe",
+                "DURABILITY",
+                false,
+                b"DURABILITY",
+            );
+        }
+        if !enable_durability {
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "NEMAUTH-USER", true, b"NEMAUTH");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "NEMAUTH-ADMIN", false, b"NEMAUTH");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "NEMLOAD", false, b"NEMLOAD");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "USERWIN", true, b"USERWIN");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "PRIVSET", true, b"PRIVSET");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "PATHSLASH", true, b"PATHSLASH");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "FILETEST", true, b"FILETEST");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "SUBSTTEST", false, b"SUBSTTEST");
+        // #945: remote Ring-3 termination on SMP (victim spinning on another CPU).
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "SMPKILL", false, b"SMPKILL");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "ASYNCTEST", false, b"ASYNCTEST");
+        try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "STORAGETEST", false, b"STORAGETEST");
+        try_spawn_test_with_args("C:\\Programs\\neodisk.nxe", "NEODISKTEST", false, b"/SELFTEST");
+        // #500: CLI contract (destructive gate + documented exit codes) runs
+        // without touching any device.
+        try_spawn_test_with_args("C:\\Programs\\neodisk.nxe", "NEODISK-CONTRACT", false, b"/CONTRACTTEST");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTAUTH-ADMIN", false, b"TRUSTAUTH-ADMIN");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTPERSIST", false, b"TRUSTPERSIST");
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "TRUSTCORRUPT", false, b"TRUSTCORRUPT");
@@ -226,6 +269,7 @@ pub extern "C" fn _start() -> ! {
         try_spawn_test("C:\\System\\Tools\\netsrv.nxe", "NETSRV");
         try_spawn_test("C:\\System\\Tools\\stresscmd.nxe", "STRESSCMD");
         try_spawn_test("C:\\System\\Tools\\shtest.nxe", "SHTEST");
+        }
 
     }
 

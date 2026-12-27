@@ -104,6 +104,16 @@ fn pack_bdf(bus: u8, dev: u8, func: u8) -> u32 {
 
 // ─── Direct MSI configuration (kernel → PCI config space) ────────────────────
 
+/// Physical APIC ID used as the MSI destination (BSP by default policy).
+pub fn destination_apic_id() -> u32 {
+    crate::arch::x64::cpu_local::apic_id(0).unwrap_or(0)
+}
+
+/// Build an xAPIC MSI message address targeting `apic_id` (bits 19:12).
+pub const fn msi_message_address(apic_id: u32) -> u32 {
+    0xFEE0_0000 | ((apic_id & 0xFF) << 12)
+}
+
 /// Write MSI registers directly. Used when `pci.nem` is not active.
 fn configure_msi_direct(bus: u8, dev: u8, func: u8, cap: u8, vector: u8) {
     use crate::hal::pci::{
@@ -113,8 +123,10 @@ fn configure_msi_direct(bus: u8, dev: u8, func: u8, cap: u8, vector: u8) {
     let ctrl = pci_config_read_word(bus, dev, func, cap + 2);
     let is_64bit = (ctrl & (1 << 7)) != 0;
 
-    // Message Address: Local APIC bus address for CPU 0
-    pci_config_write_dword(bus, dev, func, cap + 4, 0xFEE0_0000);
+    // Message Address: real BSP APIC ID (not hard-coded CPU 0/APIC 0).
+    pci_config_write_dword(
+        bus, dev, func, cap + 4, msi_message_address(destination_apic_id()),
+    );
     if is_64bit {
         pci_config_write_dword(bus, dev, func, cap + 8, 0);
     }
@@ -132,10 +144,10 @@ fn configure_msi_direct(bus: u8, dev: u8, func: u8, cap: u8, vector: u8) {
 /// Returns immediately — `pci.nem` acks asynchronously with EVENT_MSI_CONFIGURED.
 fn configure_msi_via_eventbus(bus: u8, dev: u8, func: u8, cap: u8, vector: u8) {
     // data0: [63:32] = vector, [31:0] = packed BDF
-    // data1: [7:0]   = cap_offset
+    // data1: [7:0] = cap_offset, [15:8] = destination APIC ID
     let packed_bdf = pack_bdf(bus, dev, func);
     let data0: u64 = ((vector as u64) << 32) | (packed_bdf as u64);
-    let data1: u64 = cap as u64;
+    let data1: u64 = (cap as u64) | (((destination_apic_id() & 0xFF) as u64) << 8);
 
     let _ = crate::eventbus::EVENT_BUS.push_event(
         crate::eventbus::EVENT_MSI_CONFIGURE,
@@ -218,7 +230,8 @@ pub fn configure_msix_entry(
         // field through the HAL MMIO abstraction.
         let entry = entry_addr as *mut MsixTableEntry;
         crate::hal::mmio::write32(
-            core::ptr::addr_of_mut!((*entry).msg_addr_low) as usize, 0xFEE0_0000);
+            core::ptr::addr_of_mut!((*entry).msg_addr_low) as usize,
+            msi_message_address(destination_apic_id()));
         crate::hal::mmio::write32(
             core::ptr::addr_of_mut!((*entry).msg_addr_high) as usize, 0);
         crate::hal::mmio::write32(
@@ -434,6 +447,7 @@ pub fn register_msi_tests() {
     use crate::test_case;
     use crate::test_eq;
     use crate::test_true;
+    use crate::arch::x64::cpu_local;
 
     // The allocator must never hand out the syscall gate (0x80) or an IPI
     // vector (0xF0-0xF2): those have fixed IDT handlers and a device MSI on
@@ -457,6 +471,16 @@ pub fn register_msi_tests() {
 
     // Register -> dispatch -> unregister round trip through the (now IRQ-safe)
     // handler table.
+    test_case!("msi_message_address_uses_real_apic_id", {
+        let bsp = destination_apic_id();
+        let addr = msi_message_address(bsp);
+        test_eq!(addr & 0xFEE0_0000, 0xFEE0_0000);
+        test_eq!((addr >> 12) & 0xFF, bsp & 0xFF);
+        test_eq!(cpu_local::apic_id(0), Some(bsp));
+        // Encodes arbitrary physical IDs, e.g. 0x12.
+        test_eq!((msi_message_address(0x12) >> 12) & 0xFF, 0x12);
+    });
+
     test_case!("msi_register_dispatch_unregister", {
         static CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         fn handler(_v: u8) {

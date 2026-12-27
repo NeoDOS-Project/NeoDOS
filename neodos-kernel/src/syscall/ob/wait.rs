@@ -112,9 +112,7 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
             crate::hal::without_interrupts(|| {
                 let s = crate::scheduler::current_scheduler();
                 let mut lock = s.lock();
-                    crate::serial_println!("[OB_WAIT] entry object_type={:?} native_id={} pid_param={}", obj.obj_type, obj.native_id, pid);
                     let already_dead = lock.find_eprocess(pid).is_none_or(|ep| ep.thread_count == 0);
-                    crate::serial_println!("[OB_WAIT] pid={} already_dead={} thread_count={} found={}", pid, already_dead, lock.find_eprocess(pid).map(|ep| ep.thread_count).unwrap_or(999), lock.find_eprocess(pid).is_some());
                     if already_dead {
                     drop(lock);
                     crate::scheduler::cleanup_terminated_process(pid);
@@ -125,8 +123,7 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
                     // the parent, otherwise the child is never schedulable.
                     let activated = lock.activate_suspended_process(pid);
                     if activated {
-                        crate::serial_println!(
-                            "[OB_WAIT] activated child pid={} before blocking parent pid={}",
+                        kdebug!(LogSubsys::Object, "activated child pid={} before blocking parent pid={}",
                             pid, lock.current_pid());
                     }
                     // NOTE: the foreground process is *not* inferred from the
@@ -137,18 +134,20 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
                     // Atomically check-and-block: we hold the lock so the child
                     // cannot exit (modify thread_count) between check and block.
                     if let Some(k) = lock.current_kthread_mut() {
-                        crate::kwait::prepare_waiter(
-                            k,
-                            timeout_result,
-                            deadline,
-                        );
-                        if deadline != 0 {
-                            crate::kwait::register_deadline(reason.encode_magic(), deadline);
+                        if k.state != ThreadState::Terminated {
+                            crate::kwait::prepare_waiter(
+                                k,
+                                timeout_result,
+                                deadline,
+                            );
+                            if deadline != 0 {
+                                crate::kwait::register_deadline(reason.encode_magic(), deadline);
+                            }
+                            crate::scheduler::Scheduler::remove_from_run_queue(k);
+                            let magic = reason.encode_magic();
+                            k.state = ThreadState::Blocked { waiting_for: magic };
+                            k.waiting_for = Some(magic);
                         }
-                        crate::scheduler::Scheduler::remove_from_run_queue(k);
-                        let magic = reason.encode_magic();
-                        k.state = ThreadState::Blocked { waiting_for: magic };
-                        k.waiting_for = Some(magic);
                     }
                     crate::syscall::set_need_resched();
                 }

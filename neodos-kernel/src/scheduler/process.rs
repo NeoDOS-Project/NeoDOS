@@ -19,6 +19,7 @@ impl Eprocess {
             mmap_next: 0,
             thread_count: 0,
             exit_code: 0,
+            kill_pending: false,
             obj_id: None,
             ob_id: None,
             address_space: address_space::AddressSpace::new(),
@@ -43,6 +44,7 @@ impl Eprocess {
             mmap_next: 0,
             thread_count: 0,
             exit_code: 0,
+            kill_pending: false,
             obj_id: None,
             ob_id: None,
             address_space: address_space::AddressSpace::new(),
@@ -67,6 +69,7 @@ impl Eprocess {
             mmap_next: crate::arch::x64::paging::MMAP_BASE,
             thread_count: 1,
             exit_code: 0,
+            kill_pending: false,
             obj_id: None,
             ob_id: None,
             address_space: address_space::AddressSpace::new(),
@@ -90,10 +93,12 @@ impl Eprocess {
     /// up to a page. Returns the base or `None` on exhaustion/overlap/invalid
     /// input; the region is left untouched on failure.
     pub fn mmap_add(&mut self, mut region: MmapRegion) -> Option<u64> {
-        use crate::arch::x64::paging::{MMAP_BASE, MMAP_TOTAL_SIZE, PAGE_4K};
+        use crate::arch::x64::paging::{MMAP_BASE, MMAP_USER_SIZE, PAGE_4K};
 
         let len = mmap_len_aligned(region.len)?;
-        let window_end = MMAP_BASE.checked_add(MMAP_TOTAL_SIZE)?;
+        // Ordinary VMAs use the lower half; the upper half is reserved for
+        // per-process section views (SECTION_VIEW_BASE..).
+        let window_end = MMAP_BASE.checked_add(MMAP_USER_SIZE)?;
         let base = if region.base == 0 {
             let next = self.mmap_next.max(MMAP_BASE);
             next.checked_add(PAGE_4K - 1)? & !(PAGE_4K - 1)

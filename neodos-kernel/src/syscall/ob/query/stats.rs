@@ -51,7 +51,7 @@ static mut THREAD_STATS_STAGING: [ThreadStatsEntry; THREAD_STATS_MAX] = [
 ///
 /// `online` is supplied by the caller (derived from `cpu_local::cpu_count()`),
 /// so this function never invents an online state.
-fn read_cpu_stats(cpu: u32, online: bool, total: u32) -> CpuStatsEntry {
+fn read_cpu_stats(cpu: u32, online: bool, _total: u32) -> CpuStatsEntry {
     use crate::arch::x64::cpu_local::{
         KPRCB_PAGES, OFFSET_CPU_ID, OFFSET_APIC_ID, OFFSET_INTERRUPT_COUNT,
         OFFSET_CONTEXT_SWITCH_COUNT, OFFSET_TIMER_TICK_COUNT,
@@ -74,7 +74,7 @@ fn read_cpu_stats(cpu: u32, online: bool, total: u32) -> CpuStatsEntry {
             timer_tick_count: 0,
             cpu_id: cpu,
             apic_id: 0,
-            online: (online && cpu < total) as u8,
+            online: online as u8,
             _pad: [0; 7],
         };
     }
@@ -94,7 +94,7 @@ fn read_cpu_stats(cpu: u32, online: bool, total: u32) -> CpuStatsEntry {
             // index == cpu_id or cpu_id == apic_id.
             cpu_id: core::ptr::read_volatile((addr + OFFSET_CPU_ID as u64) as *const u32),
             apic_id: core::ptr::read_volatile((addr + OFFSET_APIC_ID as u64) as *const u32),
-            online: (online && cpu < total) as u8,
+            online: online as u8,
             _pad: [0; 7],
         }
     }
@@ -110,10 +110,16 @@ fn build_cpu_stats(buf_size: usize) -> Result<alloc::vec::Vec<u8>, SyscallError>
         return Err(SyscallError::Inval);
     }
 
-    // NeoDOS brings CPUs online sequentially and `cpu_count()` returns the
-    // highest online CPU id + 1, so `0..total` is exactly the online set.
-    let total = crate::arch::x64::cpu_local::cpu_count()
-        .clamp(1, crate::arch::x64::cpu_local::MAX_CPUS as u32);
+    // Enumerate the operational CPU bitmap (may be non-contiguous if an AP is
+    // missing); do not assume ids 0..cpu_count are all online (#950).
+    let mut online_ids = [0u32; crate::arch::x64::cpu_local::MAX_CPUS];
+    let mut total = 0u32;
+    for cpu in 0..crate::arch::x64::cpu_local::MAX_CPUS {
+        if crate::arch::x64::cpu_local::cpu_is_online(cpu) {
+            online_ids[total as usize] = cpu as u32;
+            total += 1;
+        }
+    }
     let cap = (buf_size - hdr_sz) / entry_sz;
     let returned = core::cmp::min(cap, total as usize);
 
@@ -128,8 +134,8 @@ fn build_cpu_stats(buf_size: usize) -> Result<alloc::vec::Vec<u8>, SyscallError>
         core::slice::from_raw_parts(&hdr as *const StatsHeader as *const u8, hdr_sz)
     };
     out.extend_from_slice(hdr_bytes);
-    for cpu in 0..returned {
-        let entry = read_cpu_stats(cpu as u32, true, total);
+    for i in 0..returned {
+        let entry = read_cpu_stats(online_ids[i], true, total);
         let entry_bytes = unsafe {
             core::slice::from_raw_parts(&entry as *const CpuStatsEntry as *const u8, entry_sz)
         };

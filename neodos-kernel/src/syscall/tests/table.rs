@@ -168,7 +168,7 @@ pub fn register_syscall_table_tests() {
     // ── A4.6 Integration tests ──
 
     test_case!("spawn_hello_binary_path_resolve", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let result = crate::globals::with_vfs(|vfs| {
             vfs.resolve_path("C:\\Programs\\coredir.nxe")
         });
@@ -200,7 +200,7 @@ pub fn register_syscall_table_tests() {
     });
 
     test_case!("readdir_list_root", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let entries = crate::globals::with_vfs(|vfs| {
             let (drive_idx, node) = vfs.resolve_path("C:\\")?;
             if node.mode & crate::fs::vfs::MODE_DIR == 0 {
@@ -228,7 +228,7 @@ pub fn register_syscall_table_tests() {
     });
 
     test_case!("mkdir_rmdir_roundtrip", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let test_dir = "C:\\Temp\\_A46TESTDIR";
 
         let mkdir_result = crate::globals::with_vfs(|vfs| {
@@ -253,7 +253,7 @@ pub fn register_syscall_table_tests() {
     });
 
     test_case!("unlink_file", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let test_file = "C:\\Temp\\_A46TESTFILE.TXT";
 
         let create_result = crate::globals::with_vfs(|vfs| {
@@ -273,7 +273,7 @@ pub fn register_syscall_table_tests() {
     });
 
     test_case!("rename_file", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let old_name = "C:\\Temp\\_A46RENOLD.TXT";
         let new_name = "RENEWED.TXT";
 
@@ -540,7 +540,7 @@ pub fn register_syscall_table_tests() {
     });
 
     test_case!("cow_inline_write_read", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let test_file = "C:\\Temp\\_COWINL.TST";
         let data = b"Hello NE2 COW!";
         let result = crate::globals::with_vfs(|vfs| {
@@ -562,7 +562,7 @@ pub fn register_syscall_table_tests() {
     // ═══════════════════════════════════════════════════════════════════
 
     test_case!("syscall_ob_snapshot_create", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let drive_c = crate::fs::vfs::Vfs::drive_index('C').unwrap();
         let id0 = crate::globals::with_vfs(|vfs| {
             vfs.snapshot_create(drive_c)
@@ -582,7 +582,7 @@ pub fn register_syscall_table_tests() {
     });
 
     test_case!("syscall_ob_snapshot_list", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let drive_c = crate::fs::vfs::Vfs::drive_index('C').unwrap();
         // Create two snapshots
         let _ = crate::globals::with_vfs(|vfs| {
@@ -611,7 +611,7 @@ pub fn register_syscall_table_tests() {
     });
 
     test_case!("syscall_ob_snapshot_restore", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let drive_c = crate::fs::vfs::Vfs::drive_index('C').unwrap();
         let id = crate::globals::with_vfs(|vfs| {
             vfs.snapshot_create(drive_c)
@@ -626,7 +626,7 @@ pub fn register_syscall_table_tests() {
     });
 
     test_case!("syscall_ob_snapshot_delete", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let drive_c = crate::fs::vfs::Vfs::drive_index('C').unwrap();
         let id = crate::globals::with_vfs(|vfs| vfs.snapshot_create(drive_c)).unwrap();
         // Borrar el snapshot recién creado.
@@ -638,7 +638,7 @@ pub fn register_syscall_table_tests() {
     });
 
     test_case!("syscall_ob_snapshot_extract", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let drive_c = crate::fs::vfs::Vfs::drive_index('C').unwrap();
         let src = "C:\\Temp\\_SNAP_SRC.TXT";
         let dst = "C:\\Temp\\_SNAP_OLD.TXT";
@@ -685,7 +685,7 @@ pub fn register_syscall_table_tests() {
     });
 
     test_case!("syscall_ob_snapshot_purge", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let drive_c = crate::fs::vfs::Vfs::drive_index('C').unwrap();
         let _ = crate::globals::with_vfs(|vfs| {
             vfs.snapshot_create(drive_c)
@@ -709,7 +709,7 @@ pub fn register_syscall_table_tests() {
     });
 
     test_case!("cow_extent_write_read", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let test_file = "C:\\Temp\\_COWEXT.TST";
         let data = b"This is a test for extent-based writes in NeoFS v2. The data must exceed INLINE_MAX (16 bytes) to force extent allocation.";
         let result = crate::globals::with_vfs(|vfs| {

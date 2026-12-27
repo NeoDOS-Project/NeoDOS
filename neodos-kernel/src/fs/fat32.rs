@@ -22,6 +22,7 @@ pub struct BootSector {
     pub root_cluster: u32,
     pub volume_label: [u8; 11],
     pub total_sectors_32: u32,
+    pub fs_info_sector: u16,
 }
 
 impl BootSector {
@@ -49,6 +50,7 @@ impl BootSector {
             root_cluster: u32::from_le_bytes([data[44], data[45], data[46], data[47]]),
             volume_label: data[71..82].try_into().ok()?,
             total_sectors_32: u32::from_le_bytes([data[32], data[33], data[34], data[35]]),
+            fs_info_sector: u16::from_le_bytes([data[48], data[49]]),
         })
     }
 
@@ -65,9 +67,18 @@ pub struct DirEntry {
     pub size: u32,
 }
 
+/// Direct-mapped inode metadata cache: `(inode, mode, size)`.
+///
+/// FAT32 inodes are the entry's start cluster and carry no size of their own;
+/// `stat` used to answer 0 for every file (#974). `lookup`/`readdir` fill this
+/// cache (FAT32 is read-only in this driver, so the metadata is immutable) and
+/// `stat`/`read` consult it. Inode 0 is the root directory and is never cached.
+const META_CACHE_LEN: usize = 512;
+
 pub struct Fat32Driver {
     pub boot_sector: BootSector,
     io_stack: IoStack,
+    meta_cache: [Option<(u32, u16, u32)>; META_CACHE_LEN],
 }
 
 impl Fat32Driver {
@@ -85,15 +96,53 @@ impl Fat32Driver {
                 kdebug!(LogSubsys::Fat32, "  Clusters: {} sectors, FAT: {} sectors",
                     bs.sectors_per_cluster, bs.sectors_per_fat);
                 kdebug!(LogSubsys::Fat32, "  Root cluster: {}", bs.root_cluster);
-                return Ok(Fat32Driver { boot_sector: bs, io_stack });
+                return Ok(Fat32Driver {
+                    boot_sector: bs,
+                    io_stack,
+                    meta_cache: [None; META_CACHE_LEN],
+                });
             }
         }
 
         Err(Fat32Error::NotFat32)
     }
 
+    fn cache_meta(&mut self, inode: u32, mode: u16, size: u32) {
+        if inode == 0 {
+            return;
+        }
+        self.meta_cache[inode as usize % META_CACHE_LEN] = Some((inode, mode, size));
+    }
+
+    fn cached_meta(&self, inode: u32) -> Option<(u16, u32)> {
+        if inode == 0 {
+            return None;
+        }
+        self.meta_cache[inode as usize % META_CACHE_LEN]
+            .filter(|e| e.0 == inode)
+            .map(|e| (e.1, e.2))
+    }
+
     pub(crate) fn read_sector(&self, lba: u32) -> Result<[u8; 512], Fat32Error> {
         self.io_stack.read_sector(lba as u64).map_err(|_| Fat32Error::NotFound)
+    }
+
+    /// Number of addressable data clusters (cluster numbers start at 2).
+    fn data_clusters(&self) -> u32 {
+        let data_start = self.boot_sector.data_start();
+        let sectors = self.boot_sector.total_sectors_32.saturating_sub(data_start);
+        let spc = self.boot_sector.sectors_per_cluster as u32;
+        if spc == 0 { 0 } else { sectors / spc }
+    }
+
+    /// Data cluster numbers are `2..2+data_clusters()`.
+    fn is_valid_cluster(&self, cluster: u32) -> bool {
+        cluster >= 2 && (cluster - 2) < self.data_clusters()
+    }
+
+    /// Inode 0 is the VFS root; map it to the FAT32 `root_cluster`.
+    fn inode_to_cluster(&self, inode: u32) -> u32 {
+        if inode == 0 { self.boot_sector.root_cluster } else { inode }
     }
 
     fn read_sectors(&self, lba: u32, count: u32, buf: &mut [u8]) -> Result<(), Fat32Error> {
@@ -101,7 +150,16 @@ impl Fat32Driver {
     }
 
     pub(crate) fn read_fat_entry(&self, cluster: u32) -> Result<u32, Fat32Error> {
-        let fat_start = self.boot_sector.reserved_sectors;
+        self.read_fat_entry_from(0, cluster)
+    }
+
+    /// Read an entry from a specific FAT copy (`0..num_fats`).
+    pub(crate) fn read_fat_entry_from(&self, fat: u8, cluster: u32) -> Result<u32, Fat32Error> {
+        if fat >= self.boot_sector.num_fats {
+            return Err(Fat32Error::NotFound);
+        }
+        let fat_start = self.boot_sector.reserved_sectors
+            + fat as u32 * self.boot_sector.sectors_per_fat;
         let entry_offset = cluster * 4;
         let sector_idx = entry_offset / 512;
         let offset_in_sector = (entry_offset % 512) as usize;
@@ -118,26 +176,62 @@ impl Fat32Driver {
         Ok(val & 0x0FFFFFFF)
     }
 
-    /// Write a FAT entry, preserving the top 4 reserved bits (FAT32).
+    /// Write a FAT entry to every FAT copy, preserving each copy's top four
+    /// reserved bits (FAT32). Mirrored FATs must stay identical (#1046).
     pub(crate) fn write_fat_entry(&self, cluster: u32, value: u32) -> Result<(), Fat32Error> {
-        let fat_start = self.boot_sector.reserved_sectors;
         let entry_offset = cluster * 4;
         let sector_idx = entry_offset / 512;
         let offset_in_sector = (entry_offset % 512) as usize;
 
-        let mut sector = self.read_sector(fat_start + sector_idx)?;
-        let existing = u32::from_le_bytes([
-            sector[offset_in_sector],
-            sector[offset_in_sector + 1],
-            sector[offset_in_sector + 2],
-            sector[offset_in_sector + 3],
-        ]);
-        let merged = (existing & 0xF000_0000) | (value & 0x0FFF_FFFF);
-        sector[offset_in_sector..offset_in_sector + 4].copy_from_slice(&merged.to_le_bytes());
+        for fat in 0..self.boot_sector.num_fats {
+            let fat_start = self.boot_sector.reserved_sectors
+                + fat as u32 * self.boot_sector.sectors_per_fat;
+            let mut sector = self.read_sector(fat_start + sector_idx)?;
+            let existing = u32::from_le_bytes([
+                sector[offset_in_sector],
+                sector[offset_in_sector + 1],
+                sector[offset_in_sector + 2],
+                sector[offset_in_sector + 3],
+            ]);
+            let merged = (existing & 0xF000_0000) | (value & 0x0FFF_FFFF);
+            sector[offset_in_sector..offset_in_sector + 4].copy_from_slice(&merged.to_le_bytes());
+            self.io_stack
+                .write_sector((fat_start + sector_idx) as u64, &sector)
+                .map_err(|_| Fat32Error::NotFound)?;
+        }
+        Ok(())
+    }
 
-        self.io_stack
-            .write_sector((fat_start + sector_idx) as u64, &sector)
-            .map_err(|_| Fat32Error::NotFound)
+    /// Update the FAT32 FSInfo free-cluster count and next-free hint (#1046).
+    /// Silently does nothing when the volume has no valid FSInfo sector.
+    pub(crate) fn update_fsinfo(&self, free_count: u32, next_free: u32) {
+        const FSINFO_LEAD: u32 = 0x4161_5252;
+        const FSINFO_STRUCT: u32 = 0x6141_7272;
+        const FSINFO_TRAIL: u32 = 0xAA55_0000;
+        let sector_idx = self.boot_sector.fs_info_sector;
+        if sector_idx == 0 || sector_idx as u32 >= self.boot_sector.reserved_sectors {
+            return;
+        }
+        let mut write = |idx: u32| {
+            let mut sector = match self.read_sector(idx) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            if u32::from_le_bytes([sector[0], sector[1], sector[2], sector[3]]) != FSINFO_LEAD
+                || u32::from_le_bytes([sector[484], sector[485], sector[486], sector[487]]) != FSINFO_STRUCT
+                || u32::from_le_bytes([sector[508], sector[509], sector[510], sector[511]]) != FSINFO_TRAIL
+            {
+                return;
+            }
+            sector[488..492].copy_from_slice(&free_count.to_le_bytes());
+            sector[492..496].copy_from_slice(&next_free.to_le_bytes());
+            let _ = self.io_stack.write_sector(idx as u64, &sector);
+        };
+        write(sector_idx as u32);
+        // Standard backup FSInfo sector (7) when it is inside the reserved area.
+        if self.boot_sector.reserved_sectors > 7 && sector_idx != 7 {
+            write(7);
+        }
     }
 
     fn name_to_11byte(name: &[u8]) -> [u8; 11] {
@@ -196,9 +290,20 @@ impl Fat32Driver {
     ) -> Result<DirEntry, Fat32Error> {
         let data_start = self.boot_sector.data_start();
         let sectors_per_cluster = self.boot_sector.sectors_per_cluster as u32;
-        let mut cluster = dir_cluster;
+        let mut cluster = self.inode_to_cluster(dir_cluster);
+        let max_clusters = self.data_clusters().max(1);
+        let mut visited = 0u32;
 
         loop {
+            if !self.is_valid_cluster(cluster) {
+                return Err(Fat32Error::NotFound);
+            }
+            visited += 1;
+            if visited > max_clusters {
+                // Corrupt/cyclic FAT chain: stop instead of spinning with the
+                // VFS lock held (#1003).
+                return Err(Fat32Error::NotFound);
+            }
             let lba = data_start + (cluster - 2) * sectors_per_cluster;
 
             for i in 0..sectors_per_cluster {
@@ -281,8 +386,17 @@ impl Fat32Driver {
         let data_start = self.boot_sector.data_start();
         let sectors_per_cluster = self.boot_sector.sectors_per_cluster as u32;
         let mut cluster = dir_entry.cluster;
+        let max_clusters = self.data_clusters().max(1);
+        let mut visited = 0u32;
 
         loop {
+            if !self.is_valid_cluster(cluster) {
+                return Err(Fat32Error::NotFound);
+            }
+            visited += 1;
+            if visited > max_clusters {
+                return Err(Fat32Error::NotFound);
+            }
             let lba = data_start + (cluster - 2) * sectors_per_cluster;
 
             for i in 0..sectors_per_cluster {
@@ -345,14 +459,28 @@ impl Fat32Driver {
         start_cluster: u32,
         buf: &mut [u8],
     ) -> Result<usize, Fat32Error> {
+        // Inode 0 is the root directory, not a readable file; empty files also
+        // carry cluster 0. Neither has file data to copy.
+        if start_cluster == 0 {
+            return Ok(0);
+        }
         let data_start = self.boot_sector.data_start();
         let sectors_per_cluster = self.boot_sector.sectors_per_cluster as u32;
         let mut cluster = start_cluster;
         let mut offset = 0;
+        let max_clusters = self.data_clusters().max(1);
+        let mut visited = 0u32;
         // Max sectors per AHCI command bounded by DMA_BUF_SIZE (4096 bytes = 8 sectors)
         const MAX_BATCH: u32 = 8;
 
         loop {
+            if !self.is_valid_cluster(cluster) {
+                return Err(Fat32Error::NotFound);
+            }
+            visited += 1;
+            if visited > max_clusters {
+                return Err(Fat32Error::NotFound);
+            }
             let lba = data_start + (cluster - 2) * sectors_per_cluster;
 
             let mut batch_offset = 0u32;
@@ -361,12 +489,24 @@ impl Fat32Driver {
                     return Ok(offset);
                 }
                 let remaining = sectors_per_cluster - batch_offset;
-                let batch = remaining.min(MAX_BATCH);
-                let bytes = (batch as usize) * 512;
-                let copy_end = bytes.min(buf.len() - offset);
-                self.read_sectors(lba + batch_offset, batch, &mut buf[offset..offset + copy_end])?;
-                offset += copy_end;
-                batch_offset += batch;
+                let available = buf.len() - offset;
+                // #965: only request sectors that fit in the caller's slice.
+                let full_sectors = (available / 512) as u32;
+                let batch = remaining.min(MAX_BATCH).min(full_sectors);
+                if batch == 0 {
+                    // Partial tail: bounce one sector and copy only what fits.
+                    let mut bounce = [0u8; 512];
+                    self.read_sectors(lba + batch_offset, 1, &mut bounce)?;
+                    let n = available.min(512);
+                    buf[offset..offset + n].copy_from_slice(&bounce[..n]);
+                    offset += n;
+                    batch_offset += 1;
+                } else {
+                    let bytes = (batch as usize) * 512;
+                    self.read_sectors(lba + batch_offset, batch, &mut buf[offset..offset + bytes])?;
+                    offset += bytes;
+                    batch_offset += batch;
+                }
             }
 
             let next = self.read_fat_entry(cluster)?;
@@ -389,7 +529,8 @@ impl Fat32Driver {
         if entry.is_directory {
             return Err(Fat32Error::IsDirectory);
         }
-        self.read_file_by_cluster(entry.cluster, buf)
+        let n = self.read_file_by_cluster(entry.cluster, buf)?;
+        Ok(n.min(entry.size as usize))
     }
 
     pub fn read_file_by_path(&self, path: &str, buf: &mut [u8]) -> Result<usize, Fat32Error> {
@@ -397,7 +538,8 @@ impl Fat32Driver {
         if entry.is_directory {
             return Err(Fat32Error::IsDirectory);
         }
-        self.read_file_by_cluster(entry.cluster, buf)
+        let n = self.read_file_by_cluster(entry.cluster, buf)?;
+        Ok(n.min(entry.size as usize))
     }
 }
 
@@ -415,12 +557,16 @@ impl From<Fat32Error> for VfsError {
 }
 
 impl FileSystem for Fat32Driver {
-    fn read(&mut self, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+    fn read(&self, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         crate::serial_println!("[FAT32_READ] alloc {} bytes", buf.len() + offset as usize);
         let mut temp_buf = alloc::vec![0u8; buf.len() + offset as usize];
         crate::serial_println!("[FAT32_READ] alloc OK, read_file_by_cluster inode={}", inode);
-        let read = self.read_file_by_cluster(inode, &mut temp_buf)?;
-
+        let mut read = self.read_file_by_cluster(inode, &mut temp_buf)?;
+        // The cluster chain is rounded up to whole clusters; never report or
+        // copy the padding beyond the directory entry's size (#974).
+        if let Some((_, size)) = self.cached_meta(inode) {
+            read = read.min(size as usize);
+        }
 
         if offset as usize >= read {
             return Ok(0);
@@ -440,10 +586,12 @@ impl FileSystem for Fat32Driver {
     fn lookup(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {
         let name_11 = Self::name_to_11byte(name.as_bytes());
         let entry = self.find_entry_in_directory(dir_inode, &name_11)?;
+        let mode = if entry.is_directory { MODE_DIR } else { MODE_FILE };
+        self.cache_meta(entry.cluster, mode, entry.size);
 
         Ok(VfsNode {
             inode: entry.cluster,
-            mode: if entry.is_directory { MODE_DIR } else { MODE_FILE },
+            mode,
             size: entry.size,
         })
     }
@@ -451,10 +599,19 @@ impl FileSystem for Fat32Driver {
     fn readdir(&mut self, dir_inode: u32, index: usize) -> Result<Option<VfsDirEntry>, VfsError> {
         let data_start = self.boot_sector.data_start();
         let sectors_per_cluster = self.boot_sector.sectors_per_cluster as u32;
-        let mut cluster = dir_inode;
+        let mut cluster = self.inode_to_cluster(dir_inode);
+        let max_clusters = self.data_clusters().max(1);
+        let mut visited = 0u32;
         let mut current_idx = 0;
 
         loop {
+            if !self.is_valid_cluster(cluster) {
+                return Err(VfsError::NotFound);
+            }
+            visited += 1;
+            if visited > max_clusters {
+                return Err(VfsError::NotFound);
+            }
             let lba = data_start + (cluster - 2) * sectors_per_cluster;
 
             for i in 0..sectors_per_cluster {
@@ -487,11 +644,13 @@ impl FileSystem for Fat32Driver {
                             }
                         }
 
+                        let mode = if entry.is_directory { MODE_DIR } else { MODE_FILE };
+                        self.cache_meta(entry.cluster, mode, entry.size);
                         return Ok(Some(VfsDirEntry {
                             name,
                             node: VfsNode {
                                 inode: entry.cluster,
-                                mode: if entry.is_directory { MODE_DIR } else { MODE_FILE },
+                                mode,
                                 size: entry.size,
                             }
                         }));
@@ -518,7 +677,7 @@ impl FileSystem for Fat32Driver {
         Err(VfsError::PermissionDenied)
     }
 
-    fn stat(&mut self, inode: u32) -> Result<VfsNode, VfsError> {
+    fn stat(&self, inode: u32) -> Result<VfsNode, VfsError> {
         if inode == 0 || inode == self.boot_sector.root_cluster {
             return Ok(VfsNode {
                 inode: self.boot_sector.root_cluster,
@@ -526,10 +685,14 @@ impl FileSystem for Fat32Driver {
                 size: 0,
             });
         }
+        // Metadata comes from the directory entry cached by `lookup`/`readdir`.
+        // Without it we cannot know the size; report an empty file rather than
+        // a fabricated one, but every VFS path resolves through those calls.
+        let (mode, size) = self.cached_meta(inode).unwrap_or((MODE_FILE, 0));
         Ok(VfsNode {
             inode,
-            mode: MODE_FILE,
-            size: 0,
+            mode,
+            size,
         })
     }
 

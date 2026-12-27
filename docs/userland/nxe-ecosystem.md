@@ -423,7 +423,7 @@ Commands:
 ### 6.7 nxesig — Ed25519 signing (host tool)
 
 ```text
-nxesig sign   <file.nxe> [--output <file>] [--key <hex-seed> | --key-file <path>]
+nxesig sign   <file.nxe> [--output <file>] (--key <hex-seed> | --key-file <path> | --dev-key)
 nxesig verify <file.nxe> [--key <hex-pubkey>]...
 nxesig info   <file.nxe>
 nxesig keygen [--seed <hex-seed>]
@@ -431,6 +431,8 @@ nxesig keygen [--seed <hex-seed>]
 
 Appends or rewrites the `NEM_SIGNATURE` TLV in `.note.neodos` and signs the
 file; the kernel verifies it before execution under the Registry policy.
+`sign` requires an explicit key (`--dev-key` opts into the public development
+seed); `keygen` without `--seed` draws fresh OS randomness.
 See [`docs/security/nxe-signatures.md`](../security/nxe-signatures.md).
 
 **Location:** `tools/nxesig/` — host tool.

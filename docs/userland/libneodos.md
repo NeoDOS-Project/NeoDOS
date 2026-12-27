@@ -115,17 +115,22 @@ All three implement `core::fmt::Write` for use with `write!`/`writeln!`. Stack-b
 ### FS (`src/fs.rs`)
 
 ```rust
-pub struct File { fd: u64 }
+pub struct File { /* fd: u8, closed: bool */ }
 
 impl File {
-    pub fn open(path: &str) -> Result<File, i64>;   // ob_open → fd
-    pub fn read(&self, buf: &mut [u8]) -> Result<usize, i64>;  // ob_query_info ReadContent
-    pub fn write(&self, buf: &[u8]) -> Result<usize, i64>;     // ob_set_info WriteContent
-    pub fn close(&self);                                       // ob_close
+    pub fn open(path: &str) -> Result<File, i64>;   // ob_open RW, read-only fallback
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, i64>;  // ob_query_info ReadContent
+    pub fn write(&mut self, buf: &[u8]) -> Result<usize, i64>;     // ob_set_info WriteContent
+    pub fn seek(&mut self, offset: i64, whence: u8) -> Result<u64, i64>;
+    pub fn close(self);                                          // explicit close
 }
+impl Drop for File { /* closes the fd */ }
 ```
 
-Wraps the Ob API for file access. `File::open` calls `ob_open` to get a handle, then stores the fd. Read/write call `ob_query_info(ReadContent)` / `ob_set_info(WriteContent)` respectively.
+Wraps the Ob API for file access. `File::open` requests read-write and falls
+back to read-only when the file/token has no write access (#1017); a `write`
+on the read-only fallback returns `EPERM`. `File` closes its handle on `close()`
+or when dropped (#1036), so a loop of opens does not exhaust the handle table.
 
 ### Mem (`src/mem.rs`)
 

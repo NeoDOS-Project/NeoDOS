@@ -10,6 +10,18 @@ gpt_padding_mb = 12
 pack_locale_catalogs = false
 kernel_target = "x86_64-unknown-none"
 bootloader_target = "x86_64-unknown-uefi"
+# Binaries packed into /NeoDOS/System. Every other discovered userbin `.nxe`
+# goes to /NeoDOS/System/Tools automatically, so adding a new tool does not
+# require touching NeoDev.
+system_bins = [
+    "neoshell", "neoinit", "cmdtest", "cd", "corehelp",
+    "datetime", "neomem", "echo", "label",
+    "coretype", "corecls", "corecopy", "coredel",
+    "coreren", "coremd", "corerd", "drives", "ps", "coredir",
+    "poweroff", "colors", "neokey",
+    "nxres", "nxlocale", "nxverify", "neoget", "ping", "hostname", "neologon",
+    "who", "logoff", "neodisk",
+]
 
 [vm]
 backend = "virtualbox"

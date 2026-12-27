@@ -129,11 +129,14 @@ const NEM_LOAD_ARG: &[u8] = b"NEMLOAD";
 /// With the window reserved in the buddy allocator this cannot corrupt kernel
 /// page tables or heap objects; the guest must survive and see its pattern.
 const USERWIN_ARG: &[u8] = b"USERWIN";
-const USERWIN_START: u64 = 0x023F_C000; // USER_LIMIT (0x2400000) - 16 KiB
 
 /// Ring 3 probe for #816: creating through `/` or a drive-relative path must
 /// still authorize the parent directory.
 const PATHSLASH_ARG: &[u8] = b"PATHSLASH";
+const FILETEST_ARG: &[u8] = b"FILETEST";
+const SUBST_ARG: &[u8] = b"SUBSTTEST";
+const ASYNC_ARG: &[u8] = b"ASYNCTEST";
+const STORAGE_ARG: &[u8] = b"STORAGETEST";
 
 /// Ring 3 probe for the trust store (#786): public read for everyone, writes
 /// only for administrators/SYSTEM, and a clean import/delete round-trip.
@@ -633,7 +636,9 @@ fn run_pathslash_probe() -> u32 {
         "C:__slash_probe",
     ] {
         match syscall::ob_file_create(path) {
-            Err(e) if e == EPERM => {}
+            // VFS DACL denials report EACCES; keep accepting EPERM so the
+            // probe does not depend on the old errno (#44).
+            Err(e) if e == EPERM || e == syscall::EACCES => {}
             Ok(fd) => {
                 let _ = syscall::ob_file_delete(fd);
                 write_str(b"[PATHSLASH] FAIL created in protected parent\r\n");
@@ -712,9 +717,26 @@ fn run_privset_probe() -> u32 {
 
 fn run_user_window_probe() -> u32 {
     write_str(b"[USERWIN] start\r\n");
+    // Per-process address spaces no longer expose a global USER window.  The
+    // probe validates a private 16 KiB anonymous mapping instead (and unmaps
+    // it before exiting so address-space teardown is exercised too).
+    let len = 4u64 * 0x1000;
+    let base = match syscall::sys_mmap(
+        0,
+        len,
+        mem::PROT_READ | mem::PROT_WRITE,
+        mem::MAP_ANONYMOUS,
+        0,
+    ) {
+        Ok(b) if b != 0 => b,
+        _ => {
+            write_str(b"[USERWIN] FAIL could not mmap private window\r\n");
+            return 1;
+        }
+    };
     let mut ok = true;
     for page in 0..4u64 {
-        let addr = (USERWIN_START + page * 0x1000) as *mut u8;
+        let addr = (base + page * 0x1000) as *mut u8;
         unsafe {
             core::ptr::write_bytes(addr, 0xA5, 0x1000);
             let mut off = 0usize;
@@ -727,8 +749,9 @@ fn run_user_window_probe() -> u32 {
             }
         }
     }
+    let _ = syscall::sys_munmap(base, len);
     if ok {
-        write_str(b"[USERWIN] PASS wrote 16 KiB inside user window\r\n");
+        write_str(b"[USERWIN] PASS wrote 16 KiB inside private mapping\r\n");
         0
     } else {
         write_str(b"[USERWIN] FAIL pattern mismatch\r\n");
@@ -1515,6 +1538,378 @@ fn run_i18n_probe() -> u32 {
     0
 }
 
+fn run_file_probe() -> u32 {
+    use libneodos::fs::File;
+
+    write_str(b"[FILE] start\r\n");
+    let path = "C:\\Users\\NeoDOS\\FTEST.TXT";
+    // Create/truncate once and keep this handle for the final delete.
+    let create_fd = match libneodos::syscall::ob_file_create(path) {
+        Ok(fd) => fd,
+        Err(_) => {
+            write_str(b"[FILE] FAIL create\r\n");
+            return 1;
+        }
+    };
+    write_str(b"[FILE] created\r\n");
+
+    // #1017: File::open must be writable for a writable file.
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => {
+            write_str(b"[FILE] FAIL open-rw\r\n");
+            return 1;
+        }
+    };
+    write_str(b"[FILE] opened\r\n");
+    write_str(b"[FILE] writing\r\n");
+    let wrote = file.write(b"abc");
+    write_str(b"[FILE] wrote\r\n");
+    if wrote.ok() != Some(3) {
+        write_str(b"[FILE] FAIL write\r\n");
+        return 1;
+    }
+    write_str(b"[FILE] seeking\r\n");
+    let seeked = file.seek(0, 0);
+    write_str(b"[FILE] seeked\r\n");
+    if seeked.is_err() {
+        write_str(b"[FILE] FAIL seek\r\n");
+        return 1;
+    }
+    let mut buf = [0u8; 3];
+    let read = file.read(&mut buf);
+    write_str(b"[FILE] readed\r\n");
+    if read.ok() != Some(3) || &buf != b"abc" {
+        write_str(b"[FILE] FAIL readback\r\n");
+        return 1;
+    }
+
+    // #946: an unaligned multi-block read through FileSeek must return the
+    // real file bytes, not data shifted by the offset inside the first block.
+    let mut big = alloc::vec![0u8; 5000];
+    for (i, b) in big.iter_mut().enumerate() {
+        *b = (i & 0xFF) as u8;
+    }
+    if file.seek(0, 0).is_err() || file.write(&big).ok() != Some(big.len()) {
+        write_str(b"[FILE] FAIL multiblock-write\r\n");
+        return 1;
+    }
+    if file.seek(100, 0).is_err() {
+        write_str(b"[FILE] FAIL multiblock-seek\r\n");
+        return 1;
+    }
+    let mut got = alloc::vec![0u8; 4096];
+    if file.read(&mut got).ok() != Some(4096) {
+        write_str(b"[FILE] FAIL multiblock-read\r\n");
+        return 1;
+    }
+    for i in 0..got.len() {
+        if got[i] != ((i + 100) & 0xFF) as u8 {
+            write_str(b"[FILE] FAIL multiblock-data\r\n");
+            return 1;
+        }
+    }
+    write_str(b"[FILE] PASS multiblock\r\n");
+
+    // #80: extended attributes through the Ob API.
+    if syscall::ob_set_xattr(create_fd, "user.probe", b"v").is_err() {
+        write_str(b"[FILE] FAIL xattr-set\r\n");
+        return 1;
+    }
+    let mut xbuf = [0u8; 8];
+    if syscall::ob_get_xattr(create_fd, "user.probe", &mut xbuf).ok() != Some(1)
+        || xbuf[0] != b'v'
+    {
+        write_str(b"[FILE] FAIL xattr-get\r\n");
+        return 1;
+    }
+    let mut xlist = [0u8; 64];
+    if syscall::ob_list_xattr(create_fd, &mut xlist).is_err() {
+        write_str(b"[FILE] FAIL xattr-list\r\n");
+        return 1;
+    }
+    if syscall::ob_remove_xattr(create_fd, "user.probe").is_err()
+        || syscall::ob_get_xattr(create_fd, "user.probe", &mut xbuf).is_ok()
+    {
+        write_str(b"[FILE] FAIL xattr-remove\r\n");
+        return 1;
+    }
+    write_str(b"[FILE] PASS xattr\r\n");
+    drop(file);
+
+    // #1017: a read-only system file opens via the fallback and rejects writes.
+    match File::open("C:\\NeoDOS\\System\\config\\SYSTEM.hiv") {
+        Ok(mut ro) => {
+            if ro.write(b"x").is_ok() {
+                write_str(b"[FILE] FAIL readonly-write\r\n");
+                return 1;
+            }
+        }
+        Err(_) => {
+            write_str(b"[FILE] FAIL readonly-open\r\n");
+            return 1;
+        }
+    }
+
+    let _ = libneodos::syscall::ob_file_delete(create_fd);
+    write_str(b"[FILE] PASS open/write/read/drop/readonly\r\n");
+    0
+}
+
+fn run_subst_probe() -> u32 {
+    const PATH: &str = "X:\\Users\\NeoDOS\\SUBST.TXT";
+    write_str(b"[SUBST] start\r\n");
+    if syscall::ob_dos_device_map(b'X', "C:").is_err() {
+        write_str(b"[SUBST] FAIL map\r\n");
+        return 1;
+    }
+
+    let create_fd = match syscall::ob_file_create(PATH) {
+        Ok(fd) => fd,
+        Err(_) => {
+            let _ = syscall::ob_dos_device_delete(b'X');
+            write_str(b"[SUBST] FAIL create-through-alias\r\n");
+            return 1;
+        }
+    };
+    let mut ok = true;
+    match libneodos::fs::File::open(PATH) {
+        Ok(mut file) => {
+            if file.write(b"subst").ok() != Some(5) || file.seek(0, 0).is_err() {
+                ok = false;
+            }
+            let mut buf = [0u8; 5];
+            if ok && (file.read(&mut buf).ok() != Some(5) || &buf != b"subst") {
+                ok = false;
+            }
+        }
+        Err(_) => {
+            write_str(b"[SUBST] open failed\r\n");
+            ok = false;
+        }
+    }
+    let _ = syscall::ob_file_delete(create_fd);
+    if !ok {
+        let _ = syscall::ob_dos_device_delete(b'X');
+        write_str(b"[SUBST] FAIL io-through-alias\r\n");
+        return 1;
+    }
+
+    if syscall::ob_dos_device_delete(b'X').is_err() {
+        write_str(b"[SUBST] FAIL unmap\r\n");
+        return 1;
+    }
+    if syscall::ob_file_create(PATH).is_ok() {
+        write_str(b"[SUBST] FAIL alias-still-active\r\n");
+        return 1;
+    }
+
+    write_str(b"[SUBST] PASS map/write/read/unmap\r\n");
+    0
+}
+
+fn run_async_probe() -> u32 {
+    const PATH: &str = "C:\\Users\\NeoDOS\\AIO.TXT";
+    write_str(b"[AIO] start\r\n");
+    let fd = match syscall::ob_file_create(PATH) {
+        Ok(fd) => fd,
+        Err(_) => {
+            write_str(b"[AIO] FAIL create\r\n");
+            return 1;
+        }
+    };
+
+    let mut out = [0u8; 64];
+    let poll = |id: u64, out: &mut [u8; 64]| -> Option<(i32, usize)> {
+        for _ in 0..4000 {
+            match syscall::ob_io_completion(fd, id, out) {
+                Ok(r) => return Some(r),
+                Err(e) if e == syscall::EAGAIN => {
+                    syscall::sys_yield();
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    };
+
+    let id = match syscall::ob_async_write(fd, 0, b"aio", 1) {
+        Ok(id) => id,
+        Err(_) => {
+            let _ = syscall::ob_file_delete(fd);
+            write_str(b"[AIO] FAIL enqueue-write\r\n");
+            return 1;
+        }
+    };
+    if poll(id, &mut out) != Some((0, 3)) {
+        let _ = syscall::ob_file_delete(fd);
+        write_str(b"[AIO] FAIL write-completion\r\n");
+        return 1;
+    }
+
+    let id = match syscall::ob_async_read(fd, 0, 3, 0) {
+        Ok(id) => id,
+        Err(_) => {
+            let _ = syscall::ob_file_delete(fd);
+            write_str(b"[AIO] FAIL enqueue-read\r\n");
+            return 1;
+        }
+    };
+    if poll(id, &mut out) != Some((0, 3)) || &out[..3] != b"aio" {
+        let _ = syscall::ob_file_delete(fd);
+        write_str(b"[AIO] FAIL read-completion\r\n");
+        return 1;
+    }
+
+    let _ = syscall::ob_file_delete(fd);
+    write_str(b"[AIO] PASS async write/read/completion\r\n");
+    0
+}
+
+fn run_storage_probe() -> u32 {
+    use syscall::{StorageDisk, StorageMount, StoragePartition, StorageVolume};
+    write_str(b"[STORAGE] start\r\n");
+    let fd = match syscall::sys_ob_open("\\Global\\Info\\Storage", syscall::ob_access::READ) {
+        Ok(fd) => fd,
+        Err(_) => {
+            write_str(b"[STORAGE] FAIL open\r\n");
+            return 1;
+        }
+    };
+
+    let mut disks = [StorageDisk {
+        version: 0, size: 0, index: 0, sector_size: 0, num_sectors: 0,
+        name_len: 0, name: [0; 31], _pad: [0; 7],
+    }; 4];
+    if syscall::storage_list_disks(fd, &mut disks).unwrap_or(0) < 1 {
+        let _ = syscall::sys_close(fd);
+        write_str(b"[STORAGE] FAIL disks\r\n");
+        return 1;
+    }
+
+    let mut parts = [StoragePartition {
+        version: 0, size: 0, disk: 0, number: 0, base_lba: 0, sector_count: 0,
+        type_guid: [0; 16], unique_guid: [0; 16], attributes: 0, name: [0; 72],
+    }; 8];
+    if syscall::storage_list_partitions(fd, 0, &mut parts).unwrap_or(0) < 1 {
+        let _ = syscall::sys_close(fd);
+        write_str(b"[STORAGE] FAIL partitions\r\n");
+        return 1;
+    }
+
+    let mut vols = [StorageVolume {
+        version: 0, size: 0, disk: 0, partition: 0, letter: 0, _pad0: [0; 3],
+        fs_type: [0; 8], label_len: 0, label: [0; 31], total_sectors: 0, _pad1: [0; 4],
+    }; 8];
+    if syscall::storage_list_volumes(fd, &mut vols).unwrap_or(0) < 1 {
+        let _ = syscall::sys_close(fd);
+        write_str(b"[STORAGE] FAIL volumes\r\n");
+        return 1;
+    }
+
+    let mut mounts = [StorageMount {
+        version: 0, size: 0, letter: 0, _pad0: [0; 3], fs_type: [0; 8],
+        device_len: 0, device: [0; 63], _pad1: [0; 4],
+    }; 8];
+    if syscall::storage_list_mounts(fd, &mut mounts).unwrap_or(0) < 1 {
+        let _ = syscall::sys_close(fd);
+        write_str(b"[STORAGE] FAIL mounts\r\n");
+        return 1;
+    }
+
+    let _ = syscall::sys_close(fd);
+    write_str(b"[STORAGE] PASS disks/partitions/volumes/mounts\r\n");
+    0
+}
+
+/// #945: SMP remote-termination probe.
+///
+/// `SMPKILL` creates a Ring-3 victim (`cmdtest KILLSPIN`) that spins without
+/// syscalls, yields until the child is scheduled (ObWait activates it), then
+/// terminates it through `ObSetInfo(ProcessTerminate)` and verifies that the
+/// process object signals completion. Works on SMP>=2 (victim can run on a
+/// different CPU); on 1 CPU it still exercises the non-running kill path.
+const SMP_KILL_ARG: &[u8] = b"SMPKILL";
+const KILL_SPIN_ARG: &[u8] = b"KILLSPIN";
+
+fn run_kill_spin_victim() -> u32 {
+    write_str(b"[KILLSPIN] victim running pid=");
+    write_i64(syscall::sys_getpid() as i64);
+    write_str(b"\r\n");
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn run_smp_kill_probe() -> u32 {
+    write_str(b"[SMPKILL] start\r\n");
+    const VICTIM_PATH: &str = "\\Global\\FileSystem\\C:\\Programs\\cmdtest.nxe";
+    let attrs = 0xFFu64 | (0xFFu64 << 8) | (0xFFu64 << 16);
+    libneodos::args::write_args(KILL_SPIN_ARG);
+    let fd = match syscall::sys_ob_create(
+        VICTIM_PATH,
+        syscall::ob_type::PROCESS,
+        None,
+        attrs,
+    ) {
+        Ok(fd) => fd,
+        Err(e) => {
+            libneodos::args::write_args(b"");
+            write_str(b"[SMPKILL] FAIL create error ");
+            write_i64(e);
+            write_str(b"\r\n");
+            return 1;
+        }
+    };
+    libneodos::args::write_args(b"");
+    // ObWait is the hand-off that activates the suspended child. The timeout
+    // must expire while the victim keeps spinning in Ring 3.
+    match syscall::sys_ob_wait_timeout(fd, 50) {
+        Err(e) if e == syscall::ETIMEDOUT => {}
+        Err(e) => {
+            write_str(b"[SMPKILL] FAIL activation wait error ");
+            write_i64(e);
+            write_str(b"\r\n");
+            let _ = syscall::sys_close(fd);
+            return 1;
+        }
+        Ok(()) => {
+            write_str(b"[SMPKILL] FAIL victim exited before terminate\r\n");
+            let _ = syscall::sys_close(fd);
+            return 1;
+        }
+    }
+    // Give the scheduler a chance to run the victim on another CPU.
+    for _ in 0..4 {
+        syscall::sys_yield();
+    }
+    if let Err(e) = syscall::sys_ob_set_info(
+        fd,
+        syscall::ObSetInfoClass::ProcessTerminate,
+        &[],
+    ) {
+        write_str(b"[SMPKILL] FAIL ProcessTerminate error ");
+        write_i64(e);
+        write_str(b"\r\n");
+        let _ = syscall::sys_close(fd);
+        return 1;
+    }
+    match syscall::sys_ob_wait_timeout(fd, 2000) {
+        Ok(()) => {
+            let _ = syscall::sys_close(fd);
+            write_str(b"[SMPKILL] PASS remote Ring-3 victim terminated\r\n");
+            0
+        }
+        Err(e) => {
+            write_str(b"[SMPKILL] FAIL victim did not finish: ");
+            write_i64(e);
+            write_str(b"\r\n");
+            let _ = syscall::sys_close(fd);
+            1
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
@@ -1526,6 +1921,12 @@ pub extern "C" fn _start() -> ! {
 
     // AUDIT-001 / #809: dedicated E2E mode (see NeoInit's NEMAUTH spawns).
     let raw_args = libneodos::args::read_args();
+    if libneodos::args::trim_ascii(&raw_args) == SMP_KILL_ARG {
+        syscall::sys_exit(run_smp_kill_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == KILL_SPIN_ARG {
+        syscall::sys_exit(run_kill_spin_victim());
+    }
     if libneodos::args::trim_ascii(&raw_args) == NEM_AUTH_ARG {
         syscall::sys_exit(run_nem_auth_probe());
     }
@@ -1540,6 +1941,18 @@ pub extern "C" fn _start() -> ! {
     }
     if libneodos::args::trim_ascii(&raw_args) == PATHSLASH_ARG {
         syscall::sys_exit(run_pathslash_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == FILETEST_ARG {
+        syscall::sys_exit(run_file_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == SUBST_ARG {
+        syscall::sys_exit(run_subst_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == ASYNC_ARG {
+        syscall::sys_exit(run_async_probe());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == STORAGE_ARG {
+        syscall::sys_exit(run_storage_probe());
     }
     if libneodos::args::trim_ascii(&raw_args) == TRUST_USER_ARG {
         syscall::sys_exit(run_trust_auth_probe(true));

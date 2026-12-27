@@ -15,6 +15,8 @@ const HPET_GEN_INT_STATUS: u64   = 0x020;
 const HPET_MAIN_COUNTER: u64     = 0x0F0;
 const HPET_TIMER0_CFG: u64       = 0x100;
 const HPET_TIMER0_COMPARATOR: u64 = 0x108;
+const HPET_TIMER1_CFG: u64        = 0x120;
+const HPET_TIMER1_COMPARATOR: u64 = 0x128;
 
 // ── HPET configuration bits ────────────────────────────────────────
 const HPET_CFG_ENABLE: u64       = 1 << 0;
@@ -306,6 +308,45 @@ struct MadtProcessorLocalX2Apic {
     acpi_processor_uid: u32,
 }
 
+/// Return the enabled processor APIC IDs advertised by the MADT, in table
+/// order.  Used by SMP bring-up so APIC IDs are not assumed linear or BSP=0.
+pub fn madt_lapic_ids() -> alloc::vec::Vec<u32> {
+    let mut ids = alloc::vec::Vec::new();
+    let Some(madt) = find_madt_table() else { return ids; };
+    let madt_header_size = core::mem::size_of::<AcpiMadt>() as u32;
+    let total_len = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(madt.header.length)) };
+    if total_len <= madt_header_size {
+        return ids;
+    }
+    let data_ptr = madt as *const AcpiMadt as u64;
+    let mut offset = madt_header_size as u64;
+    while offset + 2 <= total_len as u64 {
+        unsafe {
+            let entry = (data_ptr + offset) as *const MadtEntryHeader;
+            let entry_type = (*entry).entry_type;
+            let record_length = (*entry).record_length as u64;
+            if record_length < 2 { break; }
+            if entry_type == 0 && record_length >= 8 {
+                let lapic = (data_ptr + offset) as *const MadtProcessorLocalApic;
+                let apic_id = core::ptr::read_unaligned(core::ptr::addr_of!((*lapic).apic_id));
+                let flags = core::ptr::read_unaligned(core::ptr::addr_of!((*lapic).flags));
+                if (flags & 1) != 0 && !ids.contains(&(apic_id as u32)) {
+                    ids.push(apic_id as u32);
+                }
+            } else if entry_type == 9 && record_length >= 16 {
+                let x2apic = (data_ptr + offset) as *const MadtProcessorLocalX2Apic;
+                let apic_id = core::ptr::read_unaligned(core::ptr::addr_of!((*x2apic).apic_id));
+                let flags = core::ptr::read_unaligned(core::ptr::addr_of!((*x2apic).flags));
+                if (flags & 1) != 0 && !ids.contains(&apic_id) {
+                    ids.push(apic_id);
+                }
+            }
+            offset += record_length;
+        }
+    }
+    ids
+}
+
 /// Return all ISA interrupt source overrides from the MADT.
 pub fn get_isa_overrides() -> alloc::vec::Vec<(u8, u32, u16)> {
     let mut overrides = alloc::vec::Vec::new();
@@ -410,14 +451,8 @@ pub unsafe fn read_raw_counter(base: u64) -> u64 {
 }
 
 /// Read the HPET general configuration register.
-pub unsafe fn read_hpet_config(base: u64) -> u64 {
-    hpet_read(base, HPET_GEN_CONFIG)
-}
 
 /// Write the HPET general configuration register.
-pub unsafe fn write_hpet_config(base: u64, val: u64) {
-    hpet_write(base, HPET_GEN_CONFIG, val);
-}
 
 /// Initialize the HPET timer.
 ///
@@ -514,6 +549,147 @@ unsafe fn read_hpet_fs_period(base_addr: u64) -> u64 {
     cap >> 32
 }
 
+/// Stop HPET timer 0 periodic interrupts and legacy IRQ0 routing once the
+/// APIC timer is active.  The main counter keeps running so `read_counter()`
+/// remains usable for calibration/watchdog diagnostics (#941).
+pub fn stop_periodic_interrupts() {
+    unsafe {
+        let base = HPET_MMIO_BASE;
+        if base == 0 {
+            return;
+        }
+        // Clear interrupt enable + periodic mode on timer 0.
+        hpet_write(base, HPET_TIMER0_CFG, 0);
+        let cfg = hpet_read(base, HPET_GEN_CONFIG);
+        hpet_write(base, HPET_GEN_CONFIG, cfg & !HPET_CFG_LEGACY);
+    }
+}
+
+/// True if the HPET can still generate periodic IRQ0 interrupts.
+pub fn periodic_interrupts_enabled() -> bool {
+    unsafe {
+        let base = HPET_MMIO_BASE;
+        if base == 0 {
+            return false;
+        }
+        let cfg = hpet_read(base, HPET_GEN_CONFIG);
+        let t0 = hpet_read(base, HPET_TIMER0_CFG);
+        // Only a periodic timer 0 counts as a kernel tick source; the
+        // watchdog's one-shot timer 0 comparator (routed as NMI) is not one
+        // (#941/#997).
+        (cfg & HPET_CFG_ENABLE != 0)
+            && (t0 & HPET_TIMER_INT_ENABLE) != 0
+            && (t0 & HPET_TIMER_PERIODIC) != 0
+    }
+}
+
+/// IEEE/ACPI period (ticks) and mode for the dedicated watchdog timer.
+static WATCHDOG_PERIOD_TICKS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static WATCHDOG_ONESHOT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Arm HPET timer 1 as the watchdog NMI comparator (legacy IRQ8/GSI8, which
+/// the watchdog routes through the IOAPIC as NMI).  Timer 1 is a one-shot
+/// comparator re-armed from the NMI handler so it works even when periodic
+/// mode is unsupported (#997); timer 0 remains free for the kernel tick.
+pub fn arm_watchdog_timer() -> bool {
+    unsafe {
+        let base = HPET_MMIO_BASE;
+        if base == 0 {
+            return false;
+        }
+        let fs_period = HPET_FS_PERIOD;
+        if fs_period == 0 {
+            return false;
+        }
+        let period_ticks = (1_000_000_000_000_000u64 / fs_period).max(1); // 1 second
+        let t1_cap = hpet_read(base, HPET_TIMER1_CFG);
+        let cfg = hpet_read(base, HPET_GEN_CONFIG);
+        hpet_write(base, HPET_GEN_CONFIG, cfg & !HPET_CFG_LEGACY);
+        hpet_write(base, HPET_TIMER1_CFG, 0);
+        // Clear any stale timer-1 interrupt status (write-1-to-clear).
+        hpet_write(base, HPET_GEN_INT_STATUS, 1u64 << 1);
+        let now = hpet_read(base, HPET_MAIN_COUNTER);
+        hpet_write(base, HPET_TIMER1_COMPARATOR, now.wrapping_add(period_ticks));
+        let mut t1_cfg = HPET_TIMER_INT_ENABLE;
+        if t1_cap & (1u64 << 5) == 0 {
+            // Timer is not 64-bit capable: force 32-bit comparator mode.
+            t1_cfg |= 1u64 << 5;
+        }
+        WATCHDOG_PERIOD_TICKS.store(period_ticks, core::sync::atomic::Ordering::Relaxed);
+        WATCHDOG_ONESHOT.store(true, core::sync::atomic::Ordering::Relaxed);
+        hpet_write(base, HPET_TIMER1_CFG, t1_cfg);
+        // Legacy replacement routes timer 1 to IRQ8 (GSI8); the IOAPIC pin is
+        // reprogrammed to NMI delivery by the watchdog initialisation.
+        hpet_write(base, HPET_GEN_CONFIG, cfg | HPET_CFG_ENABLE | HPET_CFG_LEGACY);
+        true
+    }
+}
+
+/// Re-arm the one-shot watchdog comparator for the next second.
+pub fn rearm_watchdog_timer() {
+    if !WATCHDOG_ONESHOT.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    unsafe {
+        let base = HPET_MMIO_BASE;
+        if base == 0 {
+            return;
+        }
+        let period = WATCHDOG_PERIOD_TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        if period == 0 {
+            return;
+        }
+        let now = hpet_read(base, HPET_MAIN_COUNTER);
+        hpet_write(base, HPET_TIMER1_COMPARATOR, now.wrapping_add(period));
+    }
+}
+
+/// Disable the watchdog HPET timer comparator.
+pub fn disarm_watchdog_timer() {
+    unsafe {
+        let base = HPET_MMIO_BASE;
+        if base == 0 {
+            return;
+        }
+        hpet_write(base, HPET_TIMER1_CFG, 0);
+        let cfg = hpet_read(base, HPET_GEN_CONFIG);
+        hpet_write(base, HPET_GEN_CONFIG, cfg & !HPET_CFG_LEGACY);
+        hpet_write(base, HPET_GEN_INT_STATUS, 1u64 << 1);
+        WATCHDOG_ONESHOT.store(false, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// True (and clears the pending status bit) if HPET timer 1 raised the
+/// interrupt that triggered the current NMI.
+pub fn take_watchdog_interrupt() -> bool {
+    unsafe {
+        let base = HPET_MMIO_BASE;
+        if base == 0 {
+            return false;
+        }
+        let status = hpet_read(base, HPET_GEN_INT_STATUS);
+        if status & (1u64 << 1) != 0 {
+            hpet_write(base, HPET_GEN_INT_STATUS, 1u64 << 1);
+            return true;
+        }
+        // Some emulated HPETs (VirtualBox) route the legacy timer-1
+        // comparator interrupt without latching GEN_INT_STATUS bit 1.  The
+        // one-shot comparator has fired when the main counter has reached or
+        // passed the programmed comparator value.
+        if WATCHDOG_ONESHOT.load(core::sync::atomic::Ordering::Relaxed) {
+            let comp = hpet_read(base, HPET_TIMER1_COMPARATOR);
+            let now = hpet_read(base, HPET_MAIN_COUNTER);
+            if comp != 0 && now >= comp {
+                hpet_write(base, HPET_GEN_INT_STATUS, 1u64 << 1);
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Read the current HPET main counter value (for high-resolution timing).
 pub fn read_counter() -> u64 {
     unsafe {
@@ -567,6 +743,17 @@ pub fn register_tests() {
     crate::testing::register("hpet_ecam_mcfg_table_parse", || {
         if let Some((base, _seg, _start, _end)) = get_ecam_info() {
             crate::test_true!(base > 0);
+        }
+        Ok(())
+    });
+
+    crate::testing::register("hpet_stopped_when_apic_timer_active", || {
+        // #941: once init_apic_timer enabled the LVT timer, HPET must not keep
+        // generating periodic IRQ0 interrupts (double tick source).
+        if crate::timers::apic::is_apic_timer_active()
+            && crate::timers::hpet::hpet_mmio_base() != 0
+        {
+            crate::test_true!(!crate::timers::hpet::periodic_interrupts_enabled());
         }
         Ok(())
     });

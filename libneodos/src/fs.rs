@@ -5,6 +5,7 @@ const OB_FS_PREFIX: &[u8] = b"\\Global\\FileSystem\\";
 
 pub struct File {
     fd: u8,
+    closed: bool,
 }
 
 impl File {
@@ -18,7 +19,7 @@ impl File {
         buf[..OB_FS_PREFIX.len()].copy_from_slice(OB_FS_PREFIX);
         buf[OB_FS_PREFIX.len()..total].copy_from_slice(bytes);
         let ret = (export::get_table().file_open)(buf.as_ptr());
-        if ret < 0 { Err(ret) } else { Ok(File { fd: ret as u8 }) }
+        if ret < 0 { Err(ret) } else { Ok(File { fd: ret as u8, closed: false }) }
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, i64> {
@@ -81,4 +82,22 @@ impl File {
     }
 
     pub fn fd(&self) -> u8 { self.fd }
+
+    /// Close the file handle. Consumes `File`; `Drop` will not close it twice.
+    pub fn close(mut self) {
+        self.close_inner();
+    }
+
+    fn close_inner(&mut self) {
+        if !self.closed {
+            let _ = syscall::sys_close(self.fd);
+            self.closed = true;
+        }
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        self.close_inner();
+    }
 }

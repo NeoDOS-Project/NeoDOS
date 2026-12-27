@@ -41,6 +41,11 @@ pub struct VirtioBlkReq {
 const PAGE_SIZE_4K: u64 = 4096;
 const SECTOR_SIZE: u32 = 512;
 const MAX_SECTORS_PER_IO: u8 = 8;
+/// Order-1 (2 pages / 8 KiB) DMA buffer: 512-byte request+status prefix plus
+/// up to 4096 bytes of payload must fit without crossing the allocation (#966).
+const DMA_ORDER: usize = 1;
+const DMA_BYTES: u64 = PAGE_SIZE_4K << DMA_ORDER;
+const DMA_DATA_OFFSET: u64 = 512;
 // Vring size: QEMU defaults to 256 entries for virtio-blk.
 // The vring needs 3 contiguous pages for 256 entries.
 const QUEUE_SIZE: u16 = 256;
@@ -59,16 +64,6 @@ pub struct VirtIoBlk {
 unsafe impl Send for VirtIoBlk {}
 
 impl VirtIoBlk {
-    fn alloc_zeroed_page() -> Option<u64> {
-        let phys = memory::allocate_frame()?;
-        Self::zero_phys(phys, PAGE_SIZE_4K);
-        Some(phys)
-    }
-
-    fn free_page(phys: u64) {
-        memory::free_frame(phys);
-    }
-
     /// Allocate `order` frames (2^order × 4KB) contiguously.
     fn alloc_contig(order: usize) -> Option<u64> {
         let phys = memory::alloc_frames(order)?;
@@ -97,7 +92,7 @@ impl VirtIoBlk {
         // Allocate contiguous pages for vring (QUEUE_SIZE=256 needs 3 pages, alloc 4)
         // QEMU expects the vring num to match its internal default (256).
         let queue_phys = Self::alloc_contig(2)?; // order 2 = 4 pages = 16 KB
-        let dma_phys = Self::alloc_zeroed_page()?;
+        let dma_phys = Self::alloc_contig(DMA_ORDER)?;
         kinfo!(LogSubsys::Virtio, "queue=0x{:x} dma=0x{:x}", queue_phys, dma_phys);
 
         let mut drv = VirtIoBlk {
@@ -117,7 +112,7 @@ impl VirtIoBlk {
             Err(()) => {
                 kerror!(LogSubsys::Virtio, "Init failed");
                 Self::free_contig(queue_phys, 2);
-                Self::free_page(dma_phys);
+                Self::free_contig(dma_phys, DMA_ORDER);
                 return None;
             }
         };
@@ -129,7 +124,7 @@ impl VirtIoBlk {
         if drv.num_sectors == 0 {
             kerror!(LogSubsys::Virtio, "Zero capacity");
             Self::free_contig(queue_phys, 2);
-            Self::free_page(dma_phys);
+            Self::free_contig(dma_phys, DMA_ORDER);
             return None;
         }
 
@@ -150,7 +145,7 @@ impl VirtIoBlk {
         if !ok {
             kerror!(LogSubsys::Virtio, "Queue setup failed");
             Self::free_contig(queue_phys, 2);
-            Self::free_page(dma_phys);
+            Self::free_contig(dma_phys, DMA_ORDER);
             return None;
         }
 
@@ -176,7 +171,11 @@ impl VirtIoBlk {
         // Write data (for writes)
         if is_write && !is_flush {
             unsafe {
-                core::ptr::copy_nonoverlapping(buf, (self.dma_phys + 512) as *mut u8, data_len as usize);
+                core::ptr::copy_nonoverlapping(
+                    buf,
+                    (self.dma_phys + DMA_DATA_OFFSET) as *mut u8,
+                    data_len as usize,
+                );
             }
         }
 
@@ -196,7 +195,7 @@ impl VirtIoBlk {
                 } else {
                     VRING_DESC_F_NEXT | VRING_DESC_F_WRITE
                 };
-                self.vring.write_desc(1, self.dma_phys + 512, data_len, data_flags, 2);
+                self.vring.write_desc(1, self.dma_phys + DMA_DATA_OFFSET, data_len, data_flags, 2);
                 // desc[2] = status byte
                 self.vring.write_desc(2, self.dma_phys + 16, 1, VRING_DESC_F_WRITE, 0);
             }
@@ -211,7 +210,11 @@ impl VirtIoBlk {
         }
         if !is_write && !is_flush {
             unsafe {
-                core::ptr::copy_nonoverlapping((self.dma_phys + 512) as *const u8, buf as *mut u8, data_len as usize);
+                core::ptr::copy_nonoverlapping(
+                    (self.dma_phys + DMA_DATA_OFFSET) as *const u8,
+                    buf as *mut u8,
+                    data_len as usize,
+                );
             }
         }
         Ok(())
@@ -223,6 +226,9 @@ impl VirtIoBlk {
             return Err(());
         }
         let data_len = if is_flush { 0 } else { (count as u32) * SECTOR_SIZE };
+        if DMA_DATA_OFFSET + data_len as u64 > DMA_BYTES {
+            return Err(());
+        }
 
         crate::hal::bench::virtio_cmd();
 
@@ -253,11 +259,15 @@ impl VirtIoBlk {
 impl Drop for VirtIoBlk {
     fn drop(&mut self) {
         if self.queue_phys != 0 { Self::free_contig(self.queue_phys, 2); }
-        if self.dma_phys != 0 { Self::free_page(self.dma_phys); }
+        if self.dma_phys != 0 { Self::free_contig(self.dma_phys, DMA_ORDER); }
     }
 }
 
 impl BlockDevice for VirtIoBlk {
+    fn stable_id(&self) -> u64 {
+        0x5649_5254_0000_0000
+    }
+
     fn num_sectors(&self) -> Option<u64> { Some(self.num_sectors) }
     fn sector_size(&self) -> u32 { self.block_size }
 
@@ -316,6 +326,7 @@ impl BlockDevice for VirtIoBlk {
 pub fn register_tests() {
     use crate::test_case;
     use crate::test_eq;
+    use crate::test_true;
 
     test_case!("virtio_pci_constants", {
         test_eq!(crate::drivers::virtio::transport::VIRTIO_VENDOR, 0x1AF4);
@@ -331,6 +342,12 @@ pub fn register_tests() {
     test_case!("virtio_blk_request_size", {
         test_eq!(MAX_SECTORS_PER_IO, 8);
         test_eq!((MAX_SECTORS_PER_IO as u32) * SECTOR_SIZE, 4096);
+        // #966: 512-byte prefix + 8 sectors must stay inside the DMA allocation.
+        test_eq!(DMA_BYTES, 2 * PAGE_SIZE_4K);
+        test_true!(
+            DMA_DATA_OFFSET + (MAX_SECTORS_PER_IO as u64) * (SECTOR_SIZE as u64)
+                <= DMA_BYTES
+        );
     });
 
     test_case!("virtio_submit_read_write", {});

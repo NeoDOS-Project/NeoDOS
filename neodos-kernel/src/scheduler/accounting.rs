@@ -57,6 +57,9 @@ pub(crate) fn per_cpu_tick_base() -> Option<u64> {
 /// has no `KPRCB` yet.
 #[inline]
 pub(crate) fn cpu_tick_base(cpu: u32) -> Option<u64> {
+    if !crate::arch::x64::cpu_local::cpu_is_online(cpu as usize) {
+        return None;
+    }
     let page = crate::arch::x64::cpu_local::kprcb_page(cpu as usize)?;
     let addr = page + crate::arch::x64::cpu_local::OFFSET_TIMER_TICK_COUNT as u64;
     Some(unsafe { core::ptr::read_volatile(addr as *const u64) })

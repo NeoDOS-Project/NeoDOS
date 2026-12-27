@@ -332,6 +332,12 @@ impl Shell {
         Err(())
     }
 
+    /// Execute one command line without entering the interactive loop.
+    /// Used by `/C` (non-interactive shell) for scripted tests.
+    pub fn run_command(&mut self, line: &[u8]) {
+        self.execute_line(line);
+    }
+
     fn execute_line(&mut self, line: &[u8]) {
         let trimmed = trim_ascii(line);
         if trimmed.is_empty() { return; }
@@ -363,6 +369,13 @@ impl Shell {
             b"SET" => { fds.close_all(); self.cmd_set(trimmed); }
             b"LOCALE" | b"LANG" => { fds.close_all(); self.cmd_locale(args_slice); }
             b"EXIT" => { fds.close_all(); self.cmd_exit(); }
+            // Built-in ECHO: honours stdout redirection in the shell itself.
+            b"ECHO" => {
+                let fd = if fds.stdout_fd != 0xFF { fds.stdout_fd } else { 1 };
+                let _ = syscall::sys_write(fd, args_slice);
+                let _ = syscall::sys_write(fd, b"\r\n");
+                fds.close_all();
+            }
             b"CALL" => { fds.close_all(); self.cmd_call(trimmed); }
             b"VTDIAG" => {
                 fds.close_all();

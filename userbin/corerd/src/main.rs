@@ -66,7 +66,11 @@ pub extern "C" fn _start() -> ! {
 
     let mut ob_buf = [0u8; 512];
     let ob_path = to_ob_path(path, &mut ob_buf);
-    match syscall::sys_ob_open(ob_path, libneodos::syscall::ob_access::READ) {
+    // #1016: ObDestroy requires ACCESS_DELETE on the handle, not READ.
+    match syscall::sys_ob_open(
+        ob_path,
+        libneodos::syscall::ob_access::READ | libneodos::syscall::ob_access::DELETE,
+    ) {
         Ok(fd) => {
             match syscall::sys_ob_destroy(fd) {
                 Ok(_) => {

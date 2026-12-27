@@ -232,6 +232,7 @@ pub fn register_tests() {
     crate::random::register_tests();
     crate::syscall::register_ob_set_tests();
     crate::syscall::register_ob_query_tests();
+    crate::syscall::register_destroy_tests();
     crate::syscall::register_ob_boundary_tests();
     crate::syscall::register_mmap_tests();
     crate::nem::register_nem_tests();
@@ -250,6 +251,14 @@ pub fn register_tests() {
     crate::drivers::pci::register_tests();
     crate::drivers::register_registry_tests();
     crate::fs::btree::register_btree_tests();
+    crate::fs::vfs::gpt::register_gpt_tests();
+    crate::fs::vfs::partition::register_partition_tests();
+    crate::fs::vfs::register_lookup_cache_tests();
+    crate::fs::writeback::register_tests();
+    crate::fs::overlay::register_tests();
+    crate::fs::notify::register_tests();
+    crate::fs::async_io::register_tests();
+    crate::storage::register_tests();
     crate::fs::freelist::register_freelist_tests();
     crate::fs::snapshot::register_snapshot_tests();
     crate::fs::neodos_dir::register_dir_tests();
@@ -308,6 +317,8 @@ pub fn register_tests() {
     crate::watchdog::register_watchdog_tests();
     // A3.4: SEH + Exception Dispatcher tests
     crate::exception::dispatcher::register_exception_tests();
+    // Exceptions/IST self-tests (#996, #998, #999, #1000)
+    crate::arch::x64::idt::selftest::register_tests();
     // v0.42: KWait Unified Wait Engine tests
     crate::kwait::register_kwait_tests();
     // v0.42: ABI Freeze verification tests
@@ -316,6 +327,8 @@ pub fn register_tests() {
     crate::net::register_net_tests();
     // A5.2: VirtIO Block driver tests
     crate::drivers::virtio_blk::register_tests();
+    // AHCI DMA length guard (#965)
+    crate::drivers::hw::ahci::register_tests();
     // B2.1 Z6: Registry hive database (Cm) tests
     crate::cm::register_cm_tests();
     crate::cm::timezone::register_timezone_tests();
@@ -335,6 +348,8 @@ pub fn register_tests() {
     register_slab_tests();
     // #476 allocator FREE_BAD ownership detector tests
     crate::memory::register_free_bad_tests();
+    crate::memory::buddy::register_buddy_tests();
+    crate::boot::register_boot_tests();
     // NLT i18n format tests (shared libnlt)
     crate::i18n_tests::register_i18n_tests();
 }

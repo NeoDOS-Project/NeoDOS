@@ -41,6 +41,19 @@ pub const SE_ADMIN_PRIVILEGES: u64 = 0xFFFF;
 #[allow(dead_code)] // reserved for privilege enforcement (#56)
 pub const SE_USER_PRIVILEGES: u64 = SE_CHANGE_NOTIFY_PRIVILEGE;
 
+/// True when `caller` may impersonate a session owned by `owner_pid`
+/// (`caller_pid` is the current process).  The privilege is evaluated on the
+/// CALLER token, never on the target session's token (#936).
+pub fn token_may_impersonate_session(
+    caller: &Token,
+    caller_pid: u32,
+    owner_pid: u32,
+) -> bool {
+    caller.is_admin_token()
+        || caller_pid == owner_pid
+        || (caller.privileges & SE_IMPERSONATE_PRIVILEGE) != 0
+}
+
 // ── Integrity levels (NT Mandatory Integrity Control) ───────────────
 
 /// NT Mandatory Integrity Control (MIC) level. Higher levels may write to

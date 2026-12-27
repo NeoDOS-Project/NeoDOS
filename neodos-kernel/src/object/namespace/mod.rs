@@ -114,6 +114,17 @@ pub fn ob_remove_object(path: &str) -> Result<ObId, &'static str> {
     OB_NAMESPACE.lock().remove_object(path)
 }
 
+/// True when `path` names a symlink (target existence is not required).
+pub fn ob_has_symlink(path: &str) -> bool {
+    OB_NAMESPACE.lock().lookup_symlink(path).is_ok()
+}
+
+/// Remove a symlink entry (unlike [`ob_remove_object`], which only removes
+/// child objects). Used by mount/unmount and `subst` (#77).
+pub fn ob_remove_symlink(path: &str) -> Result<(), &'static str> {
+    OB_NAMESPACE.lock().remove_symlink(path)
+}
+
 pub fn ob_create_directory(path: &str) -> Result<(), &'static str> {
     OB_NAMESPACE.lock().create_directory(path)
 }

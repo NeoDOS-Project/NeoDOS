@@ -197,7 +197,23 @@ File: `src/arch/x64/ipi.rs`. Inter-processor interrupts via Local APIC ICR.
 pub fn tlb_shootdown(start: u64, end: u64, target_mask: u64);
 ```
 
-Uses shared `TlbShootdownPayload` with atomic ack counter. Target CPUs execute `invlpg` per page (`start` to `end` with page stride), then decrement the counter. Sender spins until counter reaches zero.
+Each logical CPU owns a `TlbShootdownPayload` slot (`start`, `end`,
+`target_mask`, generation `seq`, and `ack_seq[CPU]`). The sender publishes the
+page range under an odd/even seqlock generation, sends `IPI_TLB_SHOOTDOWN` to
+the target mask, and waits for each target CPU's own `ack_seq` to reach that
+generation. Target CPUs execute `invlpg` per page and ACK only the generation
+whose range they read; a late ACK from an earlier request can never satisfy a
+newer one. A timeout returns `Err(())` and the caller quarantines frames until a
+later successful invalidate rather than freeing them silently.
+
+### Online CPU Accounting
+
+`init_smp_with_ids()` waits for `AP_READY_COUNT` to reach the number of enabled
+APs advertised by the MADT (or at least one when the MADT is unavailable), with
+a bounded timeout so a missing AP does not hang boot. Each AP calls
+`cpu_local::mark_cpu_online()` only after its GDT/IDT/PML4/idle/APIC setup is
+complete; `CPU_COUNT`/`TOTAL_CPUS` update monotonically (`fetch_max`), so late
+APs are still included in the IPI and shootdown masks built from `cpu_count()`.
 
 ### Call Function
 
@@ -225,3 +241,18 @@ All vectors >= 32: `ack_irq()` (in `src/hal/x64/irq.rs`) sends End-Of-Interrupt 
 | `src/dpc/mod.rs` | Per-CPU DPC queues, dispatch engine |
 | `src/arch/x64/ipi.rs` | IPI vectors, TLB shootdown, call function |
 | `src/arch/x64/idt/mod.rs` | IDT setup, timer ISR, DPC dispatch hook |
+
+## Watchdog NMI source (#997)
+
+The watchdog is independent of the scheduler timer tick. HPET timer 1 is armed
+as a one-shot 1 s comparator (re-armed by the NMI handler) and its legacy
+IRQ8/GSI8 line is routed through the IOAPIC with NMI delivery mode to the BSP,
+only once the APIC timer owns the periodic kernel tick
+(`watchdog::init_nmi_source` / `ioapic::route_nmi_irq`). The NMI handler checks
+the HPET timer-1 interrupt status (or the one-shot comparator having passed,
+which covers emulated HPETs that do not latch `GEN_INT_STATUS`): if the last
+timer tick pet is older than the timeout it dumps `CAUSE_WATCHDOG` and
+triggers recovery/reset (up to three NMIs). A fresh tick means the NMI is
+ignored as a watchdog heartbeat, never a false positive. If the platform
+cannot arm timer 1 or route the NMI, the timer tick checks the previous pet
+before updating it as a fallback.

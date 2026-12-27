@@ -72,7 +72,10 @@ pub(super) fn dispatch(
                         driver_id as u64, 0, None,
                     ) {
                         Ok(id) => id,
-                        Err(_) => return err_to_u64(SyscallError::Io),
+                        Err(_) => {
+                            let _ = crate::syscall::unload_driver_by_id(driver_id, true);
+                            return err_to_u64(SyscallError::Io);
+                        }
                     };
                     let ns_path = alloc::format!("\\Driver\\{}", driver_id);
                     let _ = crate::object::namespace::ob_insert_object(&ns_path, ob_id);

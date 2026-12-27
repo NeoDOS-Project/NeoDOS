@@ -2,6 +2,7 @@
 
 use crate::object::types::ObSetInfoClass;
 use crate::syscall::{err_to_u64, SyscallError, copy_from_user, copy_to_user};
+use crate::syscall::util::is_user_ptr_writable;
 
 pub(super) fn handles(info_class: u32) -> bool {
     info_class == ObSetInfoClass::TimerStart as u32
@@ -74,10 +75,32 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Inval);
             }
             let section_id = obj.native_id as u32;
-            match crate::object::section::map_view(section_id) {
+            let owner_pid = crate::scheduler::current_pid();
+            let root = crate::arch::x64::vmm::active_root();
+            // Enforce both the handle's granted rights and the object's
+            // current DACL; RW sections require write access to map (#956).
+            let prot = crate::object::section::prot(section_id).unwrap_or(0);
+            let needed = crate::security::acl::ACCESS_READ
+                | if prot & 2 != 0 { crate::security::acl::ACCESS_WRITE } else { 0 };
+            if entry.access & needed != needed
+                || !crate::object::ob_check_access(
+                    entry.object_id,
+                    &crate::security::current_token(),
+                    needed,
+                )
+            {
+                return err_to_u64(SyscallError::Acces);
+            }
+            if buf_size >= 8 && !is_user_ptr_writable(buf_ptr, 8) {
+                return err_to_u64(SyscallError::Fault);
+            }
+            match crate::object::section::map_view(section_id, owner_pid, root) {
                 Some(base) => {
                     if buf_size >= 8 {
                         if copy_to_user(buf_ptr, &base.to_ne_bytes()).is_err() {
+                            let _ = crate::object::section::unmap_view(
+                                section_id, base, owner_pid, root,
+                            );
                             return err_to_u64(SyscallError::Fault);
                         }
                     }
@@ -95,6 +118,15 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Inval);
             }
             let section_id = obj.native_id as u32;
+            if entry.access & crate::security::acl::ACCESS_READ == 0
+                || !crate::object::ob_check_access(
+                    entry.object_id,
+                    &crate::security::current_token(),
+                    crate::security::acl::ACCESS_READ,
+                )
+            {
+                return err_to_u64(SyscallError::Acces);
+            }
             let base = if buf_size >= 8 {
                 let mut b = [0u8; 8];
                 if copy_from_user(&mut b, buf_ptr).is_err() {
@@ -104,7 +136,9 @@ pub(super) fn dispatch(
             } else {
                 return err_to_u64(SyscallError::Inval);
             };
-            if crate::object::section::unmap_view(section_id, base) { 0 }
+            let owner_pid = crate::scheduler::current_pid();
+            let root = crate::arch::x64::vmm::active_root();
+            if crate::object::section::unmap_view(section_id, base, owner_pid, root) { 0 }
             else { err_to_u64(SyscallError::Inval) }
         }
         _ => err_to_u64(SyscallError::Inval),

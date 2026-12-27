@@ -55,7 +55,7 @@ pub fn register_path_tests() {
     // deterministic regardless of where the test runner lives.
 
     test_case!("chdir_resolve_absolute", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let root = super::super::resolve_chdir_target(String::from("C:\\"));
         test_true!(root.is_ok());
         if let Ok((drive, path)) = root {
@@ -70,7 +70,7 @@ pub fn register_path_tests() {
     });
 
     test_case!("chdir_resolve_canonical", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let up = super::super::resolve_chdir_target(String::from("C:\\System\\Tools\\..\\.."));
         test_true!(up.is_ok());
         if let Ok((_, path)) = up {
@@ -89,13 +89,13 @@ pub fn register_path_tests() {
     });
 
     test_case!("chdir_resolve_nonexistent_does_not_commit", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let missing = super::super::resolve_chdir_target(String::from("C:\\NoSuchDirXYZ_42"));
         test_true!(missing.is_err());
     });
 
     test_case!("chdir_resolve_file_is_not_a_directory", {
-        if crate::globals::VFS.try_lock().is_none() { return Ok(()); }
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         // A regular file must be rejected even though it exists.
         let file = super::super::resolve_chdir_target(String::from("C:\\Programs\\neoinit.nxe"));
         test_true!(file.is_err());

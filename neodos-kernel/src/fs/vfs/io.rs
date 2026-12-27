@@ -22,30 +22,49 @@ pub struct IoStack {
     pub partition: Option<PartitionInfo>,
     pub cache_level: PageCacheLevel,
     pub stale: bool,
+    /// Set once this stack acquired a device reference (#1111).
+    owns_ref: bool,
 }
 
 impl IoStack {
     pub fn new(device_id: usize) -> Self {
-        IoStack {
+        let stack = IoStack {
             device_id,
             partition: None,
             cache_level: PageCacheLevel::L1,
             stale: false,
-        }
+            owns_ref: false,
+        };
+        stack
     }
 
     pub fn with_partition(device_id: usize, partition: PartitionInfo, cache: PageCacheLevel) -> Self {
-        IoStack {
+        let stack = IoStack {
             device_id,
             partition: Some(partition),
             cache_level: cache,
             stale: false,
-        }
+            owns_ref: false,
+        };
+        stack
     }
 
     /// Acquire a reference on the underlying device (increments refcount).
     pub fn acquire_ref(&self) {
         crate::globals::with_block_devices(|bdevs| { bdevs.acquire(self.device_id); });
+    }
+
+    /// Take ownership of a device reference for a mounted stack (#1111).
+    ///
+    /// Must be called with `BLOCK_DEVICES` unlocked (the boot mount creates the
+    /// stack while holding the registry lock).
+    pub fn acquire(&mut self) -> bool {
+        if self.owns_ref {
+            return true;
+        }
+        crate::globals::with_block_devices(|bdevs| bdevs.acquire(self.device_id));
+        self.owns_ref = true;
+        true
     }
 
     /// Release a reference on the underlying device (decrements refcount).
@@ -72,6 +91,36 @@ impl IoStack {
         }
     }
 
+    /// Validate a partition-relative range and return the absolute LBA.
+    /// Rejects underflow, ranges past `PartitionInfo::sector_count`, the
+    /// device limit, zero-length transfers and buffers that cannot hold the
+    /// requested sectors (#1004).
+    fn checked_translate(&self, lba: u64, count: u64, buf_len: usize) -> Result<u64, ()> {
+        if count == 0 || count > u8::MAX as u64 {
+            return Err(());
+        }
+        let end = lba.checked_add(count).ok_or(())?;
+        if let Some(p) = &self.partition {
+            if end > p.sector_count {
+                return Err(());
+            }
+        }
+        let bytes = (count as usize).checked_mul(512).ok_or(())?;
+        if buf_len < bytes {
+            return Err(());
+        }
+        let abs_lba = self.translate_lba(lba);
+        let device_sectors = crate::globals::with_block_devices(|bdevs| {
+            bdevs.get(self.device_id).and_then(|dev| dev.num_sectors())
+        });
+        if let Some(limit) = device_sectors {
+            if abs_lba.checked_add(count).map_or(true, |abs_end| abs_end > limit) {
+                return Err(());
+            }
+        }
+        Ok(abs_lba)
+    }
+
     /// Read sectors through the unified I/O path.
     ///
     /// 1. Translate LBA: lba = partition.base_lba + lba_offset
@@ -83,7 +132,7 @@ impl IoStack {
     /// `lba` is partition-relative; `count` is the number of 512-byte sectors.
     pub fn read_sectors(&self, lba: u64, count: u64, buf: &mut [u8]) -> Result<(), ()> {
         if self.stale { return Err(()); }
-        let abs_lba = self.translate_lba(lba);
+        let abs_lba = self.checked_translate(lba, count, buf.len())?;
 
         if self.cache_level != PageCacheLevel::None && count == 1 && buf.len() >= 512 {
             let hit = crate::globals::with_page_cache(|cache_lock| {
@@ -113,7 +162,7 @@ impl IoStack {
     /// for deferred flush; multi-sector or L1 writes go direct to device.
     pub fn write_sectors(&self, lba: u64, count: u64, buf: &[u8]) -> Result<(), ()> {
         if self.stale { return Err(()); }
-        let abs_lba = self.translate_lba(lba);
+        let abs_lba = self.checked_translate(lba, count, buf.len())?;
 
         if self.cache_level == PageCacheLevel::L2 && count == 1 && buf.len() >= 512 {
             let hit = crate::globals::with_page_cache(|cache_lock| {
@@ -158,6 +207,17 @@ impl IoStack {
     /// Convenience: write a single sector.
     pub fn write_sector(&self, lba: u64, data: &[u8; 512]) -> Result<(), ()> {
         self.write_sectors(lba, 1, data)
+    }
+
+    /// Flush the device's volatile write cache. The page cache must have been
+    /// drained first; this is the durability barrier (#975).
+    pub fn flush(&self) -> Result<(), ()> {
+        if self.stale {
+            return Err(());
+        }
+        crate::globals::with_block_devices(|bdevs| {
+            bdevs.get(self.device_id).ok_or(())?.flush()
+        })
     }
 
     /// Obtain a mutable reference to the underlying block device.
@@ -230,10 +290,19 @@ fn test_iostack_partition_read_device() -> Result<(), &'static str> {
         partition: None,
         cache_level: PageCacheLevel::None,
         stale: false,
+        owns_ref: false,
     };
     let io_sector = stack.read_sector(0).map_err(|_| "IoStack read failed")?;
     test_eq!(io_sector, sector0);
     Ok(())
+}
+
+impl Drop for IoStack {
+    fn drop(&mut self) {
+        if self.owns_ref {
+            self.release_ref();
+        }
+    }
 }
 
 fn test_iostack_partition_offset_correct() -> Result<(), &'static str> {
@@ -251,8 +320,27 @@ pub fn register_tests() {
     test_case!("iostack_cache_levels", { test_iostack_cache_levels()?; });
     test_case!("iostack_partition_read_device", { test_iostack_partition_read_device()?; });
     test_case!("iostack_partition_offset_correct", { test_iostack_partition_offset_correct()?; });
+    test_case!("iostack_rejects_out_of_partition", {
+        let dev_id = crate::fs::fsck::register_test_device(alloc::vec![[0u8; 512]; 2048]);
+        let part = PartitionInfo::new(1000, 100, [0; 16]);
+        let io = IoStack::with_partition(dev_id, part, PageCacheLevel::None);
+        let mut buf = [0u8; 1024];
+
+        // Last sector of the partition is valid; one past it is not.
+        test_true!(io.read_sectors(99, 1, &mut buf).is_ok());
+        test_true!(io.read_sectors(100, 1, &mut buf).is_err());
+        // A range that starts inside but ends outside is rejected as a whole.
+        test_true!(io.read_sectors(99, 2, &mut buf).is_err());
+        test_true!(io.write_sectors(100, 1, &buf).is_err());
+        test_true!(io.write_sectors(99, 1, &buf).is_ok());
+        // Zero length and short buffers are rejected before touching the device.
+        test_true!(io.read_sectors(0, 0, &mut buf).is_err());
+        test_true!(io.read_sectors(0, 1, &mut [0u8; 1]).is_err());
+
+        let _ = crate::globals::BLOCK_DEVICES.lock().force_remove(dev_id);
+    });
     test_case!("vfs_invalid_drive_index_rejected", {
-        let mut vfs = crate::fs::vfs::Vfs::new();
+        let mut vfs = crate::fs::vfs::Vfs::new_test();
         test_true!(vfs.read(26, 0, 0, &mut [0u8; 1]).is_err());
         test_true!(vfs.write(999, 0, 0, &[0u8; 1]).is_err());
         test_true!(vfs.stat(26, 0).is_err());
@@ -262,7 +350,7 @@ pub fn register_tests() {
         // Name validation happens before drive/parent resolution, so it works
         // even with no filesystem mounted (#759).
         use crate::fs::vfs::{NAME_MAX, VfsError};
-        let mut vfs = crate::fs::vfs::Vfs::new();
+        let mut vfs = crate::fs::vfs::Vfs::new_test();
         let long = "L".repeat(NAME_MAX + 12);
         let path = alloc::format!("C:\\{}", long);
         test_eq!(vfs.create(&path).unwrap_err(), VfsError::NameTooLong);

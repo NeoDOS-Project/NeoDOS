@@ -380,7 +380,11 @@ NeoDOS implements a 64-bit GDT with Ring 0 (Kernel) and Ring 3 (User) segments.
 | 4 | `0x20` | User Data | 3 |
 | 5 | `0x28` | TSS | 0 |
 
-The TSS provides a clean stack for critical exceptions (Double Faults via IST0).
+The TSS provides dedicated IST stacks for the exceptions that must survive a
+corrupt or unusable interrupted stack: #DF uses IST1, NMI uses IST2 and #MC
+uses IST3 (`DOUBLE_FAULT_IST_INDEX`, `NMI_IST_INDEX` and
+`MACHINE_CHECK_IST_INDEX` in `arch/x64/gdt.rs` are the 0-based software
+indices; `EntryOptions::set_stack_index` adds one for the hardware field).
 
 ### Interrupt Descriptor Table (IDT)
 
@@ -389,10 +393,12 @@ IDT maps 256 interrupt vectors. Exception vectors (0-31):
 | Vector | Name | Type | Handler |
 |--------|------|------|---------|
 | 0 | Divide Error | Fault | Panic |
+| 2 | NMI | Interrupt | Panic (IST2) |
 | 6 | Invalid Opcode | Fault | Panic |
-| 8 | Double Fault | Abort | Panic (IST0) |
+| 8 | Double Fault | Abort | Panic (IST1) |
 | 13 | GPF | Fault | Panic |
 | 14 | Page Fault | Fault | Panic |
+| 18 | Machine Check | Abort | Panic (IST3, dumps MCG/MCi status) |
 
 Hardware IRQs (32-47, PIC remapped):
 

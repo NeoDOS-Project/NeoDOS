@@ -2,7 +2,7 @@
 
 ## Overview
 
-In-kernel test harness. No external test runner required. 1,042 tests across 50+ suites compiled directly into the kernel image. Tests execute in kernel mode and can exercise all subsystems including privileged operations.
+In-kernel test harness. No external test runner required; the suite is compiled directly into the kernel image. Tests execute in kernel mode and can exercise all subsystems including privileged operations.
 
 Two execution paths:
 
@@ -70,8 +70,9 @@ test. The `Host tests` CI job runs the same two commands.
   `EVENT_RTC_WRITE`, which fails `ob_set_datetime_rtc_write_acks`). Rebuilding
   the drivers is part of the refresh.
 
-  Expected result is all tests passing (e.g. `1,114/1,114 PASS`); any failure
-  is a regression.
+  Expected result is all tests passing; any failure is a regression. The
+  current release validation matrix covers SMP1, SMP2 and SMP4 (kernel,
+  command and NeoShell suites).
 - **1 vCPU / TCG timeout.** With a single vCPU under TCG the userland suites
   (cmdtest, the network probes and shtest) can take longer than 150 s. Use
   `neodev test --timeout 300`; otherwise the harness reaches the deadline while
@@ -87,51 +88,51 @@ test. The `Host tests` CI job runs the same two commands.
 
 ## Full Suite Table
 
-| Suite | Count | Description |
-| ------- | ------- | ------------- |
-| NeoFS | - | NeoFS v1 removed. NeoFS v2 tests via btree, freelist, snapshot, neodos_dir |
-| NEM | 23 | v1/v2/v3 parsing, header validation, type decoding, ABI field extraction, category parsing, v3 relocations/symbols/sections |
-| ELF | 20 | Header validation, segment loading, edge cases (empty, truncated, corrupted), PIE offset/relocation, address space validation |
-| Event Bus | 17 | v2 queue ops, subscription filters, dynamic payload lifecycle, backpressure, priority dispatch, handler registration/unregistration |
-| Driver State | 21 | 8-state lifecycle (`Loaded, Initialized, Registered, Bound, Active, Faulted, Unloaded, Unloading`), transition matrix validation, certification, error tracking |
-| Object | 14 | ObObjectTable create/lookup/destroy, refcount management, close-auto-destroy, namespace path resolution |
-| Page Cache | 13 | Hash map O(1) lookups, LRU doubly-linked list, create/peek/dirty/invalidate, capacity enforcement, stats, hit_rate, pending_writes |
-| Syscall | 13 | SSDT dispatch routing, permission table enforcement, handler_close for file+pipe resources, A4.6 spawn/readdir integration |
-| Input | 13 | Ring buffer operations, VT switching between consoles, independent queue isolation, framebuffer swap, input routing to active VT |
-| Pipe | 13 | Alloc/free (all 16 slots), write/read data integrity, EOF detection, EPIPE on reader-drop, blocking semantics, fd table integration |
-| Security | 12 | SID format validation, Token inheritance chain, ACL allow/deny evaluation, SeAccessCheck path coverage, admin bypass, SAM binary serialization |
-| Isolation | 12 | X4 isolation: constants, bounds checking, alloc/free cycles, driver_id lookup, pointer validation, mode string formatting |
-| Stress | 14 | Scheduler stress (1000 context switches), syscall storm, memory pressure, buddy allocator fragmentation, handle table exhaustion |
-| URN | 11 | Parse all URI schemes (file://, device://, registry://, kobj://), resolve each scheme to Ob path, Ob frontend integration |
-| Hot Reload | 11 | Resource tracking across reloads, registry persistence, state transition (Unloaded→Loaded→Unloaded), error code propagation |
-| PS/2 Kbd Ref | 10 | Entrypoint validation, lifecycle (init→read→cleanup), key event generation, error handling for invalid scancodes |
-| IRP | 11 | IRP alloc/free cycling, status transitions Pending→Completed/Error, error code propagation, queue FIFO/wraparound, callback dispatch ordering |
-| ABI | 10 | Version negotiation (v6/v7), compatibility matrix, edge cases (min>max), warning generation |
-| Slab | 9 | Per-size alloc/free (16B to 2KB), multi-page slab expansion, realloc fallback, memory reuse after free |
-| Boot Loader | 8 | NEM driver scan, load, init, activate, unload lifecycle, category ordering (Boot→System→FileSystem→Input→Network) |
-| Framebuffer Ref | 8 | Entrypoint validation, lifecycle (init→clear→pixel→scroll→cleanup), error handling for null params |
-| Scheduler | 7 | Priority levels, time-slice accounting, round-robin fairness, aging boost after starvation threshold |
-| Mmap | 6 | MmapRegion struct layout, flag combinations, address bounds validation, VMA add/remove from process address space |
-| FSCK | 10 | Framework trait (`FsckTrait` check/repair). NeoFS v2: B-tree walk + CRC32 node verification, freelist coherency, superblock checksum, corrupt node detection, repair mode. FAT32: geometry validation, FAT chain/cross-link detection, orphan clustering + repair |
-| UTF-8 | 6 | Validation: valid 1-4 byte sequences, overlong rejection, surrogate rejection, continuation byte errors |
-| Work Queue | 6 | Push/pop ordering, FIFO semantics, empty queue behavior, overflow returns Err, high/low queue isolation, pending flag atomicity |
-| IPI | 5 | Constants verification, TLB shootdown struct layout, call function struct layout, local-only mask, no-targets edge case |
-| Per-CPU Slab | 5 | Alloc/free on AP CPUs, refill/drain batching threshold, scalability with CPU count |
-| IRQL | 5 | Raise/lower transition, page fault invariant (IRQL <= APC_LEVEL), spinlock implicit raise to DISPATCH_LEVEL, nesting depth, preemption disabled at high IRQL |
-| DPC | 5 | Enqueue/dispatch cycle, IRQ→DPC transition, nesting depth, callback ordering FIFO, stress test (100 enqueue) |
-| KPRCB | 5 | Struct size assertion, slab cache count (0-3), run queue operations, init sequence, offset sanity (CPU field at correct offset) |
-| IoStack | 5 | Partition offset passthrough, cache level routing, device read passthrough, offset accumulation across layers |
-| ANSI | 3 | Color foreground/background escape sequences, cursor position (row/col), clear screen (erase display) |
-| SMP | 3 | Constants (MAX_CPUS=8), trampoline size < 4 KB, BSP is CPU 0 invariant |
-| PCI Enum | 3 | Bus 0 device scan, bus 1 empty (no secondary bus), bridge detection config space |
-| Process/Thread | 4 | Kthread struct layout, ThreadState enum values, Eprocess constructor field initialization |
-| Allocator | 8 | Box, Vec, String allocation/deallocation, capacity growth, zero-size allocation, aligned allocation |
-| Sync | 4 | Atomic flags: NEED_RESCHED bit test/set/clear, cross-CPU visibility |
-| Capability | 11 | Capability flag bit values, CapabilitySet construction, category defaults (kernel vs user), check/enforce logic, escalation rules |
-| Keyboard | 5 | UTF-8 encoding from scancode, compose key sequences (e.g., dead keys), modifier combinations |
-| IoStack | 5 | Partition offset passthrough, cache layer routing, device-level read, offset accumulation |
-| Capability | 11 | Flag values, set operations, category defaults, check/enforce path, escalation detection |
-| Allocator | 8 | Box/ Vec/String allocation, drop, resize, zero-size edge cases |
+| Suite | --- | Description |
+| ------- | --- | ------------- |
+| NeoFS | --- | NeoFS v1 removed. NeoFS v2 tests via btree, freelist, snapshot, neodos_dir |
+| NEM | — | v1/v2/v3 parsing, header validation, type decoding, ABI field extraction, category parsing, v3 relocations/symbols/sections |
+| ELF | — | Header validation, segment loading, edge cases (empty, truncated, corrupted), PIE offset/relocation, address space validation |
+| Event Bus | — | v2 queue ops, subscription filters, dynamic payload lifecycle, backpressure, priority dispatch, handler registration/unregistration |
+| Driver State | — | 8-state lifecycle (`Loaded, Initialized, Registered, Bound, Active, Faulted, Unloaded, Unloading`), transition matrix validation, certification, error tracking |
+| Object | — | ObObjectTable create/lookup/destroy, refcount management, close-auto-destroy, namespace path resolution |
+| Page Cache | — | Hash map O(1) lookups, LRU doubly-linked list, create/peek/dirty/invalidate, capacity enforcement, stats, hit_rate, pending_writes |
+| Syscall | — | SSDT dispatch routing, permission table enforcement, handler_close for file+pipe resources, A4.6 spawn/readdir integration |
+| Input | — | Ring buffer operations, VT switching between consoles, independent queue isolation, framebuffer swap, input routing to active VT |
+| Pipe | — | Alloc/free (all 16 slots), write/read data integrity, EOF detection, EPIPE on reader-drop, blocking semantics, fd table integration |
+| Security | — | SID format validation, Token inheritance chain, ACL allow/deny evaluation, SeAccessCheck path coverage, admin bypass, SAM binary serialization |
+| Isolation | — | X4 isolation: constants, bounds checking, alloc/free cycles, driver_id lookup, pointer validation, mode string formatting |
+| Stress | — | Scheduler stress (1000 context switches), syscall storm, memory pressure, buddy allocator fragmentation, handle table exhaustion |
+| URN | — | Parse all URI schemes (file://, device://, registry://, kobj://), resolve each scheme to Ob path, Ob frontend integration |
+| Hot Reload | — | Resource tracking across reloads, registry persistence, state transition (Unloaded→Loaded→Unloaded), error code propagation |
+| PS/2 Kbd Ref | — | Entrypoint validation, lifecycle (init→read→cleanup), key event generation, error handling for invalid scancodes |
+| IRP | — | IRP alloc/free cycling, status transitions Pending→Completed/Error, error code propagation, queue FIFO/wraparound, callback dispatch ordering |
+| ABI | — | Version negotiation (v6/v7), compatibility matrix, edge cases (min>max), warning generation |
+| Slab | — | Per-size alloc/free (16B to 2KB), multi-page slab expansion, realloc fallback, memory reuse after free |
+| Boot Loader | — | NEM driver scan, load, init, activate, unload lifecycle, category ordering (Boot→System→FileSystem→Input→Network) |
+| Framebuffer Ref | — | Entrypoint validation, lifecycle (init→clear→pixel→scroll→cleanup), error handling for null params |
+| Scheduler | — | Priority levels, time-slice accounting, round-robin fairness, aging boost after starvation threshold |
+| Mmap | — | MmapRegion struct layout, flag combinations, address bounds validation, VMA add/remove from process address space |
+| FSCK | — | Framework trait (`FsckTrait` check/repair). NeoFS v2: B-tree walk + CRC32 node verification, freelist coherency, superblock checksum, corrupt node detection, repair mode. FAT32: geometry validation, FAT chain/cross-link detection, orphan clustering + repair |
+| UTF-8 | — | Validation: valid 1-4 byte sequences, overlong rejection, surrogate rejection, continuation byte errors |
+| Work Queue | — | Push/pop ordering, FIFO semantics, empty queue behavior, overflow returns Err, high/low queue isolation, pending flag atomicity |
+| IPI | — | Constants verification, TLB shootdown struct layout, call function struct layout, local-only mask, no-targets edge case |
+| Per-CPU Slab | — | Alloc/free on AP CPUs, refill/drain batching threshold, scalability with CPU count |
+| IRQL | — | Raise/lower transition, page fault invariant (IRQL <= APC_LEVEL), spinlock implicit raise to DISPATCH_LEVEL, nesting depth, preemption disabled at high IRQL |
+| DPC | — | Enqueue/dispatch cycle, IRQ→DPC transition, nesting depth, callback ordering FIFO, stress test (100 enqueue) |
+| KPRCB | — | Struct size assertion, slab cache count (0-3), run queue operations, init sequence, offset sanity (CPU field at correct offset) |
+| IoStack | — | Partition offset passthrough, cache level routing, device read passthrough, offset accumulation across layers |
+| ANSI | — | Color foreground/background escape sequences, cursor position (row/col), clear screen (erase display) |
+| SMP | — | Constants (MAX_CPUS=8), trampoline size < 4 KB, BSP is CPU 0 invariant |
+| PCI Enum | — | Bus 0 device scan, bus 1 empty (no secondary bus), bridge detection config space |
+| Process/Thread | — | Kthread struct layout, ThreadState enum values, Eprocess constructor field initialization |
+| Allocator | — | Box, Vec, String allocation/deallocation, capacity growth, zero-size allocation, aligned allocation |
+| Sync | — | Atomic flags: NEED_RESCHED bit test/set/clear, cross-CPU visibility |
+| Capability | — | Capability flag bit values, CapabilitySet construction, category defaults (kernel vs user), check/enforce logic, escalation rules |
+| Keyboard | — | UTF-8 encoding from scancode, compose key sequences (e.g., dead keys), modifier combinations |
+| IoStack | — | Partition offset passthrough, cache layer routing, device-level read, offset accumulation |
+| Capability | — | Flag values, set operations, category defaults, check/enforce path, escalation detection |
+| Allocator | — | Box/ Vec/String allocation, drop, resize, zero-size edge cases |
 
 ## Adding a New Test
 
@@ -154,3 +155,11 @@ The test name appears in the serial log and `neodev test` output, making it easy
   mapped memory.
 - Asm placement (HAL assembly confined to `src/hal/raw/`) is enforced by
   tooling/grep, not by a kernel test.
+
+## Release validation matrix
+
+For releases, run the full build/image, the complete kernel suite plus Command
+and NeoShell suites on SMP1, SMP2 and SMP4, and the static checks
+(`check-deps`, `check-skills.sh`, `check-version.sh`, `check-irq-locks.sh`,
+dead-code detector, ABI manifest and markdownlint). Record the real counts from
+that run in the release notes; do not copy stale counts from older documents.

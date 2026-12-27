@@ -89,6 +89,31 @@ pub(super) fn dispatch(
                 }
                 Err(_) => return err_to_u64(SyscallError::NoMem),
             };
+            // Session objects need a DACL: the creator/admin gets full
+            // control, regular users only read metadata (who/neoshell poll)
+            // (#936).  Without this ObOpen saw a None descriptor and granted
+            // every process access to any session.
+            let token = crate::security::current_token();
+            let mut dacl = crate::security::acl::Acl::new();
+            dacl.insert_ace_canonical(crate::security::acl::Ace::allow(
+                token.sid.clone(),
+                crate::security::acl::ACCESS_ALL,
+            ));
+            dacl.insert_ace_canonical(crate::security::acl::Ace::allow(
+                crate::security::sid::sid_builtin_administrators(),
+                crate::security::acl::ACCESS_ALL,
+            ));
+            dacl.insert_ace_canonical(crate::security::acl::Ace::allow(
+                crate::security::sid::sid_builtin_users(),
+                crate::security::acl::ACCESS_READ,
+            ));
+            let mut descriptor = crate::security::acl::SecurityDescriptor::new()
+                .with_dacl(dacl);
+            descriptor.set_owner(token.sid.clone());
+            if crate::object::ob_set_security(ob_id, descriptor).is_err() {
+                let _ = crate::object::ob_destroy_object(ob_id);
+                return err_to_u64(SyscallError::NoMem);
+            }
             let owner_pid = crate::hal::without_interrupts(|| {
                 crate::scheduler::current_scheduler().lock().current_pid()
             });
@@ -107,7 +132,10 @@ pub(super) fn dispatch(
                 vt_num
             );
 
-            let entry = crate::handle::HandleEntry::ob_object(ob_id, 0);
+            let entry = crate::handle::HandleEntry::ob_object(
+                ob_id,
+                crate::security::acl::ACCESS_ALL,
+            );
             let fd = crate::hal::without_interrupts(|| {
                 let s = scheduler::current_scheduler();
                 let mut lock = s.lock();

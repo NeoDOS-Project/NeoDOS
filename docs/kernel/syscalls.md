@@ -354,6 +354,12 @@ Wait on one or more Ob objects to become signaled.
 
 Destroy/delete an Ob object by fd (file, directory, namespace object).
 
+For `\Global\FileSystem\` handles the kernel deletes the VFS node:
+`remove_file` for a file and `remove_dir` for a directory, and the handle must
+carry `ACCESS_DELETE`. VFS errors (`ENOENT`, `EBUSY` for a non-empty
+directory, `EACCES`, ...) are propagated; a failed delete does not report
+success and does not close the handle (#1016).
+
 - **Args**: `RBX`=fd.
 - **Returns**: `0` on success, or error code.
 
@@ -403,6 +409,59 @@ with NUL-terminated strings. `flags` bit 0 is the administrator bit; for
 Built-in and seeded accounts (RID < 1002, plus `SYSTEM`) cannot be deleted or
 demoted. The plaintext password never leaves the handler: SAM stores a salted
 SHA-256 hash and the kernel copy is zeroed. `NET USER` is the userland command.
+
+Drive aliases: `ObSetInfoClass::DosDeviceMap = 64` creates or updates a
+subst-style mapping. Payload: `u8 letter`, `u8 flags` (bit 0 = delete), then the
+target drive as ASCII (`C:` or `C`); administrator/SYSTEM only. The kernel
+updates VFS resolution (`X:\` resolves to the target volume), the
+`\DosDevices\X:` symlink and the Registry
+(`\Registry\Machine\Software\NeoDOS\Storage\DosDevices`); aliases are
+restored at boot. Userland command: `subst X: C:` / `subst /D X:`.
+
+Async VFS (#82): `ObSetInfoClass::AsyncRead = 66` (`u8 priority`, `u64
+offset`, `u32 len`) and `AsyncWrite = 67` (`u8 priority`, `u64 offset`, `u32
+len`, payload) queue a request and return its id immediately. `ObInfoClass::
+IoCompletion = 57` takes `u64 request_id` and, when complete, writes `{id u64,
+status i32, bytes u32}` plus read data; `EAGAIN` means still in flight. One
+bounded table holds 16 outstanding requests (overlapped per descriptor) and a
+Ring-0 worker executes them highest priority first, publishing
+`EVENT_ASYNC_IO_COMPLETE`.
+
+Storage format (#498): `ObSetInfoClass::StorageFormat = 69` (admin/SYSTEM,
+destructive) takes `u32 disk`, `u32 partition`, `u8 fs` (0 = NeoFS v2,
+1 = FAT32), `u8 label_len`, `label[32]`, `u8 flags` (bit0 force, bit1 dry-run).
+It formats NE2 via `mkfs_ne2`
+(superblock/CRC32, empty root B-tree, free list) and returns 0; FAT32 runtime
+format returns `ENOSYS`, the boot disk (0) and mounted partitions return
+`BUSY`, and a bad index/label returns `ENOENT`/`EINVAL`.
+
+GPT partitioning (#499): `ObSetInfoClass::StoragePartition = 70` (admin/
+SYSTEM) takes `u8 op` (0 create, 1 delete), type (0 ESP, 1 NeoFS, 2 MSR,
+3 Recovery, 4 Basic), flags (`bit0 force`, `bit1 dry-run`), disk, partition
+and size in sectors. Dry-run validates without writing. Create
+aligns to 1 MiB, allocates a unique GUID and rewrites primary + backup GPT,
+the protective MBR and both CRCs; delete zeroes the entry. ESP (and NeoDOS on
+disk 0) require `force`; mounted partitions return BUSY; full table or no
+space return ENOMEM.
+
+Storage read model (#493/#494): query `\Global\Info\Storage` (Key
+`native_id = 14`) with `ObInfoClass::StorageDisks = 58`,
+`StoragePartitions = 59` (input `u32 disk`, then overwritten with entries),
+`StorageVolumes = 60` (mounted volumes plus unmounted NE2/FAT32 partitions
+probed from their first sector; unmounted entries use `letter = 0` and carry
+`disk`/`partition`) and `StorageMounts = 61`. Every entry starts with
+`{version: u32, size: u32}`; the kernel fills as many entries as fit and
+returns bytes written. `libneodos::syscall::storage` exposes
+`storage_list_disks/partitions/volumes/mounts`.
+
+Extended attributes (#80): `ObInfoClass::Xattr = 56` reads one attribute
+(payload `u8 op = 0`, name; returns the value) or lists names (`op = 1`,
+NUL-separated). `ObSetInfoClass::Xattr = 65` sets (`op = 0`) or removes
+(`op = 1`) one attribute (payload `u8 op`, `u8 name_len`, name, value) and
+requires a writable handle. Names must use the `user.`, `system.`, `security.`
+or `trusted.` namespace; setting `security.`/`trusted.` also requires an
+administrator. NeoFS stores the blob in one 4 KB block referenced from the
+inode entry; values are capped at 1024 bytes.
 
 File durability: `ObSetInfoClass::FlushFile = 63` on a `Filesystem` handle with
 write access flushes the inode's dirty extent pages (NT `FlushFileBuffers`).

@@ -279,4 +279,64 @@ pub fn register_tests() {
         test_eq!(a.read_sector(8).unwrap()[0], 0xA1);
         test_eq!(pc.dirty_count(), 0);
     });
+
+    // #78: dirty pages are written back oldest-first.
+    test_case!("page_cache_flush_oldest_first", {
+        struct Recording {
+            sectors: alloc::vec::Vec<[u8; 512]>,
+            writes: alloc::vec::Vec<u64>,
+        }
+        impl super::BlockDevice for Recording {
+            fn submit_irp(&mut self, _irp_id: u32) -> Result<(), ()> { Ok(()) }
+            fn read_blocks(&mut self, lba: u64, count: u8, buf: &mut [u8]) -> Result<(), ()> {
+                let start = lba as usize;
+                if start + count as usize > self.sectors.len() { return Err(()); }
+                for i in 0..count as usize {
+                    let off = i * 512;
+                    buf[off..off + 512].copy_from_slice(&self.sectors[start + i]);
+                }
+                Ok(())
+            }
+            fn write_blocks(&mut self, lba: u64, count: u8, buf: &[u8]) -> Result<(), ()> {
+                let start = lba as usize;
+                if start + count as usize > self.sectors.len() { return Err(()); }
+                for i in 0..count as usize {
+                    let off = i * 512;
+                    self.sectors[start + i].copy_from_slice(&buf[off..off + 512]);
+                    self.writes.push((start + i) as u64);
+                }
+                Ok(())
+            }
+            fn set_base_lba(&mut self, _lba: u64) {}
+            fn base_lba(&self) -> u64 { 0 }
+        }
+
+        let mut dev = Recording { sectors: alloc::vec![[0u8; 512]; 64], writes: alloc::vec::Vec::new() };
+        let mut pc = PageCache::new();
+        pc.get_page_mut(0, 1, 0, 0, 7, &mut dev).unwrap();
+        pc.get_page_mut(0, 2, 0, 8, 7, &mut dev).unwrap();
+        test_eq!(pc.dirty_count(), 2);
+
+        test_eq!(pc.flush_oldest_batch(7, &mut dev, 1), 1);
+        test_eq!(dev.writes.first().copied(), Some(0));
+        test_eq!(pc.dirty_count(), 1);
+        test_eq!(pc.flush_oldest_batch(7, &mut dev, 1), 1);
+        test_true!(dev.writes.iter().any(|lba| *lba == 8));
+        test_eq!(pc.dirty_count(), 0);
+    });
+
+    // #78: dirty ratio throttles new writes by flushing the oldest pages.
+    test_case!("page_cache_throttles_above_dirty_limit", {
+        let mut dev = TestDevice { sectors: alloc::vec![[0u8; 512]; 256] };
+        let mut pc = PageCache::new();
+        pc.set_dirty_limit(8);
+        for i in 0..8u64 {
+            pc.get_page_mut(0, i as u32, 0, i * 8, 9, &mut dev).unwrap();
+        }
+        test_eq!(pc.dirty_count(), 8);
+        // The ninth write flushes the batch first and succeeds.
+        pc.get_page_mut(0, 9, 0, 64, 9, &mut dev).unwrap();
+        test_eq!(pc.dirty_count(), 1);
+        test_true!(pc.dirty_limit() >= 8);
+    });
 }
