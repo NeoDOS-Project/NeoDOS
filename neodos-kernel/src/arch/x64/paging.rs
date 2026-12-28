@@ -1049,6 +1049,164 @@ pub fn register_slot_tests() {
         }
         Ok(())
     });
+
+    crate::testing::register("framebuffer_unaligned_boundaries_and_ad_bits_preserved", || {
+        unsafe {
+            let low_va: u64 = 0x0E00_0000;
+            let pd_idx = (low_va >> 30) as usize;
+            let entry_idx = ((low_va >> 21) & 0x1ff) as usize;
+            let low_ptr = &mut PD[pd_idx].0[entry_idx] as *mut PageTableEntry as *mut u64;
+            let old_low = core::ptr::read_volatile(low_ptr);
+            if old_low & vmm::PTE_PRESENT != 0
+                && old_low & vmm::PTE_HUGE != 0
+                && old_low & vmm::PTE_PCD == 0
+            {
+                // Unaligned start/size within one 2 MiB huge page must be
+                // accepted, round correctly for the mapping and verify.
+                let unaligned = low_va + 0x1234;
+                let size = 0x3456;
+                crate::test_true!(configure_framebuffer(unaligned, size));
+                crate::test_true!(framebuffer_mapping_verified(unaligned, size));
+                // Hardware sets Accessed/Dirty; re-apply must be idempotent
+                // and preserve both bits.
+                let ad = (1u64 << 5) | (1u64 << 6);
+                {
+                    let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+                    let cur = core::ptr::read_volatile(low_ptr);
+                    core::ptr::write_volatile(low_ptr, cur | ad);
+                }
+                crate::test_true!(framebuffer_mapping_verified(unaligned, size));
+                crate::test_true!(configure_framebuffer(unaligned, size));
+                crate::test_true!(core::ptr::read_volatile(low_ptr) & ad == ad);
+                // Restore.
+                {
+                    let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+                    core::ptr::write_volatile(low_ptr, old_low);
+                }
+                crate::hal::flush_tlb(low_va);
+            }
+        }
+        Ok(())
+    });
+
+    crate::testing::register("framebuffer_split_pte_verification_and_cleanup", || {
+        unsafe {
+            let low_va: u64 = 0x0E00_0000;
+            let pd_idx = (low_va >> 30) as usize;
+            let entry_idx = ((low_va >> 21) & 0x1ff) as usize;
+            let low_ptr = &mut PD[pd_idx].0[entry_idx] as *mut PageTableEntry as *mut u64;
+            let old_pde = core::ptr::read_volatile(low_ptr);
+            if old_pde & vmm::PTE_PRESENT != 0
+                && old_pde & vmm::PTE_HUGE != 0
+            {
+                if split_kernel_2mb_page(low_va).is_ok() {
+                    let split_pde = core::ptr::read_volatile(low_ptr);
+                    let pt_phys = vmm::entry_addr(split_pde);
+                    crate::test_true!(split_pde & vmm::PTE_HUGE == 0);
+                    crate::test_true!(split_pde & vmm::PTE_PCD == 0);
+                    crate::test_true!(configure_framebuffer(low_va, PAGE_4K));
+                    // Parent PDE PCD is irrelevant for a 4 KiB split leaf; the
+                    // leaf itself must carry UC- and verify must not demand PCD
+                    // on the parent.
+                    let leaf0 = core::ptr::read_volatile(pt_phys as *const u64);
+                    crate::test_true!(leaf0 & vmm::PTE_PCD != 0);
+                    crate::test_true!(framebuffer_mapping_verified(low_va, PAGE_4K));
+                    // Restore leaf0, parent PDE and free the split PT.
+                    let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+                    core::ptr::write_volatile(pt_phys as *mut u64, 0);
+                    core::ptr::write_volatile(low_ptr, old_pde);
+                    vmm::propagate_kernel_pde(low_va, old_pde);
+                    drop(_ptl);
+                    vmm::free_table(pt_phys);
+                    crate::hal::flush_tlb(low_va);
+                }
+            }
+        }
+        Ok(())
+    });
+
+    crate::testing::register("framebuffer_injected_tlb_failure_rollback_quarantine_alias", || {
+        unsafe {
+            let aligned = |va: u64| va & !(HUGE_PAGE_SIZE - 1);
+            let high_state = |va: u64| -> (u64, u64) {
+                let pidx = (va >> 30) as usize;
+                let hi = pidx - HIGH_PDPT_BASE;
+                let li = ((va >> 21) & 0x1ff) as usize;
+                let p = core::ptr::read_volatile(
+                    &PDPT.0[pidx] as *const PageTableEntry as *const u64);
+                let l = core::ptr::read_volatile(
+                    &PD_HIGH[hi].0[li] as *const PageTableEntry as *const u64);
+                (p, l)
+            };
+            let restore_high = |va: u64, p: u64, l: u64| {
+                let pidx = (va >> 30) as usize;
+                let hi = pidx - HIGH_PDPT_BASE;
+                let li = ((va >> 21) & 0x1ff) as usize;
+                let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+                core::ptr::write_volatile(
+                    &mut PDPT.0[pidx] as *mut PageTableEntry as *mut u64, p);
+                core::ptr::write_volatile(
+                    &mut PD_HIGH[hi].0[li] as *mut PageTableEntry as *mut u64, l);
+                drop(_ptl);
+                crate::hal::flush_tlb(va);
+            };
+
+            // Injected single shootdown failure -> rollback succeeds, range is
+            // reusable and tables are restored.
+            let va_rollback: u64 = aligned(0x10_4000_0000); // 65 GiB
+            let (p0, l0) = high_state(va_rollback);
+            if p0 == 0 && l0 == 0 {
+                inject_tlb_failures_for_test(1);
+                crate::test_true!(!configure_framebuffer(va_rollback, HUGE_PAGE_SIZE));
+                inject_tlb_failures_for_test(0);
+                crate::test_eq!(high_state(va_rollback), (0, 0));
+                crate::test_true!(!framebuffer_mapping_verified(va_rollback, HUGE_PAGE_SIZE));
+                // Reusable after a clean rollback.
+                crate::test_true!(configure_framebuffer(va_rollback, HUGE_PAGE_SIZE));
+                restore_high(va_rollback, p0, l0);
+            }
+
+            // Conflicting pre-existing physical alias in PD_HIGH rejected.
+            let va_alias: u64 = aligned(0x10_C000_0000); // 67 GiB
+            let (p_alias, l_alias) = high_state(va_alias);
+            if p_alias == 0 && l_alias == 0 {
+                let pidx = (va_alias >> 30) as usize;
+                let hi = pidx - HIGH_PDPT_BASE;
+                let li = ((va_alias >> 21) & 0x1ff) as usize;
+                let bad = vmm::make_entry(0x0100_0000, HIGH_FB_REQUIRED_RAW);
+                {
+                    let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+                    core::ptr::write_volatile(
+                        &mut PD_HIGH[hi].0[li] as *mut PageTableEntry as *mut u64,
+                        bad,
+                    );
+                }
+                crate::test_true!(!configure_framebuffer(va_alias, HUGE_PAGE_SIZE));
+                crate::test_eq!(high_state(va_alias), (0, bad));
+                {
+                    let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+                    core::ptr::write_volatile(
+                        &mut PD_HIGH[hi].0[li] as *mut PageTableEntry as *mut u64,
+                        l_alias,
+                    );
+                }
+            }
+
+            // Double inject -> rollback table restore cannot be confirmed by
+            // TLB shootdown -> range quarantined and never reused.
+            let va_bad: u64 = aligned(0x10_8000_0000); // 66 GiB
+            let (p_bad, l_bad) = high_state(va_bad);
+            if p_bad == 0 && l_bad == 0 {
+                inject_tlb_failures_for_test(2);
+                crate::test_true!(!configure_framebuffer(va_bad, HUGE_PAGE_SIZE));
+                inject_tlb_failures_for_test(0);
+                crate::test_eq!(high_state(va_bad), (0, 0));
+                crate::test_true!(!framebuffer_mapping_verified(va_bad, HUGE_PAGE_SIZE));
+                crate::test_true!(!configure_framebuffer(va_bad, HUGE_PAGE_SIZE));
+            }
+        }
+        Ok(())
+    });
 }
 
 /// Allocate a free user slot, returning its base addresses.
@@ -1165,6 +1323,30 @@ pub static mut PD: [AlignedPageTable; 4] = [
 /// USER_BASE..USER_LIMIT is additionally marked USER_ACCESSIBLE so Ring 3 can
 /// read and write it.  All other pages stay kernel-only (no USER_ACCESSIBLE).
 
+// Raw x86-64 PTE bits used by the framebuffer cache-attribute dance.
+// Hardware sets Accessed (bit 5) and Dirty (bit 6) on leaf entries; every edit
+// preserves them. For 4 KiB PTEs PAT is bit 7; for 2 MiB huge PDEs PAT is
+// bit 12 (which is also inside PTE_ADDR_MASK, so huge address checks must
+// exclude it explicitly).
+const PTE_PAT_4K: u64 = 1 << 7;
+const PTE_PAT_HUGE: u64 = 1 << 12;
+const PTE_HUGE_ADDR_MASK: u64 = vmm::PTE_ADDR_MASK & !PTE_PAT_HUGE;
+
+/// Normalize a 2 MiB huge PDE to uncacheable-minus (UC-): PCD=1, PWT=0,
+/// PAT=0. Preserves Accessed/Dirty and the identity address. Using PAT index 2
+/// with the default PAT MSR gives UC- (PCD=1, PWT=0, PAT=0) for both 4 KiB
+/// and 2 MiB pages without touching the PAT MSR.
+#[inline]
+fn uc_huge_flags(raw: u64) -> u64 {
+    (raw | vmm::PTE_PCD) & !vmm::PTE_PWT & !PTE_PAT_HUGE
+}
+
+/// Normalize a 4 KiB PTE to UC- (PCD=1, PWT=0, PAT=0), preserving A/D.
+#[inline]
+fn uc_4k_flags(raw: u64) -> u64 {
+    (raw | vmm::PTE_PCD) & !vmm::PTE_PWT & !PTE_PAT_4K
+}
+
 /// Page flags for high (>4 GiB) framebuffer identity pages: UC-.
 pub fn high_fb_flags() -> PageTableFlags {
     PageTableFlags::PRESENT
@@ -1172,6 +1354,10 @@ pub fn high_fb_flags() -> PageTableFlags {
         | PageTableFlags::HUGE_PAGE
         | PageTableFlags::NO_CACHE
 }
+
+/// Raw required flags for high framebuffer leaves (A/D are allowed on top).
+const HIGH_FB_REQUIRED_RAW: u64 =
+    vmm::PTE_PRESENT | vmm::PTE_WRITABLE | vmm::PTE_HUGE | vmm::PTE_PCD;
 
 /// Validate and align the high physical range `[start, end)` to 2 MiB pages.
 /// Returns None when the range is empty, overflows, or exceeds the static
@@ -1263,6 +1449,79 @@ fn push_fb_edit(edits: &mut alloc::vec::Vec<FbEdit>, edit: FbEdit) -> bool {
     true
 }
 
+// Ranges whose framebuffer mapping could not be safely restored (double TLB
+// failure) are quarantined: never reuse them as a framebuffer identity alias
+// until reboot, and the caller disables graphical output.
+static QUARANTINE_START: [core::sync::atomic::AtomicU64; 4] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+static QUARANTINE_END: [core::sync::atomic::AtomicU64; 4] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+
+// Test-only fault injection for the TLB shootdown path. Production leaves this
+// at 0; tests can make the next N shootdown attempts fail to exercise rollback
+// and quarantine.
+static FAIL_NEXT_SHOOTDOWNS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+#[doc(hidden)]
+pub fn inject_tlb_failures_for_test(n: u32) {
+    FAIL_NEXT_SHOOTDOWNS.store(n, core::sync::atomic::Ordering::Release);
+}
+
+fn fb_range_quarantined(start: u64, end: u64) -> bool {
+    for i in 0..QUARANTINE_START.len() {
+        let qs = QUARANTINE_START[i].load(core::sync::atomic::Ordering::Acquire);
+        let qe = QUARANTINE_END[i].load(core::sync::atomic::Ordering::Acquire);
+        if qs != 0 && start < qe && qs < end {
+            return true;
+        }
+    }
+    false
+}
+
+fn quarantine_fb_range(start: u64, end: u64) {
+    for i in 0..QUARANTINE_START.len() {
+        let qs = QUARANTINE_START[i].load(core::sync::atomic::Ordering::Acquire);
+        if qs == 0 {
+            QUARANTINE_START[i].store(start.max(1), core::sync::atomic::Ordering::Release);
+            QUARANTINE_END[i].store(end, core::sync::atomic::Ordering::Release);
+            return;
+        }
+    }
+    // Table full: fall back to widening the last slot so further attempts still
+    // fail closed.
+    let last = QUARANTINE_START.len() - 1;
+    let qs = QUARANTINE_START[last].load(core::sync::atomic::Ordering::Acquire);
+    QUARANTINE_START[last].store(qs.min(start.max(1)), core::sync::atomic::Ordering::Release);
+    let qe = QUARANTINE_END[last].load(core::sync::atomic::Ordering::Acquire);
+    QUARANTINE_END[last].store(qe.max(end), core::sync::atomic::Ordering::Release);
+}
+
+fn fb_shootdown_plan(plan: &FbMappingPlan, mask: u64) -> bool {
+    if FAIL_NEXT_SHOOTDOWNS.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        let _ = FAIL_NEXT_SHOOTDOWNS.fetch_update(
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+            |v| v.checked_sub(1),
+        );
+        return false;
+    }
+    let mut ok = true;
+    if let Some((low_start, low_end)) = plan.low {
+        let start = low_start & !(PAGE_4K - 1);
+        let end = (low_end + PAGE_4K - 1) & !(PAGE_4K - 1);
+        if crate::arch::x64::ipi::tlb_shootdown(start, end, mask).is_err() {
+            ok = false;
+        }
+    }
+    if let Some((hs, he)) = plan.high {
+        if crate::arch::x64::ipi::tlb_shootdown(hs, he, mask).is_err() {
+            ok = false;
+        }
+    }
+    ok
+}
+
 /// Apply the framebuffer page attributes (UC-) and identity-map ranges above
 /// 4 GiB.  Returns false if the range cannot be mapped (caller must disable
 /// the framebuffer renderer and fall back to serial output).
@@ -1277,6 +1536,13 @@ pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) -> bool {
             fb_start, fb_size);
         return false;
     };
+    let fb_end = fb_start.saturating_add(fb_size);
+    if fb_range_quarantined(fb_start, fb_end) {
+        kwarn!(crate::log::LogSubsys::Memory,
+            "FB range 0x{:x}+0x{:x} is quarantined after an earlier failed restore",
+            fb_start, fb_size);
+        return false;
+    }
     let mut edits: alloc::vec::Vec<FbEdit> = alloc::vec::Vec::new();
     {
         let _ptl = vmm::PAGE_TABLE_LOCK.lock();
@@ -1298,10 +1564,12 @@ pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) -> bool {
                 }
                 if pde & vmm::PTE_HUGE != 0 {
                     // Identity huge page expected; never change its address.
-                    if pde & vmm::PTE_ADDR_MASK != page_addr {
+                    // PAT (bit 12) is excluded from the huge address compare
+                    // and cleared to guarantee UC- with PCD=1/PWT=0.
+                    if pde & PTE_HUGE_ADDR_MASK != page_addr {
                         return false;
                     }
-                    let new_pde = pde | vmm::PTE_PCD;
+                    let new_pde = uc_huge_flags(pde);
                     if new_pde != pde {
                         let propagate = if page_addr < 0x8000_0000 {
                             Some((page_addr, new_pde))
@@ -1331,7 +1599,7 @@ pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) -> bool {
                         {
                             return false;
                         }
-                        let new_pte = pte | vmm::PTE_PCD;
+                        let new_pte = uc_4k_flags(pte);
                         if new_pte != pte
                             && !push_fb_edit(&mut edits, FbEdit::Leaf {
                                 ptr: pte_ptr, old: pte, new: new_pte, pde2m: None,
@@ -1384,15 +1652,24 @@ pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) -> bool {
                     let pi = ((va >> 21) & 0x1ff) as usize;
                     let leaf_ptr = &mut PD_HIGH[hi].0[pi] as *mut PageTableEntry as *mut u64;
                     let leaf = core::ptr::read_volatile(leaf_ptr);
-                    let expected = vmm::make_entry(
-                        va,
-                        (PageTableFlags::PRESENT
-                            | PageTableFlags::WRITABLE
-                            | PageTableFlags::HUGE_PAGE
-                            | PageTableFlags::NO_CACHE).bits(),
-                    );
+                    let expected = vmm::make_entry(va, HIGH_FB_REQUIRED_RAW);
                     if leaf & vmm::PTE_PRESENT != 0 {
-                        if leaf != expected {
+                        // Accept an existing identity huge leaf even after the
+                        // CPU set Accessed/Dirty. Normalize cache attrs to UC-
+                        // while preserving A/D and any non-conflicting flags.
+                        if leaf & PTE_HUGE_ADDR_MASK != va
+                            || leaf & vmm::PTE_HUGE == 0
+                            || leaf & vmm::PTE_USER != 0
+                        {
+                            return false;
+                        }
+                        let normalized = (uc_huge_flags(leaf) | vmm::PTE_WRITABLE)
+                            & !vmm::PTE_USER;
+                        if normalized != leaf
+                            && !push_fb_edit(&mut edits, FbEdit::Leaf {
+                                ptr: leaf_ptr, old: leaf, new: normalized, pde2m: None,
+                            })
+                        {
                             return false;
                         }
                     } else if !push_fb_edit(&mut edits, FbEdit::Leaf {
@@ -1460,21 +1737,7 @@ pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) -> bool {
 
     // ── TLB invalidation after releasing table locks ──
     let mask = build_tlb_target_mask();
-    let mut shootdown_ok = true;
-    if let Some((low_start, low_end)) = plan.low {
-        let start = low_start & !(PAGE_4K - 1);
-        let end = (low_end + PAGE_4K - 1) & !(PAGE_4K - 1);
-        if crate::arch::x64::ipi::tlb_shootdown(start, end, mask).is_err() {
-            shootdown_ok = false;
-        }
-    }
-    if let Some((hs, he)) = plan.high {
-        if crate::arch::x64::ipi::tlb_shootdown(hs, he, mask).is_err() {
-            shootdown_ok = false;
-        }
-    }
-
-    if !shootdown_ok {
+    if !fb_shootdown_plan(&plan, mask) {
         kwarn!(crate::log::LogSubsys::Memory,
             "FB mapping 0x{:x}+0x{:x}: TLB shootdown failed; rolling back",
             fb_start, fb_size);
@@ -1503,6 +1766,15 @@ pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) -> bool {
         }
         drop(_ptl);
         flush_fb_plan_local(&plan);
+        // Rollback must also be visible on remote CPUs. If the restore TLB
+        // invalidation cannot be confirmed, quarantine the range so it can
+        // never be reused with an inconsistent translation.
+        if !fb_shootdown_plan(&plan, mask) {
+            quarantine_fb_range(fb_start, fb_end);
+            kerror!(crate::log::LogSubsys::Memory,
+                "FB range 0x{:x}+0x{:x} quarantined: restore TLB shootdown failed; graphics disabled",
+                fb_start, fb_size);
+        }
         return false;
     }
 
@@ -1556,17 +1828,22 @@ fn framebuffer_mapping_verified_plan(plan: &FbMappingPlan) -> bool {
                 &PD[pd_idx].0[entry_idx] as *const PageTableEntry as *const u64
             };
             let pde = unsafe { core::ptr::read_volatile(pde_ptr) };
-            if pde & vmm::PTE_PRESENT == 0
-                || pde & vmm::PTE_USER != 0
-                || pde & vmm::PTE_PCD == 0
-            {
+            if pde & vmm::PTE_PRESENT == 0 || pde & vmm::PTE_USER != 0 {
                 return false;
             }
             if pde & vmm::PTE_HUGE != 0 {
-                if pde & vmm::PTE_ADDR_MASK != page_addr {
+                // Huge leaf: effective cache attribute lives on the PDE.
+                // Address compare masks PAT (bit 12); A/D bits are ignored.
+                if pde & PTE_HUGE_ADDR_MASK != page_addr
+                    || pde & vmm::PTE_PCD == 0
+                    || pde & vmm::PTE_PWT != 0
+                    || pde & PTE_PAT_HUGE != 0
+                {
                     return false;
                 }
             } else {
+                // Split PT: the parent PDE's PCD/PWT are ignored for 4 KiB
+                // leaves; verify cache attrs + identity on every leaf instead.
                 let pt = vmm::entry_addr(pde);
                 let start = low_start.max(page_addr);
                 let end = low_end.min(page_addr + HUGE_PAGE_SIZE);
@@ -1577,8 +1854,11 @@ fn framebuffer_mapping_verified_plan(plan: &FbMappingPlan) -> bool {
                     let pte = unsafe { core::ptr::read_volatile((pt + leaf * 8) as *const u64) };
                     if pte & vmm::PTE_PRESENT == 0
                         || pte & vmm::PTE_USER != 0
-                        || pte & vmm::PTE_PCD == 0
+                        || pte & vmm::PTE_HUGE != 0
                         || pte & vmm::PTE_ADDR_MASK != va
+                        || pte & vmm::PTE_PCD == 0
+                        || pte & vmm::PTE_PWT != 0
+                        || pte & PTE_PAT_4K != 0
                     {
                         return false;
                     }
@@ -1620,14 +1900,14 @@ fn framebuffer_mapping_verified_plan(plan: &FbMappingPlan) -> bool {
                     &PD_HIGH[hi].0[pi] as *const PageTableEntry as *const u64
                 };
                 let leaf = unsafe { core::ptr::read_volatile(leaf_ptr) };
-                let expected = vmm::make_entry(
-                    va,
-                    (PageTableFlags::PRESENT
-                        | PageTableFlags::WRITABLE
-                        | PageTableFlags::HUGE_PAGE
-                        | PageTableFlags::NO_CACHE).bits(),
-                );
-                if leaf != expected {
+                if leaf & vmm::PTE_PRESENT == 0
+                    || leaf & vmm::PTE_USER != 0
+                    || leaf & vmm::PTE_HUGE == 0
+                    || leaf & PTE_HUGE_ADDR_MASK != va
+                    || leaf & vmm::PTE_PCD == 0
+                    || leaf & vmm::PTE_PWT != 0
+                    || leaf & PTE_PAT_HUGE != 0
+                {
                     return false;
                 }
                 va += HUGE_PAGE_SIZE;
@@ -1637,11 +1917,12 @@ fn framebuffer_mapping_verified_plan(plan: &FbMappingPlan) -> bool {
     true
 }
 
-/// True when `[start, start+size)` lies in the non-private 0..4 GiB kernel
-/// identity map. Used by the panic/crash path before dereferencing a suspected
-/// stack pointer or PML4 physical page.
+/// True when `[start, start+size)` is actually mapped in the current active
+/// page tables as a present, supervisor-only, identity translation. Used by
+/// the panic/crash path before dereferencing a suspected stack pointer,
+/// Kthread/KPRCB address or CR3-derived PML4 page.
 pub fn kernel_identity_range_mapped(start: u64, size: u64) -> bool {
-    if size == 0 {
+    if size == 0 || kernel_pml4() == 0 {
         return false;
     }
     let end = match start.checked_add(size) {
@@ -1651,19 +1932,92 @@ pub fn kernel_identity_range_mapped(start: u64, size: u64) -> bool {
     if start < 0x1000 || end > 0x1_0000_0000 {
         return false;
     }
-    let first = start & !(HUGE_PAGE_SIZE - 1);
-    let last = (end - 1) & !(HUGE_PAGE_SIZE - 1);
-    let mut page = first;
+    let root = crate::hal::read_cr3() & !(PAGE_4K - 1);
+    if root == 0 || !identity_table_readable(root) {
+        return false;
+    }
+    let mut page = start & !(PAGE_4K - 1);
+    let last = (end - 1) & !(PAGE_4K - 1);
     loop {
-        if vmm::is_private_2mb_page(page) {
+        if !active_identity_supervisor_page(root, page) {
             return false;
         }
         if page == last {
             break;
         }
-        page += HUGE_PAGE_SIZE;
+        page += PAGE_4K;
     }
     true
+}
+
+/// Physical page-table frames are read through the identity map during panic
+/// diagnostics; reject private holes and out-of-window addresses first.
+fn identity_table_readable(phys: u64) -> bool {
+    phys >= 0x1000
+        && phys < 0x1_0000_0000
+        && !vmm::is_private_2mb_page(phys & !(HUGE_PAGE_SIZE - 1))
+}
+
+/// Walk the active 4-level page tables for `va` and require a present,
+/// supervisor, identity-mapped leaf covering it.
+fn active_identity_supervisor_page(root: u64, va: u64) -> bool {
+    if vmm::is_private_2mb_page(va & !(HUGE_PAGE_SIZE - 1)) {
+        return false;
+    }
+    let read_entry = |table: u64, idx: usize| -> Option<u64> {
+        if !identity_table_readable(table) {
+            return None;
+        }
+        Some(unsafe {
+            core::ptr::read_volatile((table + (idx as u64) * 8) as *const u64)
+        })
+    };
+    let pml4_idx = ((va >> 39) & 0x1ff) as usize;
+    let pml4e = match read_entry(root, pml4_idx) {
+        Some(e) => e,
+        None => return false,
+    };
+    if pml4e & vmm::PTE_PRESENT == 0 || pml4e & vmm::PTE_HUGE != 0 {
+        return false;
+    }
+    let pdpt = vmm::entry_addr(pml4e);
+    let pdpt_idx = ((va >> 30) & 0x1ff) as usize;
+    let pdpte = match read_entry(pdpt, pdpt_idx) {
+        Some(e) => e,
+        None => return false,
+    };
+    if pdpte & vmm::PTE_PRESENT == 0 {
+        return false;
+    }
+    if pdpte & vmm::PTE_HUGE != 0 {
+        let base = pdpte & 0x000f_ffff_c000_0000;
+        let phys = base | (va & 0x3fff_ffff);
+        return pdpte & vmm::PTE_USER == 0 && phys == va;
+    }
+    let pd = vmm::entry_addr(pdpte);
+    let pd_idx = ((va >> 21) & 0x1ff) as usize;
+    let pde = match read_entry(pd, pd_idx) {
+        Some(e) => e,
+        None => return false,
+    };
+    if pde & vmm::PTE_PRESENT == 0 {
+        return false;
+    }
+    if pde & vmm::PTE_HUGE != 0 {
+        let base = pde & 0x000f_ffff_ffe0_0000;
+        let phys = base | (va & 0x1f_ffff);
+        return pde & vmm::PTE_USER == 0 && phys == va;
+    }
+    let pt = vmm::entry_addr(pde);
+    let pt_idx = ((va >> 12) & 0x1ff) as usize;
+    let pte = match read_entry(pt, pt_idx) {
+        Some(e) => e,
+        None => return false,
+    };
+    pte & vmm::PTE_PRESENT != 0
+        && pte & vmm::PTE_USER == 0
+        && pte & vmm::PTE_HUGE == 0
+        && (pte & vmm::PTE_ADDR_MASK) == va
 }
 
 pub unsafe fn init_custom_page_tables() {
