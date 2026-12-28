@@ -60,6 +60,12 @@ fn magic_id(magic: u64) -> u32 { (magic & 0xFFFF_FFFF) as u32 }
 /// not tied to a concrete Kthread. Real waits always register their TID.
 const ANY_TID: u32 = u32::MAX;
 
+/// Staged return values for waiters aborted by object destruction. These match
+/// the syscall ABI encoding of `SyscallError::NoEnt` (-2) and `BadF` (-5),
+/// defined here so object managers do not depend on the syscall module.
+pub const WAIT_ABORT_RESULT_NOT_FOUND: u64 = (-2i64) as u64;
+pub const WAIT_ABORT_RESULT_BAD_HANDLE: u64 = (-5i64) as u64;
+
 /// WaitReason encodes what a thread is waiting for.
 /// Variants MUST NOT be reordered or removed (ABI freeze v0.42).
 /// New variants may be appended.

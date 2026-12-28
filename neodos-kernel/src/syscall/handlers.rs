@@ -91,7 +91,7 @@ pub(super) fn handler_write(regs: super::Registers) -> u64 {
         }
         len as u64
     } else if entry.is_pipe_write() {
-        let pipe_id = entry.native_id().unwrap_or(0) as u8;
+        let pipe_id = entry.native_id().unwrap_or(0) as u16;
         match crate::object::pipe::PIPE_MANAGER.write(pipe_id, slice) {
             Ok(n) => n as u64,
             // Full pipe: park until a reader frees space (or closes) and report
@@ -256,7 +256,7 @@ pub(super) fn handler_read(regs: super::Registers) -> u64 {
         if !crate::syscall::util::is_user_ptr_writable(buf_ptr, count as u64) {
             return err_to_u64(SyscallError::Fault);
         }
-        let pipe_id = entry.native_id().unwrap_or(0) as u8;
+        let pipe_id = entry.native_id().unwrap_or(0) as u16;
         let mut temp_buf = alloc::vec![0u8; count];
         match crate::object::pipe::PIPE_MANAGER.read(pipe_id, &mut temp_buf) {
             Ok(0) => {
@@ -726,7 +726,7 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
                 rev |= POLLOUT;
             }
         } else if entry.is_pipe_read() {
-            let pipe_id = entry.native_id().unwrap_or(0) as u8;
+            let pipe_id = entry.native_id().unwrap_or(0) as u16;
             let ready = crate::object::pipe::pipe_peek_read_ready(pipe_id).unwrap_or(false);
             if ready && fd_entry.events & POLLIN != 0 {
                 rev |= POLLIN;
@@ -735,7 +735,7 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
                 rev |= POLLHUP;
             }
         } else if entry.is_pipe_write() {
-            let pipe_id = entry.native_id().unwrap_or(0) as u8;
+            let pipe_id = entry.native_id().unwrap_or(0) as u16;
             let read_closed = crate::object::pipe::pipe_peek_read_closed(pipe_id).unwrap_or(true);
             if read_closed {
                 rev |= POLLERR;
@@ -821,7 +821,7 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
         match reason {
             crate::kwait::WaitReason::PipeRead { pipe_id } => {
                 if matches!(
-                    crate::object::pipe::pipe_peek_read_ready(pipe_id as u8),
+                    crate::object::pipe::pipe_peek_read_ready(pipe_id),
                     Some(true)
                 ) {
                     crate::kwait::kwait_wake(&reason);
@@ -829,7 +829,7 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
             }
             crate::kwait::WaitReason::PipeWrite { pipe_id } => {
                 if matches!(
-                    crate::object::pipe::pipe_peek_write_ready(pipe_id as u8),
+                    crate::object::pipe::pipe_peek_write_ready(pipe_id),
                     Some(true)
                 ) {
                     crate::kwait::kwait_wake(&reason);

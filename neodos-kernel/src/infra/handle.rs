@@ -107,10 +107,10 @@ impl HandleEntry {
     pub fn duplicate(&self) -> Self {
         if self.is_pipe_read() {
             crate::object::pipe::PIPE_MANAGER
-                .inc_read_ref(self.native_id().unwrap_or(0) as u8);
+                .inc_read_ref(self.native_id().unwrap_or(0) as u16);
         } else if self.is_pipe_write() {
             crate::object::pipe::PIPE_MANAGER
-                .inc_write_ref(self.native_id().unwrap_or(0) as u8);
+                .inc_write_ref(self.native_id().unwrap_or(0) as u16);
         }
         if self.has_ob_object() {
             let _ = crate::object::ob_reference(self.object_id);
@@ -123,10 +123,10 @@ impl HandleEntry {
     pub fn close(&mut self) {
         if self.is_pipe_read() {
             crate::object::pipe::PIPE_MANAGER
-                .dec_read_ref(self.native_id().unwrap_or(0) as u8);
+                .dec_read_ref(self.native_id().unwrap_or(0) as u16);
         } else if self.is_pipe_write() {
             crate::object::pipe::PIPE_MANAGER
-                .dec_write_ref(self.native_id().unwrap_or(0) as u8);
+                .dec_write_ref(self.native_id().unwrap_or(0) as u16);
         }
         if self.has_ob_object() {
             let _ = ob_close_object(self.object_id);

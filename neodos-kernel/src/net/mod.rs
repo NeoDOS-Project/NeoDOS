@@ -63,10 +63,21 @@ pub fn net_is_initialized() -> bool {
     NET_INITIALIZED.load(core::sync::atomic::Ordering::Acquire)
 }
 
+static CONFIG_CHANGED_GEN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic generation incremented for each network configuration change.
+/// Wait paths snapshot it before parking and self-wake if it advanced, closing
+/// the lost-wake window for EVENT_NET_CONFIG_CHANGED.
+pub fn config_changed_gen() -> u64 {
+    CONFIG_CHANGED_GEN.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Wake any waiter (e.g. the Ring 3 network applier) blocked on
 /// `EVENT_NET_CONFIG_CHANGED`. Called by the config-apply path after a writer
 /// sets a NIC IP/gateway, so consumers need not poll (#364).
 pub fn notify_config_changed() {
+    CONFIG_CHANGED_GEN.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     crate::kwait::kwait_wake(&crate::kwait::WaitReason::Event {
         event_type: crate::eventbus::EVENT_NET_CONFIG_CHANGED,
     });

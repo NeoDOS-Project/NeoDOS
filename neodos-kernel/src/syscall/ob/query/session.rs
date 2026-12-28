@@ -172,7 +172,7 @@ pub(super) fn dispatch(
             if entry.obj_type() != Some(crate::object::ObType::Pipe) {
                 return err_to_u64(SyscallError::Inval);
             }
-            let pipe_id = entry.native_id().unwrap_or(0) as u8;
+            let pipe_id = entry.native_id().unwrap_or(0) as u16;
             let capacity = crate::object::pipe::PIPE_BUF_SIZE;
             let (read_refs, write_refs) =
                 crate::object::pipe::pipe_refcounts(pipe_id).unwrap_or((0, 0));

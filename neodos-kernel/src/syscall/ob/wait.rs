@@ -61,19 +61,19 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
             crate::kwait::WaitReason::ChildExit { pid }
         }
         crate::object::ObType::Pipe => {
-            let pipe_id = obj.native_id as u8;
+            let pipe_id = obj.native_id as u16;
             if wait_type == 2 {
                 // Write-intent wait: ready when space is free or the reader
                 // closed (the subsequent write reports EPIPE).
                 if let Some(true) = crate::object::pipe::pipe_peek_write_ready(pipe_id) {
                     return 0;
                 }
-                crate::kwait::WaitReason::PipeWrite { pipe_id: pipe_id as u16 }
+                crate::kwait::WaitReason::PipeWrite { pipe_id }
             } else {
                 if let Some(true) = crate::object::pipe::pipe_peek_read_ready(pipe_id) {
                     return 0;
                 }
-                crate::kwait::WaitReason::PipeRead { pipe_id: pipe_id as u16 }
+                crate::kwait::WaitReason::PipeRead { pipe_id }
             }
         }
         crate::object::ObType::Event => {
@@ -301,6 +301,14 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
     // Arm the deadline inside `kwait_block_with_deadline`: registering it
     // before the block left an SMP window where deadline_tick could consume it
     // with no waiter (#920).
+    let event_cfg_gen = match reason {
+        crate::kwait::WaitReason::Event { event_type }
+            if event_type == crate::eventbus::EVENT_NET_CONFIG_CHANGED =>
+        {
+            Some(crate::net::config_changed_gen())
+        }
+        _ => None,
+    };
     match crate::kwait::kwait_block_with_deadline_status(
         reason,
         deadline,
@@ -316,12 +324,19 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
     // its wakeup. Re-check after blocking and self-wake when ready.
     match reason {
         crate::kwait::WaitReason::PipeRead { pipe_id } => {
-            if matches!(crate::object::pipe::pipe_peek_read_ready(pipe_id as u8), Some(true)) {
+            if matches!(crate::object::pipe::pipe_peek_read_ready(pipe_id), Some(true)) {
                 crate::kwait::kwait_wake(&reason);
             }
         }
         crate::kwait::WaitReason::PipeWrite { pipe_id } => {
-            if matches!(crate::object::pipe::pipe_peek_write_ready(pipe_id as u8), Some(true)) {
+            if matches!(crate::object::pipe::pipe_peek_write_ready(pipe_id), Some(true)) {
+                crate::kwait::kwait_wake(&reason);
+            }
+        }
+        crate::kwait::WaitReason::Event { event_type }
+            if event_type == crate::eventbus::EVENT_NET_CONFIG_CHANGED =>
+        {
+            if event_cfg_gen.is_some_and(|g| crate::net::config_changed_gen() != g) {
                 crate::kwait::kwait_wake(&reason);
             }
         }

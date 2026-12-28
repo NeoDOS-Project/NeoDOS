@@ -28,7 +28,7 @@ pub(super) fn dispatch(
                 Err(e) => return err_to_u64(ob_err_to_syscall(e)),
             };
             let pipe_id = match crate::object::ob_lookup(ob_id) {
-                Some(obj) => obj.native_id as u8,
+                Some(obj) => obj.native_id as u16,
                 None => {
                     let _ = crate::object::ob_close_object(ob_id);
                     return err_to_u64(SyscallError::BadF);

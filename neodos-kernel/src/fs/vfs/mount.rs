@@ -476,6 +476,12 @@ pub fn vfs_assign_filesystem(from: char, to: char) -> Result<(), &'static str> {
         return Ok(());
     }
 
+    // Check open handles BEFORE taking VFS_NAMESPACE: canonical lock order is
+    // SCHEDULER -> VFS, never SCHEDULER while holding VFS (which also invokes
+    // the scheduler lock from inside a preempt-disabled FS critical section).
+    if scheduler_drive_busy(from_idx) {
+        return Err("volume in use");
+    }
     let mut old: Option<MountPoint> = None;
     let result = crate::globals::with_vfs(|vfs| {
         // Validate the target before touching either table.
@@ -487,9 +493,6 @@ pub fn vfs_assign_filesystem(from: char, to: char) -> Result<(), &'static str> {
         }
         if with_mount_manager(|mgr| mgr.find_by_letter(to).is_some()) {
             return Err("target in MountManager");
-        }
-        if scheduler_drive_busy(from_idx) {
-            return Err("volume in use");
         }
         vfs.move_mount(from_idx, to_idx).map_err(|_| "Vfs::move_mount failed")?;
 

@@ -139,6 +139,15 @@ impl TimerManager {
         let _ = self.tick_collect(&mut expired);
     }
 
+    /// One-shot timers stay signaled after expiry until Start/Cancel/free;
+    /// every waiter observes the latched expiration rather than only the
+    /// first one consuming the coalesced pending count.
+    fn latched_expired(&self, public_id: u32) -> bool {
+        self.slot_for_public_id(public_id)
+            .and_then(|slot| self.timers.get(slot))
+            .is_some_and(|t| t.timer_type == TimerType::Oneshot && t.state == TimerState::Expired)
+    }
+
     fn pending_for(&self, public_id: u32) -> u32 {
         self.slot_for_public_id(public_id)
             .and_then(|slot| self.timers.get(slot as usize))
@@ -220,19 +229,14 @@ pub fn free_timer(timer_id: u32) {
         }
     });
     if existed {
-        // Wake blocked waiters without risking SCHEDULER deadlock when object
-        // destruction happens inside scheduler teardown. Public ids are never
-        // reused, so a skipped wake can never alias a new timer.
-        let old_irql = unsafe { raise_irql(DISPATCH_LEVEL) };
-        if let Some(mut sched) = crate::scheduler::current_scheduler().try_lock() {
-            let _ = kwait::wake_waiters_n_locked(
-                &mut sched,
-                &WaitReason::Timer { timer_id },
-                None,
-            );
-            drop(sched);
-        }
-        unsafe { lower_irql(old_irql) };
+        // Timer manager lock is already released above. Abort any blocked
+        // waiter: deliver immediately when SCHEDULER is free, otherwise leave
+        // the obligation in the deferred wake queue (drained with the
+        // scheduler lock by schedule()/timer tick). Never skip the wake on
+        // contention: that left infinite ObWait(timer) waiters parked forever.
+        let magic = WaitReason::Timer { timer_id }.encode_magic();
+        let result = crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND;
+        crate::scheduler::abort_or_defer_wait(magic, result);
     }
 }
 
@@ -281,7 +285,10 @@ pub fn wait_timer_atomic(
         unsafe { lower_irql(old_irql) };
         return TimerWaitOutcome::Missing;
     }
-    if mgr.consume_pending(timer_id) {
+    // Consume the coalesced pending signal first so the observable pending
+    // count drops, then fall back to the latched one-shot expired state so
+    // every waiter still observes a signaled one-shot timer.
+    if mgr.consume_pending(timer_id) || mgr.latched_expired(timer_id) {
         drop(mgr);
         drop(_order);
         drop(sched);
@@ -347,7 +354,8 @@ pub fn tick() {
     let count = mgr.tick_collect(&mut expired);
     for &public_id in &expired[..count] {
         let reason = WaitReason::Timer { timer_id: public_id };
-        let woken = kwait::wake_waiters_n_locked(&mut sched, &reason, Some(1));
+        // Timer expiration releases all queued waiters (oneshot stays latched).
+        let woken = kwait::wake_waiters_n_locked(&mut sched, &reason, None);
         if woken > 0 {
             mgr.subtract_pending(public_id, woken);
         }
@@ -578,4 +586,46 @@ pub fn register_timer_tests() {
         crate::kwait::cancel_deadlines_for_tid(crate::scheduler::BOOT_TID);
         let _ = free_timer_for_test(timer_id);
     });
+
+    test_case!("timer_destroy_aborts_blocked_waiter", {
+        let timer_id = alloc_timer(0xFFFF_FE51, 1000, false).unwrap();
+        let orig = crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            let saved_tid = s.current_tid;
+            s.current_tid = crate::scheduler::BOOT_TID;
+            let k = s.kthreads[0].as_mut().unwrap();
+            let saved = (k.state, k.waiting_for, k.wait_generation,
+                k.timed_out.load(core::sync::atomic::Ordering::Relaxed),
+                k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed));
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            k.state = crate::scheduler::ThreadState::Running;
+            k.waiting_for = None;
+            (saved, saved_tid)
+        });
+        let far = crate::hal::rdtsc().saturating_add(1_000_000_000_000_000);
+        test_eq!(wait_timer_atomic(timer_id, far, 0xFFFF_FFFF_FFFF_FFEF), TimerWaitOutcome::Blocked);
+        free_timer(timer_id);
+        let (state, timed, res) = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler().lock();
+            let k = s.kthreads[0].as_ref().unwrap();
+            (k.state, k.timed_out.load(core::sync::atomic::Ordering::Relaxed),
+             k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed))
+        });
+        test_eq!(state, crate::scheduler::ThreadState::Ready);
+        test_true!(timed);
+        test_eq!(res, crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND);
+        crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            let k = s.kthreads[0].as_mut().unwrap();
+            k.state = orig.0.0;
+            k.waiting_for = orig.0.1;
+            k.wait_generation = orig.0.2;
+            k.timed_out.store(orig.0.3, core::sync::atomic::Ordering::Relaxed);
+            k.wait_timeout_result.store(orig.0.4, core::sync::atomic::Ordering::Relaxed);
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            s.current_tid = orig.1;
+        });
+        crate::kwait::cancel_deadlines_for_tid(crate::scheduler::BOOT_TID);
+    });
+
 }
