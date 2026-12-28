@@ -226,8 +226,10 @@ in-waiter deadline arming), and the timer IRQ uses non-blocking `try_lock` and
 catches up from absolute monotonic deadlines on the next tick when contended
 (no per-tick drift). `TimerCancel` acts only on Running timers and leaves an
 already-expired one-shot signal latched until Start/free; Start clears stale
-pending signals. Public timer ids never alias reused slots, and multiple
-waiters wake one consumable signal at a time.
+pending signals. Public timer ids never alias reused slots. A periodic expiry
+wakes one waiter per consumable signal; an expired one-shot stays latched so
+all queued waiters are released and later waiters still observe it until
+Start/free.
 
 **INV-24. PAGE-TABLE FRAMES ARE OWNED AND NEVER RECLAIMED EARLY.**
 Page-table frames are allocated/freed by the VMM, registered in the lock-free
@@ -677,6 +679,9 @@ DEMAND MUST NOT escalate.
 All other addresses are rejected.
 **Rule 8.5.4**: Isolation mode `Sandbox` (DEMAND drivers) marks the driver `FAULTED` on any
 page fault within its slot. `None` and `Basic` ignore the fault.
+**Rule 8.5.5**: The physical frame range `0x30000000..0x31000000` corresponding
+to the `DRIVER_ISO` virtual window MUST stay reserved in the buddy allocator so
+kernel physical-address aliases never collide with isolated driver mappings.
 
 ---
 

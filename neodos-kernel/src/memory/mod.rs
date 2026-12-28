@@ -251,6 +251,12 @@ const NXL_WINDOW: (u64, u64) = (
     crate::arch::x64::paging::NXL_REGION_BASE + crate::arch::x64::paging::NXL_REGION_SIZE,
 );
 
+/// NEM isolated driver virtual window (16 MiB at 0x3000_0000).
+const DRIVER_ISO_WINDOW: (u64, u64) = (
+    crate::memory::layout::DRIVER_ISO_BASE,
+    crate::memory::layout::DRIVER_ISO_BASE + 0x0100_0000,
+);
+
 #[inline]
 fn overlaps_window(start: u64, size: u64) -> bool {
     start < USER_WINDOW.1 && start + size > USER_WINDOW.0
@@ -575,6 +581,17 @@ pub fn init(boot_info: &crate::BootInfo) {
             buddy::mark_used_region(NXL_WINDOW.0, end - NXL_WINDOW.0);
         }
     }
+    // NEM driver isolation window: its virtual range is remapped to driver
+    // frames in every process root (shared kernel PT), so physical frames at
+    // these addresses must never be handed out as user/page-table frames.
+    // Otherwise kernel physical-address aliases (ELF load, PTE walks) would
+    // hit the isolated driver mapping instead of the allocated frame (#ISO).
+    if DRIVER_ISO_WINDOW.0 < usable_max {
+        let end = DRIVER_ISO_WINDOW.1.min(usable_max);
+        if end > DRIVER_ISO_WINDOW.0 {
+            buddy::mark_used_region(DRIVER_ISO_WINDOW.0, end - DRIVER_ISO_WINDOW.0);
+        }
+    }
 
     // Firmware page tables and read-only (W^X) RAM are still live: keep them
     // out of the buddy allocator until the kernel installs its own tables.
@@ -880,6 +897,35 @@ pub fn register_stress_tests() {
                 }
             }
         }
+    });
+
+    // Regression: the NEM isolation window remaps 0x3000_0000..0x3100_0000
+    // to driver frames in the shared kernel page tables. Physical frames in
+    // that range must never be allocated to user/page-table memory, otherwise
+    // kernel identity-alias copies (ELF loading, page-table walks) silently
+    // write/read the driver mapping instead of the allocated frame.
+    test_case!("memory_driver_iso_window_reserved", {
+        let base = crate::memory::layout::DRIVER_ISO_BASE;
+        let limit = base + 0x0100_0000;
+        for p in (base..limit).step_by(PAGE_SIZE as usize) {
+            test_true!(!buddy::is_free_frame(p));
+        }
+        let mut frames = Vec::new();
+        for _ in 0..128 {
+            match allocate_frame() {
+                Some(p) => {
+                    test_true!(p < base || p >= limit);
+                    frames.push(p);
+                }
+                None => break,
+            }
+        }
+        for p in frames {
+            free_frame(p);
+        }
+        let block = alloc_frames(2).expect("alloc_frames failed");
+        test_true!(block + 4 * PAGE_SIZE <= base || block >= limit);
+        free_frames(block, 2);
     });
 
     // Regression for #939: the mmap window is identity-mapped with
