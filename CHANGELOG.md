@@ -91,6 +91,36 @@
   child handles with bounded/backoff cleanup (session logoff/drain cannot be
   skipped), and `ob_terminate_and_reap` rejects timeout 0.
 
+### Final residual safety pass (P0/P1/P2)
+
+- **User stack ownership.** Per-process `UserStackTable` owns legacy and
+  arena stack regions with guards and generations, reserves before creation,
+  rolls back failed mappings, sanitizes/releases only after quiescent reaping,
+  and validates only active stacks in user-pointer checks.
+- **Page-table reclamation and install races.** `install_root` is serialized
+  with teardown; kernel/user map paths validate and roll back without
+  clobbering concurrent edits, retry rollback shootdowns, quarantine table
+  frames after unconfirmed shootdowns, and leaf mmap/heap frees clear PTEs under
+  `PAGE_TABLE_LOCK`. Added a lock-free page-table frame ownership registry for
+  panic validation.
+- **Session lifetime generations and timers.** Bound tokens carry monotonic
+  session generations validated across all authorization and process-spawn
+  paths; one-shot/periodic timers expose a consumable pending signal, unique
+  public ids, atomic consume-or-block waits, and IRQ-safe contention-retry
+  ticks. Kernel heap is reserved in the buddy allocator and live kernel stacks
+  are registered for panic reads; allocator stack creation no longer builds a
+  16 KiB temporary on a 16 KiB kernel stack.
+- **Scheduler indexes and introspection.** PIDs/TIDs are seeded and kept
+  authoritative across immediate kill, recycle, stale-slot replacement and id
+  reuse; `IdIndex` handles tombstone reuse and compaction, and tables are
+  bounded.
+- **Validation/readiness markers and NeoDev.** Required probe/suite markers are
+  emitted line-atomically; NeoDev strict campaigns emit one final verdict,
+  retain failed-attempt diagnostics, fail closed on cleanup/DHCP/exit errors,
+  and the readiness harness reports structured observation outcomes with
+  liveness heartbeats and respawn detection. Bumped userland binaries changed
+  by these fixes.
+
 ### Boot
 
 - **Boot ABI v2 con cabecera validada y marcador ELF (#1139).** Nuevo crate

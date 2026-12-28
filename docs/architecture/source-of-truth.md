@@ -201,6 +201,47 @@ User `ObCreate(Thread)` publishes one authoritative Thread object with an
 explicit owner/DACL only after its creator handle and distinct stack slice are
 reserved; failures never leave a runnable orphan.
 
+**INV-21. USER STACKS AND KERNEL STACKS HAVE EXPLICIT OWNERSHIP.**
+Every process user stack is owned by a per-process `UserStackTable`
+(`Free -> Reserved -> Active -> Releasing -> Free`) independent of
+`thread_count`, with unique disjoint regions and a guard page; a region returns
+to `Free` only after the reaper confirms thread quiescence and sanitizes its
+pages. Kernel stacks are allocated without large stack temporaries, registered
+in the lock-free live-stack registry while owned, and the kernel heap region is
+reserved in the buddy allocator so physical frames cannot overlap live heap
+objects.
+
+**INV-22. SESSION TOKENS ARE BOUND TO A LIFETIME GENERATION.**
+Authorization MUST validate a token's `session_generation` against the
+lock-free per-slot `(generation, active)` record. Destroy, logoff, lock and
+rebind allocate a new monotonic generation (or clear the slot), so stale tokens
+and inherited child tokens can never revalidate across session-id reuse.
+Legacy unbound SYSTEM/session 0 and session 1 tokens remain valid; all real
+sessions require `id >= 2` and an active matching generation.
+
+**INV-23. TIMER EXPIRATION USES A CONSUMABLE SIGNAL.**
+Timer expiry publishes a pending signal under `TIMER_MANAGER`; `ObWait(Timer)`
+performs consume-or-block atomically under `SCHEDULER -> TIMER_MANAGER` (with
+in-waiter deadline arming), and the timer IRQ uses non-blocking `try_lock` and
+retries on the next tick when contended. Restart/cancel clear stale pending
+signals, public timer ids never alias reused slots, and multiple waiters wake
+one consumable signal at a time.
+
+**INV-24. PAGE-TABLE FRAMES ARE OWNED AND NEVER RECLAIMED EARLY.**
+Page-table frames are allocated/freed by the VMM, registered in the lock-free
+page-table ownership bitmap for panic validation, and only freed after
+`PAGE_TABLE_LOCK` confirms the root is not installing or active; `install_root`
+is serialized with root destruction. Mapping/split rollbacks MUST validate the
+current entry before restoring, retry remote shootdown for rollback, and
+quarantine a table frame after an unconfirmed shootdown. Failed shoots never
+clobber concurrent PTE changes.
+
+**INV-25. REQUIRED GUEST MARKERS ARE LINE-ATOMIC.**
+Required probe and suite completion markers are emitted in a single console
+write on their own line (leading CRLF), so concurrent serial output cannot
+prefix/torn them; NeoDev still requires whole-line exact markers and never
+accepts prompt or partial text as success.
+
 **INV-14. BOOT ABI IS SHARED, HEADER-VALIDATED AND VERSIONED SEPARATELY.**
 `BootInfo`, `FramebufferInfo`, their constants and layout assertions MUST live
 only in `libboot-abi`. `BootInfo` MUST start with the stable `BootHeader`
