@@ -527,34 +527,6 @@ pub fn is_crash_dump_present() -> bool {
     }
 }
 
-/// Validated fixed-width reads for panic/forensic paths. They verify the
-/// address is actually mapped supervisor identity memory in the active page
-/// tables before touching it (no blind dereference of RSP/CR3/KPRCB values).
-pub fn safe_read_u8(addr: u64) -> Option<u8> {
-    if !crate::arch::x64::paging::kernel_identity_range_mapped(addr, 1) {
-        return None;
-    }
-    Some(unsafe { core::ptr::read_volatile(addr as *const u8) })
-}
-
-pub fn safe_read_u32(addr: u64) -> Option<u32> {
-    if addr & 3 != 0
-        || !crate::arch::x64::paging::kernel_identity_range_mapped(addr, 4)
-    {
-        return None;
-    }
-    Some(unsafe { core::ptr::read_volatile(addr as *const u32) })
-}
-
-pub fn safe_read_u64(addr: u64) -> Option<u64> {
-    if addr & 7 != 0
-        || !crate::arch::x64::paging::kernel_identity_range_mapped(addr, 8)
-    {
-        return None;
-    }
-    Some(unsafe { core::ptr::read_volatile(addr as *const u64) })
-}
-
 pub fn read_dump_header() -> Option<CrashDumpHeader> {
     if !is_crash_dump_present() {
         return None;

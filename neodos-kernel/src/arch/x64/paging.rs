@@ -1950,6 +1950,30 @@ pub fn kernel_identity_range_mapped(start: u64, size: u64) -> bool {
     true
 }
 
+/// Validated fixed-width reads for panic/forensic paths. They verify the
+/// address is actually mapped supervisor identity memory in the active page
+/// tables before touching it (no blind dereference of RSP/CR3/KPRCB values).
+pub fn safe_read_u8(addr: u64) -> Option<u8> {
+    if !kernel_identity_range_mapped(addr, 1) {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_volatile(addr as *const u8) })
+}
+
+pub fn safe_read_u32(addr: u64) -> Option<u32> {
+    if addr & 3 != 0 || !kernel_identity_range_mapped(addr, 4) {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_volatile(addr as *const u32) })
+}
+
+pub fn safe_read_u64(addr: u64) -> Option<u64> {
+    if addr & 7 != 0 || !kernel_identity_range_mapped(addr, 8) {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_volatile(addr as *const u64) })
+}
+
 /// Physical page-table frames are read through the identity map during panic
 /// diagnostics; reject private holes and out-of-window addresses first.
 fn identity_table_readable(phys: u64) -> bool {

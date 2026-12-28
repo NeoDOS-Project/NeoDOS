@@ -116,22 +116,22 @@ pub fn dump_forensic_info() {
         if kprcb == 0 || !crate::arch::x64::paging::kernel_identity_range_mapped(kprcb, 0x1000) {
             continue;
         }
-        let cur = crate::crash::safe_read_u64(
+        let cur = crate::arch::x64::paging::safe_read_u64(
             kprcb + crate::arch::x64::cpu_local::OFFSET_CURRENT_THREAD as u64).unwrap_or(0);
-        let pid = crate::crash::safe_read_u32(
+        let pid = crate::arch::x64::paging::safe_read_u32(
             kprcb + crate::arch::x64::cpu_local::OFFSET_CURRENT_PID as u64).unwrap_or(0);
-        let idle = crate::crash::safe_read_u8(
+        let idle = crate::arch::x64::paging::safe_read_u8(
             kprcb + crate::arch::x64::cpu_local::OFFSET_IDLE as u64).unwrap_or(0);
         let valid_cur = cur != 0
             && crate::arch::x64::paging::kernel_identity_range_mapped(
                 cur, core::mem::size_of::<crate::scheduler::Kthread>() as u64);
         let (tid, rsp, ks_top) = if valid_cur {
             (
-                crate::crash::safe_read_u32(
+                crate::arch::x64::paging::safe_read_u32(
                     cur + core::mem::offset_of!(crate::scheduler::Kthread, tid) as u64).unwrap_or(0),
-                crate::crash::safe_read_u64(
+                crate::arch::x64::paging::safe_read_u64(
                     cur + core::mem::offset_of!(crate::scheduler::Kthread, rsp) as u64).unwrap_or(0),
-                crate::crash::safe_read_u64(
+                crate::arch::x64::paging::safe_read_u64(
                     cur + core::mem::offset_of!(crate::scheduler::Kthread, kernel_stack_top) as u64).unwrap_or(0),
             )
         } else {
