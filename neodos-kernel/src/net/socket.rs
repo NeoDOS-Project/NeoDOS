@@ -133,9 +133,12 @@ impl SocketManager {
         self.sockets.iter().flatten().count()
     }
 
+    // Real wake paths rely on Scheduler::wake_blocked_on_magic clearing each
+    // woken waiter's exact generation deadline under the scheduler lock. Do
+    // not cancel deadlines before acquiring the scheduler lock: that could
+    // cancel a deadline re-armed by a new wait on the same magic (ABA).
     pub fn wake_socket_readers(&mut self, socket_id: u32) {
         let magic = crate::kwait::WaitReason::SocketRead { socket_id }.encode_magic();
-        crate::kwait::cancel_deadline(magic);
         crate::hal::without_interrupts(|| {
             let s = crate::scheduler::current_scheduler();
             let mut scheduler = s.lock();
@@ -145,7 +148,6 @@ impl SocketManager {
 
     pub fn wake_socket_writers(&mut self, socket_id: u32) {
         let magic = crate::kwait::WaitReason::SocketWrite { socket_id }.encode_magic();
-        crate::kwait::cancel_deadline(magic);
         crate::hal::without_interrupts(|| {
             let s = crate::scheduler::current_scheduler();
             let mut scheduler = s.lock();
@@ -155,7 +157,6 @@ impl SocketManager {
 
     pub fn wake_socket_connect_waiters(&mut self, socket_id: u32) {
         let magic = crate::kwait::WaitReason::SocketConnect { socket_id }.encode_magic();
-        crate::kwait::cancel_deadline(magic);
         crate::hal::without_interrupts(|| {
             let s = crate::scheduler::current_scheduler();
             let mut scheduler = s.lock();
@@ -165,7 +166,6 @@ impl SocketManager {
 
     pub fn wake_socket_accept_waiters(&mut self, socket_id: u32) {
         let magic = crate::kwait::WaitReason::SocketAccept { socket_id }.encode_magic();
-        crate::kwait::cancel_deadline(magic);
         crate::hal::without_interrupts(|| {
             let s = crate::scheduler::current_scheduler();
             let mut scheduler = s.lock();

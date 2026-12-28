@@ -203,6 +203,15 @@ pub struct Kthread {
     /// (dispatch/tick). `u64::MAX` when the thread is not accumulating.
     pub cpu_time_base: u64,
     pub waiting_for: Option<u64>,
+    /// Monotonic generation for the current/last wait operation on this
+    /// thread. Protected by the scheduler lock. Deadline entries carry the
+    /// generation they were armed for so a stale timeout can never terminate a
+    /// later wait that reuses the same (magic, tid) pair.
+    pub wait_generation: u64,
+    /// True only after every CPU has stopped executing this KTHREAD. A thread
+    /// marked `Terminated` on a remote CPU is not join-complete until the
+    /// reaper confirms quiescence and sets this flag.
+    pub execution_stopped: bool,
     pub priority: u8,
     /// Base (un-boosted) priority. Aging temporarily boosts `priority` while a
     /// thread is starved; when the thread runs again it is restored to this

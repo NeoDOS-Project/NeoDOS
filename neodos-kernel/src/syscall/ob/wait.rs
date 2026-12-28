@@ -140,8 +140,10 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
             // exit (modify thread_count) between check and block.
             if let Some(k) = lock.current_kthread_mut() {
                 if k.state != ThreadState::Terminated {
-                    crate::kwait::prepare_waiter(k, timeout_result, deadline);
-                    crate::kwait::arm_waiter_deadline(magic, k.tid, deadline);
+                    let generation = crate::kwait::prepare_waiter(k, timeout_result, deadline);
+                    crate::kwait::arm_waiter_deadline_gen(
+                        magic, k.tid, generation, deadline,
+                    );
                     crate::scheduler::Scheduler::remove_from_run_queue(k);
                     k.state = ThreadState::Blocked { waiting_for: magic };
                     k.waiting_for = Some(magic);
@@ -157,18 +159,22 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
         crate::hal::without_interrupts(|| {
             let s = crate::scheduler::current_scheduler();
             let mut lock = s.lock();
-            // A thread that already exited (removed or Terminated) is signaled
-            // immediately; never block forever on a join that already happened.
-            let already_dead = lock
-                .find_kthread(tid)
-                .is_none_or(|k| k.state == ThreadState::Terminated);
+            // A join completes only once the thread is truly quiescent (slot
+            // removed, or Terminated + execution_stopped confirmed by the
+            // reaper). A remote `Terminated` thread may still be executing on
+            // another CPU; never signal its joiner prematurely.
+            let already_dead = lock.find_kthread(tid).is_none_or(|k| {
+                k.state == ThreadState::Terminated && k.execution_stopped
+            });
             if already_dead {
                 return;
             }
             if let Some(k) = lock.current_kthread_mut() {
                 if k.state != ThreadState::Terminated {
-                    crate::kwait::prepare_waiter(k, timeout_result, deadline);
-                    crate::kwait::arm_waiter_deadline(magic, k.tid, deadline);
+                    let generation = crate::kwait::prepare_waiter(k, timeout_result, deadline);
+                    crate::kwait::arm_waiter_deadline_gen(
+                        magic, k.tid, generation, deadline,
+                    );
                     crate::scheduler::Scheduler::remove_from_run_queue(k);
                     k.state = ThreadState::Blocked { waiting_for: magic };
                     k.waiting_for = Some(magic);
@@ -336,6 +342,58 @@ pub fn register_ob_wait_tests() {
         let (state, _) = boot_thread_state();
         test_eq!(state, crate::scheduler::ThreadState::Running);
         let _ = ob_destroy_object(id);
+    });
+
+    test_case!("ob_wait_thread_waits_until_execution_stopped", {
+        use crate::scheduler::ThreadState;
+        let target = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            let tid = lock.kthreads.iter().flatten()
+                .find(|k| k.tid != crate::scheduler::BOOT_TID)
+                .map(|k| k.tid)?;
+            let k = lock.find_kthread_mut(tid)?;
+            let saved = (k.state, k.execution_stopped);
+            k.state = ThreadState::Terminated;
+            k.execution_stopped = false;
+            Some((tid, saved))
+        });
+        if let Some((tid, saved)) = target {
+            let orig_boot = boot_thread_state();
+            let id = ob_create_object(ObType::Thread, "wait_quiesce_thread", tid as u64, 0, None).unwrap();
+            let r = with_wait_fixture(
+                HandleEntry::ob_object(id, 1),
+                TEST_FD,
+                |ptr| handler_ob_wait(Registers::new(45, 1, ptr, 0, 50, 0)),
+            );
+            test_eq!(r, 0);
+            let (state, waiting) = boot_thread_state();
+            let magic = crate::kwait::WaitReason::ThreadJoin { tid }.encode_magic();
+            test_eq!(state, ThreadState::Blocked { waiting_for: magic });
+            test_eq!(waiting, Some(magic));
+            // Mark quiescence and wake: the join can now complete.
+            crate::hal::without_interrupts(|| {
+                let s = crate::scheduler::current_scheduler();
+                let mut lock = s.lock();
+                if let Some(k) = lock.find_kthread_mut(tid) {
+                    k.execution_stopped = true;
+                }
+            });
+            crate::scheduler::wake_thread_joiner(tid);
+            let (state2, waiting2) = boot_thread_state();
+            test_true!(state2 == ThreadState::Ready || state2 == ThreadState::Running);
+            test_eq!(waiting2, None);
+            restore_boot_thread(orig_boot);
+            crate::hal::without_interrupts(|| {
+                let s = crate::scheduler::current_scheduler();
+                let mut lock = s.lock();
+                if let Some(k) = lock.find_kthread_mut(tid) {
+                    k.state = saved.0;
+                    k.execution_stopped = saved.1;
+                }
+            });
+            let _ = ob_destroy_object(id);
+        }
     });
 
     test_case!("ob_wait_timeout_arms_deadline_and_reports_timeout", {

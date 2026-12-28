@@ -504,6 +504,8 @@ impl Scheduler {
             cpu_time: 0,
             cpu_time_base: Kthread::CPU_TIME_UNSET,
             waiting_for: None,
+            wait_generation: 0,
+            execution_stopped: false,
             priority: PRIORITY_NORMAL,
             base_priority: PRIORITY_NORMAL,
             time_slice_remaining: TIME_SLICES[PRIORITY_NORMAL as usize],
@@ -608,8 +610,34 @@ impl Scheduler {
 
 }
 
+/// True once the lazy scheduler singleton has completed construction. The
+/// panic path checks this before touching `SCHEDULER` so an early-boot panic
+/// never triggers lazy initialization (which allocates) from the panic handler.
+static SCHEDULER_READY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 lazy_static! {
-    static ref SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler::new());
+    static ref SCHEDULER: Mutex<Scheduler> = {
+        let sched = Mutex::new(Scheduler::new());
+        SCHEDULER_READY.store(true, Ordering::Release);
+        sched
+    };
+}
+
+/// Whether the scheduler singleton is already constructed. Allocation-free and
+/// safe to call before subsystem initialization in panic/early-boot paths.
+pub fn is_initialized() -> bool {
+    SCHEDULER_READY.load(Ordering::Acquire)
+}
+
+/// Best-effort scheduler lock for panic/forensic paths: never triggers lazy
+/// initialization and only uses `try_lock` so it cannot deadlock on another
+/// CPU holding the scheduler lock.
+pub fn try_lock_for_panic() -> Option<spin::MutexGuard<'static, Scheduler, spin::relax::Spin>> {
+    if !is_initialized() {
+        return None;
+    }
+    current_scheduler().try_lock()
 }
 
 /// True when any live process holds an open handle on `drive`.

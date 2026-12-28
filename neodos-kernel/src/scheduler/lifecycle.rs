@@ -837,6 +837,8 @@ impl Scheduler {
             cpu_time: 0,
             cpu_time_base: Kthread::CPU_TIME_UNSET,
             waiting_for: None,
+            wait_generation: 0,
+            execution_stopped: false,
             priority,
             base_priority: priority,
             time_slice_remaining: TIME_SLICES[priority as usize],
@@ -915,7 +917,9 @@ impl Scheduler {
         for ep in self.eprocesses.iter().flatten() {
             if ep.pid == pid {
                 if let Some(kid) = ep.obj_id {
-                    let _ = object::ob_destroy_object(kid);
+                    // Drop the scheduler's own reference (never destroy an
+                    // object still referenced by an outstanding waiter handle).
+                    let _ = object::ob_close_object(kid);
                 }
                 if let Some(ob_id) = ep.ob_id {
                     let _ = object::ob_close_object(ob_id);
@@ -978,14 +982,18 @@ impl Scheduler {
         for tid in &tids {
             if let Some(th) = self.find_kthread_mut(*tid) {
                 if let Some(kid) = th.obj_id {
-                    let _ = object::ob_destroy_object(kid);
+                    // Release only the scheduler's reference; keep the object
+                    // alive for outstanding ThreadJoin handles until they close.
+                    let _ = object::ob_close_object(kid);
                 }
                 if deferred_kill {
                     Self::remove_from_run_queue(th);
                     th.state = ThreadState::Terminated;
+                    th.execution_stopped = false;
                     victim_cpus.push(th.cpu);
                 } else {
                     th.state = ThreadState::Terminated;
+                    th.execution_stopped = true;
                 }
             }
             if deferred_kill {
@@ -1080,7 +1088,9 @@ impl Scheduler {
         for ep in self.eprocesses.iter().flatten() {
             if ep.pid == pid {
                 if let Some(kid) = ep.obj_id {
-                    let _ = object::ob_destroy_object(kid);
+                    // Drop the scheduler's own reference (never destroy an
+                    // object still referenced by an outstanding waiter handle).
+                    let _ = object::ob_close_object(kid);
                 }
                 if let Some(ob_id) = ep.ob_id {
                     let _ = object::ob_close_object(ob_id);
@@ -1117,18 +1127,33 @@ impl Scheduler {
             if !freed {
                 return false;
             }
-            if deferred_kill {
-                // The victim has left every CPU: only now publish the exit to
-                // ObWait/ThreadJoin waiters and the Service Manager (#945 D945-4).
+            let exit_code = if deferred_kill {
+                // The victim has left every CPU: mark the process dead now,
+                // before publishing completion.
                 if let Some(ep) = self.eprocesses[ep_idx].as_mut() {
                     ep.thread_count = 0;
                     ep.exit_code = -1;
                     ep.kill_pending = false;
                 }
-                self.wake_thread_join_waiters(&tids);
-                self.wake_waiters(pid);
-                crate::services::notify_process_exit(pid, -1);
+                -1
+            } else {
+                self.eprocesses[ep_idx]
+                    .as_ref()
+                    .map_or(-1, |ep| ep.exit_code)
+            };
+            // Quiescence confirmed by the caller (no CPU runs this pid and its
+            // address-space root is no longer active): mark every thread
+            // stopped before signaling joiners/process waiters. Completion is
+            // published only here, never at initial termination request.
+            for tid in &tids {
+                if let Some(th) = self.find_kthread_mut(*tid) {
+                    th.state = ThreadState::Terminated;
+                    th.execution_stopped = true;
+                }
             }
+            self.wake_thread_join_waiters(&tids);
+            self.wake_waiters(pid);
+            crate::services::notify_process_exit(pid, exit_code);
             // Remove all remaining threads (should be 0 at this point)
             for tid in &tids {
                 let th_idx = self.kthreads.iter().position(|t| {
@@ -1138,7 +1163,7 @@ impl Scheduler {
                     // Unregister thread Ob
                     if let Some(th) = self.kthreads[th_idx].as_mut() {
                         if let Some(kid) = th.obj_id {
-                            let _ = object::ob_destroy_object(kid);
+                            let _ = object::ob_close_object(kid);
                         }
                         // #476 H1 experiment: do not free a stack another CPU
                         // is still abandoning (leaked instead).
@@ -1176,14 +1201,18 @@ impl Scheduler {
             (self.current_tid, self.current_pid())
         };
         if tid == 0 || pid == 0 { return None; }
-        // Remove from runqueue using the correct Kthread (per-CPU tid)
+        // Remove from runqueue using the correct Kthread (per-CPU tid).
+        // execution_stopped stays false until a later schedule reaps this tid
+        // on another stack (this CPU is still executing the termination path).
         if let Some(k) = self.find_kthread_mut(tid) {
             Self::remove_from_run_queue(k);
             k.state = ThreadState::Terminated;
+            k.execution_stopped = false;
         } else if let Some(k) = self.current_kthread_mut() {
             // Fallback (should not happen)
             Self::remove_from_run_queue(k);
             k.state = ThreadState::Terminated;
+            k.execution_stopped = false;
         }
         // #765: the stack of this thread is still the live context of this
         // CPU. Defer reclamation to a later schedule() on another stack.
@@ -1198,19 +1227,9 @@ impl Scheduler {
                 // teardown path (including the private address-space root).
                 // A false result leaves the EPROCESS for the zombie retry.
                 let _ = free_eprocess_resources(ep, &mut pipe_wakes);
-                // Wake ChildExit waiters
-                let ce_magic = crate::kwait::WaitReason::ChildExit { pid }.encode_magic();
-                for k in self.kthreads.iter_mut().flatten() {
-                    if k.waiting_for == Some(ce_magic) && matches!(k.state, ThreadState::Blocked { .. }) {
-                        k.waiting_for = None;
-                        crate::kwait::clear_waiter_timeout(k, ce_magic);
-                        Self::make_thread_ready(k);
-                    }
-                }
-                // #374: notify the Service Manager that this process exited.
-                // Deferred and lock-free here (we hold the scheduler lock); the
-                // restart policy is applied later from syscall context.
-                crate::services::notify_process_exit(pid, exit_code);
+                // Process/Thread completion is published by the reaper only
+                // after quiescence is confirmed (no CPU still executing this
+                // pid/thread). Schedule the zombie here.
                 do_reap = Some(pid);
             }
         }
@@ -1218,15 +1237,6 @@ impl Scheduler {
             let magic = crate::kwait::WaitReason::PipeRead { pipe_id: pipe_id as u16 }.encode_magic();
             self.wake_blocked_on_magic(magic);
             crate::scheduler::request_resched();
-        }
-        // Wake ThreadJoin waiters for this tid
-        let tj_magic = crate::kwait::WaitReason::ThreadJoin { tid }.encode_magic();
-        for k in self.kthreads.iter_mut().flatten() {
-            if k.waiting_for == Some(tj_magic) && matches!(k.state, ThreadState::Blocked { .. }) {
-                k.waiting_for = None;
-                crate::kwait::clear_waiter_timeout(k, tj_magic);
-                Self::make_thread_ready(k);
-            }
         }
         // Check waitpid global
         if let Some(ep) = self.find_eprocess(pid) {
@@ -1273,26 +1283,25 @@ impl Scheduler {
     }
 
     pub fn recycle_thread(&mut self, tid: u32) -> bool {
-        // Unregister thread Ob
-        if let Some(th) = self.find_kthread(tid) {
-            if let Some(kid) = th.obj_id {
-                let _ = object::ob_destroy_object(kid);
-            }
-        }
         let th_idx = self.kthreads.iter().position(|t| {
             t.as_ref().is_some_and(|k| k.tid == tid)
         });
-        if let Some(th_idx) = th_idx {
-            // #476 H1 experiment: guard the stack before dropping.
-            if let Some(th) = self.kthreads[th_idx].as_mut() {
-                Self::guard_kstack_reclaim(th);
+        let Some(th_idx) = th_idx else { return false };
+        // Mark quiescent and publish ThreadJoin completion before releasing the
+        // slot. The scheduler's own Ob reference is dropped with ob_close so an
+        // outstanding joiner handle keeps the completion object alive.
+        if let Some(th) = self.kthreads[th_idx].as_mut() {
+            th.execution_stopped = true;
+            if let Some(kid) = th.obj_id {
+                let _ = object::ob_close_object(kid);
             }
-            self.clear_kthread_slot(th_idx);
-            crate::trace_sched!(3, tid as u64, 1);
-            true
-        } else {
-            false
+            // #476 H1 experiment: guard the stack before dropping.
+            Self::guard_kstack_reclaim(th);
         }
+        self.wake_thread_join_waiters(&[tid]);
+        self.clear_kthread_slot(th_idx);
+        crate::trace_sched!(3, tid as u64, 1);
+        true
     }
 
     // ── Wake helpers ──
