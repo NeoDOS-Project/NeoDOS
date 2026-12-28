@@ -277,16 +277,12 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
             (*next_frame.add(0), *next_frame.add(1), *next_frame.add(2))
         };
 
-        // A syscall entered from Ring 3 must return to a user frame.  The
-        // normal scheduler also contains kernel threads (notably netd), and
-        // the old path could select one here and iretq directly into its
-        // Ring-0 frame.  That left NeoInit Ready while netd ran forever in
-        // its polling loop, so the instruction after INT 0x80 was never
-        // reached.  Leave kernel-thread dispatch to timer preemption and
-        // keep this syscall return on the original user thread.
-        // FIX: Preserve Blocked state (e.g., NeoInit in sys_ob_wait). If the
-        // current thread is Blocked, do NOT restore it to Running; instead
-        // search for a Ring3 Ready thread (NeoShell) or fall back to idle.
+        // A syscall entered from Ring 3 normally returns to a user frame, but
+        // the scheduler may legitimately pick a Ring-0 kernel worker (netpump,
+        // asyncio, writeback) or the #355 idle hand-off. Preserve Blocked state
+        // (e.g., NeoInit in sys_ob_wait): never restore a Blocked thread to
+        // Running; dispatch an accepted non-Ring-3 target, otherwise revert and
+        // continue with the Ring-3 fallback (or this CPU's idle).
         if next_cs & 3 != 3 {
             // #355: the scheduler handed off to this CPU's idle so a starved
             // Ring-0 kernel thread can run from Ring-0 on the next selection.
@@ -302,24 +298,27 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
             let this_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
             let handoff = scheduler::Scheduler::take_kernel_handoff(this_cpu);
             let fallback_ring3 = scheduler.select_fallback_ring3(this_cpu);
-            let accept_kernel = scheduler::schedule::accept_non_ring3_dispatch(handoff, next);
-            let prefer_ring3 = fallback_ring3.is_some();
-            if !prefer_ring3 && accept_kernel {
-                if handoff {
-                    crate::serial_println!("[K355] resched handoff -> idle tid={}", next_tid);
-                } else {
-                    kdebug!(LogSubsys::Syscall,
-                        "[SYSCALL_RESCHED] kernel-thread dispatch tid={} pid={}", next_tid, next_pid);
+            let revert_fallback = match scheduler::schedule::resched_non_ring3_action(
+                handoff, next, fallback_ring3,
+            ) {
+                scheduler::schedule::ReschedNonRing3::Dispatch => {
+                    if handoff {
+                        crate::serial_println!("[K355] resched handoff -> idle tid={}", next_tid);
+                    } else {
+                        kdebug!(LogSubsys::Syscall,
+                            "[SYSCALL_RESCHED] kernel-thread dispatch tid={} pid={}", next_tid, next_pid);
+                    }
+                    unsafe {
+                        crate::arch::x64::cpu_local::this_cpu_set_current_thread_site(
+                            next, crate::scheduler::diag::SITE_SET_RESCHED_CHOSEN);
+                        crate::arch::x64::cpu_local::this_cpu_set_current_pid(next_pid);
+                        crate::arch::x64::cpu_local::this_cpu_inc_context_switch_count();
+                    }
+                    audit_iretq(&scheduler, next_rsp, next, "resched_kernel_dispatch");
+                    { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
                 }
-                unsafe {
-                    crate::arch::x64::cpu_local::this_cpu_set_current_thread_site(
-                        next, crate::scheduler::diag::SITE_SET_RESCHED_CHOSEN);
-                    crate::arch::x64::cpu_local::this_cpu_set_current_pid(next_pid);
-                    crate::arch::x64::cpu_local::this_cpu_inc_context_switch_count();
-                }
-                audit_iretq(&scheduler, next_rsp, next, "resched_kernel_dispatch");
-                { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
-            }
+                scheduler::schedule::ReschedNonRing3::Revert { fallback_ring3 } => fallback_ring3,
+            };
             let current_is_blocked = scheduler.find_kthread(tid)
                 .map(|k| matches!(k.state, ThreadState::Blocked { .. }))
                 .unwrap_or(false);
@@ -372,7 +371,7 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
                 // I-RUNREADY cross-CPU guard (`candidate_owned_elsewhere`) like
                 // every other dispatch site. This path previously did its own
                 // unguarded linear scan.
-                if let Some(chosen_idx) = scheduler.select_fallback_ring3(this_cpu) {
+                if let Some(chosen_idx) = revert_fallback {
                     // Dequeue from its current CPU's run queue *before* re-homing,
                     // so the removal targets the queue it is actually on.
                     unsafe {

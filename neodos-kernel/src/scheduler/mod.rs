@@ -194,14 +194,14 @@ impl<T> PreemptMutex<T> {
     pub fn lock(&self) -> PreemptMutexGuard<'_, T> {
         preempt_disable();
         let lock = self.inner.lock();
-        PreemptMutexGuard { lock }
+        PreemptMutexGuard { lock: Some(lock) }
     }
 
     #[inline]
     pub fn try_lock(&self) -> Option<PreemptMutexGuard<'_, T>> {
         preempt_disable();
         match self.inner.try_lock() {
-            Some(lock) => Some(PreemptMutexGuard { lock }),
+            Some(lock) => Some(PreemptMutexGuard { lock: Some(lock) }),
             None => {
                 preempt_enable();
                 None
@@ -212,24 +212,32 @@ impl<T> PreemptMutex<T> {
 
 /// Guard returned by [`PreemptMutex::lock`]; re-enables preemption on drop.
 pub struct PreemptMutexGuard<'a, T: 'a + ?Sized> {
-    lock: spin::MutexGuard<'a, T, spin::relax::Spin>,
+    /// Option so `Drop` can release the spin lock *before* re-enabling
+    /// preemption. Re-enabling first left a window where the lock was still
+    /// held while `preempt_disabled()` was already false: a timer tick with
+    /// `yield_requested` set could switch the kernel worker out mid-guard and
+    /// leave a network/KWait lock permanently locked (SMP1 hang).
+    lock: Option<spin::MutexGuard<'a, T, spin::relax::Spin>>,
 }
 
 impl<'a, T: ?Sized> core::ops::Deref for PreemptMutexGuard<'a, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        &self.lock
+        self.lock.as_ref().expect("PreemptMutexGuard released")
     }
 }
 
 impl<'a, T: ?Sized> core::ops::DerefMut for PreemptMutexGuard<'a, T> {
     fn deref_mut(&mut self) -> &mut T {
-        &mut self.lock
+        self.lock.as_mut().expect("PreemptMutexGuard released")
     }
 }
 
 impl<'a, T: ?Sized> Drop for PreemptMutexGuard<'a, T> {
     fn drop(&mut self) {
+        // Release the spin lock while preemption is still disabled, then allow
+        // the scheduler to deschedule this thread.
+        drop(self.lock.take());
         preempt_enable();
     }
 }

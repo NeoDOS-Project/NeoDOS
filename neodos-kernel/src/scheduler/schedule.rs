@@ -155,6 +155,39 @@ pub(crate) fn accept_non_ring3_dispatch(handoff: bool, next: *const Kthread) -> 
     unsafe { (*next).is_kernel && !(*next).is_idle }
 }
 
+/// Outcome of the syscall-return non-Ring-3 dispatch decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReschedNonRing3 {
+    /// Resume `next` (a genuine Ring-0 kernel worker or the #355 idle hand-off).
+    Dispatch,
+    /// `next` cannot be dispatched from a Ring-3 syscall return; revert it and
+    /// continue with the given Ring-3 fallback, or this CPU's idle.
+    Revert { fallback_ring3: Option<usize> },
+}
+
+/// Decide how the syscall-return path handles a non-Ring-3 `next`.
+///
+/// A genuine kernel worker (`is_kernel`, not idle) is accepted even while a
+/// Ring-3 fallback is Ready. Vetoing it behind that fallback starved
+/// `netpump`, `asyncio` and `writeback` on a single CPU: userland services
+/// call `sys_yield` continuously, so every syscall return selected Ring-3
+/// again and the timer never switched to the Ring-0 worker. TCP timers/RX
+/// flushing and async completions then stalled (SMP1 TCP probes and the AIO
+/// boot probe failed). The accepted worker runs one turn, yields and is
+/// re-enqueued behind the Ready Ring-3 threads, so Ring-3 progress is kept.
+#[inline]
+pub(crate) fn resched_non_ring3_action(
+    handoff: bool,
+    next: *const Kthread,
+    fallback_ring3: Option<usize>,
+) -> ReschedNonRing3 {
+    if accept_non_ring3_dispatch(handoff, next) {
+        ReschedNonRing3::Dispatch
+    } else {
+        ReschedNonRing3::Revert { fallback_ring3 }
+    }
+}
+
 /// Fallback Ring-3 selection used by the syscall-return path when the current
 /// thread is `Blocked`/`Terminated` (i.e. the normal scheduler picked a
 /// non-Ring-3 candidate). Returns the index into `self.kthreads` of the

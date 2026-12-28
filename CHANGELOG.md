@@ -26,6 +26,27 @@
 
 ### Kernel
 
+- **KWait generations and ThreadJoin quiescence.** Each wait gets a unique
+  monotonic `wait_generation`; deadlines carry `(magic, tid, generation,
+  deadline)` so a stale timeout cannot wake a later wait that reuses the same
+  magic/tid. IRQ sweeps use `try_lock` and re-register on contention. ThreadJoin
+  and ChildExit complete only after the reaper confirms `execution_stopped`;
+  scheduler-owned completion objects are released with `ob_close_object`.
+- **Framebuffer mapping hardening.** UC- normalization preserves PCD/PWT/PAT
+  and A/D bits, split-leaf attributes are verified on the leaf, conflicting
+  aliases are rejected, failed rollback shootdowns quarantine the range, and
+  identity-range checks walk the active page tables.
+- **Panic path safety.** Panic diagnostics never lazily initialize the
+  scheduler, validate RSP/RBP/CR3/KPRCB/Kthread addresses through the active
+  mappings, skip crash-dump writes until the crash area is ready, and bound all
+  UART status polling.
+- **Splash hand-off races.** Display transitions use CAS so `Emergency` is
+  terminal, normal renderers revalidate readiness after taking the renderer
+  lock, and NeoInit uses checked BootSplash query/dismiss with accurate
+  early-exit, timeout, access-denied, unsupported and query-failure outcomes.
+  `tools/readiness-e2e` boots real images with custom `DefaultShell` overrides
+  for hand-off, early exit, never-dismissing fallback, spawn failure, no-GOP
+  and verbose boot.
 - **Pipeline concurrency and pipe semantics**: new additive
   `ObSetInfoClass::ProcessActivate = 72` publishes a suspended child's initial
   thread `Ready`, letting NeoShell activate all pipeline stages after setup so
@@ -39,6 +60,16 @@
   (`EFAULT` on failure), validates inherited streams (`EBADF`), and tears down
   suspended children/references on setup failure. `ObPipeInfo` reports real
   refcounts.
+- **SMP1 kernel-worker starvation (netpump/asyncio/writeback).** The syscall
+  return path no longer defers a genuine Ring-0 kernel thread behind a Ready
+  Ring-3 fallback: on one vCPU, continuously yielding userland services kept
+  selecting Ring-3, starving `netpump` (`tcp_tick` payload flush/retransmit
+  timers), the async VFS worker and writeback. `tcptest`, `netcli`, `netsrv`
+  and `ASYNCTEST` now pass on SMP1. The explicit #355 idle hand-off remains
+  required for idle, and user threads interrupted in Ring 0 are still rejected.
+  `PreemptMutex` and `IrqMutex` guards now release the inner spin lock before
+  re-enabling preemption/interrupts; the old drop order could let a timer switch
+  out a kernel worker in the unlock window and leave a network/KWait lock locked.
 - **Framebuffer mapping lifecycle (#1141).** `configure_framebuffer` valida y
   planifica rangos bajos y >4 GiB antes de escribir tablas, rechaza ventanas de
   proceso/overflow, aplica UC- supervisor-only, propaga PDE/PDPT a raíces de

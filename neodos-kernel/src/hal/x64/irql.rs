@@ -126,7 +126,7 @@ impl<T> IrqMutex<T> {
     pub fn lock(&self) -> IrqMutexGuard<'_, T> {
         let old_irql = unsafe { raise_irql(DISPATCH_LEVEL) };
         let lock = self.inner.lock();
-        IrqMutexGuard { lock, old_irql }
+        IrqMutexGuard { lock: Some(lock), old_irql }
     }
 
     /// Try to lock the mutex without spinning. Returns `Some(IrqMutexGuard)`
@@ -135,7 +135,7 @@ impl<T> IrqMutex<T> {
     pub fn try_lock(&self) -> Option<IrqMutexGuard<'_, T>> {
         let old_irql = unsafe { raise_irql(DISPATCH_LEVEL) };
         match self.inner.try_lock() {
-            Some(lock) => Some(IrqMutexGuard { lock, old_irql }),
+            Some(lock) => Some(IrqMutexGuard { lock: Some(lock), old_irql }),
             None => {
                 unsafe { lower_irql(old_irql) };
                 None
@@ -146,25 +146,31 @@ impl<T> IrqMutex<T> {
 
 /// Guard returned by `IrqMutex::lock()`. Lowers IRQL when dropped.
 pub struct IrqMutexGuard<'a, T: 'a + ?Sized> {
-    lock: spin::MutexGuard<'a, T, spin::relax::Spin>,
+    /// Option so `Drop` can release the spin lock *before* lowering IRQL
+    /// (re-enabling interrupts). Lowering first exposed a window where the
+    /// lock was still held with IF=1, so a timer IRQ could take the same
+    /// blocking `IrqMutex` and spin forever on the interrupted CPU (INV-3).
+    lock: Option<spin::MutexGuard<'a, T, spin::relax::Spin>>,
     old_irql: u8,
 }
 
 impl<'a, T: ?Sized> core::ops::Deref for IrqMutexGuard<'a, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        &self.lock
+        self.lock.as_ref().expect("IrqMutexGuard released")
     }
 }
 
 impl<'a, T: ?Sized> core::ops::DerefMut for IrqMutexGuard<'a, T> {
     fn deref_mut(&mut self) -> &mut T {
-        &mut self.lock
+        self.lock.as_mut().expect("IrqMutexGuard released")
     }
 }
 
 impl<'a, T: ?Sized> Drop for IrqMutexGuard<'a, T> {
     fn drop(&mut self) {
+        // Release the spin lock while IRQL is still raised/interrupts masked.
+        drop(self.lock.take());
         unsafe { lower_irql(self.old_irql) };
     }
 }

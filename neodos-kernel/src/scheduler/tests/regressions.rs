@@ -390,6 +390,55 @@ pub fn register() {
             }
         }
     });
+    test_case!("n1149_resched_accepts_kernel_worker_before_ring3_fallback", {
+        // SMP1 regression: the syscall-return path must dispatch a Ready
+        // Ring-0 kernel worker even when a Ring-3 fallback is Ready. Vetoing
+        // the worker behind that fallback starved netpump/asyncio/writeback
+        // under continuously yielding userland services, stalling TCP timers
+        // (tcptest/netcli/netsrv) and async completions (AIO probe).
+        use crate::scheduler::schedule::{resched_non_ring3_action, ReschedNonRing3};
+
+        let sk = crate::scheduler::AlignedKStack::new_boxed();
+        let tk = sk.0.as_ptr() as u64 + crate::scheduler::KERNEL_STACK_SIZE as u64;
+        let rk = crate::scheduler::stack::init_ring0_frame(tk, 0x500000);
+        let mut kk = Kthread::new_ring3_with_stack(11, 11, 0x500000, rk, tk, sk);
+        kk.is_kernel = true;
+        kk.is_idle = false;
+        let kptr = &kk as *const Kthread;
+        test_eq!(
+            resched_non_ring3_action(false, kptr, Some(7)),
+            ReschedNonRing3::Dispatch
+        );
+
+        // A user thread with a transient Ring-0 frame is still rejected and
+        // keeps the Ring-3 fallback decision.
+        let su = crate::scheduler::AlignedKStack::new_boxed();
+        let tu = su.0.as_ptr() as u64 + crate::scheduler::KERNEL_STACK_SIZE as u64;
+        let ru = crate::scheduler::stack::init_ring0_frame(tu, 0x400000);
+        let ku = Kthread::new_ring3_with_stack(13, 13, 0x400000, ru, tu, su);
+        test_true!(!ku.is_kernel);
+        test_eq!(
+            resched_non_ring3_action(false, &ku as *const Kthread, Some(7)),
+            ReschedNonRing3::Revert { fallback_ring3: Some(7) }
+        );
+
+        // Idle requires the explicit #355 hand-off, even with a fallback.
+        let si = crate::scheduler::AlignedKStack::new_boxed();
+        let ti = si.0.as_ptr() as u64 + crate::scheduler::KERNEL_STACK_SIZE as u64;
+        let ri = crate::scheduler::stack::init_ring0_frame(ti, 0x500000);
+        let mut ki = Kthread::new_ring3_with_stack(12, 12, 0x500000, ri, ti, si);
+        ki.is_kernel = true;
+        ki.is_idle = true;
+        let iptr = &ki as *const Kthread;
+        test_eq!(
+            resched_non_ring3_action(false, iptr, Some(7)),
+            ReschedNonRing3::Revert { fallback_ring3: Some(7) }
+        );
+        test_eq!(
+            resched_non_ring3_action(true, iptr, None),
+            ReschedNonRing3::Dispatch
+        );
+    });
     test_case!("n355_smp_owned_kernel_thread_not_committed", {
         // A Ready kernel thread whose live execution context is still owned by
         // another CPU (KPRCB.current_thread) must be rejected, never committed

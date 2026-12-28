@@ -128,6 +128,28 @@ run queue of the current CPU, just like Ring 3 threads, so they use the O(1)
 fast path. The boot thread (TID 0) is never enqueued; the global priority scan
 remains the fairness backstop for threads not present in a per-CPU queue.
 
+**Syscall-return dispatch of kernel workers.** `syscall_try_resched` must
+dispatch a genuine non-idle Ring-0 kernel worker selected by
+`schedule_with_handoff(true, true)` even when a Ready Ring-3 fallback exists.
+Vetoing the worker behind that fallback starves `netpump`, `asyncio` and
+`writeback` on a single CPU: userland services call `sys_yield` continuously,
+so every syscall return picks Ring-3 again and the timer tick never gets a
+chance to switch to the worker. TCP payload flush/retransmit timers
+(`tcp_tick`) and async VFS completions then stall. The accepted worker runs
+one turn, calls `yield_current_thread()` (the switch happens on the next timer
+tick; the live Ring-0 frame is only published after the timer saves it, #338 /
+Phase 13-A) and is re-enqueued at the tail, so queued Ring-3 threads keep
+progressing. The explicit #355 idle hand-off remains the only way to dispatch
+this CPU's idle through a Ring-3 return, and a user thread interrupted inside a
+syscall (`is_kernel == false`) is still rejected.
+
+**Lock release ordering.** `PreemptMutex` and `IrqMutex` guards release the
+inner spin lock while preemption/interrupts are still disabled, then re-enable
+them. The reverse order left a window where the lock was still held while
+`preempt_disabled()` was false or IF was set; a timer tick could then switch the
+worker out mid-unlock (or an IRQ could re-enter the lock), leaving the lock
+locked forever.
+
 **Ring 3 threads** (`add_ring3_process`) DO enqueue themselves. This sends an
 `IPI_RESCHEDULE` to the target CPU on SMP systems. The IPI handler marks the
 CPU for reschedule and, when the target is running its idle thread, publishes
@@ -415,6 +437,13 @@ pub fn netpump_entry() -> ! {
 
 This is the Ring-0 data-plane worker. It is **not** the Ring 3 `netd` network
 service (#362/#372), which the kernel Service Manager launches separately.
+`yield_current_thread()` records `yield_requested` rather than switching
+in-place; the next timer tick (<=1 ms) performs the switch-out and publishes
+the saved Ring-0 frame. Because `tcp_tick()` only runs in `net_tick()`, the
+worker must be dispatched promptly by the syscall-return path as well (see
+"Syscall-return dispatch of kernel workers"): on a single CPU, preferring a
+continuously runnable Ring-3 thread over it leaves TCP payloads buffered in
+`send_buf` until probe timeouts expire, while `sys_yield` only polls RX.
 
 **Scheduler lock protection**: `spawn_net_kthread` wraps the lock acquisition in
 `without_interrupts`. This prevents a deadlock where the timer IRQ handler

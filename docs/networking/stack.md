@@ -183,6 +183,19 @@ The loopback self-tests (`netcli`, `cmdtest` PING) bound their retries and
 print progress: a rare dropped loopback exchange on 2 vCPU must surface as a
 retry, not as a test-runner stall (#920).
 
+### RX pump and TCP tick scheduling on SMP1
+
+`network_poll_all()` drains NIC RX and loopback frames (also from the
+`sys_yield` syscall path), but `tcp_tick()` — payload flush from `send_buf`,
+retransmission, FIN and pending-ACK timers — runs only in `net_tick()` on the
+Ring-0 `netpump` worker. On a single vCPU, userland services (`dhcpd`, `netd`)
+keep calling `sys_yield`, so the syscall-return path must not veto a Ready
+genuine kernel worker behind a Ring-3 fallback; otherwise `netpump` (and
+`asyncio`/`writeback`) are starved, TCP payloads remain queued until the
+bounded `ob_wait` timeouts expire (`tcptest`/`netcli`/`netsrv` fail), and the
+AIO boot probe cannot complete. The scheduler accepts the worker for one turn,
+then re-enqueues it behind Ready Ring-3 threads after its yield.
+
 ### Blocking and timeouts
 
 The TCP connection table, the socket table and the TCP transmit lock are
