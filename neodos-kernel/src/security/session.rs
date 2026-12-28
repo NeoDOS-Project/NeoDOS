@@ -117,6 +117,7 @@ pub enum SessionError {
     AlreadyExists,
     AlreadyActive,
     NotActive,
+    AccessDenied,
     Auth(SamError),
 }
 
@@ -132,10 +133,6 @@ impl SessionManager {
             sessions: Vec::new(),
             logons: 0,
         }
-    }
-
-    pub fn count(&self) -> usize {
-        self.sessions.len()
     }
 
     /// First free slot id (1..=MAX_SESSIONS), if any.
@@ -155,13 +152,6 @@ impl SessionManager {
 
     pub fn find_by_ob(&self, ob_id: u64) -> Option<&Session> {
         self.sessions.iter().find(|s| s.ob_id == ob_id)
-    }
-
-    pub fn active_count(&self) -> usize {
-        self.sessions
-            .iter()
-            .filter(|s| s.state == SessionState::Active)
-            .count()
     }
 
     /// Register a freshly created session object. `requested_id == None` picks
@@ -211,29 +201,145 @@ impl SessionManager {
         Ok(id)
     }
 
-    /// Bind an authenticated entry to the session with a fresh lifetime
-    /// generation; old tokens from any earlier logon/rebind never match again.
-    pub fn bind(&mut self, id: u32, entry: &crate::security::sam::SamEntry) -> Result<Token, SessionError> {
+    fn bind_index(&mut self, idx: usize, entry: &crate::security::sam::SamEntry) -> Result<Token, SessionError> {
         let logons = self.logons + 1;
-        let session = self.get_mut(id).ok_or(SessionError::NotFound)?;
-        // A logon binds only a LoggedOff session. Locked/Disconnected sessions
-        // keep their identity/token and must go through Unlock, never be
-        // rebound by a new logon that would invalidate the active user.
-        if session.state != SessionState::LoggedOff {
+        if self.sessions[idx].state != SessionState::LoggedOff {
             return Err(SessionError::AlreadyActive);
         }
+        let id = self.sessions[idx].id;
         let generation = alloc_session_generation().ok_or(SessionError::AlreadyExists)?;
         let token = Token::from_sam_bound(entry, id, generation);
-        session.generation = generation;
-        session.state = SessionState::Active;
-        session.username = entry.username.clone();
-        session.user_sid = Some(entry.sid);
-        session.login_tick = logons;
-        session.token = Some(token.clone());
+        {
+            let session = &mut self.sessions[idx];
+            session.generation = generation;
+            session.state = SessionState::Active;
+            session.username = entry.username.clone();
+            session.user_sid = Some(entry.sid);
+            session.login_tick = logons;
+            session.token = Some(token.clone());
+        }
         self.logons = logons;
         SESSION_ACTIVE.fetch_or(bit(id), Ordering::Release);
         publish_slot(id, generation, true);
         Ok(token)
+    }
+
+    /// Bind an authenticated entry to the session with a fresh lifetime
+    /// generation; old tokens from any earlier logon/rebind never match again.
+    pub fn bind(&mut self, id: u32, entry: &crate::security::sam::SamEntry) -> Result<Token, SessionError> {
+        let idx = self.sessions.iter().position(|s| s.id == id).ok_or(SessionError::NotFound)?;
+        self.bind_index(idx, entry)
+    }
+
+    /// Bind only if the session still belongs to the exact backing object and
+    /// lifetime generation observed before authentication. Prevents a logon
+    /// racing with destroy/recreate of the same numeric session id from
+    /// binding the new incarnation.
+    pub fn bind_for_ob(
+        &mut self,
+        ob_id: u64,
+        id: u32,
+        generation: u64,
+        entry: &crate::security::sam::SamEntry,
+    ) -> Result<Token, SessionError> {
+        let idx = self.sessions.iter().position(|s| {
+            s.ob_id == ob_id && s.id == id && s.generation == generation
+        }).ok_or(SessionError::NotFound)?;
+        self.bind_index(idx, entry)
+    }
+
+    fn authorize_control(&self, idx: usize, token: &Token, pid: u32) -> Result<(), SessionError> {
+        let s = &self.sessions[idx];
+        if !token_session_valid(token) {
+            return Err(SessionError::AccessDenied);
+        }
+        if token.is_admin_token() {
+            return Ok(());
+        }
+        if token.session_id == s.id
+            && s.state == SessionState::Active
+            && token.session_generation == s.generation
+        {
+            return Ok(());
+        }
+        if s.owner_pid == pid {
+            return Ok(());
+        }
+        Err(SessionError::AccessDenied)
+    }
+
+    fn find_exact_index(&self, ob_id: u64, id: u32, generation: u64) -> Result<usize, SessionError> {
+        self.sessions.iter().position(|s| {
+            s.ob_id == ob_id && s.id == id && s.generation == generation
+        }).ok_or(SessionError::NotFound)
+    }
+
+    /// Atomically authorize and lock the exact session incarnation.
+    pub fn lock_for_caller(
+        &mut self,
+        ob_id: u64,
+        id: u32,
+        generation: u64,
+        token: &Token,
+        pid: u32,
+    ) -> Result<(), SessionError> {
+        let idx = self.find_exact_index(ob_id, id, generation)?;
+        self.authorize_control(idx, token, pid)?;
+        let session = &mut self.sessions[idx];
+        if session.state == SessionState::LoggedOff {
+            return Err(SessionError::NotActive);
+        }
+        session.state = SessionState::Locked;
+        SESSION_ACTIVE.fetch_and(!bit(id), Ordering::Release);
+        publish_slot(id, session.generation, false);
+        Ok(())
+    }
+
+    /// Atomically authorize and log off the exact session incarnation.
+    pub fn logoff_for_caller(
+        &mut self,
+        ob_id: u64,
+        id: u32,
+        generation: u64,
+        token: &Token,
+        pid: u32,
+    ) -> Result<(), SessionError> {
+        let idx = self.find_exact_index(ob_id, id, generation)?;
+        self.authorize_control(idx, token, pid)?;
+        let new_generation = alloc_session_generation().ok_or(SessionError::AlreadyExists)?;
+        let session = &mut self.sessions[idx];
+        session.generation = new_generation;
+        session.state = SessionState::LoggedOff;
+        session.token = None;
+        session.user_sid = None;
+        session.login_tick = 0;
+        SESSION_ACTIVE.fetch_and(!bit(id), Ordering::Release);
+        publish_slot(id, new_generation, false);
+        Ok(())
+    }
+
+    /// Apply an unlock after authentication succeeded outside the lock,
+    /// revalidating the exact object/id/generation and identity.
+    pub fn apply_unlock_for_ob(
+        &mut self,
+        ob_id: u64,
+        id: u32,
+        generation: u64,
+        username: &str,
+    ) -> Result<(), SessionError> {
+        let idx = self.find_exact_index(ob_id, id, generation)?;
+        let session = &self.sessions[idx];
+        if session.token.is_none()
+            || session.state != SessionState::Locked
+            || session.username != username
+        {
+            return Err(SessionError::NotActive);
+        }
+        let session = &mut self.sessions[idx];
+        session.state = SessionState::Active;
+        SESSION_ACTIVE.fetch_or(bit(id), Ordering::Release);
+        publish_slot(id, session.generation, true);
+        Ok(())
     }
 
     pub fn set_state(&mut self, id: u32, state: SessionState) -> Result<(), SessionError> {
@@ -266,11 +372,6 @@ impl SessionManager {
         SESSION_ACTIVE.fetch_and(!bit(id), Ordering::Release);
         publish_slot(id, generation, false);
         Ok(())
-    }
-
-/// Session id backing an Object Manager object.
-    pub fn id_for_ob(&self, ob_id: u64) -> Option<u32> {
-        self.find_by_ob(ob_id).map(|s| s.id)
     }
 
     pub fn remove_by_ob(&mut self, ob_id: u64) -> bool {
@@ -306,6 +407,26 @@ pub fn logon(session_id: u32, username: &str, password: &[u8]) -> Result<Token, 
             .clone()
     };
     crate::security::SESSIONS.lock().bind(session_id, &entry)
+}
+
+/// Authenticate and bind only the exact backing session object/incarnation.
+pub fn logon_for_ob(
+    ob_id: u64,
+    session_id: u32,
+    generation: u64,
+    username: &str,
+    password: &[u8],
+) -> Result<Token, SessionError> {
+    let entry = {
+        let mut db = SAM_DB.lock();
+        db.ensure_default_credentials();
+        db.authenticate(username, password)
+            .map_err(SessionError::Auth)?
+            .clone()
+    };
+    crate::security::SESSIONS
+        .lock()
+        .bind_for_ob(ob_id, session_id, generation, &entry)
 }
 
 /// Lock-free token validity bound to the exact session lifetime generation.
@@ -371,19 +492,66 @@ pub fn lifetime_for_ob(ob_id: u64) -> Option<(u32, u64)> {
     crate::security::SESSIONS.lock().lifetime_for_ob(ob_id)
 }
 
-/// Session id backing an Object Manager object.
-pub fn id_for_ob(ob_id: u64) -> Option<u32> {
-    crate::security::SESSIONS.lock().id_for_ob(ob_id)
+/// Atomically authorize + lock the exact session incarnation.
+pub fn lock_for_caller(
+    ob_id: u64,
+    id: u32,
+    generation: u64,
+    token: &Token,
+    pid: u32,
+) -> Result<(), SessionError> {
+    crate::security::SESSIONS
+        .lock()
+        .lock_for_caller(ob_id, id, generation, token, pid)
 }
 
-/// Change a session's state (`Active -> Locked`, ...).
-pub fn set_state(id: u32, state: SessionState) -> Result<(), SessionError> {
-    crate::security::SESSIONS.lock().set_state(id, state)
+/// Atomically authorize + log off the exact session incarnation.
+pub fn logoff_for_caller(
+    ob_id: u64,
+    id: u32,
+    generation: u64,
+    token: &Token,
+    pid: u32,
+) -> Result<(), SessionError> {
+    crate::security::SESSIONS
+        .lock()
+        .logoff_for_caller(ob_id, id, generation, token, pid)
 }
 
-/// Drop the session token and invalidate issued copies.
-pub fn logoff(id: u32) -> Result<(), SessionError> {
-    crate::security::SESSIONS.lock().logoff(id)
+/// Unlock the exact backing session object/incarnation after re-authenticating
+/// its current identity. Authentication is performed outside the session lock;
+/// the incarnation and Locked state are revalidated before publishing Active.
+pub fn unlock_for_ob(
+    ob_id: u64,
+    id: u32,
+    generation: u64,
+    password: &[u8],
+) -> Result<(), SessionError> {
+    let username = {
+        let mgr = crate::security::SESSIONS.lock();
+        let idx = mgr
+            .sessions
+            .iter()
+            .position(|s| s.ob_id == ob_id && s.id == id && s.generation == generation)
+            .ok_or(SessionError::NotFound)?;
+        let s = &mgr.sessions[idx];
+        if s.token.is_none() || s.state != SessionState::Locked {
+            return Err(SessionError::NotActive);
+        }
+        s.username.clone()
+    };
+    if username.is_empty() {
+        return Err(SessionError::NotActive);
+    }
+    {
+        let mut db = SAM_DB.lock();
+        db.ensure_default_credentials();
+        db.authenticate(&username, password)
+            .map_err(SessionError::Auth)?;
+    }
+    crate::security::SESSIONS
+        .lock()
+        .apply_unlock_for_ob(ob_id, id, generation, &username)
 }
 
 /// Cleanup hook for `\Session\{id}` object destruction.
@@ -587,4 +755,72 @@ pub fn register_session_tests() {
         forged_system.session_generation = 7;
         test_false!(allows_token(&forged_system));
     });
+
+    test_case!("session_exact_incarnation_guards_stale_operations", {
+        let mut mgr = SessionManager::new();
+        let admin = {
+            let db = SAM_DB.lock();
+            db.find_by_username("Administrator").unwrap().clone()
+        };
+        let css = {
+            let db = SAM_DB.lock();
+            db.find_by_username("NeoDOS").unwrap().clone()
+        };
+        let id = mgr.register(None, 9200, 0, 7).unwrap();
+        let old_gen = mgr.get(id).unwrap().generation;
+        let old_ob = 9200u64;
+        let old_token = mgr.bind(id, &admin).unwrap();
+
+        // Destroy and recreate the exact numeric id with a new object.
+        test_true!(mgr.remove_by_ob(old_ob));
+        let id2 = mgr.register(Some(id), 9201, 0, 9).unwrap();
+        test_eq!(id2, id);
+        test_false!(mgr.allows_token(&old_token));
+
+        // A logon racing past authentication with the old incarnation must not
+        // bind the new one.
+        test_eq!(
+            mgr.bind_for_ob(old_ob, id, old_gen, &css),
+            Err(SessionError::NotFound)
+        );
+        test_eq!(mgr.get(id).unwrap().state, SessionState::LoggedOff);
+
+        // Authorized operations bound to the old object/generation must leave
+        // the new incarnation untouched even for a valid admin token.
+        let new_token = mgr.bind_for_ob(9201, id, mgr.get(id).unwrap().generation, &admin).unwrap();
+        test_eq!(
+            mgr.lock_for_caller(old_ob, id, old_gen, &new_token, 9),
+            Err(SessionError::NotFound)
+        );
+        test_eq!(
+            mgr.logoff_for_caller(old_ob, id, old_gen, &new_token, 9),
+            Err(SessionError::NotFound)
+        );
+        test_eq!(mgr.get(id).unwrap().state, SessionState::Active);
+        test_true!(mgr.allows_token(&new_token));
+
+        // Exact-instance lock works, and stale unlock cannot reactivate after
+        // logoff + rebind.
+        let current_gen = mgr.get(id).unwrap().generation;
+        mgr.lock_for_caller(9201, id, current_gen, &new_token, 9).unwrap();
+        test_eq!(mgr.get(id).unwrap().state, SessionState::Locked);
+        test_eq!(
+            mgr.apply_unlock_for_ob(old_ob, id, old_gen, "NeoDOS"),
+            Err(SessionError::NotFound)
+        );
+        test_eq!(
+            mgr.apply_unlock_for_ob(9201, id, current_gen, "amartinper"),
+            Err(SessionError::NotActive)
+        );
+        mgr.apply_unlock_for_ob(9201, id, current_gen, "Administrator").unwrap();
+        test_eq!(mgr.get(id).unwrap().state, SessionState::Active);
+        mgr.logoff_for_caller(9201, id, current_gen, &new_token, 9).unwrap();
+        test_false!(mgr.allows_token(&new_token));
+        test_eq!(
+            mgr.apply_unlock_for_ob(9201, id, current_gen, "NeoDOS"),
+            Err(SessionError::NotFound)
+        );
+        mgr.remove_by_ob(9201);
+    });
+
 }
