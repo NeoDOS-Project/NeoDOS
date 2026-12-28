@@ -745,11 +745,17 @@ impl DeferredWakes {
     fn push(&mut self, magic: u64, result: u64) {
         // Coalesce repeated obligations for the same dispatcher object: one
         // abort scan per magic is sufficient and keeps no-waiter churn from
-        // consuming ring capacity. Keep the first staged result (e.g. a
-        // closed read side reports BAD_HANDLE before later full teardown).
+        // consuming ring capacity. An error abort always dominates an earlier
+        // normal wake (e.g. readiness then destruction before drain); keep the
+        // first abort result otherwise.
         for i in 0..self.len {
             let idx = (self.head + i) % DEFERRED_WAKE_CAP;
             if self.entries[idx].magic == magic {
+                if result != WAIT_RESULT_NONE
+                    && self.entries[idx].result == WAIT_RESULT_NONE
+                {
+                    self.entries[idx].result = result;
+                }
                 return;
             }
         }
