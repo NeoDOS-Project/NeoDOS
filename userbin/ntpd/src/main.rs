@@ -212,29 +212,37 @@ const WAIT_SLICE_MS: u64 = 100;
 fn wait_seconds(secs: u32) -> bool {
     let total_ms = (secs as u64).saturating_mul(1000);
     let started = syscall::ob_uptime_ms().ok();
-    let mut remaining_ms = total_ms;
-    while remaining_ms > 0 {
+    let mut fallback_remaining = total_ms;
+    loop {
         if libneodos::service::shutdown_requested() {
             return true;
         }
-        let slice = remaining_ms.min(WAIT_SLICE_MS);
+        let now = syscall::ob_uptime_ms().ok();
+        let remaining = match (started, now) {
+            (Some(start), Some(now)) => total_ms.saturating_sub(now.saturating_sub(start)),
+            _ => fallback_remaining,
+        };
+        if remaining == 0 {
+            break;
+        }
+        let slice = remaining.min(WAIT_SLICE_MS);
         match syscall::sys_sleep_ms(slice) {
-            Ok(()) => remaining_ms -= slice,
+            Ok(()) => {
+                // sys_sleep_ms returns Ok also on early APC alert; when the
+                // monotonic clock is unavailable only then consume budget.
+                if started.is_none() || now.is_none() {
+                    fallback_remaining = fallback_remaining.saturating_sub(slice);
+                }
+            }
             Err(_) => {
-                // Full deadline table: yield to let timers drain, then
-                // recompute the remaining budget from the monotonic clock so
-                // failed sleeps never accelerate the backoff.
+                // Full deadline table: yield to let timers drain; keep the
+                // requested backoff governed by the monotonic clock.
                 for _ in 0..16 {
                     let _ = syscall::sys_yield();
                 }
-                if let Some(start) = started {
-                    if let Ok(now) = syscall::ob_uptime_ms() {
-                        remaining_ms = total_ms.saturating_sub(now.saturating_sub(start));
-                        continue;
-                    }
+                if started.is_none() || now.is_none() {
+                    fallback_remaining = fallback_remaining.saturating_sub(1);
                 }
-                // Last-resort fallback when monotonic time is unavailable.
-                remaining_ms = remaining_ms.saturating_sub(1);
             }
         }
     }
