@@ -124,15 +124,22 @@ pub(super) fn dispatch(
             if as_user && spawn_session {
                 return err_to_u64(SyscallError::Inval);
             }
+            let creator_token = crate::security::current_token();
             let user_token = if spawn_session {
                 let session_fd = ((attrs >> 40) & 0xFF) as u8;
                 let entry = crate::syscall::current_handle_entry(session_fd);
-                if !entry.is_open() {
+                if !entry.is_open_and_valid() {
                     return err_to_u64(SyscallError::BadF);
                 }
                 // Spawning into a session requires a handle granted write
-                // access by the session's DACL (#936).
-                if entry.access & crate::security::acl::ACCESS_WRITE == 0 {
+                // access by the session's live DACL (#936), revalidated now.
+                if entry.access & crate::security::acl::ACCESS_WRITE == 0
+                    || !crate::object::ob_check_access(
+                        entry.object_id,
+                        &creator_token,
+                        crate::security::acl::ACCESS_WRITE,
+                    )
+                {
                     return err_to_u64(SyscallError::Perm);
                 }
                 let session_id = match crate::security::session::id_for_ob(entry.object_id) {
@@ -142,7 +149,6 @@ pub(super) fn dispatch(
                 let caller_pid = crate::hal::without_interrupts(|| {
                     crate::scheduler::current_scheduler().lock().current_pid()
                 });
-                let caller_token = crate::security::current_token();
                 let token = {
                     let mgr = crate::security::SESSIONS.lock();
                     match mgr.get(session_id) {
@@ -151,7 +157,7 @@ pub(super) fn dispatch(
                             // SE_IMPERSONATE_PRIVILEGE on the CALLER token; the
                             // login UI may use the session it just created.
                             if crate::security::token::token_may_impersonate_session(
-                                &caller_token, caller_pid, s.owner_pid,
+                                &creator_token, caller_pid, s.owner_pid,
                             ) {
                                 s.token.clone()
                             } else {
@@ -214,8 +220,8 @@ pub(super) fn dispatch(
 
             // Shared kernel process-creation path (also used by the Service
             // Manager): VFS read + user slot + ELF load + spawn_usermode.
-            let created = match crate::usermode::create_process_from_ob_path(
-                &path_str, cwd_drive, &cwd_path, parent_pid, &path_str,
+            let created = match crate::usermode::create_process_from_ob_path_with_token(
+                &path_str, cwd_drive, &cwd_path, parent_pid, &path_str, &creator_token,
             ) {
                 Ok(c) => c,
                 Err(err) => {
@@ -224,6 +230,7 @@ pub(super) fn dispatch(
                         crate::usermode::CreateProcessError::NotFound => err_to_u64(SyscallError::NoEnt),
                         crate::usermode::CreateProcessError::InvalidElf => err_to_u64(SyscallError::Inval),
                         crate::usermode::CreateProcessError::SignatureRejected => err_to_u64(SyscallError::Perm),
+                        crate::usermode::CreateProcessError::AccessDenied => err_to_u64(SyscallError::Acces),
                         crate::usermode::CreateProcessError::NoMemory => err_to_u64(SyscallError::NoMem),
                     };
                 }
@@ -243,111 +250,62 @@ pub(super) fn dispatch(
                     token.is_admin_token()
                 );
             }
-            let creator_token = crate::security::current_token();
-            let actual_ob_id = match crate::usermode::finalize_process(
+            // Finalization reserves the creator handle/reference in the same
+            // scheduler critical section that installs SD/token/stdio and
+            // publishes \Process\<pid>; there is no post-publish failure window.
+            let (actual_ob_id, fd) = match crate::usermode::finalize_process_with_handle(
                 child_pid,
                 user_token,
                 &args_buf,
                 Some(&mut child_stdio),
                 &creator_token,
             ) {
-                Ok(id) => id,
-                Err(_) => {
+                Ok((id, fd)) => (id, fd),
+                Err(err) => {
                     close_stdio_entries(&mut child_stdio);
                     abort_suspended_child(child_pid);
-                    return err_to_u64(SyscallError::Io);
+                    return match err {
+                        crate::scheduler::lifecycle::FinalizeProcessError::NoMem => {
+                            err_to_u64(SyscallError::NoMem)
+                        }
+                        crate::scheduler::lifecycle::FinalizeProcessError::Namespace => {
+                            err_to_u64(SyscallError::Io)
+                        }
+                        crate::scheduler::lifecycle::FinalizeProcessError::Security => {
+                            err_to_u64(SyscallError::Acces)
+                        }
+                        _ => err_to_u64(SyscallError::Io),
+                    };
                 }
             };
             {
                 let obj = crate::object::ob_lookup(actual_ob_id);
                 crate::serial_println!("[OB_CREATE] child_pid={} ob_id={} obj_type={:?} native_id={}", child_pid, actual_ob_id, obj.map(|o| o.obj_type), obj.map(|o| o.native_id).unwrap_or(9999));
             }
-
-            let all_access = crate::security::acl::ACCESS_ALL;
-            if crate::object::ob_open_object(actual_ob_id, all_access).is_err() {
-                abort_suspended_child(child_pid);
-                return err_to_u64(SyscallError::Io);
-            }
-
-            let entry = crate::handle::HandleEntry::ob_object(actual_ob_id, all_access);
-            let fd = crate::hal::without_interrupts(|| {
-                let s = scheduler::current_scheduler();
-                let mut lock = s.lock();
-                if let Some(ep) = lock.current_eprocess_mut() {
-                    crate::handle::alloc_handle(&mut ep.handle_table, entry)
-                } else {
-                    None
-                }
-            });
-            match fd {
-                Some(fd) => {
-                    crate::serial_println!("[OB_CREATE] fd={} for child_pid={} ob_id={}", fd, child_pid, actual_ob_id);
-                    fd as u64
-                },
-                None => {
-                    // Drop the handle reference taken above, then reap the
-                    // finalized suspended child and its handles/objects.
-                    let _ = crate::object::ob_close_object(actual_ob_id);
-                    abort_suspended_child(child_pid);
-                    err_to_u64(SyscallError::NoMem)
-                }
-            }
+            crate::serial_println!("[OB_CREATE] fd={} for child_pid={} ob_id={}", fd, child_pid, actual_ob_id);
+            fd as u64
         }
         crate::object::ObType::Thread => {
             let entry = attrs;
-            let tid = crate::hal::without_interrupts(|| {
+            let creator_token = crate::security::current_token();
+            let result = crate::hal::without_interrupts(|| {
                 let s = scheduler::current_scheduler();
                 let mut lock = s.lock();
-                let pid = lock.current_pid();
-                if pid == 0 {
-                    return None;
-                }
-                let stack = if let Some(ep) = lock.find_eprocess(pid) {
-                    if let Some(slot_idx) = ep.user_slot {
-                        let stack_top = crate::arch::x64::paging::user_slot_stack_top(slot_idx);
-                        stack_top - 0x1000
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
-                if stack == 0 {
-                    return None;
-                }
-                lock.add_thread_to_process(pid, entry, stack)
+                lock.create_thread_in_current_process(entry, &creator_token)
             });
-            let tid = match tid {
-                Some(id) => id,
-                None => return err_to_u64(SyscallError::NoMem),
-            };
-            let ns_path = alloc::format!("\\Ob\\Thread\\{}", tid);
-            let ob_id = match crate::object::ob_create_object(
-                crate::object::ObType::Thread, &ns_path,
-                tid as u64, 0, None,
-            ) {
-                Ok(id) => id,
-                Err(_) => return err_to_u64(SyscallError::NoMem),
-            };
-            let _ = crate::object::namespace::ob_insert_object(&ns_path, ob_id);
-            let entry = crate::handle::HandleEntry::ob_object(
-                ob_id, crate::security::acl::ACCESS_ALL,
-            );
-            let fd = crate::hal::without_interrupts(|| {
-                let s = scheduler::current_scheduler();
-                let mut lock = s.lock();
-                if let Some(ep) = lock.current_eprocess_mut() {
-                    crate::handle::alloc_handle(&mut ep.handle_table, entry)
-                } else {
-                    None
+            match result {
+                Ok((_tid, fd)) => fd as u64,
+                Err(crate::scheduler::lifecycle::ThreadCreateError::InvalidEntry)
+                | Err(crate::scheduler::lifecycle::ThreadCreateError::BadState) => {
+                    err_to_u64(SyscallError::Inval)
                 }
-            });
-            match fd {
-                Some(fd) => fd as u64,
-                None => {
-                    let _ = crate::object::ob_close_object(ob_id);
-                    err_to_u64(SyscallError::NoMem)
+                Err(crate::scheduler::lifecycle::ThreadCreateError::NoProcess) => {
+                    err_to_u64(SyscallError::NoEnt)
                 }
+                Err(crate::scheduler::lifecycle::ThreadCreateError::Security) => {
+                    err_to_u64(SyscallError::Acces)
+                }
+                Err(_) => err_to_u64(SyscallError::NoMem),
             }
         }
         _ => err_to_u64(SyscallError::Inval),

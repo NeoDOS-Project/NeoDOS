@@ -52,6 +52,7 @@ core::arch::global_asm!(
     "push rdi",                             // user RIP
     "iretq",
     "1:",
+    "cld",
     "sti",
     "ret",
 
@@ -126,6 +127,8 @@ pub enum CreateProcessError {
     /// The image failed NXE signature verification under the `enforce`
     /// Registry policy (#89).
     SignatureRejected,
+    /// Caller token lacks traverse/execute/read access on the VFS path.
+    AccessDenied,
 }
 
 /// Shared kernel process-creation path, used by both `ObCreate(Process)` and
@@ -144,35 +147,109 @@ pub fn create_process_from_ob_path(
     parent_pid: u32,
     name: &str,
 ) -> Result<CreatedProcess, CreateProcessError> {
+    // Kernel-internal callers (boot, Service Manager, diagnostics) run with
+    // the system token. User ObCreate must pass its creator token through
+    // `create_process_from_ob_path_with_token` so image DACLs are enforced.
+    let token = crate::security::DEFAULT_SYSTEM_TOKEN.clone();
+    create_process_from_ob_path_with_token(
+        ob_path, cwd_drive, cwd_path, parent_pid, name, &token,
+    )
+}
+
+/// Shared kernel process-creation path with an explicit caller token. Every
+/// ancestor directory requires ACCESS_EXECUTE and the target image requires
+/// ACCESS_READ|ACCESS_EXECUTE before any slot/ELF allocation happens.
+pub fn create_process_from_ob_path_with_token(
+    ob_path: &str,
+    cwd_drive: u8,
+    cwd_path: &str,
+    parent_pid: u32,
+    name: &str,
+    token: &crate::security::token::Token,
+) -> Result<CreatedProcess, CreateProcessError> {
     let vfs_path = ob_path
         .strip_prefix("\\Global\\FileSystem\\")
         .unwrap_or(ob_path);
 
+    let mut access_denied = false;
     let bin_data = {
         let mut buf = alloc::vec![0u8; MAX_PROCESS_BIN];
-        let bin_size = crate::globals::with_vfs_site(crate::scheduler::diag::VFS_SITE_CREATE_PROC, |vfs| match vfs.resolve_path(vfs_path) {
-            Ok((drive_idx, node)) => {
-                if (node.mode & crate::fs::vfs::MODE_FILE) == 0 {
+        let bin_size = crate::globals::with_vfs_site(crate::scheduler::diag::VFS_SITE_CREATE_PROC, |vfs| {
+            let bytes = vfs_path.as_bytes();
+            if bytes.len() < 2 || bytes[1] != b':' {
+                return 0;
+            }
+            let rest = &vfs_path[2..];
+            let parts: alloc::vec::Vec<&str> = rest
+                .split(['\\', '/'])
+                .filter(|p| !p.is_empty())
+                .collect();
+            let mut prefix = alloc::string::String::from(&vfs_path[..2]);
+            for part in parts.iter().take(parts.len().saturating_sub(1)) {
+                if !prefix.ends_with('\\') {
+                    prefix.push('\\');
+                }
+                prefix.push_str(part);
+                let Ok((drive, node)) = vfs.resolve_path(&prefix) else {
+                    return 0;
+                };
+                if node.mode & crate::fs::vfs::MODE_DIR == 0 {
                     return 0;
                 }
-                // Silently truncating produced an `InvalidElf` far from the
-                // cause: flag a binary that does not fit the slot instead.
-                if node.size as usize > MAX_PROCESS_BIN {
-                    crate::serial_println!(
-                        "[INIT] binary '{}' is {} bytes, over the {}-byte slot limit",
-                        vfs_path,
-                        node.size,
-                        MAX_PROCESS_BIN
+                let descriptor = vfs.security_bytes(drive, node.inode);
+                if !crate::security::access::vfs_access_check(
+                    token,
+                    descriptor.as_deref(),
+                    crate::security::acl::ACCESS_EXECUTE,
+                ) {
+                    crate::security::access::audit_vfs_denied(
+                        token,
+                        crate::security::acl::ACCESS_EXECUTE,
+                        &prefix,
                     );
-                    return usize::MAX;
-                }
-                match vfs.read(drive_idx, node.inode, 0, &mut buf) {
-                    Ok(n) => n,
-                    Err(_) => 0,
+                    access_denied = true;
+                    return 0;
                 }
             }
-            Err(_) => 0,
+            match vfs.resolve_path(vfs_path) {
+                Ok((drive_idx, node)) => {
+                    if (node.mode & crate::fs::vfs::MODE_FILE) == 0 {
+                        return 0;
+                    }
+                    let descriptor = vfs.security_bytes(drive_idx, node.inode);
+                    let needed = crate::security::acl::ACCESS_READ
+                        | crate::security::acl::ACCESS_EXECUTE;
+                    if !crate::security::access::vfs_access_check(
+                        token,
+                        descriptor.as_deref(),
+                        needed,
+                    ) {
+                        crate::security::access::audit_vfs_denied(token, needed, vfs_path);
+                        access_denied = true;
+                        return 0;
+                    }
+                    // Silently truncating produced an `InvalidElf` far from the
+                    // cause: flag a binary that does not fit the slot instead.
+                    if node.size as usize > MAX_PROCESS_BIN {
+                        crate::serial_println!(
+                            "[INIT] binary '{}' is {} bytes, over the {}-byte slot limit",
+                            vfs_path,
+                            node.size,
+                            MAX_PROCESS_BIN
+                        );
+                        return usize::MAX;
+                    }
+                    match vfs.read(drive_idx, node.inode, 0, &mut buf) {
+                        Ok(n) => n,
+                        Err(_) => 0,
+                    }
+                }
+                Err(_) => 0,
+            }
         });
+        if access_denied {
+            return Err(CreateProcessError::AccessDenied);
+        }
         if bin_size == usize::MAX {
             return Err(CreateProcessError::NoMemory);
         }
@@ -281,6 +358,24 @@ pub fn finalize_process(
     })
 }
 
+/// Transactional finalize for `ObCreate(Process)`: returns the already
+/// allocated creator handle together with the published ObId.
+pub fn finalize_process_with_handle(
+    pid: u32,
+    token_override: Option<crate::security::token::Token>,
+    args: &[u8; 256],
+    stdio: Option<&mut [crate::handle::HandleEntry; 3]>,
+    creator_token: &crate::security::token::Token,
+) -> Result<(crate::object::ObId, u8), crate::scheduler::lifecycle::FinalizeProcessError> {
+    crate::hal::without_interrupts(|| {
+        let s = crate::scheduler::current_scheduler();
+        let mut lock = s.lock();
+        lock.finalize_process_initialization_with_handle(
+            pid, token_override, args, stdio, creator_token,
+        )
+    })
+}
+
 /// Finalize a kernel/boot/Service-Manager process with its inherited token,
 /// empty argv, default standard streams and the current caller token as owner.
 pub fn finalize_process_inherited(pid: u32) -> Result<crate::object::ObId, crate::scheduler::lifecycle::FinalizeProcessError> {
@@ -373,13 +468,24 @@ pub fn spawn_usermode(
     let kernel_stack_top = stack.0.as_ptr() as u64 + scheduler::KERNEL_STACK_SIZE as u64;
     let rsp = scheduler::init_ring3_frame(kernel_stack_top, entry, stack_top);
 
-    // Inherit parent token (quick, outside the main critical section)
-    let parent_token = crate::hal::without_interrupts(|| {
+    // Inherit parent token (quick, outside the main critical section). Never
+    // silently escalate to SYSTEM when a non-root parent disappeared.
+    let parent_token = match crate::hal::without_interrupts(|| {
         let lock = scheduler::current_scheduler().lock();
-        lock.find_eprocess(parent_pid)
-            .map(|ep| ep.token.clone())
-            .unwrap_or(crate::security::DEFAULT_SYSTEM_TOKEN.clone())
-    });
+        if parent_pid == 0 {
+            Some(crate::security::DEFAULT_SYSTEM_TOKEN.clone())
+        } else {
+            lock.find_eprocess(parent_pid).map(|ep| ep.token.clone())
+        }
+    }) {
+        Some(t) => t,
+        None => {
+            if let Some(idx) = heap_idx {
+                crate::arch::x64::paging::free_heap_slot(idx);
+            }
+            return Err("NoMem: parent process gone");
+        }
+    };
 
     // Single transactional critical section: pid/tid allocation, slot reservation,
     // Eprocess/Kthread creation. Ob objects are now created *inside* the lock

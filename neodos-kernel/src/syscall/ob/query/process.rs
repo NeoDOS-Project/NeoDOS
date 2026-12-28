@@ -32,6 +32,34 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObInfoClass::TokenInfo as u32
 }
 
+/// Querying Process/Thread metadata requires a handle opened with READ and a
+/// live DACL grant on the current descriptor (never trust cached rights).
+fn authorize_thread_process_query(
+    entry: &crate::handle::HandleEntry,
+    obj: &crate::object::ObObject,
+) -> Result<(), SyscallError> {
+    let expected = match obj.obj_type {
+        crate::object::ObType::Process | crate::object::ObType::Thread => obj.obj_type,
+        _ => return Err(SyscallError::Inval),
+    };
+    if entry.object_id == 0 || obj.id != entry.object_id {
+        return Err(SyscallError::Inval);
+    }
+    let _ = expected;
+    if entry.access & crate::security::acl::ACCESS_READ == 0 {
+        return Err(SyscallError::Acces);
+    }
+    let token = crate::security::current_token();
+    if !crate::object::ob_check_access(
+        entry.object_id,
+        &token,
+        crate::security::acl::ACCESS_READ,
+    ) {
+        return Err(SyscallError::Acces);
+    }
+    Ok(())
+}
+
 /// Dispatch the `process` info classes.
 pub(super) fn dispatch(
     info_class: u32,
@@ -52,38 +80,50 @@ pub(super) fn dispatch(
             if obj.obj_type != crate::object::ObType::Process {
                 return err_to_u64(SyscallError::Inval);
             }
+            if let Err(e) = authorize_thread_process_query(&entry, &obj) {
+                return err_to_u64(e);
+            }
             let pid = obj.native_id as u32;
             let pi = crate::hal::without_interrupts(|| {
+                use crate::scheduler::ProcessState;
                 let s = crate::scheduler::current_scheduler();
                 let lock = s.lock();
                 if let Some(ep) = lock.find_eprocess(pid) {
-                    // Aggregate the process's threads into one documented state
-                    // (layout/semantics compatible with ObProcessInfo::state):
-                    //   1 Running  — at least one thread Running on some CPU
-                    //   0 Ready    — no Running thread, at least one Ready
-                    //   2 Blocked  — all live threads Blocked/Suspended
-                    //   3 Terminated — no live thread exists
-                    // This replaces the old `if thread_count == 0 { 1 } else { 0 }`
-                    // which reported every live process as "Ready".
+                    // Process lifecycle owns terminal/not-yet-runnable states;
+                    // only active processes aggregate live thread states.
+                    let lifecycle_state = match ep.state {
+                        ProcessState::Initializing | ProcessState::Suspended => Some(2u8),
+                        ProcessState::Terminating
+                        | ProcessState::Quiescent
+                        | ProcessState::Reclaimed => Some(3u8),
+                        ProcessState::Runnable | ProcessState::Running => None,
+                    };
                     let mut prio = 2u8;
-                    let mut found_thread = false;
+                    let mut found_live = false;
                     let mut any_running = false;
                     let mut any_ready = false;
+                    let mut any_thread = false;
                     for k in lock.kthreads.iter().flatten() {
                         if k.pid != pid {
                             continue;
                         }
-                        if !found_thread {
+                        if !any_thread {
                             prio = k.priority;
-                            found_thread = true;
+                            any_thread = true;
                         }
+                        if k.state == ThreadState::Terminated {
+                            continue;
+                        }
+                        found_live = true;
                         match k.state {
                             ThreadState::Running => any_running = true,
                             ThreadState::Ready => any_ready = true,
                             _ => {}
                         }
                     }
-                    let state = process_state_aggregate(found_thread, any_running, any_ready);
+                    let state = lifecycle_state.unwrap_or_else(|| {
+                        process_state_aggregate(found_live, any_running, any_ready)
+                    });
                     ObProcessInfo {
                         pid,
                         parent_pid: ep.parent_pid,
@@ -93,9 +133,11 @@ pub(super) fn dispatch(
                         padding: [0u8; 2],
                     }
                 } else {
+                    // Reclaimed/never-created: a stale Process handle must
+                    // report Terminated (3), never Ready (0).
                     ObProcessInfo {
                         pid, parent_pid: 0, priority: 0,
-                        thread_count: 0, state: 0, padding: [0u8; 2],
+                        thread_count: 0, state: 3, padding: [0u8; 2],
                     }
                 }
             });
@@ -117,24 +159,38 @@ pub(super) fn dispatch(
                 Some(o) => o,
                 None => return err_to_u64(SyscallError::BadF),
             };
-            if obj.obj_type != crate::object::ObType::Process {
+            if obj.obj_type != crate::object::ObType::Process
+                && obj.obj_type != crate::object::ObType::Thread
+            {
                 return err_to_u64(SyscallError::Inval);
             }
-            let pid = obj.native_id as u32;
+            if let Err(e) = authorize_thread_process_query(&entry, &obj) {
+                return err_to_u64(e);
+            }
+            let is_thread_obj = obj.obj_type == crate::object::ObType::Thread;
+            let obj_native = obj.native_id as u32;
             let ti = crate::hal::without_interrupts(|| {
                 let s = crate::scheduler::current_scheduler();
                 let lock = s.lock();
                 let mut found = ObThreadInfo {
-                    tid: 0, pid, state: 0, priority: 0, padding: [0u8; 2],
+                    tid: 0, pid: if is_thread_obj { 0 } else { obj_native },
+                    state: 4 /* Terminated */, priority: 0, padding: [0u8; 2],
                 };
-                    for k in lock.kthreads.iter().flatten() {
-                        if k.pid == pid {
-                            found.tid = k.tid;
-                            found.state = k.state.to_u8();
-                            found.priority = k.priority;
-                            break;
-                        }
+                for k in lock.kthreads.iter().flatten() {
+                    let matches = if is_thread_obj {
+                        k.tid == obj_native
+                    } else {
+                        k.pid == obj_native
+                    };
+                    if !matches || k.state == ThreadState::Terminated {
+                        continue;
                     }
+                    found.tid = k.tid;
+                    found.pid = k.pid;
+                    found.state = k.state.to_u8();
+                    found.priority = k.priority;
+                    break;
+                }
                 found
             });
             let sz = core::mem::size_of::<ObThreadInfo>();

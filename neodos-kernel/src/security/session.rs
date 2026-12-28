@@ -31,6 +31,9 @@ pub const SESSION_ID_MIN: u32 = 2;
 static SESSION_REGISTERED: AtomicU64 = AtomicU64::new(0);
 /// Bit `id` is set while the session is `Active` (token usable).
 static SESSION_ACTIVE: AtomicU64 = AtomicU64::new(0);
+/// Bit `id` was registered at least once; after destruction the id remains
+/// fail-closed instead of reverting to the legacy "unknown id is valid" path.
+static SESSION_EVER_REGISTERED: AtomicU64 = AtomicU64::new(0);
 
 fn bit(id: u32) -> u64 {
     1u64 << id
@@ -160,6 +163,7 @@ impl SessionManager {
             }
         };
         SESSION_REGISTERED.fetch_or(bit(id), Ordering::Release);
+        SESSION_EVER_REGISTERED.fetch_or(bit(id), Ordering::Release);
         self.sessions.push(Session {
             id,
             ob_id,
@@ -262,7 +266,10 @@ pub fn allows_token_session(session_id: u32) -> bool {
         return true;
     }
     if SESSION_REGISTERED.load(Ordering::Acquire) & bit(session_id) == 0 {
-        return true;
+        // A session that was registered and later destroyed stays invalid;
+        // only never-registered ids (e.g. legacy session 1) keep the
+        // unbound-token behaviour.
+        return SESSION_EVER_REGISTERED.load(Ordering::Acquire) & bit(session_id) == 0;
     }
     SESSION_ACTIVE.load(Ordering::Acquire) & bit(session_id) != 0
 }

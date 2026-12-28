@@ -283,6 +283,16 @@ impl HandleTable {
         self.entries[idx] = entry;
     }
 
+    /// True when `alloc_handle` can succeed without growing past the 255 cap
+    /// given the current table state (preflight used under SCHEDULER lock to
+    /// make multi-step publication non-fallible after validation).
+    pub fn has_handle_capacity(&self) -> bool {
+        if (3..self.entries.len()).any(|i| !self.entries[i].is_open()) {
+            return true;
+        }
+        self.entries.len() <= 255
+    }
+
     pub fn alloc_handle(&mut self, entry: HandleEntry) -> Option<u8> {
         for i in 3..self.entries.len() {
             if !self.entries[i].is_open() {

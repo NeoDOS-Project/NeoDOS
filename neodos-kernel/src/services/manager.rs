@@ -433,6 +433,7 @@ impl ServiceManager {
             crate::usermode::CreateProcessError::InvalidElf => SmError::InvalidTransition,
             crate::usermode::CreateProcessError::SignatureRejected => SmError::InvalidTransition,
             crate::usermode::CreateProcessError::NoMemory => SmError::OutOfMemory,
+            crate::usermode::CreateProcessError::AccessDenied => SmError::InvalidTransition,
         })?;
 
         // Publish the fully-initialized suspended process before activation:
@@ -641,6 +642,9 @@ impl ServiceManager {
 // ═══════════════════════════════════════════════════════════════════════
 
 lazy_static! {
-    pub static ref SERVICE_MANAGER: Mutex<ServiceManager> = Mutex::new(ServiceManager::new());
+    /// IRQ-safe: service operations may run with IF=1 in boot/syscall paths,
+    /// so the timer IRQ must not deadlock on a lock held on the same CPU.
+    pub static ref SERVICE_MANAGER: crate::hal::x64::irql::IfMutex<ServiceManager> =
+        crate::hal::x64::irql::IfMutex::new(ServiceManager::new());
 }
 

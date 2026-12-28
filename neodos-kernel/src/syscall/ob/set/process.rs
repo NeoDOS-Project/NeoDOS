@@ -100,12 +100,12 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Inval);
             }
             let pid = obj.native_id as u32;
-            crate::hal::without_interrupts(|| {
+            let updated = crate::hal::without_interrupts(|| {
                 let s = crate::scheduler::current_scheduler();
                 let mut lock = s.lock();
-                lock.set_process_priority(pid, priority as u8);
+                lock.set_process_priority(pid, priority as u8)
             });
-            0
+            if updated { 0 } else { err_to_u64(SyscallError::NoEnt) }
         }
         _ if info_class == ObSetInfoClass::ThreadPriority as u32 => {
             if entry.object_id == 0 {
@@ -134,24 +134,16 @@ pub(super) fn dispatch(
             if priority > 3 {
                 return err_to_u64(SyscallError::Inval);
             }
-            crate::hal::without_interrupts(|| {
+            let updated = crate::hal::without_interrupts(|| {
                 let s = crate::scheduler::current_scheduler();
                 let mut lock = s.lock();
                 if obj.obj_type == crate::object::ObType::Process {
-                    let pid = obj.native_id as u32;
-                    for k in lock.kthreads.iter_mut().flatten() {
-                        if k.pid == pid {
-                            k.priority = priority as u8;
-                        }
-                    }
+                    lock.set_process_priority(obj.native_id as u32, priority as u8)
                 } else {
-                    let tid = obj.native_id as u32;
-                    if let Some(k) = lock.find_kthread_mut(tid) {
-                        k.priority = priority as u8;
-                    }
+                    lock.set_thread_priority(obj.native_id as u32, priority as u8)
                 }
             });
-            0
+            if updated { 0 } else { err_to_u64(SyscallError::NoEnt) }
         }
         _ if info_class == ObSetInfoClass::ProcessActivate as u32 => {
             if entry.object_id == 0 {
