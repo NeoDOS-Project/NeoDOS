@@ -154,13 +154,20 @@ pub fn safe_stack_word(addr: u64) -> Option<u64> {
     }
     let kstart = unsafe { &__kernel_start as *const u8 as u64 };
     let kend = unsafe { &__kernel_end as *const u8 as u64 };
-    if addr >= kstart && addr.saturating_add(8) <= kend {
-        return None; // kernel image/rodata/data, never a stack frame
+    let end = addr.checked_add(8)?;
+    if addr >= kstart && end <= kend {
+        // IST/idle stacks live in .bss inside the kernel image: allow only
+        // when the address falls inside an authoritative current-CPU stack
+        // range, never arbitrary image/rodata/data.
+        let (lo, hi) = panic_stack_bounds(addr);
+        if !(lo >= kstart && hi <= kend && addr >= lo && end <= hi) {
+            return None;
+        }
     }
     // Reserved non-stack regions from the canonical memory layout.
-    let end = addr.checked_add(8)?;
     for (lo, hi) in [
         (crate::arch::x64::paging::PROCESS_HEAP_BASE, crate::arch::x64::paging::PROCESS_HEAP_BASE + 0x0200_0000),
+        (crate::memory::allocator::HEAP_START, crate::memory::allocator::HEAP_START + crate::memory::allocator::HEAP_SIZE),
         (0x0F00_0000u64, 0x1000_0000u64), // crash dump area
         (0x3000_0000u64, 0x3100_0000u64), // driver isolation region
     ] {
@@ -197,16 +204,42 @@ fn panic_stack_bounds(fallback_rsp: u64) -> (u64, u64) {
             let size_off = core::mem::offset_of!(crate::scheduler::Kthread, kernel_stack_size) as u64;
             let top = crate::arch::x64::paging::safe_read_u64(kp + top_off).unwrap_or(0);
             let sz = crate::arch::x64::paging::safe_read_u64(kp + size_off).unwrap_or(0);
-            if top != 0 && sz != 0 && sz <= 0x10000 && fallback_rsp <= top && fallback_rsp >= top.saturating_sub(sz) {
-                return (top.saturating_sub(sz), top);
+            if top != 0
+                && top % 16 == 0
+                && sz != 0
+                && sz <= 0x10000
+                && top >= sz
+                && fallback_rsp <= top
+                && fallback_rsp >= top - sz
+                && crate::arch::x64::paging::kernel_identity_range_mapped(top - sz, sz)
+            {
+                return (top - sz, top);
             }
         }
     }
-    // Conservative fallback: frames above the faulting RSP within one maximum
-    // kernel stack. This still rejects wild/corrupt RBP values far from RSP.
-    let lo = fallback_rsp.saturating_sub(0x1000) & !0x7;
-    let hi = fallback_rsp.saturating_add(crate::scheduler::KERNEL_STACK_SIZE as u64);
-    (lo, hi)
+    // Current-CPU IST stacks and the static BSP idle stack are authoritative
+    // ranges even when they live inside the kernel image .bss.
+    for idx in 0..3u16 {
+        if let Some((lo, hi)) = crate::arch::x64::gdt::ist_stack_bounds(idx) {
+            if fallback_rsp >= lo && fallback_rsp <= hi
+                && crate::arch::x64::paging::kernel_identity_range_mapped(lo, hi - lo)
+            {
+                return (lo, hi);
+            }
+        }
+    }
+    {
+        let lo = core::ptr::addr_of!(crate::scheduler::stack::IDLE_STACK) as u64;
+        let hi = lo + crate::scheduler::IDLE_STACK_SIZE as u64;
+        if fallback_rsp >= lo && fallback_rsp <= hi
+            && crate::arch::x64::paging::kernel_identity_range_mapped(lo, hi - lo)
+        {
+            return (lo, hi);
+        }
+    }
+    // No authoritative stack range available: fail closed and skip the stack
+    // walk instead of trusting a window around a possibly corrupt RSP.
+    (0, 0)
 }
 
 const PAGE_4K: u64 = 4096;

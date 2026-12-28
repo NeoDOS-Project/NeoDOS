@@ -140,6 +140,18 @@ pub fn ist_stack_top(software_index: u16) -> u64 {
     }
 }
 
+/// Base/top bounds of the current CPU's IST stack for a software index.
+pub fn ist_stack_bounds(software_index: u16) -> Option<(u64, u64)> {
+    if software_index > 2 {
+        return None;
+    }
+    let top = ist_stack_top(software_index);
+    if top < IST_STACK_SIZE as u64 {
+        return None;
+    }
+    Some((top - IST_STACK_SIZE as u64, top))
+}
+
 pub fn init() {
     use x86_64::instructions::segmentation::{CS, Segment};
     use x86_64::instructions::tables::load_tss;

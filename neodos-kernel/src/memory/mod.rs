@@ -5,16 +5,22 @@ pub mod layout;
 pub mod slab;
 
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 use lazy_static::lazy_static;
 use crate::log::LogSubsys;
 
 const PAGE_SIZE: u64 = 4096;
 
+const MEM_LOADER_CODE: u32 = 1;
+const MEM_LOADER_DATA: u32 = 2;
 const MEM_BOOT_SERVICES_CODE: u32 = 3;
 const MEM_BOOT_SERVICES_DATA: u32 = 4;
+const MEM_RUNTIME_SERVICES_CODE: u32 = 5;
+const MEM_RUNTIME_SERVICES_DATA: u32 = 6;
 const MEM_CONVENTIONAL: u32 = 7;
+const MEM_ACPI_RECLAIM: u32 = 9;
+const MEM_ACPI_NVS: u32 = 10;
 
 // Page-table entry bits used by the boot-time "is this frame safe to reuse"
 // walk (see `reserve_firmware_paging_frames`).
@@ -22,8 +28,59 @@ const PTE_PRESENT: u64 = 1 << 0;
 const PTE_WRITABLE: u64 = 1 << 1;
 const PTE_HUGE: u64 = 1 << 7;
 const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+// Huge leaves use bit 12 as PAT, not as an address bit.
+const PTE_HUGE_2M_ADDR_MASK: u64 = 0x000f_ffff_ffe0_0000;
+const PTE_HUGE_1G_ADDR_MASK: u64 = 0x000f_ffff_c000_0000;
 const HUGE_PAGE_2M: u64 = 0x20_0000;
 const HUGE_PAGE_1G: u64 = 0x4000_0000;
+
+/// Authoritative firmware-reported RAM ranges, kept lock-free so panic and
+/// emergency paths can reject MMIO/holes before dereferencing a frame.
+const MAX_RAM_REGIONS: usize = 256;
+static RAM_REGION_START: [AtomicU64; MAX_RAM_REGIONS] =
+    [const { AtomicU64::new(0) }; MAX_RAM_REGIONS];
+static RAM_REGION_END: [AtomicU64; MAX_RAM_REGIONS] =
+    [const { AtomicU64::new(0) }; MAX_RAM_REGIONS];
+static RAM_REGION_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn record_ram_region(start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let idx = RAM_REGION_COUNT.load(Ordering::Relaxed);
+    if idx >= MAX_RAM_REGIONS {
+        return; // fail closed: unrecorded regions are not trusted
+    }
+    RAM_REGION_START[idx].store(start, Ordering::Relaxed);
+    RAM_REGION_END[idx].store(end, Ordering::Release);
+    RAM_REGION_COUNT.store(idx + 1, Ordering::Release);
+}
+
+/// True when `[start, start + size)` lies wholly inside a firmware-reported
+/// usable RAM range. Lock-free and allocation-free: safe from panic paths.
+pub fn is_ram_range(start: u64, size: u64) -> bool {
+    if size == 0 {
+        return false;
+    }
+    let end = match start.checked_add(size) {
+        Some(e) => e,
+        None => return false,
+    };
+    let count = RAM_REGION_COUNT.load(Ordering::Acquire).min(MAX_RAM_REGIONS);
+    for i in 0..count {
+        let lo = RAM_REGION_START[i].load(Ordering::Relaxed);
+        let hi = RAM_REGION_END[i].load(Ordering::Acquire);
+        if start >= lo && end <= hi {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a whole 4 KiB frame is firmware-reported RAM.
+pub fn is_ram_frame(phys: u64) -> bool {
+    phys & (PAGE_SIZE - 1) == 0 && is_ram_range(phys, PAGE_SIZE)
+}
 
 /// Lowest physical address accepted for the buddy bitmap. Leaving the first
 /// MiB alone keeps the real-mode/SMP trampoline area untouched.
@@ -103,7 +160,7 @@ unsafe fn reserve_firmware_paging_frames() {
             if e2 & PTE_PRESENT == 0 { continue; }
             if e2 & PTE_HUGE != 0 {
                 if e2 & PTE_WRITABLE == 0 {
-                    buddy::mark_used_region(e2 & PTE_ADDR_MASK, HUGE_PAGE_1G);
+                    buddy::mark_used_region(e2 & PTE_HUGE_1G_ADDR_MASK, HUGE_PAGE_1G);
                 }
                 continue;
             }
@@ -116,7 +173,7 @@ unsafe fn reserve_firmware_paging_frames() {
                 if e3 & PTE_PRESENT == 0 { continue; }
                 if e3 & PTE_HUGE != 0 {
                     if e3 & PTE_WRITABLE == 0 {
-                        buddy::mark_used_region(e3 & PTE_ADDR_MASK, HUGE_PAGE_2M);
+                        buddy::mark_used_region(e3 & PTE_HUGE_2M_ADDR_MASK, HUGE_PAGE_2M);
                     }
                     continue;
                 }
@@ -316,6 +373,7 @@ pub fn init(boot_info: &crate::BootInfo) {
         return;
     }
 
+    RAM_REGION_COUNT.store(0, Ordering::Relaxed);
     let mmap_bytes = unsafe { core::slice::from_raw_parts(mmap_addr as *const u8, mmap_size) };
     let entry_count = mmap_size / desc_size;
 
@@ -331,6 +389,18 @@ pub fn init(boot_info: &crate::BootInfo) {
         let total_for_this = (end - start).div_ceil(PAGE_SIZE);
         total_frames += total_for_this;
 
+        // Authoritative RAM set for panic/diagnostic validation: include all
+        // firmware RAM types (loader/boot/runtime/conventional/ACPI), exclude
+        // unusable(8), reserved(0) and MMIO/port/pal/persistent(11+).
+        if matches!(
+            desc.ty,
+            MEM_LOADER_CODE | MEM_LOADER_DATA
+                | MEM_BOOT_SERVICES_CODE | MEM_BOOT_SERVICES_DATA
+                | MEM_RUNTIME_SERVICES_CODE | MEM_RUNTIME_SERVICES_DATA
+                | MEM_CONVENTIONAL | MEM_ACPI_RECLAIM | MEM_ACPI_NVS
+        ) {
+            record_ram_region(start, end);
+        }
         if matches!(desc.ty, MEM_CONVENTIONAL | MEM_BOOT_SERVICES_CODE | MEM_BOOT_SERVICES_DATA) {
             usable_frames += total_for_this;
             if free_count < 64 {
@@ -689,6 +759,17 @@ pub fn register_stress_tests() {
     // Regression for #714: the buddy bitmap must be sized from usable memory,
     // not from `phys_max` (which includes the multi-TiB PCIe ECAM window), and
     // must never be placed over firmware read-only frames.
+    test_case!("memory_ram_map_covers_loader_and_crash_area", {
+        // The kernel image/page tables/boot stack live in loader/boot-services
+        // memory from the firmware map; the fixed crash-dump area must also be
+        // firmware RAM, not an MMIO hole.
+        let rsp = unsafe { crate::hal::raw::raw_read_rsp() };
+        test_true!(is_ram_range(rsp.saturating_sub(0x1000) & !0xFFF, 0x1000));
+        test_true!(is_ram_range(0x0F00_0000, 0x1000));
+        // Known non-RAM address (top of identity window / no firmware RAM).
+        test_true!(!is_ram_range(0x1_0000_0000, 0x1000));
+    });
+
     test_case!("memory_bitmap_sized_by_usable", {
         // 512 MB of usable RAM -> 131072 frames -> 2048 words -> 16 KiB.
         test_eq!(bitmap_words_for(0x2000_0000), 2048);

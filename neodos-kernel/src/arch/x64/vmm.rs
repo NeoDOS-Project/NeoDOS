@@ -46,6 +46,12 @@ pub const PTE_SW_OWNED: u64 = 1 << 9;
 pub const PTE_SW_SHARED: u64 = 1 << 10;
 pub const PTE_NX: u64 = 1 << 63;
 pub const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+/// Physical-address mask for a 2 MiB huge PDE leaf.  Bits 12..20 are not part
+/// of the address: bit 12 is PAT and bits 13..20 are reserved.  Using
+/// `PTE_ADDR_MASK` here would fold PAT=1 into the physical base (+0x1000).
+pub const PTE_HUGE_2M_ADDR_MASK: u64 = 0x000f_ffff_ffe0_0000;
+/// Physical-address mask for a 1 GiB huge PDPTE leaf (bit 12 is PAT).
+pub const PTE_HUGE_1G_ADDR_MASK: u64 = 0x000f_ffff_c000_0000;
 
 /// Raw flags for an intermediate (PDPT/PD) table entry.
 #[inline]
@@ -59,10 +65,24 @@ pub const fn entry_present(entry: u64) -> bool {
     entry & PTE_PRESENT != 0
 }
 
-/// Physical address encoded in a table entry.
+/// Physical address encoded in a table entry (4 KiB leaf or table pointer).
+/// Do not use this on a huge leaf: bit 12 is the PAT bit there and is excluded
+/// by [`entry_addr_2m`]/[`entry_addr_1g`].
 #[inline]
 pub const fn entry_addr(entry: u64) -> u64 {
     entry & PTE_ADDR_MASK
+}
+
+/// Physical base of a 2 MiB huge leaf entry (excludes PAT bit 12).
+#[inline]
+pub const fn entry_addr_2m(entry: u64) -> u64 {
+    entry & PTE_HUGE_2M_ADDR_MASK
+}
+
+/// Physical base of a 1 GiB huge leaf entry (excludes PAT bit 12).
+#[inline]
+pub const fn entry_addr_1g(entry: u64) -> u64 {
+    entry & PTE_HUGE_1G_ADDR_MASK
 }
 
 /// Build a raw entry from a physical address and flags.
@@ -289,7 +309,7 @@ pub fn map_user_leaf_in_root(root: u64, virt: u64, phys: u64, flags: u64) -> Res
         // Split a huge identity leaf into 4 KiB identity leaves, then replace
         // the PDE.  Used by boot-test roots that still carry the kernel huge
         // map in a user range.
-        let huge_base = entry_addr(pde);
+        let huge_base = entry_addr_2m(pde);
         let huge_flags = pde & !(PTE_HUGE | PTE_ADDR_MASK);
         let pat_4k = if pde & PTE_PAT_HUGE != 0 { PTE_PAT_4K } else { 0 };
         let pt_new = alloc_zero_table().ok_or(())?;

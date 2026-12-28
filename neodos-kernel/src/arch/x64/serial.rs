@@ -32,7 +32,16 @@ fn wait_uart_status_with_budget(
         if spins >= limit {
             return false;
         }
-        budget.store(remaining - 1, Ordering::Relaxed);
+        // Atomic decrement so concurrent CPUs cannot lose decrements or
+        // resurrect an exhausted global budget.
+        if budget
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                if v == 0 { None } else { Some(v - 1) }
+            })
+            .is_err()
+        {
+            return false;
+        }
         core::hint::spin_loop();
     }
 }

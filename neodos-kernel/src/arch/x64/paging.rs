@@ -204,7 +204,9 @@ pub fn create_address_space() -> Option<u64> {
         // Clone kernel PD0/PD1 entries, zeroing every private 2 MiB range.
         let kpd0 = vmm::read_raw(kpdpt, 0);
         let kpd1 = vmm::read_raw(kpdpt, 1);
-        if !vmm::entry_present(kpd0) || !vmm::entry_present(kpd1) {
+        if !vmm::entry_present(kpd0) || !vmm::entry_present(kpd1)
+            || kpd0 & vmm::PTE_HUGE != 0 || kpd1 & vmm::PTE_HUGE != 0
+        {
             vmm::free_table(pd1); vmm::free_table(pd0); vmm::free_table(pdpt); vmm::free_table(root);
             return None;
         }
@@ -959,7 +961,10 @@ pub fn register_slot_tests() {
         crate::test_true!(fb_mapping_plan(0x1_0000_0000, 0x20_0000).is_some());
         crate::test_true!(fb_mapping_plan(0x10_0000_0000, 0x20_0000).is_some());
         crate::test_true!(!kernel_identity_range_mapped(USER_BASE, 0x1000));
-        crate::test_true!(kernel_identity_range_mapped(0x4000_0000, 0x1000));
+        crate::test_true!(kernel_identity_range_mapped(0x1800_0000, 0x1000));
+        // An identity-mapped address outside firmware RAM (MMIO/hole) is
+        // rejected by the authoritative RAM map.
+        crate::test_true!(!kernel_identity_range_mapped(0x1_0000_0000, 0x1000));
         Ok(())
     });
 
@@ -1118,6 +1123,59 @@ pub fn register_slot_tests() {
                     vmm::propagate_kernel_pde(low_va, old_pde);
                     drop(_ptl);
                     vmm::free_table(pt_phys);
+                    crate::hal::flush_tlb(low_va);
+                }
+            }
+        }
+        Ok(())
+    });
+
+    crate::testing::register("huge_pat_bit_is_not_part_of_physical_address", || {
+        // Bit 12 is PAT in 2 MiB/1 GiB huge leaves, not part of the base.
+        let base2m: u64 = 0x0000_00E0_0000_0000;
+        let raw2m = base2m | vmm::PTE_PRESENT | vmm::PTE_HUGE | vmm::PTE_PAT_HUGE
+            | vmm::PTE_PCD | vmm::PTE_WRITABLE;
+        crate::test_eq!(vmm::entry_addr_2m(raw2m), base2m);
+        crate::test_true!(vmm::entry_addr_2m(raw2m) & PTE_PAT_HUGE == 0);
+        let base1g: u64 = 0x0000_0040_0000_0000;
+        let raw1g = base1g | vmm::PTE_PRESENT | vmm::PTE_HUGE | vmm::PTE_PAT_HUGE;
+        crate::test_eq!(vmm::entry_addr_1g(raw1g), base1g);
+
+        // Split a real kernel 2 MiB identity leaf carrying PAT=1.  The
+        // resulting 4 KiB identity leaves must still target the original
+        // physical base (not base + 0x1000) and carry PAT in bit 7.
+        unsafe {
+            let low_va: u64 = 0x0E00_0000;
+            let pd_idx = (low_va >> 30) as usize;
+            let entry_idx = ((low_va >> 21) & 0x1ff) as usize;
+            let low_ptr = &mut PD[pd_idx].0[entry_idx] as *mut PageTableEntry as *mut u64;
+            let old_pde = core::ptr::read_volatile(low_ptr);
+            if old_pde & vmm::PTE_PRESENT != 0 && old_pde & vmm::PTE_HUGE != 0 {
+                let pat_pde = (old_pde | PTE_PAT_HUGE) & !vmm::PTE_PCD;
+                {
+                    let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+                    core::ptr::write_volatile(low_ptr, pat_pde);
+                }
+                crate::hal::flush_tlb(low_va);
+                if split_kernel_2mb_page(low_va).is_ok() {
+                    let split_pde = core::ptr::read_volatile(low_ptr);
+                    let pt_phys = vmm::entry_addr(split_pde);
+                    crate::test_true!(split_pde & vmm::PTE_HUGE == 0);
+                    let leaf0 = core::ptr::read_volatile(pt_phys as *const u64);
+                    crate::test_eq!(leaf0 & vmm::PTE_ADDR_MASK, low_va);
+                    crate::test_true!(leaf0 & PTE_PAT_4K != 0);
+                    crate::test_true!(leaf0 & PTE_PAT_HUGE == 0);
+                    let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+                    core::ptr::write_volatile(pt_phys as *mut u64, 0);
+                    core::ptr::write_volatile(low_ptr, old_pde);
+                    vmm::propagate_kernel_pde(low_va, old_pde);
+                    drop(_ptl);
+                    vmm::free_table(pt_phys);
+                    crate::hal::flush_tlb(low_va);
+                } else {
+                    let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+                    core::ptr::write_volatile(low_ptr, old_pde);
+                    drop(_ptl);
                     crate::hal::flush_tlb(low_va);
                 }
             }
@@ -1330,7 +1388,7 @@ pub static mut PD: [AlignedPageTable; 4] = [
 // exclude it explicitly).
 const PTE_PAT_4K: u64 = 1 << 7;
 const PTE_PAT_HUGE: u64 = 1 << 12;
-const PTE_HUGE_ADDR_MASK: u64 = vmm::PTE_ADDR_MASK & !PTE_PAT_HUGE;
+const PTE_HUGE_ADDR_MASK: u64 = vmm::PTE_HUGE_2M_ADDR_MASK;
 
 /// Normalize a 2 MiB huge PDE to uncacheable-minus (UC-): PCD=1, PWT=0,
 /// PAT=0. Preserves Accessed/Dirty and the identity address. Using PAT index 2
@@ -1910,6 +1968,8 @@ fn framebuffer_mapping_verified_plan(plan: &FbMappingPlan) -> bool {
                     || leaf & vmm::PTE_PCD == 0
                     || leaf & vmm::PTE_PWT != 0
                     || leaf & PTE_PAT_HUGE != 0
+                    || leaf & vmm::PTE_WRITABLE == 0
+                    || leaf & 0x1f_e000 != 0
                 {
                     return false;
                 }
@@ -1926,6 +1986,10 @@ fn framebuffer_mapping_verified_plan(plan: &FbMappingPlan) -> bool {
 /// Kthread/KPRCB address or CR3-derived PML4 page.
 pub fn kernel_identity_range_mapped(start: u64, size: u64) -> bool {
     if size == 0 || kernel_pml4() == 0 {
+        return false;
+    }
+    // Never accept MMIO holes/reserved firmware space as diagnostic RAM.
+    if !crate::memory::is_ram_range(start, size) {
         return false;
     }
     let end = match start.checked_add(size) {
@@ -1984,6 +2048,7 @@ fn identity_table_readable(phys: u64) -> bool {
         && phys < 0x1_0000_0000
         && phys & (PAGE_4K - 1) == 0
         && !vmm::is_private_2mb_page(phys & !(HUGE_PAGE_SIZE - 1))
+        && crate::memory::is_ram_frame(phys)
 }
 
 /// Walk the active 4-level page tables for `va` and require a present,
@@ -2018,7 +2083,10 @@ fn active_identity_supervisor_page(root: u64, va: u64) -> bool {
         return false;
     }
     if pdpte & vmm::PTE_HUGE != 0 {
-        let base = pdpte & 0x000f_ffff_c000_0000;
+        if pdpte & 0x3fff_e000 != 0 {
+            return false; // reserved bits must be zero
+        }
+        let base = vmm::entry_addr_1g(pdpte);
         let phys = base | (va & 0x3fff_ffff);
         return pdpte & vmm::PTE_USER == 0 && phys == va;
     }
@@ -2032,7 +2100,10 @@ fn active_identity_supervisor_page(root: u64, va: u64) -> bool {
         return false;
     }
     if pde & vmm::PTE_HUGE != 0 {
-        let base = pde & 0x000f_ffff_ffe0_0000;
+        if pde & 0x1f_e000 != 0 {
+            return false; // reserved bits must be zero
+        }
+        let base = vmm::entry_addr_2m(pde);
         let phys = base | (va & 0x1f_ffff);
         return pde & vmm::PTE_USER == 0 && phys == va;
     }
@@ -2125,7 +2196,11 @@ pub fn protect_kernel_image() {
     // Split every huge page that covers the image so page granularity applies.
     let mut huge = start & !(HUGE_PAGE_SIZE - 1);
     while huge < end {
-        let _ = split_2mb_page(huge);
+        if split_2mb_page(huge).is_err() {
+            // Refuse to leave the kernel image writable+executable after a
+            // failed split; W^X is a boot invariant (#650).
+            panic!("protect_kernel_image: split 2MB page 0x{:x} failed", huge);
+        }
         huge += HUGE_PAGE_SIZE;
     }
 
@@ -2549,7 +2624,7 @@ fn split_private_2mb_page(addr2m: u64) -> Result<(), ()> {
         // Populating identity leaves here would keep `phys == virt` mappings
         // present (no #PF, munmap cannot revoke them, and W^X is lost).
         if addr2m == 0 {
-            let huge_base = vmm::entry_addr(pde);
+            let huge_base = vmm::entry_addr_2m(pde);
             let huge_flags = pde & !vmm::PTE_ADDR_MASK;
             let pat_4k = if pde & PTE_PAT_HUGE != 0 { PTE_PAT_4K } else { 0 };
             for i in 0..512u64 {
@@ -2604,7 +2679,7 @@ fn split_kernel_2mb_page(addr2m: u64) -> Result<(), ()> {
         return Ok(()); // Already split
     }
 
-    let huge_base = vmm::entry_addr(pde);
+    let huge_base = vmm::entry_addr_2m(pde);
     let huge_flags = pde & !vmm::PTE_ADDR_MASK;
     let pat_4k = if pde & PTE_PAT_HUGE != 0 { PTE_PAT_4K } else { 0 };
     let pt = vmm::alloc_zero_table().ok_or(())?;
@@ -2649,25 +2724,38 @@ fn split_kernel_2mb_page(addr2m: u64) -> Result<(), ()> {
 
 /// Set USER_ACCESSIBLE on the PD entry covering `virt` in the active root.
 pub fn set_pd_user_accessible(virt: u64, user: bool) -> Result<(), ()> {
+    let addr2m = virt & !(HUGE_PAGE_SIZE - 1);
     let root = vmm::active_root();
-    let pml4e = unsafe { vmm::read_raw(root, ((virt >> 39) & 0x1ff) as usize) };
-    if !vmm::entry_present(pml4e) || pml4e & vmm::PTE_HUGE != 0 {
-        return Err(());
+    {
+        let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+        let pml4e = unsafe { vmm::read_raw(root, ((virt >> 39) & 0x1ff) as usize) };
+        if !vmm::entry_present(pml4e) || pml4e & vmm::PTE_HUGE != 0 {
+            return Err(());
+        }
+        let pdpt = vmm::entry_addr(pml4e);
+        let pdpe = unsafe { vmm::read_raw(pdpt, ((virt >> 30) & 0x1ff) as usize) };
+        if !vmm::entry_present(pdpe) || pdpe & vmm::PTE_HUGE != 0 {
+            return Err(());
+        }
+        let pd = vmm::entry_addr(pdpe);
+        let idx = ((virt >> 21) & 0x1ff) as usize;
+        let pde = unsafe { vmm::read_raw(pd, idx) };
+        if !vmm::entry_present(pde) || pde & vmm::PTE_HUGE != 0 {
+            // Never mark a 2 MiB huge leaf user-accessible wholesale.
+            return Err(());
+        }
+        let new_pde = if user { pde | PTE_USER } else { pde & !PTE_USER };
+        if new_pde != pde {
+            unsafe { vmm::write_raw(pd, idx, new_pde); }
+        }
     }
-    let pdpt = vmm::entry_addr(pml4e);
-    let pdpe = unsafe { vmm::read_raw(pdpt, ((virt >> 30) & 0x1ff) as usize) };
-    if !vmm::entry_present(pdpe) || pdpe & vmm::PTE_HUGE != 0 {
-        return Err(());
+    crate::hal::flush_tlb(addr2m);
+    let mask = build_tlb_target_mask();
+    if mask != 0 {
+        crate::arch::x64::ipi::tlb_shootdown(
+            addr2m, addr2m + HUGE_PAGE_SIZE, mask,
+        ).map_err(|_| ())?;
     }
-    let pd = vmm::entry_addr(pdpe);
-    let idx = ((virt >> 21) & 0x1ff) as usize;
-    let pde = unsafe { vmm::read_raw(pd, idx) };
-    if !vmm::entry_present(pde) {
-        return Err(());
-    }
-    let new_pde = if user { pde | PTE_USER } else { pde & !PTE_USER };
-    unsafe { vmm::write_raw(pd, idx, new_pde); }
-    crate::hal::flush_tlb(virt);
     Ok(())
 }
 
