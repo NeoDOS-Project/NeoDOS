@@ -210,7 +210,9 @@ fn write_ip(ip: [u8; 4]) {
 const WAIT_SLICE_MS: u64 = 100;
 
 fn wait_seconds(secs: u32) -> bool {
-    let mut remaining_ms = (secs as u64).saturating_mul(1000);
+    let total_ms = (secs as u64).saturating_mul(1000);
+    let started = syscall::ob_uptime_ms().ok();
+    let mut remaining_ms = total_ms;
     while remaining_ms > 0 {
         if libneodos::service::shutdown_requested() {
             return true;
@@ -219,11 +221,19 @@ fn wait_seconds(secs: u32) -> bool {
         match syscall::sys_sleep_ms(slice) {
             Ok(()) => remaining_ms -= slice,
             Err(_) => {
-                // A full deadline table must not turn the wait into a spin.
-                // Yield briefly and retry without losing the remaining budget.
+                // Full deadline table: yield to let timers drain, then
+                // recompute the remaining budget from the monotonic clock so
+                // failed sleeps never accelerate the backoff.
                 for _ in 0..16 {
                     let _ = syscall::sys_yield();
                 }
+                if let Some(start) = started {
+                    if let Ok(now) = syscall::ob_uptime_ms() {
+                        remaining_ms = total_ms.saturating_sub(now.saturating_sub(start));
+                        continue;
+                    }
+                }
+                // Last-resort fallback when monotonic time is unavailable.
                 remaining_ms = remaining_ms.saturating_sub(1);
             }
         }
