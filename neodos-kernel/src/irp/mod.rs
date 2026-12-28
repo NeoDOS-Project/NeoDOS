@@ -244,6 +244,9 @@ fn irp_cb_dispatch(data: *mut u8) {
 /// Wake a process waiting on an IRP.
 fn irp_wake_waiter(pid: u32) {
     let magic = IRP_WAIT_MAGIC | pid as u64;
+    let old_irql = unsafe {
+        crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL)
+    };
     let s = crate::scheduler::current_scheduler();
     let mut scheduler = s.lock();
     for k in scheduler.kthreads.iter_mut().flatten() {
@@ -251,10 +254,13 @@ fn irp_wake_waiter(pid: u32) {
             && k.waiting_for == Some(magic)
         {
             k.waiting_for = None;
+            crate::kwait::clear_waiter_timeout(k, magic);
             crate::scheduler::Scheduler::make_thread_ready(k);
             crate::scheduler::request_resched();
         }
     }
+    drop(scheduler);
+    unsafe { crate::hal::irql::lower_irql(old_irql) };
 }
 
 /// Complete an IRP. Sets its status, wakes any waiting process,

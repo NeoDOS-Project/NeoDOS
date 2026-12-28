@@ -147,6 +147,26 @@ impl WaitReason {
     }
 }
 
+/// Result of publishing the current thread as blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KwaitBlockOutcome {
+    /// Parked without a finite deadline (or the deadline was cleared).
+    Blocked,
+    /// Parked with the finite deadline atomically registered.
+    BlockedWithDeadline,
+    /// Current thread was already Terminated; it was not parked.
+    NotBlocked,
+    /// Deadline table is full; the caller was NOT parked and must propagate
+    /// an explicit resource error instead of blocking without a timeout.
+    DeadlineTableFull,
+}
+
+impl KwaitBlockOutcome {
+    pub fn is_blocked(self) -> bool {
+        matches!(self, KwaitBlockOutcome::Blocked | KwaitBlockOutcome::BlockedWithDeadline)
+    }
+}
+
 /// Block the current thread with the given wait reason.
 /// The thread will be in Blocked state until `kwait_wake` is called with
 /// a matching magic value.
@@ -187,42 +207,55 @@ pub fn prepare_waiter(k: &mut Kthread, timeout_result: u64, deadline_tsc: u64) -
 /// left a window on SMP: `deadline_tick` on another CPU could expire and
 /// remove the deadline before this thread was blocked, so the wake found no
 /// waiter and the thread slept forever (2-vCPU netcli stall, #920).
-pub fn kwait_block_with_deadline(reason: WaitReason, deadline_tsc: u64) -> bool {
+pub fn kwait_block_with_deadline(reason: WaitReason, deadline_tsc: u64) -> KwaitBlockOutcome {
     kwait_block_with_deadline_status(reason, deadline_tsc, WAIT_RESULT_NONE)
 }
 
 /// [`kwait_block_with_deadline`] with the staged timeout value (see
 /// [`prepare_waiter`]). Used by `sys_ob_wait`, which must report `-Timeout`
 /// instead of a spurious success when the deadline expires.
+///
+/// If the fixed deadline table has no free slot, the thread is NOT parked and
+/// `DeadlineTableFull` is returned; callers must map it to an error rather than
+/// sleeping forever without a timeout.
 pub fn kwait_block_with_deadline_status(
     reason: WaitReason,
     deadline_tsc: u64,
     timeout_result: u64,
-) -> bool {
+) -> KwaitBlockOutcome {
     let magic = reason.encode_magic();
     let armed = deadline_tsc != 0;
     let old_irql = unsafe { irql::raise_irql(DISPATCH_LEVEL) };
     let mut lock = scheduler::current_scheduler().lock();
-    let mut did_block = false;
+    let mut outcome = KwaitBlockOutcome::NotBlocked;
     if let Some(k) = lock.current_kthread_mut() {
         // A remote kill may have marked this thread Terminated while it was
         // already inside the syscall. Never overwrite Terminated with Blocked
         // (or a later wake could revive it, #945 D945-1).
         if k.state != ThreadState::Terminated {
             let generation = prepare_waiter(k, timeout_result, deadline_tsc);
-            arm_waiter_deadline_gen(magic, k.tid, generation, deadline_tsc);
-            let before = k.state.to_u8();
-            scheduler::Scheduler::remove_from_run_queue(k);
-            k.state = ThreadState::Blocked { waiting_for: magic };
-            k.waiting_for = Some(magic);
-            did_block = true;
-            crate::trace_sched_state!(k.tid, before, k.state.to_u8(), 3u8); // KWAIT_BLOCK
+            if arm_waiter_deadline_gen(magic, k.tid, generation, deadline_tsc) {
+                let before = k.state.to_u8();
+                scheduler::Scheduler::remove_from_run_queue(k);
+                k.state = ThreadState::Blocked { waiting_for: magic };
+                k.waiting_for = Some(magic);
+                outcome = if armed {
+                    KwaitBlockOutcome::BlockedWithDeadline
+                } else {
+                    KwaitBlockOutcome::Blocked
+                };
+                crate::trace_sched_state!(k.tid, before, k.state.to_u8(), 3u8); // KWAIT_BLOCK
+            } else {
+                outcome = KwaitBlockOutcome::DeadlineTableFull;
+            }
         }
     }
-    crate::scheduler::request_resched();
+    if outcome.is_blocked() {
+        crate::scheduler::request_resched();
+    }
     drop(lock);
     unsafe { irql::lower_irql(old_irql) };
-    did_block && armed
+    outcome
 }
 
 /// Wake up to `max_waiters` threads blocked on `reason` and return how many
@@ -293,6 +326,10 @@ fn wake_timed_out_locked(
             if k.tid != wanted || k.wait_generation != generation {
                 continue;
             }
+        } else if k.wait_generation != generation {
+            // Legacy ANY_TID entry: only wake a waiter that was not armed
+            // through prepare_waiter (generation 0), never a real wait.
+            continue;
         }
         if k.waiting_for == Some(magic) && matches!(k.state, ThreadState::Blocked { .. }) {
             k.timed_out.store(true, core::sync::atomic::Ordering::Release);
@@ -342,7 +379,9 @@ struct DeadlineEntry {
     deadline: u64,
 }
 
-const DEADLINE_CAP: usize = 512;
+/// One deadline per live kthread, plus reserved slots for legacy
+/// `register_deadline`/diagnostic entries that are not tied to a thread.
+const DEADLINE_CAP: usize = crate::scheduler::MAX_KTHREADS + 16;
 
 struct DeadlineTable {
     entries: [Option<DeadlineEntry>; DEADLINE_CAP],
@@ -412,38 +451,44 @@ static WAIT_DEADLINES: crate::hal::irql::IrqMutex<DeadlineTable> =
 /// Arm (or clear, when `deadline_tsc == 0`) the finite deadline for one exact
 /// wait generation. Called with the scheduler lock held when arming a real
 /// waiter (lock order `SCHEDULER -> WAIT_DEADLINES`).
-pub fn arm_waiter_deadline_gen(magic: u64, tid: u32, generation: u64, deadline_tsc: u64) {
+pub fn arm_waiter_deadline_gen(magic: u64, tid: u32, generation: u64, deadline_tsc: u64) -> bool {
     if deadline_tsc == 0 {
         cancel_deadline_for_gen(magic, tid, generation);
-        return;
+        return true;
     }
     let entry = DeadlineEntry { magic, tid, generation, deadline: deadline_tsc };
-    if !WAIT_DEADLINES.lock().insert_or_update(entry) {
+    if WAIT_DEADLINES.lock().insert_or_update(entry) {
+        true
+    } else {
         DEADLINE_OVERFLOW.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         kerror!(crate::log::LogSubsys::Sched,
             "KWait deadline table full ({} entries); refusing extra deadline", DEADLINE_CAP);
+        false
     }
 }
 
 /// Legacy/test entry point: arm/update a deadline keyed by `(magic, tid)`
 /// independent of a concrete wait generation. Production waits use
 /// [`arm_waiter_deadline_gen`] with `Kthread::wait_generation`.
-pub fn arm_waiter_deadline(magic: u64, tid: u32, deadline_tsc: u64) {
+pub fn arm_waiter_deadline(magic: u64, tid: u32, deadline_tsc: u64) -> bool {
     if deadline_tsc == 0 {
         cancel_deadline_for(magic, tid);
-        return;
+        return true;
     }
     let entry = DeadlineEntry { magic, tid, generation: 0, deadline: deadline_tsc };
-    if !WAIT_DEADLINES.lock().insert_or_update(entry) {
+    if WAIT_DEADLINES.lock().insert_or_update(entry) {
+        true
+    } else {
         DEADLINE_OVERFLOW.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        false
     }
 }
 
 /// Register a finite deadline for a wait magic independent of a specific
 /// waiter. Kept for tests/diagnostics; real wait paths use
 /// [`arm_waiter_deadline_gen`].
-pub fn register_deadline(magic: u64, deadline_tsc: u64) {
-    arm_waiter_deadline(magic, ANY_TID, deadline_tsc);
+pub fn register_deadline(magic: u64, deadline_tsc: u64) -> bool {
+    arm_waiter_deadline(magic, ANY_TID, deadline_tsc)
 }
 
 /// Drop any finite deadline associated with `magic` (all waiters). Prefer the
@@ -559,6 +604,11 @@ fn sweep_blocking(now: u64) -> usize {
 /// Number of registered finite deadlines (diagnostics/tests).
 pub fn pending_deadlines() -> usize {
     WAIT_DEADLINES.lock().len()
+}
+
+/// Number of deadline insertions rejected because the fixed table was full.
+pub fn deadline_table_overflow_count() -> u64 {
+    DEADLINE_OVERFLOW.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 // ── Tests ──
@@ -934,8 +984,10 @@ pub fn register_kwait_tests() {
         // Far enough in the future that no real timer tick can sweep it before
         // this test calls deadline_tick explicitly.
         let deadline = crate::hal::rdtsc().saturating_add(1_000_000_000_000);
-        test_true!(kwait_block_with_deadline_status(
-            reason, deadline, 0xFFFF_FFFF_FFFF_FFEF));
+        test_eq!(
+            kwait_block_with_deadline_status(reason, deadline, 0xFFFF_FFFF_FFFF_FFEF),
+            KwaitBlockOutcome::BlockedWithDeadline
+        );
         let blocked = crate::hal::without_interrupts(|| {
             let s = crate::scheduler::current_scheduler().lock();
             let k = s.kthreads[0].as_ref().unwrap();
@@ -1104,6 +1156,70 @@ pub fn register_kwait_tests() {
                 k.timed_out.store(false, Ordering::Relaxed);
                 k.wait_timeout_result.store(WAIT_RESULT_NONE, Ordering::Relaxed);
             }
+        });
+    });
+
+    test_case!("kwait_deadline_table_full_refuses_block", {
+        // Fill the fixed table to capacity with synthetic entries; a finite
+        // wait must fail closed with DeadlineTableFull instead of parking
+        // without a timeout.
+        let before = pending_deadlines();
+        let overflow_before = deadline_table_overflow_count();
+        let make_magic = |i: u32| WaitReason::Sleep { id: 0x9000_0000 | i }.encode_magic();
+        let make_tid = |i: u32| 0x8000_0000u32.wrapping_add(i);
+        let mut attempted = 0u32;
+        for i in 0..(DEADLINE_CAP as u32 + 1) {
+            attempted = i + 1;
+            if !arm_waiter_deadline_gen(make_magic(i), make_tid(i), 1, 10_000_000) {
+                break;
+            }
+        }
+        test_eq!(pending_deadlines(), DEADLINE_CAP);
+        test_true!(deadline_table_overflow_count() > overflow_before);
+        let orig = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler().lock();
+            let k = s.kthreads[0].as_ref().unwrap();
+            (k.state, k.waiting_for, k.wait_generation,
+             k.timed_out.load(Ordering::Relaxed),
+             k.wait_timeout_result.load(Ordering::Relaxed), s.current_tid)
+        });
+        crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            s.current_tid = crate::scheduler::BOOT_TID;
+            if let Some(k) = s.kthreads[0].as_mut() {
+                crate::scheduler::Scheduler::remove_from_run_queue(k);
+                k.state = crate::scheduler::ThreadState::Running;
+                k.waiting_for = None;
+            }
+        });
+        let outcome = kwait_block_with_deadline_status(
+            WaitReason::Sleep { id: 0xDEAD_BEEF }, 1_000_000, 0xFFFF_FFFF_FFFF_FFEF,
+        );
+        test_eq!(outcome, KwaitBlockOutcome::DeadlineTableFull);
+        let state = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler().lock();
+            let k = s.kthreads[0].as_ref().unwrap();
+            (k.state, k.waiting_for, k.timed_out.load(Ordering::Relaxed))
+        });
+        test_eq!(state.0, crate::scheduler::ThreadState::Running);
+        test_eq!(state.1, None);
+        test_true!(!state.2);
+        // Cleanup synthetic entries and restore the boot thread.
+        for i in 0..attempted {
+            cancel_deadline_for_gen(make_magic(i), make_tid(i), 1);
+        }
+        test_eq!(pending_deadlines(), before);
+        crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            if let Some(k) = s.kthreads[0].as_mut() {
+                k.state = orig.0;
+                k.waiting_for = orig.1;
+                k.wait_generation = orig.2;
+                k.timed_out.store(orig.3, Ordering::Relaxed);
+                k.wait_timeout_result.store(orig.4, Ordering::Relaxed);
+                crate::scheduler::Scheduler::remove_from_run_queue(k);
+            }
+            s.current_tid = orig.5;
         });
     });
 

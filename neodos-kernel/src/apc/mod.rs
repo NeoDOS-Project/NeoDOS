@@ -111,6 +111,7 @@ pub fn queue_user_apc(tid: u32, function: ApcFn, context: *mut u8) -> bool {
                     && matches!(k.state, scheduler::ThreadState::Blocked { .. })
                 {
                     k.waiting_for = None;
+                    crate::kwait::clear_waiter_timeout(k, APC_WAIT_MAGIC);
                     scheduler::Scheduler::make_thread_ready(k);
                     crate::scheduler::request_resched();
                 }
@@ -361,6 +362,7 @@ pub fn block_current_alertable() -> bool {
         let mut lock = s.lock();
         if let Some(k) = lock.current_kthread_mut() {
             if k.state != scheduler::ThreadState::Terminated {
+                let _ = crate::kwait::prepare_waiter(k, crate::scheduler::WAIT_RESULT_NONE, 0);
                 scheduler::Scheduler::remove_from_run_queue(k);
                 k.state = scheduler::ThreadState::Blocked { waiting_for: APC_WAIT_MAGIC };
                 k.waiting_for = Some(APC_WAIT_MAGIC);

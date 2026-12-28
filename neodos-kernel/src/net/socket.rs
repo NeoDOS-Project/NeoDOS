@@ -95,6 +95,13 @@ impl SocketManager {
     }
 
     pub fn free_socket(&mut self, id: u32) {
+        let mut freed = alloc::vec::Vec::new();
+        self.free_socket_collect(id, &mut freed);
+    }
+
+    /// Free `id` and any accepted children, appending every removed socket id
+    /// so the caller can wake waiters after dropping SOCKET_MANAGER.
+    pub fn free_socket_collect(&mut self, id: u32, freed: &mut alloc::vec::Vec<u32>) {
         if let Some(idx) = self.sockets.iter().position(|s| {
             s.as_ref().is_some_and(|s| s.id == id)
         }) {
@@ -109,6 +116,7 @@ impl SocketManager {
                 }
             }
             self.sockets[idx] = None;
+            freed.push(id);
             if let Some(tcp_id) = tcp_id {
                 // Drain-then-free: unsent data/FIN are transmitted by
                 // tcp_tick before the connection is reaped.
@@ -116,7 +124,7 @@ impl SocketManager {
             }
             // A destroyed listener releases its pending connections.
             for child in backlog {
-                self.free_socket(child);
+                self.free_socket_collect(child, freed);
             }
         }
     }
@@ -138,39 +146,45 @@ impl SocketManager {
     // not cancel deadlines before acquiring the scheduler lock: that could
     // cancel a deadline re-armed by a new wait on the same magic (ABA).
     pub fn wake_socket_readers(&mut self, socket_id: u32) {
-        let magic = crate::kwait::WaitReason::SocketRead { socket_id }.encode_magic();
-        crate::hal::without_interrupts(|| {
-            let s = crate::scheduler::current_scheduler();
-            let mut scheduler = s.lock();
-            scheduler.wake_blocked_on_magic(magic);
-        });
+        wake_socket_waiters_kind(socket_id, SocketWake::Read);
     }
 
     pub fn wake_socket_writers(&mut self, socket_id: u32) {
-        let magic = crate::kwait::WaitReason::SocketWrite { socket_id }.encode_magic();
-        crate::hal::without_interrupts(|| {
-            let s = crate::scheduler::current_scheduler();
-            let mut scheduler = s.lock();
-            scheduler.wake_blocked_on_magic(magic);
-        });
+        wake_socket_waiters_kind(socket_id, SocketWake::Write);
     }
 
     pub fn wake_socket_connect_waiters(&mut self, socket_id: u32) {
-        let magic = crate::kwait::WaitReason::SocketConnect { socket_id }.encode_magic();
-        crate::hal::without_interrupts(|| {
-            let s = crate::scheduler::current_scheduler();
-            let mut scheduler = s.lock();
-            scheduler.wake_blocked_on_magic(magic);
-        });
+        wake_socket_waiters_kind(socket_id, SocketWake::Connect);
     }
 
     pub fn wake_socket_accept_waiters(&mut self, socket_id: u32) {
-        let magic = crate::kwait::WaitReason::SocketAccept { socket_id }.encode_magic();
-        crate::hal::without_interrupts(|| {
-            let s = crate::scheduler::current_scheduler();
-            let mut scheduler = s.lock();
-            scheduler.wake_blocked_on_magic(magic);
-        });
+        wake_socket_waiters_kind(socket_id, SocketWake::Accept);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SocketWake { Read, Write, Connect, Accept }
+
+fn wake_socket_waiters_kind(socket_id: u32, kind: SocketWake) {
+    let reason = match kind {
+        SocketWake::Read => crate::kwait::WaitReason::SocketRead { socket_id },
+        SocketWake::Write => crate::kwait::WaitReason::SocketWrite { socket_id },
+        SocketWake::Connect => crate::kwait::WaitReason::SocketConnect { socket_id },
+        SocketWake::Accept => crate::kwait::WaitReason::SocketAccept { socket_id },
+    };
+    let magic = reason.encode_magic();
+    crate::hal::without_interrupts(|| {
+        let s = crate::scheduler::current_scheduler();
+        let mut scheduler = s.lock();
+        scheduler.wake_blocked_on_magic(magic);
+    });
+}
+
+/// Wake every wait class on `socket_id` without taking SOCKET_MANAGER. Intended
+/// for close/free paths after the manager lock is released.
+pub fn wake_socket_all(socket_id: u32) {
+    for kind in [SocketWake::Read, SocketWake::Write, SocketWake::Connect, SocketWake::Accept] {
+        wake_socket_waiters_kind(socket_id, kind);
     }
 }
 
@@ -184,7 +198,18 @@ pub fn socket_alloc(socket_type: SocketType) -> Option<u32> {
 }
 
 pub fn socket_free(id: u32) {
-    SOCKET_MANAGER.lock().free_socket(id);
+    let freed = {
+        let mut mgr = SOCKET_MANAGER.lock();
+        let mut freed = alloc::vec::Vec::new();
+        mgr.free_socket_collect(id, &mut freed);
+        freed
+    };
+    // Wake waiters for the freed socket and any accepted children after
+    // releasing SOCKET_MANAGER, so a race with probe->block self-wake or a
+    // failure exits instead of parking forever.
+    for sid in freed {
+        wake_socket_all(sid);
+    }
 }
 
 pub fn socket_bind(id: u32, local: SocketAddrV4) -> bool {
@@ -233,23 +258,39 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
     // Snapshot under lock, then act without holding SOCKET_MANAGER:
     // tcp_connect() transmits the SYN, whose dispatch path takes this lock
     // again (#486).
-    let tcp_id = {
+    let (old_remote, old_direction, tcp_id) = {
         let mut mgr = SOCKET_MANAGER.lock();
         let socket = match mgr.get_socket_mut(id) {
             Some(s) => s,
             None => return false,
         };
+        let old_remote = socket.remote;
+        let old_direction = socket.direction;
         socket.remote = remote;
         socket.direction = SocketDirection::Connecting;
         if socket.socket_type != SocketType::Tcp {
             return true;
         }
         match socket.tcp_conn_id {
-            Some(tcp_id) => tcp_id,
-            None => return true,
+            Some(tcp_id) => (old_remote, old_direction, tcp_id),
+            None => {
+                // TCP socket without a connection object cannot handshake.
+                socket.direction = old_direction;
+                socket.remote = old_remote;
+                return false;
+            }
         }
     };
-    crate::net::tcp::tcp_connect(tcp_id, remote);
+    if !crate::net::tcp::tcp_connect(tcp_id, remote) {
+        if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
+            // Only revert if no other transition happened while unlocked.
+            if s.direction == SocketDirection::Connecting {
+                s.direction = old_direction;
+                s.remote = old_remote;
+            }
+        }
+        return false;
+    }
     true
 }
 
@@ -375,16 +416,15 @@ pub fn socket_close(id: u32) {
     if let Some(tcp_id) = tcp_id {
         crate::net::tcp::tcp_close(tcp_id);
     }
-    let mut mgr = SOCKET_MANAGER.lock();
-    if let Some(socket) = mgr.get_socket_mut(id) {
-        socket.direction = SocketDirection::Closed;
+    {
+        let mut mgr = SOCKET_MANAGER.lock();
+        if let Some(socket) = mgr.get_socket_mut(id) {
+            socket.direction = SocketDirection::Closed;
+        }
     }
     // Wake anyone parked on this socket so they observe EOF/failure instead of
-    // hanging.
-    mgr.wake_socket_readers(id);
-    mgr.wake_socket_writers(id);
-    mgr.wake_socket_connect_waiters(id);
-    mgr.wake_socket_accept_waiters(id);
+    // hanging; wake outside SOCKET_MANAGER to avoid nesting it with SCHEDULER.
+    wake_socket_all(id);
 }
 
 pub fn socket_next_accept_id(_id: u32) -> Option<u32> {
@@ -586,58 +626,78 @@ pub fn socket_wait_reason(socket_id: u32) -> Result<Option<crate::kwait::WaitRea
     let s = mgr.get_socket(socket_id).ok_or(())?;
     match s.socket_type {
         SocketType::Tcp => {
-            let tcp_id = s.tcp_conn_id.ok_or(())?;
+            if s.direction == SocketDirection::Closed {
+                return Ok(None);
+            }
+            if s.direction == SocketDirection::Listening {
+                // Check the backlog inline: `listener_has_pending` takes
+                // SOCKET_MANAGER, which is already held here.
+                let pending = s.accept_backlog.iter().any(|sid| {
+                    mgr.sockets.iter().flatten().any(|cs| {
+                        cs.id == *sid
+                            && match cs.tcp_conn_id {
+                                Some(t) => crate::net::tcp::tcp_get_state(t)
+                                    == Some(TcpState::Established),
+                                None => false,
+                            }
+                    })
+                });
+                return if pending {
+                    Ok(None)
+                } else {
+                    Ok(Some(crate::kwait::WaitReason::SocketAccept { socket_id }))
+                };
+            }
+            let Some(tcp_id) = s.tcp_conn_id else {
+                // No connection object: handshake/read can never progress.
+                return Ok(None);
+            };
             let state = crate::net::tcp::tcp_get_state(tcp_id);
             match s.direction {
-                SocketDirection::Connecting => {
-                    Ok(Some(crate::kwait::WaitReason::SocketConnect { socket_id }))
-                }
-                SocketDirection::Listening => {
-                    // Check the backlog inline: `listener_has_pending` takes
-                    // SOCKET_MANAGER, which is already held here.
-                    let pending = s.accept_backlog.iter().any(|sid| {
-                        mgr.sockets.iter().flatten().any(|cs| {
-                            cs.id == *sid
-                                && match cs.tcp_conn_id {
-                                    Some(t) => crate::net::tcp::tcp_get_state(t)
-                                        == Some(TcpState::Established),
-                                    None => false,
-                                }
-                        })
-                    });
-                    if pending {
-                        Ok(None)
-                    } else {
-                        Ok(Some(crate::kwait::WaitReason::SocketAccept { socket_id }))
+                SocketDirection::Connecting => match state {
+                    // Handshake still running: wait for completion/reset.
+                    Some(TcpState::SynSent) | Some(TcpState::SynReceived) => {
+                        Ok(Some(crate::kwait::WaitReason::SocketConnect { socket_id }))
                     }
-                }
+                    // Established but direction not yet published, or terminal:
+                    // signal ready so the caller re-evaluates/returns.
+                    _ => Ok(None),
+                },
                 SocketDirection::None => {
                     Ok(Some(crate::kwait::WaitReason::SocketRead { socket_id }))
                 }
-                SocketDirection::Connected => match state {
-                    Some(TcpState::Established) => {
-                        if crate::net::tcp::tcp_recv_pending(tcp_id) {
-                            Ok(None)
-                        } else {
+                SocketDirection::Connected => {
+                    if crate::net::tcp::tcp_recv_pending(tcp_id) {
+                        return Ok(None);
+                    }
+                    match state {
+                        Some(TcpState::Established) => {
+                            Ok(Some(crate::kwait::WaitReason::SocketRead { socket_id }))
+                        }
+                        // EOF / no more data can arrive.
+                        Some(TcpState::CloseWait)
+                        | Some(TcpState::Closed)
+                        | Some(TcpState::LastAck)
+                        | None => Ok(None),
+                        // Handshake still in progress (listener flipped to
+                        // Connected on SYN; wait for the completing ACK).
+                        Some(TcpState::SynSent) | Some(TcpState::SynReceived) => {
+                            Ok(Some(crate::kwait::WaitReason::SocketConnect { socket_id }))
+                        }
+                        // FinWait1/FinWait2: we sent FIN; peer may still send
+                        // data or FIN, so wait for SocketRead.
+                        Some(TcpState::FinWait1)
+                        | Some(TcpState::FinWait2)
+                        | Some(TcpState::Closing)
+                        | Some(TcpState::Listen)
+                        | Some(TcpState::TimeWait) => {
                             Ok(Some(crate::kwait::WaitReason::SocketRead { socket_id }))
                         }
                     }
-                    // Half-closed or fully closed: readable (EOF / no more data).
-                    Some(TcpState::CloseWait)
-                    | Some(TcpState::Closed)
-                    | Some(TcpState::LastAck)
-                    | Some(TcpState::FinWait1)
-                    | Some(TcpState::FinWait2) => Ok(None),
-                    // Handshake still in progress (listener flipped to
-                    // Connected on SYN; wait for the completing ACK).
-                    Some(TcpState::SynReceived) => {
-                        Ok(Some(crate::kwait::WaitReason::SocketConnect { socket_id }))
-                    }
-                    _ => Ok(Some(crate::kwait::WaitReason::SocketRead { socket_id })),
-                },
-                // Closed sockets are never blocked on: report ready so callers
-                // observe EOF instead of parking forever.
+                }
+                // Closed handled above; keep exhaustive.
                 SocketDirection::Closed => Ok(None),
+                SocketDirection::Listening => unreachable!(),
             }
         }
         // UDP/raw: readable when a datagram is buffered.
@@ -648,6 +708,25 @@ pub fn socket_wait_reason(socket_id: u32) -> Result<Option<crate::kwait::WaitRea
                 Ok(None)
             }
         }
+    }
+}
+
+/// Decide whether a thread that was about to block on `blocked_on` must
+/// self-wake after publishing Blocked: readiness became true, the wait reason
+/// changed (e.g. SocketConnect -> SocketRead), or the socket disappeared.
+pub fn socket_wait_needs_self_wake(
+    socket_id: u32,
+    write_intent: bool,
+    blocked_on: crate::kwait::WaitReason,
+) -> bool {
+    let current = if write_intent {
+        socket_write_wait_reason(socket_id)
+    } else {
+        socket_wait_reason(socket_id)
+    };
+    match current {
+        Ok(None) | Err(()) => true,
+        Ok(Some(now)) => now != blocked_on,
     }
 }
 
@@ -666,11 +745,19 @@ pub fn socket_write_wait_reason(socket_id: u32) -> Result<Option<crate::kwait::W
     if s.socket_type != SocketType::Tcp {
         return Ok(None);
     }
-    let tcp_id = s.tcp_conn_id.ok_or(())?;
+    if s.direction == SocketDirection::Closed {
+        return Ok(None);
+    }
+    let Some(tcp_id) = s.tcp_conn_id else {
+        return Ok(None);
+    };
     match s.direction {
-        SocketDirection::Connecting => Ok(Some(crate::kwait::WaitReason::SocketConnect {
-            socket_id,
-        })),
+        SocketDirection::Connecting => match crate::net::tcp::tcp_get_state(tcp_id) {
+            Some(TcpState::SynSent) | Some(TcpState::SynReceived) => {
+                Ok(Some(crate::kwait::WaitReason::SocketConnect { socket_id }))
+            }
+            _ => Ok(None),
+        },
         SocketDirection::Connected => match crate::net::tcp::tcp_get_state(tcp_id) {
             Some(TcpState::Established) => {
                 if crate::net::tcp::tcp_send_space(tcp_id) > 0 {
@@ -847,33 +934,42 @@ pub fn socket_send_udp_loopback(local: SocketAddrV4, remote: SocketAddrV4, data:
 
 /// Dispatch a received UDP datagram to a bound socket.
 pub fn udp_dispatch(_src_ip: Ipv4Addr, src_port: u16, dst_port: u16, data: &[u8]) {
-    let mut mgr = SOCKET_MANAGER.lock();
-    for i in 0..MAX_SOCKETS {
-        if i >= mgr.sockets.len() { break; }
-        let Some(ref mut socket) = mgr.sockets[i] else { continue };
-        if socket.socket_type != SocketType::Udp { continue; }
-        // Connected UDP socket: match the destination port (the socket's local
-        // port) and, when set, the remote port. Matching only on `remote.port`
-        // would let a stale/previous socket capture replies addressed to a
-        // different local port.
-        if socket.direction == SocketDirection::Connected
-            && socket.local.port != 0
-            && socket.local.port == dst_port
-            && (socket.remote.port == 0 || socket.remote.port == src_port)
-        {
-            let free = UDP_RECV_BUF.saturating_sub(socket.recv_buf.len());
-            socket.recv_buf.extend_from_slice(&data[..data.len().min(free)]);
-            break;
+    let delivered_to = {
+        let mut mgr = SOCKET_MANAGER.lock();
+        let mut delivered_to = None;
+        for i in 0..MAX_SOCKETS {
+            if i >= mgr.sockets.len() { break; }
+            let Some(ref mut socket) = mgr.sockets[i] else { continue };
+            if socket.socket_type != SocketType::Udp { continue; }
+            // Connected UDP socket: match the destination port (the socket's local
+            // port) and, when set, the remote port. Matching only on `remote.port`
+            // would let a stale/previous socket capture replies addressed to a
+            // different local port.
+            if socket.direction == SocketDirection::Connected
+                && socket.local.port != 0
+                && socket.local.port == dst_port
+                && (socket.remote.port == 0 || socket.remote.port == src_port)
+            {
+                let free = UDP_RECV_BUF.saturating_sub(socket.recv_buf.len());
+                socket.recv_buf.extend_from_slice(&data[..data.len().min(free)]);
+                delivered_to = Some(socket.id);
+                break;
+            }
+            // Bound UDP socket (not yet connected): deliver if dst_port matches local port
+            if socket.direction == SocketDirection::None
+                && socket.local.port != 0
+                && socket.local.port == dst_port
+            {
+                let free = UDP_RECV_BUF.saturating_sub(socket.recv_buf.len());
+                socket.recv_buf.extend_from_slice(&data[..data.len().min(free)]);
+                delivered_to = Some(socket.id);
+                break;
+            }
         }
-        // Bound UDP socket (not yet connected): deliver if dst_port matches local port
-        if socket.direction == SocketDirection::None
-            && socket.local.port != 0
-            && socket.local.port == dst_port
-        {
-            let free = UDP_RECV_BUF.saturating_sub(socket.recv_buf.len());
-            socket.recv_buf.extend_from_slice(&data[..data.len().min(free)]);
-            break;
-        }
+        delivered_to
+    };
+    if let Some(sid) = delivered_to {
+        wake_socket_waiters_kind(sid, SocketWake::Read);
     }
 }
 

@@ -84,7 +84,11 @@ pub(super) fn dispatch(
             // Arms/clears the per-waiter deadline atomically with blocking so
             // an earlier deadline cannot fire this wait and an SMP sweep
             // cannot consume the deadline before the thread is published.
-            let _armed = crate::kwait::kwait_block_with_deadline(reason, deadline);
+            if crate::kwait::kwait_block_with_deadline(reason, deadline)
+                == crate::kwait::KwaitBlockOutcome::DeadlineTableFull
+            {
+                return err_to_u64(SyscallError::NoMem);
+            }
             return 0;
         }
         if copy_to_user(buf_ptr, &out).is_err() {

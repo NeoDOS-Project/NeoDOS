@@ -312,7 +312,7 @@ pub fn tcp_ticks_from_ms(ms: u64) -> u64 {
 
 /// Absolute TSC deadline for a millisecond timeout.
 pub fn tcp_deadline_from_ms(ms: u64) -> u64 {
-    crate::hal::rdtsc().wrapping_add(tsc_ticks_from_ms(ms, tsc_per_us()))
+    crate::hal::rdtsc().saturating_add(tsc_ticks_from_ms(ms, tsc_per_us()))
 }
 
 /// Resolve the source IP for an outgoing segment.
@@ -1347,9 +1347,7 @@ pub fn tcp_handle_ack(socket_id: usize, their_seq: u32, their_ack: u32, window: 
             .get_mut(socket_id)
             .and_then(|s| s.as_mut())
         {
-            if became_established
-                || sock.direction == crate::net::types::SocketDirection::Connecting
-            {
+            if became_established {
                 sock.direction = crate::net::types::SocketDirection::Connected;
             }
         }

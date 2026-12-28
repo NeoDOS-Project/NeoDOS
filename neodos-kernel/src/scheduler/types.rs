@@ -34,6 +34,10 @@ pub const IDLE_TID: u32 = 1;
 
 pub const AGING_INTERVAL_TICKS: u64 = 500;
 pub const MAX_STARVATION_TICKS: u64 = 5000;
+/// Hard bound on live KTHREAD slots. Ties the fixed KWait deadline table
+/// capacity to the scheduler so a finite-timeout wait can always register its
+/// deadline and can never park without one.
+pub const MAX_KTHREADS: usize = 1024;
 
 pub const TEB_SIZE: u64 = 0x1000;
 

@@ -125,6 +125,9 @@ pub enum SemaphoreWaitOutcome {
     Blocked,
     /// Semaphore no longer exists.
     Missing,
+    /// Deadline table exhausted: the caller was not parked and must report
+    /// an explicit resource error instead of blocking without a timeout.
+    DeadlineTableFull,
 }
 
 /// Atomically check/decrement the semaphore count and, if a permit is not
@@ -153,14 +156,18 @@ pub fn wait_semaphore_atomic(
         return SemaphoreWaitOutcome::Acquired;
     }
     let mut blocked = false;
+    let mut deadline_full = false;
     if let Some(k) = sched.current_kthread_mut() {
         if k.state != crate::scheduler::ThreadState::Terminated {
             let generation = crate::kwait::prepare_waiter(k, timeout_result, deadline_tsc);
-            crate::kwait::arm_waiter_deadline_gen(magic, k.tid, generation, deadline_tsc);
-            crate::scheduler::Scheduler::remove_from_run_queue(k);
-            k.state = crate::scheduler::ThreadState::Blocked { waiting_for: magic };
-            k.waiting_for = Some(magic);
-            blocked = true;
+            if crate::kwait::arm_waiter_deadline_gen(magic, k.tid, generation, deadline_tsc) {
+                crate::scheduler::Scheduler::remove_from_run_queue(k);
+                k.state = crate::scheduler::ThreadState::Blocked { waiting_for: magic };
+                k.waiting_for = Some(magic);
+                blocked = true;
+            } else {
+                deadline_full = true;
+            }
         }
     }
     if blocked {
@@ -168,7 +175,13 @@ pub fn wait_semaphore_atomic(
     }
     drop(sched);
     unsafe { lower_irql(old_irql) };
-    if blocked { SemaphoreWaitOutcome::Blocked } else { SemaphoreWaitOutcome::Acquired }
+    if deadline_full {
+        SemaphoreWaitOutcome::DeadlineTableFull
+    } else if blocked {
+        SemaphoreWaitOutcome::Blocked
+    } else {
+        SemaphoreWaitOutcome::Acquired
+    }
 }
 
 /// Release permits under the scheduler lock so publication, waiter

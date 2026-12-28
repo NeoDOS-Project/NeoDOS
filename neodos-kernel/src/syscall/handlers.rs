@@ -564,8 +564,12 @@ pub(super) fn handler_sleep_ex(regs: super::Registers) -> u64 {
     let reason = crate::kwait::WaitReason::Sleep {
         id: crate::scheduler::current_tid(),
     };
-    let _armed = crate::kwait::kwait_block_with_deadline(reason, deadline);
-    0
+    match crate::kwait::kwait_block_with_deadline(reason, deadline) {
+        crate::kwait::KwaitBlockOutcome::DeadlineTableFull => {
+            err_to_u64(SyscallError::NoMem)
+        }
+        _ => 0,
+    }
 }
 
 pub(super) fn handler_set_exception_handler(regs: super::Registers) -> u64 {
@@ -785,11 +789,14 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
     // timeout), not an error. Single-fd polls also block on the object's own
     // wait reason so readiness wakes them early; multi-fd polls can only use
     // the timer (the caller re-evaluates readiness when it resumes).
+    let mut socket_write_wait = false;
     if ready_count == 0 && timeout > 0 {
         let reason = if nfds == 1 {
             let fd_entry = fds[0];
             if fd_entry.fd >= 0 {
                 let entry = current_handle_entry(fd_entry.fd as u8);
+                socket_write_wait = fd_entry.events & POLLOUT != 0
+                    && fd_entry.events & POLLIN == 0;
                 poll_wait_reason(entry, fd_entry.events)
             } else {
                 None
@@ -803,7 +810,11 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
             }
         };
         let deadline = crate::net::tcp::tcp_deadline_from_ms(timeout as u64);
-        let _armed = crate::kwait::kwait_block_with_deadline(reason, deadline);
+        if crate::kwait::kwait_block_with_deadline(reason, deadline)
+            == crate::kwait::KwaitBlockOutcome::DeadlineTableFull
+        {
+            return err_to_u64(SyscallError::NoMem);
+        }
         // Close the poll check->block race for pipe readiness: if data/space/
         // close arrived just before we parked, self-wake instead of waiting for
         // the timeout.
@@ -820,6 +831,18 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
                 if matches!(
                     crate::object::pipe::pipe_peek_write_ready(pipe_id as u8),
                     Some(true)
+                ) {
+                    crate::kwait::kwait_wake(&reason);
+                }
+            }
+            crate::kwait::WaitReason::SocketRead { socket_id }
+            | crate::kwait::WaitReason::SocketConnect { socket_id }
+            | crate::kwait::WaitReason::SocketAccept { socket_id }
+            | crate::kwait::WaitReason::SocketWrite { socket_id } => {
+                let write_intent = socket_write_wait
+                    || matches!(reason, crate::kwait::WaitReason::SocketWrite { .. });
+                if crate::net::socket::socket_wait_needs_self_wake(
+                    socket_id, write_intent, reason,
                 ) {
                     crate::kwait::kwait_wake(&reason);
                 }
