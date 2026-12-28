@@ -28,7 +28,7 @@ fn read_child_args() -> Result<[u8; CHILD_ARGS_LEN], ()> {
     // copy_from_user can report EFAULT under heavy SMP lock contention even
     // though the parent page is valid; retry briefly, then fail the syscall
     // instead of silently spawning with empty args.
-    for _ in 0..32 {
+    for _ in 0..64 {
         if copy_from_user(&mut args_buf, CHILD_ARGS_ADDR).is_ok() {
             return Ok(args_buf);
         }
@@ -88,17 +88,12 @@ fn close_stdio_entries(entries: &mut [crate::handle::HandleEntry; 3]) {
 }
 
 /// Tear down a child created by ObCreate that never became visible or ran.
-/// Suspended children own no user-visible handles yet (or only the private
-/// stdio copied during creation); `kill_pid` frees the EPROCESS, its address
-/// space, kernel stack, process Ob objects and any attached handles.
+/// `kill_pid` is transactional/idempotent and frees the EPROCESS, its address
+/// space, kernel stack, Ob references, namespace entry and any private stdio
+/// handles already transferred during finalization. Waiters/Service Manager
+/// are notified only by the normal quiescent completion path.
 fn abort_suspended_child(pid: u32) {
-    crate::hal::without_interrupts(|| {
-        let s = scheduler::current_scheduler();
-        let mut lock = s.lock();
-        if lock.find_eprocess(pid).is_some() && lock.kill_pid(pid) {
-            lock.wake_waiters(pid);
-        }
-    });
+    let _ = crate::usermode::abort_process_creation(pid);
 }
 
 /// Dispatch the `process` object kinds.
@@ -236,63 +231,29 @@ pub(super) fn dispatch(
             let child_pid = created.pid;
             crate::serial_println!("[OB] Process spawned: child_pid={} entry=0x{:x}", child_pid, created.entry);
 
-            // The initial thread is `Suspended` until activation (ObWait or
-            // ObSetInfo ProcessActivate), so installing token/args/handles here
-            // is race-free.
-            let state_ok = crate::hal::without_interrupts(|| {
-                let s = scheduler::current_scheduler();
-                let mut lock = s.lock();
-                let Some(ep) = lock.find_eprocess_mut(child_pid) else {
-                    return false;
-                };
-                if let Some(token) = user_token {
-                    crate::serial_println!(
-                        "[SEC] pid={} spawned as {} (admin={})",
-                        child_pid,
-                        token.sid,
-                        token.is_admin_token()
-                    );
-                    ep.token = token;
-                }
-                ep.args.copy_from_slice(&args_buf);
-                true
-            });
-            if !state_ok {
-                close_stdio_entries(&mut child_stdio);
-                abort_suspended_child(child_pid);
-                return err_to_u64(SyscallError::Io);
+            // Install the final token/args/stdio/SD and publish
+            // `\Process\<pid>` in one scheduler critical section. Until this
+            // succeeds the child stays `Initializing`: not in the namespace
+            // and not activatable through ProcessActivate or ObWait.
+            if let Some(ref token) = user_token {
+                crate::serial_println!(
+                    "[SEC] pid={} spawned as {} (admin={})",
+                    child_pid,
+                    token.sid,
+                    token.is_admin_token()
+                );
             }
-
-            let stdio_attached = crate::hal::without_interrupts(|| {
-                let s = scheduler::current_scheduler();
-                let mut lock = s.lock();
-                if let Some(ep) = lock.find_eprocess_mut(child_pid) {
-                    ep.handle_table.set(0, child_stdio[0]);
-                    ep.handle_table.set(1, child_stdio[1]);
-                    ep.handle_table.set(2, child_stdio[2]);
-                    true
-                } else {
-                    false
-                }
-            });
-            if !stdio_attached {
-                close_stdio_entries(&mut child_stdio);
-                abort_suspended_child(child_pid);
-                return err_to_u64(SyscallError::Io);
-            }
-
-            let ob_id = crate::hal::without_interrupts(|| {
-                let s = scheduler::current_scheduler();
-                let lock = s.lock();
-                if let Some(ep) = lock.find_eprocess(child_pid) {
-                    ep.ob_id
-                } else {
-                    None
-                }
-            });
-            let actual_ob_id = match ob_id {
-                Some(id) => id,
-                None => {
+            let creator_token = crate::security::current_token();
+            let actual_ob_id = match crate::usermode::finalize_process(
+                child_pid,
+                user_token,
+                &args_buf,
+                Some(&mut child_stdio),
+                &creator_token,
+            ) {
+                Ok(id) => id,
+                Err(_) => {
+                    close_stdio_entries(&mut child_stdio);
                     abort_suspended_child(child_pid);
                     return err_to_u64(SyscallError::Io);
                 }
@@ -302,12 +263,13 @@ pub(super) fn dispatch(
                 crate::serial_println!("[OB_CREATE] child_pid={} ob_id={} obj_type={:?} native_id={}", child_pid, actual_ob_id, obj.map(|o| o.obj_type), obj.map(|o| o.native_id).unwrap_or(9999));
             }
 
-            if crate::object::ob_open_object(actual_ob_id, 0).is_err() {
+            let all_access = crate::security::acl::ACCESS_ALL;
+            if crate::object::ob_open_object(actual_ob_id, all_access).is_err() {
                 abort_suspended_child(child_pid);
                 return err_to_u64(SyscallError::Io);
             }
 
-            let entry = crate::handle::HandleEntry::ob_object(actual_ob_id, 0);
+            let entry = crate::handle::HandleEntry::ob_object(actual_ob_id, all_access);
             let fd = crate::hal::without_interrupts(|| {
                 let s = scheduler::current_scheduler();
                 let mut lock = s.lock();
@@ -324,7 +286,7 @@ pub(super) fn dispatch(
                 },
                 None => {
                     // Drop the handle reference taken above, then reap the
-                    // suspended child and its inherited handles/objects.
+                    // finalized suspended child and its handles/objects.
                     let _ = crate::object::ob_close_object(actual_ob_id);
                     abort_suspended_child(child_pid);
                     err_to_u64(SyscallError::NoMem)
@@ -368,7 +330,9 @@ pub(super) fn dispatch(
                 Err(_) => return err_to_u64(SyscallError::NoMem),
             };
             let _ = crate::object::namespace::ob_insert_object(&ns_path, ob_id);
-            let entry = crate::handle::HandleEntry::ob_object(ob_id, 0);
+            let entry = crate::handle::HandleEntry::ob_object(
+                ob_id, crate::security::acl::ACCESS_ALL,
+            );
             let fd = crate::hal::without_interrupts(|| {
                 let s = scheduler::current_scheduler();
                 let mut lock = s.lock();

@@ -435,10 +435,16 @@ impl ServiceManager {
             crate::usermode::CreateProcessError::NoMemory => SmError::OutOfMemory,
         })?;
 
+        // Publish the fully-initialized suspended process before activation:
+        // token/args/default stdio/SD and namespace must be complete first.
+        if crate::usermode::finalize_process_inherited(created.pid).is_err() {
+            let _ = crate::usermode::abort_process_creation(created.pid);
+            return Err(SmError::OutOfMemory);
+        }
         // The ObWait hand-off activates a Suspended child; services are not
         // spawned through ObWait, so publish the initial thread Ready now via
         // the shared activation path (single implementation).
-        crate::usermode::activate_process(created.pid);
+        let _ = crate::usermode::activate_process(created.pid);
 
         Ok(created.pid)
     }

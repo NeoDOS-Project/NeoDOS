@@ -153,6 +153,39 @@ traversal) MUST evaluate `SeAccessCheck` before acting. `security_id = 0` uses
 the safe default descriptor; it is never a bypass. New files receive an owner
 descriptor from the creating token.
 
+**INV-15. PROCESS PUBLICATION IS FINALIZED AND AUTHORIZED.**
+A process exists as `Initializing` with private kernel objects only; it MUST NOT be
+inserted into `\Process\<pid>`, become visible as a usable object, or execute
+before the final security token, argv, inherited standard streams and process
+SecurityDescriptor are installed. `ProcessActivate` and `ObWait` MUST refuse an
+`Initializing` target, MUST check the handle access mask AND revalidate the
+current DACL through `ob_check_access`, and MAY activate only a finalized
+`Suspended` process. Failed finalization/creation MUST roll back every acquired
+resource and reference.
+
+**INV-16. OB REFERENCES ARE RELEASED EXACTLY ONCE AT QUIESCENCE.**
+Scheduler-owned process/thread Ob references are owned until the single
+quiescent completion point (no CPU executes the pid and address-space teardown
+succeeded). Teardown/recycle retries MUST be idempotent (`Option::take`-style
+ownership transfer), MUST NOT remove/close refs twice, and MUST keep completion
+objects alive while valid user handles remain open. `thread_count == 0` alone
+is never process completion.
+
+**INV-17. KWAIT DEADLINES ARE IRQ-SAFE AND BOUNDED.**
+The deadline registry is fixed-size (no heap allocation in IRQ sweeps) and
+acquired with IRQ-safe synchronization at non-IRQ sites. The timer-IRQ sweep
+MUST use `try_lock` on scheduler then deadline registry and leave expired
+entries queued when contended (no blocking, no reinsertion), preserving
+generation ABA checks, exact cancellation and one terminal result per wait.
+Deadlines of terminated/reclaimed threads are cancelled. Lock order is
+`SCHEDULER -> WAIT_DEADLINES`.
+
+**INV-18. CUSTOM ASM RUST ENTRY STUBS CLEAR DF.**
+Every custom asm stub that calls Rust (timer, syscall, user-return, AP entry,
+probe helpers) MUST execute `cld` before entering Rust: compiler_builtins
+`memmove`/`memset` use `std`/`rep stos` assuming DF=0, and an IRQ taken while
+DF=1 corrupts its own stack.
+
 **INV-14. BOOT ABI IS SHARED, HEADER-VALIDATED AND VERSIONED SEPARATELY.**
 `BootInfo`, `FramebufferInfo`, their constants and layout assertions MUST live
 only in `libboot-abi`. `BootInfo` MUST start with the stable `BootHeader`

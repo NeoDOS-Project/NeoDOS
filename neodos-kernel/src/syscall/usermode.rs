@@ -27,6 +27,7 @@ static WAIT_PID: AtomicU32 = AtomicU32::new(0);
 core::arch::global_asm!(
     ".global execute_usermode_asm",
     "execute_usermode_asm:",
+    "cld",
     // Save exit context to per-CPU KPRCB via GS segment.
     // On entry: RDI = entry_point, RSI = stack_pointer, RDX = user_cs, RCX = user_ss
     // We need to save kernel RSP/RIP into KPRCB fields via GS.
@@ -264,9 +265,42 @@ pub fn create_process_from_ob_path(
     }
 }
 
+/// Install final token/args/stdio, attach the process DACL and publish the
+/// suspended process in `\Process\<pid>`. Caller must hold no scheduler lock.
+pub fn finalize_process(
+    pid: u32,
+    token_override: Option<crate::security::token::Token>,
+    args: &[u8; 256],
+    stdio: Option<&mut [crate::handle::HandleEntry; 3]>,
+    creator_token: &crate::security::token::Token,
+) -> Result<crate::object::ObId, crate::scheduler::lifecycle::FinalizeProcessError> {
+    crate::hal::without_interrupts(|| {
+        let s = crate::scheduler::current_scheduler();
+        let mut lock = s.lock();
+        lock.finalize_process_initialization(pid, token_override, args, stdio, creator_token)
+    })
+}
+
+/// Finalize a kernel/boot/Service-Manager process with its inherited token,
+/// empty argv, default standard streams and the current caller token as owner.
+pub fn finalize_process_inherited(pid: u32) -> Result<crate::object::ObId, crate::scheduler::lifecycle::FinalizeProcessError> {
+    let creator = crate::security::current_token();
+    finalize_process(pid, None, &[0u8; 256], None, &creator)
+}
+
+/// Roll back a process that failed before it could be published. Repeated or
+/// missing-PID calls are harmless; the normal reaper releases any deferred
+/// resources if the child was already running on another CPU.
+pub fn abort_process_creation(pid: u32) -> bool {
+    crate::hal::without_interrupts(|| {
+        let s = crate::scheduler::current_scheduler();
+        let mut lock = s.lock();
+        lock.kill_pid(pid)
+    })
+}
+
 /// Activate a process's initial thread (`Suspended -> Ready`). Idempotent.
-/// Returns `true` when a `Suspended` thread was published. This is the single
-/// activation entry point for callers that do not hold the scheduler lock.
+/// Returns `true` when a `Suspended` fully-initialized process was published.
 pub fn activate_process(pid: u32) -> bool {
     crate::hal::without_interrupts(|| {
         let s = crate::scheduler::current_scheduler();

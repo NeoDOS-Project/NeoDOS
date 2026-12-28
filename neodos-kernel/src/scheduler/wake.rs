@@ -1,5 +1,5 @@
 //! Scheduler wake paths — extracted from mod.rs
-use crate::scheduler::types::{ThreadState};
+use crate::scheduler::types::{ProcessState, ThreadState};
 use crate::scheduler::Scheduler;
 
 static FOREGROUND_CLEAR_HOOK: core::sync::atomic::AtomicUsize =
@@ -26,8 +26,11 @@ impl Scheduler {
         // A remote kill is not "exited" for waiters until the victim has left
         // every CPU and the reaper finalizes it (#945 D945-4). Normal exits set
         // thread_count=0 before notifying.
+        // Completion is an explicit quiescent state published only after
+        // teardown succeeded; thread_count==0 alone is NOT completion while
+        // the exiting CPU still executes the termination path.
         let dead = self.find_eprocess(pid).is_none_or(|ep| {
-            !ep.kill_pending && ep.thread_count == 0
+            ep.state == ProcessState::Quiescent && !ep.kill_pending
         });
         if !dead {
             return;

@@ -86,6 +86,12 @@ extern "C" fn stress_entry() -> ! {
             STRESS_PATH, 2, "\\", me, "ss-child",
         ) {
             Ok(c) => {
+                if crate::usermode::finalize_process_inherited(c.pid).is_err() {
+                    let _ = crate::usermode::abort_process_creation(c.pid);
+                    err += 1;
+                    crate::scheduler::diag::st_ev(crate::scheduler::diag::ST_CREATE_ERR, i, 0);
+                    continue;
+                }
                 crate::scheduler::diag::st_ev(crate::scheduler::diag::ST_CREATE_OK, i, c.pid);
                 ok += 1;
                 if i <= 20 || i % 8 == 0 {
@@ -96,7 +102,10 @@ extern "C" fn stress_entry() -> ! {
                 if MODE == Mode::CreateActivate {
                     let _ = ACTIVATED.fetch_add(1, Ordering::Relaxed);
                     crate::scheduler::diag::st_ev(crate::scheduler::diag::ST_ACTIVATE_BEGIN, i, c.pid);
-                    crate::usermode::activate_process(c.pid);
+                    let activated = crate::usermode::activate_process(c.pid);
+                    if !activated {
+                        crate::usermode::abort_process_creation(c.pid);
+                    }
                     crate::scheduler::diag::st_ev(crate::scheduler::diag::ST_ACTIVATE_OK, i, c.pid);
                 } else {
                     // Create-only: leave the child `Suspended` (never scheduled).

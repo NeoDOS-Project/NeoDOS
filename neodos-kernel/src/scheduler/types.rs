@@ -156,6 +156,28 @@ pub struct MmapRegion {
     pub file_size: u32,
 }
 
+/// Process lifecycle phase (protected by the scheduler lock).
+///
+/// `Initializing` marks a process whose kernel objects exist privately but
+/// whose final token, argv, standard streams and security descriptor have not
+/// yet been installed. It is never published in the `\Process\<pid>` namespace
+/// and cannot be activated. `Suspended` is fully initialized and waiting for
+/// an explicit `ProcessActivate`/`ObWait` hand-off. `Terminating` covers a
+/// forced/deferred kill whose execution quiescence is still being confirmed;
+/// `Quiescent` is published only after every CPU has stopped executing it;
+/// `Reclaimed` is the final slot-recycling state (slot gone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProcessState {
+    Initializing = 0,
+    Suspended = 1,
+    Runnable = 2,
+    Running = 3,
+    Terminating = 4,
+    Quiescent = 5,
+    Reclaimed = 6,
+}
+
 // ThreadState — F-03: waiting_for is now u64 full-width (no 16-bit truncation)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ThreadState {
@@ -318,6 +340,8 @@ pub struct Eprocess {
     pub mmap_next: u64,
     pub thread_count: u32,
     pub exit_code: i64,
+    /// Explicit process initialization/publication contract (scheduler lock).
+    pub state: ProcessState,
     /// True while a forced kill is waiting for the victim CPU(s) to leave the
     /// process before death becomes visible to waiters/Service Manager (#945).
     pub kill_pending: bool,

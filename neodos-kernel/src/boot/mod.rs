@@ -983,16 +983,20 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         }
     };
     crate::serial_println!("[INIT_DEBUG] after process create: pid={}", pid);
+    if crate::usermode::finalize_process_inherited(pid).is_err() {
+        let _ = crate::usermode::abort_process_creation(pid);
+        crate::console::dismiss_boot_splash();
+        println!("[!] Failed to finalize NeoInit process");
+        println!("[!] Ring 3 init process required. Halting.");
+        crate::hal::halt();
+    }
 
     crate::serial_println!("[BOOT_PROGRESS] NEOINIT_RING3");
 
         println!("[+] NeoInit PID {} entered at entry=0x{:x}", pid, entry);
         kinfo!(LogSubsys::Init, "[THREAD] NeoInit started (PID={})", pid);
 
-    // Mark NeoInit as Running so sm_start_auto_services doesn't spawn a duplicate
-    services::sm_mark_neoinit_running(pid);
-
-    // Mark NeoInit as Running so sm_start_auto_services doesn't spawn a duplicate
+    // Mark NeoInit as Running so sm_start_auto_services doesn't spawn a duplicate.
     services::sm_mark_neoinit_running(pid);
 
     // Start auto-start services (System/Auto start types in dependency order)

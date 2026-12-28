@@ -227,4 +227,131 @@ pub fn register() {
         p.state = ThreadState::Terminated;
         test_eq!(p.state, ThreadState::Terminated);
     });
+
+    test_case!("process_finalize_publication_and_activation_contract", {
+        use crate::scheduler::ProcessState;
+        use crate::scheduler::lifecycle::ProcessActivationOutcome;
+        let pid = 0xFFFF_FE80u32;
+        let mut sched = Scheduler::new();
+        let obj_id = crate::object::ob_create_object(
+            crate::object::ObType::Process, "test/eproc_final", pid as u64, 0, None,
+        ).unwrap();
+        let ob_id = crate::object::ob_create_object(
+            crate::object::ObType::Process, "test/proc_final", pid as u64, 0, None,
+        ).unwrap();
+        let ep_slot = sched.alloc_eprocess_slot().unwrap();
+        let mut ep = Eprocess::new_ring3(pid, 0, 2, "\\", 0, 0);
+        ep.user_slot = None;
+        ep.heap_base = 0;
+        ep.heap_break = 0;
+        ep.obj_id = Some(obj_id);
+        ep.ob_id = Some(ob_id);
+        ep.state = ProcessState::Initializing;
+        sched.eprocesses[ep_slot] = Some(ep);
+        add_test_thread(&mut sched, 0xFFFF_FE81, pid, 0x400000, PRIORITY_NORMAL, ThreadState::Suspended);
+
+        let ns_path = alloc::format!("\\Process\\{}", pid);
+        test_true!(crate::object::namespace::ob_lookup_path(&ns_path).is_err());
+        test_eq!(sched.process_activation_outcome(pid), ProcessActivationOutcome::NotReady);
+        test_eq!(sched.find_kthread(0xFFFF_FE81).unwrap().state, ThreadState::Suspended);
+
+        let admin = crate::security::token::Token::new_admin();
+        let user = crate::security::token::Token::new_user();
+        let user_sid = user.sid;
+        let args = [0x5Au8; 256];
+        let mut stdio = [
+            crate::handle::HandleEntry::stdin(),
+            crate::handle::HandleEntry::stdout(),
+            crate::handle::HandleEntry::stderr(),
+        ];
+        test_true!(sched.finalize_process_initialization(
+            pid, Some(user), &args, Some(&mut stdio), &admin,
+        ).is_ok());
+        test_eq!(crate::object::namespace::ob_lookup_path(&ns_path), Ok(ob_id));
+        test_eq!(sched.find_eprocess(pid).unwrap().state, ProcessState::Suspended);
+        test_eq!(sched.find_eprocess(pid).unwrap().token.sid, user_sid);
+        test_eq!(sched.find_eprocess(pid).unwrap().args, args);
+        test_eq!(stdio[0].is_open(), false); // transferred ownership marker
+        test_eq!(sched.process_activation_outcome(pid), ProcessActivationOutcome::Activated);
+        test_eq!(sched.find_kthread(0xFFFF_FE81).unwrap().state, ThreadState::Ready);
+        test_eq!(sched.process_activation_outcome(pid), ProcessActivationOutcome::AlreadyActive);
+        test_eq!(sched.find_eprocess(pid).unwrap().state, ProcessState::Runnable);
+        test_true!(sched.kill_pid(pid));
+        test_true!(crate::object::namespace::ob_lookup_path(&ns_path).is_err());
+    });
+
+    test_case!("process_ob_refs_released_exactly_once_with_handle", {
+        use crate::scheduler::ProcessState;
+        let pid = 0xFFFF_FE82u32;
+        let mut sched = Scheduler::new();
+        let ob_id = crate::object::ob_create_object(
+            crate::object::ObType::Process, "test/proc_ref", pid as u64, 0, None,
+        ).unwrap();
+        // Caller handle owns one reference; scheduler owns one.
+        crate::object::ob_open_object(ob_id, crate::security::acl::ACCESS_ALL).unwrap();
+        let ep_slot = sched.alloc_eprocess_slot().unwrap();
+        let mut ep = Eprocess::new_ring3(pid, 0, 2, "\\", 0, 0);
+        ep.user_slot = None;
+        ep.heap_base = 0;
+        ep.heap_break = 0;
+        ep.ob_id = Some(ob_id);
+        ep.state = ProcessState::Suspended;
+        sched.eprocesses[ep_slot] = Some(ep);
+        add_test_thread(&mut sched, 0xFFFF_FE83, pid, 0x400000, PRIORITY_NORMAL, ThreadState::Ready);
+        crate::object::namespace::ob_insert_object(
+            &alloc::format!("\\Process\\{}", pid), ob_id,
+        ).unwrap();
+        let (u0, _) = crate::object::ob_refcount_stats();
+        test_true!(sched.kill_pid(pid));
+        // Scheduler released its ref once; the parent handle keeps the object
+        // and its completion state alive (no premature destruction).
+        let after_kill = crate::object::ob_lookup(ob_id).expect("handle keeps Ob alive");
+        test_eq!(after_kill.refcount, 1);
+        test_true!(crate::object::namespace::ob_lookup_path(
+            &alloc::format!("\\Process\\{}", pid)).is_err());
+        // Repeated kill is a safe no-op and does not decrement again.
+        test_true!(!sched.kill_pid(pid));
+        test_eq!(crate::object::ob_lookup(ob_id).unwrap().refcount, 1);
+        let (u1, under1) = crate::object::ob_refcount_stats();
+        test_eq!(u0, u1);
+        test_eq!(under1, 0);
+        let _ = crate::object::ob_close_object(ob_id);
+        test_true!(crate::object::ob_lookup(ob_id).is_none());
+    });
+
+    test_case!("failed_recycle_preserves_refs_and_namespace_then_retries", {
+        use crate::scheduler::ProcessState;
+        let pid = 0xFFFF_FE84u32;
+        let mut sched = Scheduler::new();
+        let ob_id = crate::object::ob_create_object(
+            crate::object::ObType::Process, "test/proc_retry", pid as u64, 0, None,
+        ).unwrap();
+        crate::object::ob_open_object(ob_id, crate::security::acl::ACCESS_ALL).unwrap();
+        let ns_path = alloc::format!("\\Process\\{}", pid);
+        crate::object::namespace::ob_insert_object(&ns_path, ob_id).unwrap();
+        let ep_slot = sched.alloc_eprocess_slot().unwrap();
+        let mut ep = Eprocess::new_ring3(pid, 0, 2, "\\", 0, 0);
+        ep.user_slot = None;
+        ep.heap_base = 0;
+        ep.heap_break = 0;
+        ep.ob_id = Some(ob_id);
+        ep.state = ProcessState::Quiescent;
+        ep.thread_count = 0;
+        ep.address_space.root = 0x2000; // nonzero unregistered root -> preflight fails
+        sched.eprocesses[ep_slot] = Some(ep);
+        add_test_thread(&mut sched, 0xFFFF_FE85, pid, 0x400000, PRIORITY_NORMAL, ThreadState::Terminated);
+        test_true!(!sched.recycle_terminated(pid));
+        test_true!(crate::object::ob_lookup(ob_id).is_some());
+        test_eq!(crate::object::ob_lookup(ob_id).unwrap().refcount, 2);
+        test_eq!(crate::object::namespace::ob_lookup_path(&ns_path), Ok(ob_id));
+        if let Some(ep) = sched.find_eprocess_mut(pid) {
+            ep.address_space.root = 0;
+        }
+        test_true!(sched.recycle_terminated(pid));
+        test_true!(crate::object::namespace::ob_lookup_path(&ns_path).is_err());
+        test_eq!(crate::object::ob_lookup(ob_id).unwrap().refcount, 1);
+        let _ = crate::object::ob_close_object(ob_id);
+        test_true!(crate::object::ob_lookup(ob_id).is_none());
+    });
+
 }

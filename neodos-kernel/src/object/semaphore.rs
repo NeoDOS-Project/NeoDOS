@@ -56,18 +56,11 @@ impl SemaphoreManager {
         }
         if let Some(s) = self.semaphores.get_mut(sem_id as usize) {
             let was_zero = s.count == 0;
-            s.count = (s.count + release_count).min(s.max_count);
+            s.count = s.count.saturating_add(release_count).min(s.max_count);
             let permits = if was_zero && s.count > 0 { s.count as u32 } else { 0 };
             return (true, permits);
         }
         (false, 0)
-    }
-
-    /// Consume permits transferred to woken waiters.
-    pub fn consume_woken(&mut self, sem_id: u32, woken: u32) {
-        if let Some(s) = self.semaphores.get_mut(sem_id as usize) {
-            s.count = s.count.saturating_sub(woken as i32).max(0);
-        }
     }
 
     /// State-only release kept for local unit tests (no scheduler wakeups).
@@ -123,20 +116,102 @@ pub fn free_semaphore(sem_id: u32) {
     with_semaphore(|m| m.free(sem_id));
 }
 
-pub fn release_semaphore(sem_id: u32, release_count: i32) -> bool {
-    let (ok, permits) = with_semaphore(|m| m.release_prepare(sem_id, release_count));
-    if !ok || permits == 0 {
-        return ok;
-    }
-    let woken = kwait::kwait_wake_n(&WaitReason::Semaphore { sem_id }, permits);
-    if woken > 0 {
-        with_semaphore(|m| m.consume_woken(sem_id, woken));
-    }
-    ok
+/// Outcome of an atomic semaphore wait attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemaphoreWaitOutcome {
+    /// A permit was reserved and consumed; caller returns success immediately.
+    Acquired,
+    /// No permit was available; caller is now Blocked on the semaphore wait.
+    Blocked,
+    /// Semaphore no longer exists.
+    Missing,
 }
 
-pub fn try_wait_semaphore(sem_id: u32) -> bool {
-    with_semaphore(|m| m.wait_decrement(sem_id))
+/// Atomically check/decrement the semaphore count and, if a permit is not
+/// available, publish the current thread Blocked while holding the scheduler
+/// lock. Release publishes permits under the same scheduler lock, so a permit
+/// can never be lost between a waiter's check and its block, and one permit
+/// can satisfy at most one waiter.
+pub fn wait_semaphore_atomic(
+    sem_id: u32,
+    deadline_tsc: u64,
+    timeout_result: u64,
+) -> SemaphoreWaitOutcome {
+    use crate::hal::irql::{raise_irql, lower_irql, DISPATCH_LEVEL};
+    let magic = WaitReason::Semaphore { sem_id }.encode_magic();
+    let old_irql = unsafe { raise_irql(DISPATCH_LEVEL) };
+    let mut sched = crate::scheduler::current_scheduler().lock();
+    let exists = with_semaphore(|m| m.is_used(sem_id));
+    if !exists {
+        drop(sched);
+        unsafe { lower_irql(old_irql) };
+        return SemaphoreWaitOutcome::Missing;
+    }
+    if with_semaphore(|m| m.wait_decrement(sem_id)) {
+        drop(sched);
+        unsafe { lower_irql(old_irql) };
+        return SemaphoreWaitOutcome::Acquired;
+    }
+    let mut blocked = false;
+    if let Some(k) = sched.current_kthread_mut() {
+        if k.state != crate::scheduler::ThreadState::Terminated {
+            let generation = crate::kwait::prepare_waiter(k, timeout_result, deadline_tsc);
+            crate::kwait::arm_waiter_deadline_gen(magic, k.tid, generation, deadline_tsc);
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            k.state = crate::scheduler::ThreadState::Blocked { waiting_for: magic };
+            k.waiting_for = Some(magic);
+            blocked = true;
+        }
+    }
+    if blocked {
+        crate::scheduler::request_resched();
+    }
+    drop(sched);
+    unsafe { lower_irql(old_irql) };
+    if blocked { SemaphoreWaitOutcome::Blocked } else { SemaphoreWaitOutcome::Acquired }
+}
+
+/// Release permits under the scheduler lock so publication, waiter
+/// reservation and transfer are one atomic step with respect to every waiter.
+pub fn release_semaphore(sem_id: u32, release_count: i32) -> bool {
+    use crate::hal::irql::{raise_irql, lower_irql, DISPATCH_LEVEL};
+    if release_count <= 0 {
+        return false;
+    }
+    let old_irql = unsafe { raise_irql(DISPATCH_LEVEL) };
+    let mut sched = crate::scheduler::current_scheduler().lock();
+    let _order = crate::lock_order::Guard::new(crate::lock_order::SEMAPHORE_MANAGER);
+    let mut mgr = SEMAPHORE_MANAGER.lock();
+    let available = match mgr.semaphores.get_mut(sem_id as usize) {
+        Some(s) => {
+            s.count = s.count.saturating_add(release_count).min(s.max_count);
+            s.count
+        }
+        None => {
+            drop(mgr);
+            drop(_order);
+            drop(sched);
+            unsafe { lower_irql(old_irql) };
+            return false;
+        }
+    };
+    if available > 0 {
+        let woken = kwait::wake_waiters_n_locked(
+            &mut sched,
+            &WaitReason::Semaphore { sem_id },
+            Some(available as u32),
+        );
+        if woken > 0 {
+            if let Some(s) = mgr.semaphores.get_mut(sem_id as usize) {
+                s.count = s.count.saturating_sub(woken as i32).max(0);
+            }
+        }
+    }
+    drop(mgr);
+    drop(_order);
+    drop(sched);
+    unsafe { lower_irql(old_irql) };
+    true
 }
 
 pub fn get_semaphore_count(sem_id: u32) -> i32 {
@@ -232,4 +307,56 @@ pub fn register_semaphore_tests() {
         test_true!(!mgr.wait_decrement(id));
         mgr.free(id);
     });
+
+    test_case!("semaphore_atomic_wait_timeout_preserves_permit", {
+        // Boot thread blocks on an empty semaphore with a far deadline.
+        let sem_id = alloc_semaphore(0xFFFF_FE70, 0, 2).unwrap();
+        let orig = crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            let saved_tid = s.current_tid;
+            s.current_tid = crate::scheduler::BOOT_TID;
+            let k = s.kthreads[0].as_mut().unwrap();
+            let saved = (k.state, k.waiting_for, k.wait_generation,
+                k.timed_out.load(core::sync::atomic::Ordering::Relaxed),
+                k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed));
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            k.state = crate::scheduler::ThreadState::Running;
+            k.waiting_for = None;
+            (saved, saved_tid)
+        });
+        let far = crate::hal::rdtsc().saturating_add(1_000_000_000_000_000);
+        test_eq!(
+            wait_semaphore_atomic(sem_id, far, 0xFFFF_FFFF_FFFF_FFEF),
+            SemaphoreWaitOutcome::Blocked,
+        );
+        let blocked = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler().lock();
+            let k = s.kthreads[0].as_ref().unwrap();
+            (k.state, k.waiting_for)
+        });
+        let magic = WaitReason::Semaphore { sem_id }.encode_magic();
+        test_eq!(blocked.0, crate::scheduler::ThreadState::Blocked { waiting_for: magic });
+        test_eq!(blocked.1, Some(magic));
+        // Timeout cancels the wait without consuming a permit.
+        test_true!(crate::kwait::deadline_tick(far) >= 1);
+        test_true!(release_semaphore(sem_id, 1));
+        test_eq!(get_semaphore_count(sem_id), 1);
+        // A fresh atomic wait consumes the preserved permit immediately.
+        test_eq!(wait_semaphore_atomic(sem_id, 0, 0), SemaphoreWaitOutcome::Acquired);
+        test_eq!(get_semaphore_count(sem_id), 0);
+        crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            let k = s.kthreads[0].as_mut().unwrap();
+            k.state = orig.0.0;
+            k.waiting_for = orig.0.1;
+            k.wait_generation = orig.0.2;
+            k.timed_out.store(orig.0.3, core::sync::atomic::Ordering::Relaxed);
+            k.wait_timeout_result.store(orig.0.4, core::sync::atomic::Ordering::Relaxed);
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            s.current_tid = orig.1;
+        });
+        crate::kwait::cancel_deadlines_for_tid(crate::scheduler::BOOT_TID);
+        free_semaphore(sem_id);
+    });
+
 }

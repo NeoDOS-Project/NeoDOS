@@ -40,6 +40,20 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
         Some(o) => o,
         None => return err_to_u64(SyscallError::BadF),
     };
+    // Process/Thread waits require a read-capable handle and a live DACL grant;
+    // automatic process activation additionally requires ACCESS_WRITE below.
+    if matches!(obj.obj_type, crate::object::ObType::Process | crate::object::ObType::Thread) {
+        let token = crate::security::current_token();
+        if entry.access & crate::security::acl::ACCESS_READ == 0
+            || !crate::object::ob_check_access(
+                entry.object_id,
+                &token,
+                crate::security::acl::ACCESS_READ,
+            )
+        {
+            return err_to_u64(SyscallError::Acces);
+        }
+    }
 
     let reason = match obj.obj_type {
         crate::object::ObType::Process => {
@@ -72,9 +86,6 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
         }
         crate::object::ObType::Semaphore => {
             let sem_id = obj.native_id as u32;
-            if crate::object::semaphore::try_wait_semaphore(sem_id) {
-                return 0;
-            }
             crate::kwait::WaitReason::Semaphore { sem_id }
         }
         crate::object::ObType::Thread => {
@@ -113,6 +124,21 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
     let timeout_result = err_to_u64(SyscallError::Timeout);
     let magic = reason.encode_magic();
 
+    // Semaphores use an atomic check-and-block path under the scheduler lock
+    // (canonical SCHEDULER -> SEMAPHORE_MANAGER order) so a release/waiter
+    // registration race can never lose a permit or satisfy two waiters.
+    if obj.obj_type == crate::object::ObType::Semaphore {
+        let sem_id = obj.native_id as u32;
+        return match crate::object::semaphore::wait_semaphore_atomic(
+            sem_id, deadline, timeout_result,
+        ) {
+            crate::object::semaphore::SemaphoreWaitOutcome::Acquired
+            | crate::object::semaphore::SemaphoreWaitOutcome::Blocked => 0,
+            crate::object::semaphore::SemaphoreWaitOutcome::Missing =>
+                err_to_u64(SyscallError::BadF),
+        };
+    }
+
     // Process and Thread waits need an atomic check-and-block so an object
     // that becomes signaled (or is already terminated) between the readiness
     // check and the block can never leave the waiter sleeping forever.
@@ -121,24 +147,54 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
         if pid == 0 {
             return err_to_u64(SyscallError::Inval);
         }
+        let token = crate::security::current_token();
+        let may_activate = entry.access & crate::security::acl::ACCESS_WRITE
+            == crate::security::acl::ACCESS_WRITE
+            && crate::object::ob_check_access(
+                entry.object_id,
+                &token,
+                crate::security::acl::ACCESS_WRITE,
+            );
+        let mut wait_err: Option<SyscallError> = None;
         crate::hal::without_interrupts(|| {
             let s = crate::scheduler::current_scheduler();
             let mut lock = s.lock();
+            let phase = lock.find_eprocess(pid).map(|ep| ep.state);
+            // Completion requires explicit quiescence (state Quiescent or a
+            // reclaimed/missing EPROCESS), never thread_count==0 alone.
             let dead = lock
                 .find_eprocess(pid)
-                .is_none_or(|ep| ep.thread_count == 0);
+                .is_none_or(|ep| ep.state == crate::scheduler::ProcessState::Quiescent);
             if dead {
                 drop(lock);
                 crate::scheduler::cleanup_terminated_process(pid);
                 return;
             }
-            // ObCreate leaves new processes Suspended until their inherited
-            // handles are installed. ObWait is the hand-off point: activate
-            // the child before blocking the parent.
-            let activated = lock.activate_suspended_process(pid);
-            if activated {
-                kdebug!(LogSubsys::Object, "activated child pid={} before blocking parent pid={}",
-                    pid, lock.current_pid());
+            match phase {
+                // A half-initialized process must never be waited on/activated.
+                Some(crate::scheduler::ProcessState::Initializing) => {
+                    wait_err = Some(SyscallError::Inval);
+                    return;
+                }
+                // Automatic hand-off through ObWait is an activation: require
+                // write access and a live DACL grant. Read-only waiters may
+                // still wait once the creator has activated it.
+                Some(crate::scheduler::ProcessState::Suspended) if !may_activate => {
+                    wait_err = Some(SyscallError::Acces);
+                    return;
+                }
+                Some(crate::scheduler::ProcessState::Suspended) => {
+                    let outcome = lock.process_activation_outcome(pid);
+                    if outcome == crate::scheduler::lifecycle::ProcessActivationOutcome::NotReady {
+                        wait_err = Some(SyscallError::Inval);
+                        return;
+                    }
+                    if outcome == crate::scheduler::lifecycle::ProcessActivationOutcome::Activated {
+                        kdebug!(LogSubsys::Object, "activated child pid={} before blocking parent pid={}",
+                            pid, lock.current_pid());
+                    }
+                }
+                _ => {}
             }
             // NOTE: the foreground process is *not* inferred from the wait.
             // `neoinit` also waits on `neoshell`, so doing so made Ctrl+C at a
@@ -160,6 +216,9 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
             }
             crate::syscall::set_need_resched();
         });
+        if let Some(e) = wait_err {
+            return err_to_u64(e);
+        }
         return 0;
     }
 
@@ -216,6 +275,20 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
         }
         crate::kwait::WaitReason::PipeWrite { pipe_id } => {
             if matches!(crate::object::pipe::pipe_peek_write_ready(pipe_id as u8), Some(true)) {
+                crate::kwait::kwait_wake(&reason);
+            }
+        }
+        crate::kwait::WaitReason::SocketRead { socket_id }
+        | crate::kwait::WaitReason::SocketConnect { socket_id }
+        | crate::kwait::WaitReason::SocketAccept { socket_id } => {
+            // Same check-then-block race as pipes: if readiness arrived
+            // between the first probe and publishing Blocked, self-wake now.
+            if matches!(crate::net::socket::socket_wait_reason(socket_id), Ok(None)) {
+                crate::kwait::kwait_wake(&reason);
+            }
+        }
+        crate::kwait::WaitReason::SocketWrite { socket_id } => {
+            if matches!(crate::net::socket::socket_write_wait_reason(socket_id), Ok(None)) {
                 crate::kwait::kwait_wake(&reason);
             }
         }
@@ -490,6 +563,7 @@ pub fn register_ob_wait_tests() {
             let mut lock = s.lock();
             if let Some(ep) = lock.find_eprocess_mut(pid) {
                 ep.thread_count = 0;
+                ep.state = crate::scheduler::ProcessState::Quiescent;
             }
             lock.wake_waiters(pid);
         });

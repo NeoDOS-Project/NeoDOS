@@ -19,7 +19,7 @@ pub mod snapshot;
 pub mod accounting;
 pub mod diag;
 
-pub use types::{Kthread, Eprocess, ThreadState, MmapRegion, KernelName, NAME_MAX, KERNEL_STACK_SIZE, IDLE_STACK_SIZE, IDLE_TIME_SLICE, PRIORITY_HIGH, PRIORITY_ABOVE_NORMAL, PRIORITY_NORMAL, PRIORITY_IDLE, PRIORITY_COUNT, TIME_SLICES, BOOT_TID, IDLE_TID, AGING_INTERVAL_TICKS, MAX_STARVATION_TICKS, TEB_SIZE, STACK_CANARY, WAIT_RESULT_NONE};
+pub use types::{Kthread, Eprocess, ThreadState, ProcessState, MmapRegion, KernelName, NAME_MAX, KERNEL_STACK_SIZE, IDLE_STACK_SIZE, IDLE_TIME_SLICE, PRIORITY_HIGH, PRIORITY_ABOVE_NORMAL, PRIORITY_NORMAL, PRIORITY_IDLE, PRIORITY_COUNT, TIME_SLICES, BOOT_TID, IDLE_TID, AGING_INTERVAL_TICKS, MAX_STARVATION_TICKS, TEB_SIZE, STACK_CANARY, WAIT_RESULT_NONE};
 pub use stack::{AlignedKStack, check_kernel_stack_canary, check_kernel_stack_canary_sized, kernel_stack_canary_addr, spawn_net_kthread, init_ring3_frame};
 pub use schedule::{sched_forensic_enable, sched_forensic_verbose_enable, sched_forensic_verbose};
 pub use snapshot::{
@@ -252,6 +252,14 @@ use spin::Mutex;
 use lazy_static::lazy_static;
 use crate::log::LogSubsys;
 
+/// Panic-safe scheduler identity snapshot (see `Scheduler::panic_snapshot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PanicSnapshot {
+    pub current_tid: u32,
+    pub current_pid: u32,
+    pub thread_state: u8,
+}
+
 pub struct Scheduler {
     pub eprocesses: Vec<Option<Eprocess>>,
     pub kthreads: Vec<Option<Box<Kthread>>>,
@@ -425,6 +433,17 @@ impl Scheduler {
     }
 
     /// F-01: per-CPU view of current PID.
+    /// Allocation-free, non-panicking snapshot for the panic path. Reads only
+    /// fields protected by the already-held scheduler lock and never goes
+    /// through KPRCB validation / fallback panics.
+    pub fn panic_snapshot(&self) -> PanicSnapshot {
+        let tid = self.current_tid;
+        match self.find_kthread(tid) {
+            Some(k) => PanicSnapshot { current_tid: tid, current_pid: k.pid, thread_state: k.state.to_u8() },
+            None => PanicSnapshot { current_tid: tid, current_pid: 0, thread_state: 0 },
+        }
+    }
+
     pub fn current_pid(&self) -> u32 {
         self.current_pid_checked("current_pid")
     }
@@ -618,34 +637,25 @@ impl Scheduler {
 
 }
 
-/// True once the lazy scheduler singleton has completed construction. The
-/// panic path checks this before touching `SCHEDULER` so an early-boot panic
-/// never triggers lazy initialization (which allocates) from the panic handler.
-static SCHEDULER_READY: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+/// Explicit one-time scheduler singleton.
+///
+/// `spin::Once` publishes the value only after `Scheduler::new()` has returned
+/// and the `Once` status is `Complete`; `get()` never initializes and never
+/// blocks. The panic path uses `get()` + `try_lock()` so it can neither trigger
+/// lazy allocation nor spin behind an in-progress initializer on another CPU.
+static SCHEDULER: spin::Once<Mutex<Scheduler>> = spin::Once::new();
 
-lazy_static! {
-    static ref SCHEDULER: Mutex<Scheduler> = {
-        let sched = Mutex::new(Scheduler::new());
-        SCHEDULER_READY.store(true, Ordering::Release);
-        sched
-    };
-}
-
-/// Whether the scheduler singleton is already constructed. Allocation-free and
-/// safe to call before subsystem initialization in panic/early-boot paths.
+/// Whether the scheduler singleton is already completely constructed.
+/// Allocation-free, non-blocking and safe in panic/early-boot paths.
 pub fn is_initialized() -> bool {
-    SCHEDULER_READY.load(Ordering::Acquire)
+    SCHEDULER.get().is_some()
 }
 
 /// Best-effort scheduler lock for panic/forensic paths: never triggers lazy
 /// initialization and only uses `try_lock` so it cannot deadlock on another
 /// CPU holding the scheduler lock.
 pub fn try_lock_for_panic() -> Option<spin::MutexGuard<'static, Scheduler, spin::relax::Spin>> {
-    if !is_initialized() {
-        return None;
-    }
-    current_scheduler().try_lock()
+    SCHEDULER.get()?.try_lock()
 }
 
 /// True when any live process holds an open handle on `drive`.
@@ -660,7 +670,7 @@ pub fn drive_has_open_handles(drive: u8) -> bool {
 }
 
 pub fn current_scheduler() -> &'static Mutex<Scheduler> {
-    &SCHEDULER
+    SCHEDULER.call_once(|| Mutex::new(Scheduler::new()))
 }
 
 // ── SMP test isolation ──
@@ -716,7 +726,7 @@ pub fn sync_bsp_identity() {
 /// per-CPU runqueue's TIDs. Read-only, used by Ctrl+Alt+V / syscall 99 to
 /// localize a consumer that never wakes. No scheduler behavior change.
 pub fn sched_dump() {
-    let s = SCHEDULER.lock();
+    let s = current_scheduler().lock();
     crate::serial_println!("[SCHED_DUMP] current_tid={} next_tid={} schedule_count={}",
         s.current_tid, s.next_tid, s.schedule_count);
     for k_opt in s.kthreads.iter() {
@@ -815,8 +825,13 @@ pub fn cleanup_terminated_process(pid: u32) {
             // F-02-B: the pid still has a thread executing on some CPU (SMP).
             // Do not drop its kernel stack now; defer reclaim to the reaper.
             crate::scheduler::lifecycle::defer_reap_with_scheduler(&mut *sched, pid);
-        } else {
-            sched.recycle_terminated(pid);
+        } else if sched.recycle_terminated(pid) {
+            // Direct recycle succeeded: remove the queued obligation so the
+            // reaper does not count a valid reclamation as a stale zombie.
+            crate::scheduler::lifecycle::zombie_remove_recycled(pid);
+        } else if sched.find_eprocess(pid).is_some() {
+            // Failed (active root): keep an explicit retry obligation.
+            crate::scheduler::lifecycle::defer_reap_with_scheduler(&mut *sched, pid);
         }
     }
     unsafe { crate::hal::irql::lower_irql(old_irql) };
@@ -825,7 +840,7 @@ pub fn cleanup_terminated_process(pid: u32) {
 /// Get current thread's EPROCESS CWD.
 pub fn get_current_cwd() -> (u8, String) {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let lock = SCHEDULER.lock();
+    let lock = current_scheduler().lock();
     let result = if let Some(ep) = lock.current_eprocess() {
         (ep.cwd_drive, ep.cwd_path.clone())
     } else {
@@ -843,7 +858,7 @@ pub fn set_current_cwd(drive: u8, path: &str) {
 
 pub fn set_cwd_for_pid(pid: u32, drive: u8, path: &str) -> bool {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let mut lock = SCHEDULER.lock();
+    let mut lock = current_scheduler().lock();
     let result = if let Some(ep) = lock.find_eprocess_mut(pid) {
         ep.cwd_drive = drive;
         ep.cwd_path = path.to_string();
@@ -858,7 +873,7 @@ pub fn set_cwd_for_pid(pid: u32, drive: u8, path: &str) -> bool {
 
 pub fn current_process_heap_range() -> (u64, u64) {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let lock = SCHEDULER.lock();
+    let lock = current_scheduler().lock();
     let result = if let Some(ep) = lock.current_eprocess() {
         (ep.heap_base, ep.heap_break)
     } else {
@@ -871,7 +886,7 @@ pub fn current_process_heap_range() -> (u64, u64) {
 
 pub fn current_vt_num() -> u8 {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let lock = SCHEDULER.lock();
+    let lock = current_scheduler().lock();
     let result = if let Some(ep) = lock.current_eprocess() { ep.vt_num } else { 0 };
     drop(lock);
     unsafe { crate::hal::irql::lower_irql(old_irql) };
@@ -880,7 +895,7 @@ pub fn current_vt_num() -> u8 {
 
 pub fn set_current_heap_break(new_break: u64) {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let mut lock = SCHEDULER.lock();
+    let mut lock = current_scheduler().lock();
     if let Some(ep) = lock.current_eprocess_mut() {
         ep.heap_break = new_break;
     }
@@ -890,7 +905,7 @@ pub fn set_current_heap_break(new_break: u64) {
 
 pub fn current_process_mmap_regions() -> Vec<MmapRegion> {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let lock = SCHEDULER.lock();
+    let lock = current_scheduler().lock();
     let result = if let Some(ep) = lock.current_eprocess() {
         ep.mmap_regions.clone()
     } else {
@@ -903,7 +918,7 @@ pub fn current_process_mmap_regions() -> Vec<MmapRegion> {
 
 pub fn add_current_mmap_region(region: MmapRegion) -> Option<u64> {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let mut lock = SCHEDULER.lock();
+    let mut lock = current_scheduler().lock();
     let _mem_guard = crate::syscall::util::USER_MEMORY_LOCK.lock();
     let result = if let Some(ep) = lock.current_eprocess_mut() {
         // #763: the scheduler owns base assignment; a caller-supplied base of 0
@@ -920,7 +935,7 @@ pub fn add_current_mmap_region(region: MmapRegion) -> Option<u64> {
 
 pub fn remove_current_mmap_region(base: u64) -> Option<MmapRegion> {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let mut lock = SCHEDULER.lock();
+    let mut lock = current_scheduler().lock();
     let _mem_guard = crate::syscall::util::USER_MEMORY_LOCK.lock();
     let result = if let Some(ep) = lock.current_eprocess_mut() {
         ep.mmap_remove(base)
@@ -942,14 +957,14 @@ pub fn current_teb_base() -> u64 {
     // F-01: try per-CPU first
     if let Some(tid) = crate::arch::x64::cpu_local::try_per_cpu_tid() {
         let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-        let lock = SCHEDULER.lock();
+        let lock = current_scheduler().lock();
         let result = lock.find_kthread(tid).map(|k| k.teb_base).unwrap_or(0);
         drop(lock);
         unsafe { crate::hal::irql::lower_irql(old_irql) };
         if result != 0 { return result; }
     }
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let lock = SCHEDULER.lock();
+    let lock = current_scheduler().lock();
     let result = lock.find_kthread(lock.current_tid).map(|k| k.teb_base).unwrap_or(0);
     drop(lock);
     unsafe { crate::hal::irql::lower_irql(old_irql) };
@@ -962,8 +977,11 @@ pub fn current_pid() -> u32 {
     if let Some(pid) = crate::arch::x64::cpu_local::try_per_cpu_pid() {
         return pid;
     }
+    if !is_initialized() {
+        return 0;
+    }
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let lock = SCHEDULER.lock();
+    let lock = current_scheduler().lock();
     let result = lock.current_pid();
     drop(lock);
     unsafe { crate::hal::irql::lower_irql(old_irql) };
@@ -974,8 +992,11 @@ pub fn current_tid() -> u32 {
     if let Some(tid) = crate::arch::x64::cpu_local::try_per_cpu_tid() {
         return tid;
     }
+    if !is_initialized() {
+        return 0;
+    }
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let result = SCHEDULER.lock().current_tid;
+    let result = current_scheduler().lock().current_tid;
     unsafe { crate::hal::irql::lower_irql(old_irql) };
     result
 }

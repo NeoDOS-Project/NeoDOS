@@ -163,7 +163,7 @@ pub fn prepare_waiter(k: &mut Kthread, timeout_result: u64, deadline_tsc: u64) -
     use core::sync::atomic::Ordering;
     // Drop any stale deadline left by a previous wait of this thread. Called
     // under the scheduler lock (lock order: SCHEDULER -> WAIT_DEADLINES).
-    WAIT_DEADLINES.lock().retain(|(_, tid, _, _)| *tid != k.tid);
+    WAIT_DEADLINES.lock().retain(|e| e.tid != k.tid);
     k.wait_generation = k.wait_generation.wrapping_add(1);
     if k.wait_generation == 0 {
         k.wait_generation = 1;
@@ -228,11 +228,13 @@ pub fn kwait_block_with_deadline_status(
 /// Wake up to `max_waiters` threads blocked on `reason` and return how many
 /// were actually woken.  Used by counting objects (semaphores) so one release
 /// cannot wake every waiter (#957).
-fn wake_waiters(reason: &WaitReason, max_waiters: Option<u32>) -> u32 {
+pub fn wake_waiters_n_locked(
+    scheduler: &mut crate::scheduler::Scheduler,
+    reason: &WaitReason,
+    max_waiters: Option<u32>,
+) -> u32 {
     let magic = reason.encode_magic();
     let mut woken = 0u32;
-    let old_irql = unsafe { irql::raise_irql(DISPATCH_LEVEL) };
-    let mut scheduler = scheduler::current_scheduler().lock();
     for k in scheduler.kthreads.iter_mut().flatten() {
         if max_waiters.is_some_and(|limit| woken >= limit) {
             break;
@@ -256,19 +258,16 @@ fn wake_waiters(reason: &WaitReason, max_waiters: Option<u32>) -> u32 {
             woken += 1;
         }
     }
-    drop(scheduler);
-    unsafe { irql::lower_irql(old_irql) };
     woken
 }
 
-/// Wake up to `max_waiters` threads blocked on `reason` and return how many
-/// were actually woken.  Used by counting objects (semaphores) so one release
-/// cannot wake every waiter (#957).
-pub fn kwait_wake_n(reason: &WaitReason, max_waiters: u32) -> u32 {
-    if max_waiters == 0 {
-        return 0;
-    }
-    wake_waiters(reason, Some(max_waiters))
+fn wake_waiters(reason: &WaitReason, max_waiters: Option<u32>) -> u32 {
+    let old_irql = unsafe { irql::raise_irql(DISPATCH_LEVEL) };
+    let mut scheduler = scheduler::current_scheduler().lock();
+    let woken = wake_waiters_n_locked(&mut scheduler, reason, max_waiters);
+    drop(scheduler);
+    unsafe { irql::lower_irql(old_irql) };
+    woken
 }
 
 /// Wake ALL threads blocked on a specific wait reason.
@@ -278,31 +277,14 @@ pub fn kwait_wake(reason: &WaitReason) {
     let _ = wake_waiters(reason, None);
 }
 
-/// Wake the waiters of `reason` because their finite deadline expired, marking
-/// them as timed out so the return hook can deliver the staged timeout value.
-/// `generation` must match the waiter's current wait; stale deadlines are
-/// ignored (no ABA wake of a later wait on the same magic/tid).
-/// Returns false only when `try_only` could not acquire the scheduler lock;
-/// the caller must then re-register the expired entry for the next sweep.
-fn kwait_wake_timed_out(
+/// Wake one waiter under the scheduler lock (deadline expiry path).
+fn wake_timed_out_locked(
+    scheduler: &mut crate::scheduler::Scheduler,
     reason: &WaitReason,
     tid: Option<u32>,
     generation: u64,
-    try_only: bool,
-) -> bool {
+) {
     let magic = reason.encode_magic();
-    let old_irql = unsafe { irql::raise_irql(DISPATCH_LEVEL) };
-    let mut scheduler = if try_only {
-        match scheduler::current_scheduler().try_lock() {
-            Some(lock) => lock,
-            None => {
-                unsafe { irql::lower_irql(old_irql) };
-                return false;
-            }
-        }
-    } else {
-        scheduler::current_scheduler().lock()
-    };
     for k in scheduler.kthreads.iter_mut().flatten() {
         if k.state == ThreadState::Terminated {
             continue;
@@ -315,14 +297,102 @@ fn kwait_wake_timed_out(
         if k.waiting_for == Some(magic) && matches!(k.state, ThreadState::Blocked { .. }) {
             k.timed_out.store(true, core::sync::atomic::Ordering::Release);
             k.waiting_for = None;
-            scheduler::Scheduler::make_thread_ready(k);
+            crate::scheduler::Scheduler::make_thread_ready(k);
             crate::scheduler::request_resched();
         }
     }
+}
+
+/// Wake the waiters of `reason` because their finite deadline expired, marking
+/// them as timed out so the return hook can deliver the staged timeout value.
+/// Kept for deterministic tests; production sweeps call `wake_timed_out_locked`
+/// while already holding the scheduler lock (canonical SCHEDULER ->
+/// WAIT_DEADLINES order).
+fn kwait_wake_timed_out(
+    reason: &WaitReason,
+    tid: Option<u32>,
+    generation: u64,
+    try_only: bool,
+) -> bool {
+    let old_irql = unsafe { irql::raise_irql(DISPATCH_LEVEL) };
+    let mut scheduler = if try_only {
+        match scheduler::current_scheduler().try_lock() {
+            Some(lock) => lock,
+            None => {
+                unsafe { irql::lower_irql(old_irql) };
+                return false;
+            }
+        }
+    } else {
+        scheduler::current_scheduler().lock()
+    };
+    wake_timed_out_locked(&mut scheduler, reason, tid, generation);
     drop(scheduler);
     unsafe { irql::lower_irql(old_irql) };
     true
 }
+
+/// Fixed-size deadline entry. The registry is preallocated so IRQ sweeps never
+/// allocate and its memory is strictly bounded.
+#[derive(Clone, Copy)]
+struct DeadlineEntry {
+    magic: u64,
+    tid: u32,
+    generation: u64,
+    deadline: u64,
+}
+
+const DEADLINE_CAP: usize = 512;
+
+struct DeadlineTable {
+    entries: [Option<DeadlineEntry>; DEADLINE_CAP],
+}
+
+impl DeadlineTable {
+    const fn new() -> Self {
+        Self { entries: [None; DEADLINE_CAP] }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&DeadlineEntry) -> bool) {
+        for slot in self.entries.iter_mut() {
+            if let Some(e) = slot {
+                if !keep(e) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    fn insert_or_update(&mut self, entry: DeadlineEntry) -> bool {
+        if let Some(slot) = self.entries.iter_mut().find(|s| {
+            s.is_some_and(|e| e.magic == entry.magic
+                && e.tid == entry.tid
+                && e.generation == entry.generation)
+        }) {
+            *slot = Some(entry);
+            return true;
+        }
+        if let Some(slot) = self.entries.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(entry);
+            return true;
+        }
+        false
+    }
+
+    fn take_expired(&mut self, now: u64) -> Option<DeadlineEntry> {
+        let idx = self.entries.iter().position(|slot| {
+            slot.is_some_and(|e| now.wrapping_sub(e.deadline) < (1u64 << 63))
+        })?;
+        self.entries[idx].take()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.iter().filter(|s| s.is_some()).count()
+    }
+}
+
+static DEADLINE_OVERFLOW: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
 /// Finite-timeout waiters: `(magic, waiter_tid, wait_generation, deadline_tsc)`.
 ///
@@ -332,11 +402,12 @@ fn kwait_wake_timed_out(
 /// never be terminated by a stale deadline (ABA). Legacy `register_deadline`
 /// uses [`ANY_TID`] with generation 0.
 ///
-/// Serviced by the scheduler timer tick and network pump. On expiry the
-/// corresponding waiter is marked `timed_out` and the return hook substitutes
-/// its staged timeout result (`-ETIMEDOUT` for `sys_ob_wait`).
-static WAIT_DEADLINES: crate::scheduler::PreemptMutex<alloc::vec::Vec<(u64, u32, u64, u64)>> =
-    crate::scheduler::PreemptMutex::new(alloc::vec::Vec::new());
+/// The table is fixed-size (no heap allocation in IRQ sweeps) and protected by
+/// an [`crate::hal::irql::IrqMutex`] so every non-IRQ acquisition masks
+/// interrupts; the timer IRQ path only uses `try_lock` and leaves entries in
+/// place when either the scheduler or the deadline lock is contended.
+static WAIT_DEADLINES: crate::hal::irql::IrqMutex<DeadlineTable> =
+    crate::hal::irql::IrqMutex::new(DeadlineTable::new());
 
 /// Arm (or clear, when `deadline_tsc == 0`) the finite deadline for one exact
 /// wait generation. Called with the scheduler lock held when arming a real
@@ -346,14 +417,12 @@ pub fn arm_waiter_deadline_gen(magic: u64, tid: u32, generation: u64, deadline_t
         cancel_deadline_for_gen(magic, tid, generation);
         return;
     }
-    let mut d = WAIT_DEADLINES.lock();
-    for e in d.iter_mut() {
-        if e.0 == magic && e.1 == tid && e.2 == generation {
-            e.3 = deadline_tsc;
-            return;
-        }
+    let entry = DeadlineEntry { magic, tid, generation, deadline: deadline_tsc };
+    if !WAIT_DEADLINES.lock().insert_or_update(entry) {
+        DEADLINE_OVERFLOW.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        kerror!(crate::log::LogSubsys::Sched,
+            "KWait deadline table full ({} entries); refusing extra deadline", DEADLINE_CAP);
     }
-    d.push((magic, tid, generation, deadline_tsc));
 }
 
 /// Legacy/test entry point: arm/update a deadline keyed by `(magic, tid)`
@@ -364,15 +433,10 @@ pub fn arm_waiter_deadline(magic: u64, tid: u32, deadline_tsc: u64) {
         cancel_deadline_for(magic, tid);
         return;
     }
-    let mut d = WAIT_DEADLINES.lock();
-    for e in d.iter_mut() {
-        if e.0 == magic && e.1 == tid {
-            e.2 = 0;
-            e.3 = deadline_tsc;
-            return;
-        }
+    let entry = DeadlineEntry { magic, tid, generation: 0, deadline: deadline_tsc };
+    if !WAIT_DEADLINES.lock().insert_or_update(entry) {
+        DEADLINE_OVERFLOW.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
-    d.push((magic, tid, 0, deadline_tsc));
 }
 
 /// Register a finite deadline for a wait magic independent of a specific
@@ -386,19 +450,28 @@ pub fn register_deadline(magic: u64, deadline_tsc: u64) {
 /// per-waiter/per-generation helpers on real wake paths so a new wait on the
 /// same magic is never cancelled accidentally.
 pub fn cancel_deadline(magic: u64) {
-    WAIT_DEADLINES.lock().retain(|(m, _, _, _)| *m != magic);
+    WAIT_DEADLINES.lock().retain(|e| e.magic != magic);
 }
 
 /// Drop every finite deadline for one `(magic, tid)` pair (all generations).
 pub fn cancel_deadline_for(magic: u64, tid: u32) {
-    WAIT_DEADLINES.lock().retain(|(m, t, _, _)| !(*m == magic && *t == tid));
+    WAIT_DEADLINES.lock().retain(|e| !(e.magic == magic && e.tid == tid));
 }
 
 /// Drop the exact deadline armed by one wait generation.
 pub fn cancel_deadline_for_gen(magic: u64, tid: u32, generation: u64) {
     WAIT_DEADLINES
         .lock()
-        .retain(|(m, t, g, _)| !(*m == magic && *t == tid && *g == generation));
+        .retain(|e| !(e.magic == magic && e.tid == tid && e.generation == generation));
+}
+
+/// Drop every deadline belonging to a thread that has terminated or is being
+/// reclaimed, so a dead thread can never keep a stale timer entry alive.
+pub fn cancel_deadlines_for_tid(tid: u32) {
+    if tid == ANY_TID {
+        return;
+    }
+    WAIT_DEADLINES.lock().retain(|e| e.tid != tid);
 }
 
 /// Clear timeout state when a waiter is woken by real readiness (process
@@ -413,55 +486,74 @@ pub fn clear_waiter_timeout(k: &mut Kthread, magic: u64) {
 
 /// Wake any waiters whose deadline has passed. Called from `net_tick` (and by
 /// tests) with the current TSC. Returns the number of deadlines expired in this
-/// pass (bounded to [`DEADLINE_SWEEP_MAX`] so it never allocates).
+/// pass (bounded to [`DEADLINE_SWEEP_MAX`] so one tick is bounded).
 pub fn deadline_tick(now: u64) -> usize {
     sweep(now, false)
 }
 
-/// IRQ-safe variant for the timer tick: uses `try_lock`, so a timer interrupt
-/// can never block on the deadline registry (INV-3 / rule 3.5.1). A skipped
-/// tick simply retries on the next one.
+/// IRQ-safe variant for the timer tick. Never blocks: it uses `try_lock` on
+/// both the scheduler and the deadline registry, leaving entries intact for
+/// the next tick if either is contended (INV-3 / rule 3.5.1). No allocation or
+/// reinsertion occurs in this path.
 pub fn deadline_tick_try(now: u64) -> usize {
     sweep(now, true)
 }
 
 /// Maximum deadlines serviced per sweep pass; the rest expire on the next tick.
-/// Keeps the sweep allocation-free, which matters in the timer IRQ.
+/// Keeps each sweep bounded in IRQ context.
 const DEADLINE_SWEEP_MAX: usize = 32;
 
 fn sweep(now: u64, try_only: bool) -> usize {
+    if try_only { sweep_try_irq(now) } else { sweep_blocking(now) }
+}
+
+/// Non-blocking IRQ timer sweep: try-lock scheduler then deadline table. If
+/// either is contended the entry stays queued for a later tick; no blocking
+/// lock, allocation or reinsertion occurs on this path.
+fn sweep_try_irq(now: u64) -> usize {
     let mut expired = 0usize;
+    let old_irql = unsafe { irql::raise_irql(DISPATCH_LEVEL) };
+    let Some(mut sched) = scheduler::current_scheduler().try_lock() else {
+        unsafe { irql::lower_irql(old_irql) };
+        return 0;
+    };
+    let Some(mut deadlines) = WAIT_DEADLINES.try_lock() else {
+        drop(sched);
+        unsafe { irql::lower_irql(old_irql) };
+        return 0;
+    };
     while expired < DEADLINE_SWEEP_MAX {
-        let entry = if try_only {
-            let Some(mut d) = WAIT_DEADLINES.try_lock() else { break };
-            take_expired(&mut *d, now)
-        } else {
-            let mut d = WAIT_DEADLINES.lock();
-            take_expired(&mut *d, now)
-        };
-        let Some((magic, tid, generation, deadline)) = entry else { break };
-        if let Some(reason) = WaitReason::decode_magic(magic) {
-            let waiter = if tid == ANY_TID { None } else { Some(tid) };
-            if !kwait_wake_timed_out(&reason, waiter, generation, try_only) {
-                // IRQ path could not take the scheduler lock this tick: put the
-                // deadline back and retry on the next tick (never block in IRQ).
-                WAIT_DEADLINES.lock().push((magic, tid, generation, deadline));
-                break;
-            }
+        let Some(entry) = deadlines.take_expired(now) else { break };
+        if let Some(reason) = WaitReason::decode_magic(entry.magic) {
+            let waiter = if entry.tid == ANY_TID { None } else { Some(entry.tid) };
+            wake_timed_out_locked(&mut sched, &reason, waiter, entry.generation);
         }
         expired += 1;
     }
+    drop(deadlines);
+    drop(sched);
+    unsafe { irql::lower_irql(old_irql) };
     expired
 }
 
-fn take_expired(
-    d: &mut alloc::vec::Vec<(u64, u32, u64, u64)>,
-    now: u64,
-) -> Option<(u64, u32, u64, u64)> {
-    let idx = d
-        .iter()
-        .position(|(_, _, _, dl)| now.wrapping_sub(*dl) < (1u64 << 63))?;
-    Some(d.swap_remove(idx))
+/// Blocking deadline sweep for normal kernel context (network pump/tests).
+fn sweep_blocking(now: u64) -> usize {
+    let mut expired = 0usize;
+    let old_irql = unsafe { irql::raise_irql(DISPATCH_LEVEL) };
+    let mut sched = scheduler::current_scheduler().lock();
+    let mut deadlines = WAIT_DEADLINES.lock();
+    while expired < DEADLINE_SWEEP_MAX {
+        let Some(entry) = deadlines.take_expired(now) else { break };
+        if let Some(reason) = WaitReason::decode_magic(entry.magic) {
+            let waiter = if entry.tid == ANY_TID { None } else { Some(entry.tid) };
+            wake_timed_out_locked(&mut sched, &reason, waiter, entry.generation);
+        }
+        expired += 1;
+    }
+    drop(deadlines);
+    drop(sched);
+    unsafe { irql::lower_irql(old_irql) };
+    expired
 }
 
 /// Number of registered finite deadlines (diagnostics/tests).
@@ -1014,4 +1106,24 @@ pub fn register_kwait_tests() {
             }
         });
     });
+
+    test_case!("kwait_deadline_tick_try_leaves_entries_when_contended", {
+        // Simulate the timer IRQ arriving while the scheduler lock is held on
+        // this CPU: the IRQ-safe path must not block and must leave the
+        // deadline queued for a later tick (no lost timeout).
+        let reason = WaitReason::Sleep { id: 0xABCD_5151 };
+        let magic = reason.encode_magic();
+        let before = pending_deadlines();
+        register_deadline(magic, 10);
+        let expired = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let _held = s.lock();
+            deadline_tick_try(1000)
+        });
+        test_eq!(expired, 0);
+        test_eq!(pending_deadlines(), before + 1);
+        test_true!(deadline_tick(1000) >= 1);
+        test_eq!(pending_deadlines(), before);
+    });
+
 }
