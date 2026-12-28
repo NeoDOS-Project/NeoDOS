@@ -117,10 +117,6 @@ impl SemaphoreManager {
         false
     }
 
-    pub fn is_used(&self, sem_id: u32) -> bool {
-        self.semaphores.contains(sem_id as usize)
-    }
-
     pub fn get_count(&self, sem_id: u32) -> i32 {
         self.semaphores
             .get(sem_id as usize)
@@ -140,20 +136,6 @@ impl SemaphoreManager {
             }
         }
         false
-    }
-
-    fn release_prepare_public(&mut self, public_id: u32, release_count: i32) -> (bool, u32) {
-        if release_count <= 0 {
-            return (false, 0);
-        }
-        let Some(slot) = self.slot_for_public_id(public_id) else { return (false, 0); };
-        if let Some(s) = self.semaphores.get_mut(slot) {
-            let was_zero = s.count == 0;
-            s.count = s.count.saturating_add(release_count).min(s.max_count);
-            let permits = if was_zero && s.count > 0 { s.count as u32 } else { 0 };
-            return (true, permits);
-        }
-        (false, 0)
     }
 
     fn get_count_public(&self, public_id: u32) -> i32 {
