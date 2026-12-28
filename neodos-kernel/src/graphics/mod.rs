@@ -462,6 +462,31 @@ pub fn register_tests() {
 
     test_case!("framebuffer_splash_suppresses_console_renderer", {
         let saved_state = DISPLAY_STATE.load(Ordering::Acquire);
+        let saved_ready = RENDERER_READY.load(Ordering::Acquire);
+        let saved_renderer = crate::hal::without_interrupts(|| RENDERER.lock().take());
+        // Install a test renderer and mark it ready so the state *gating*
+        // (not whether the boot had a GOP) is what this test exercises. The
+        // no-GOP boot path leaves the renderer absent; `with_renderer` must
+        // still allow it in ConsoleReady whenever a committed renderer exists.
+        let test_fb = saved_renderer
+            .as_ref()
+            .map(|r| r.fb)
+            .unwrap_or(FramebufferInfo {
+                base_address: 0x1000,
+                size: 64,
+                width: 8,
+                height: 2,
+                stride: 8,
+                bpp: 32,
+                format: FB_FORMAT_BGR,
+                flags: 0,
+                _reserved: [0; 5],
+            });
+        crate::hal::without_interrupts(|| {
+            *RENDERER.lock() = Some(Renderer::new(test_fb));
+        });
+        RENDERER_READY.store(true, Ordering::Release);
+        let mut ok = true;
         for (st, expect_hidden) in [
             (SplashState::Inactive, true),
             (SplashState::Active, true),
@@ -471,14 +496,18 @@ pub fn register_tests() {
         ] {
             DISPLAY_STATE.store(st as u8, Ordering::Release);
             let hidden = with_renderer(|r| r.is_none());
-            test_eq!(hidden, expect_hidden);
-            let try_hidden = with_renderer_try(|r| r.is_none());
-            if st == SplashState::ConsoleReady || !RENDERER_READY.load(Ordering::Acquire) {
-                // In tests the real renderer may or may not be committed.
-                let _ = try_hidden;
+            if hidden != expect_hidden {
+                ok = false;
             }
+            // Exercise the panic-path accessor without asserting display gating.
+            let _ = with_renderer_try(|r| r.is_none());
         }
+        crate::hal::without_interrupts(|| {
+            *RENDERER.lock() = saved_renderer;
+        });
+        RENDERER_READY.store(saved_ready, Ordering::Release);
         DISPLAY_STATE.store(saved_state, Ordering::Release);
+        test_true!(ok);
     });
 
     test_case!("display_state_machine_atomic_idempotent_and_irq_safe", {
