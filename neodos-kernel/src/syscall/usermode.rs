@@ -23,6 +23,8 @@ use alloc::format;
 #[no_mangle]
 static EXIT_NOW: AtomicU8 = AtomicU8::new(0);
 static WAIT_PID: AtomicU32 = AtomicU32::new(0);
+/// Actual PID assigned to NeoInit (kernel workers consume earlier PIDs).
+static NEOINIT_PID: AtomicU32 = AtomicU32::new(0);
 
 core::arch::global_asm!(
     ".global execute_usermode_asm",
@@ -722,6 +724,14 @@ pub fn request_exit_to_kernel() {
 
 pub fn current_wait_pid() -> u32 {
     WAIT_PID.load(Ordering::SeqCst)
+}
+
+pub fn set_neoinit_pid(pid: u32) {
+    NEOINIT_PID.store(pid, Ordering::SeqCst);
+}
+
+pub fn neoinit_pid() -> u32 {
+    NEOINIT_PID.load(Ordering::SeqCst)
 }
 
 pub fn set_wait_pid(pid: u32) {

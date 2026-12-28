@@ -983,6 +983,7 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         }
     };
     crate::serial_println!("[INIT_DEBUG] after process create: pid={}", pid);
+    crate::usermode::set_neoinit_pid(pid);
     if crate::usermode::finalize_process_inherited(pid).is_err() {
         let _ = crate::usermode::abort_process_creation(pid);
         crate::console::dismiss_boot_splash();

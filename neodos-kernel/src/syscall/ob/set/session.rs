@@ -68,9 +68,19 @@ pub(super) fn dispatch(
     let Some(session_id) = session_id_of(entry) else {
         return err_to_u64(SyscallError::Inval);
     };
+    let require_write = |entry: &crate::handle::HandleEntry| -> bool {
+        if entry.object_id == 0 { return false; }
+        let token = crate::security::current_token();
+        entry.access & crate::security::acl::ACCESS_WRITE != 0
+            && crate::object::ob_check_access(
+                entry.object_id, &token, crate::security::acl::ACCESS_WRITE)
+    };
 
     match info_class {
         _ if info_class == ObSetInfoClass::SessionLogon as u32 => {
+            if !require_write(&entry) {
+                return err_to_u64(SyscallError::Perm);
+            }
             let size = core::mem::size_of::<ObSessionCredentials>();
             if buf_size < size {
                 return err_to_u64(SyscallError::Inval);
@@ -132,6 +142,9 @@ pub(super) fn dispatch(
             }
         }
         _ if info_class == ObSetInfoClass::SessionUnlock as u32 => {
+            if !require_write(&entry) {
+                return err_to_u64(SyscallError::Perm);
+            }
             let size = core::mem::size_of::<ObSessionCredentials>();
             if buf_size < size {
                 return err_to_u64(SyscallError::Inval);

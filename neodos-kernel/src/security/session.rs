@@ -216,7 +216,10 @@ impl SessionManager {
     pub fn bind(&mut self, id: u32, entry: &crate::security::sam::SamEntry) -> Result<Token, SessionError> {
         let logons = self.logons + 1;
         let session = self.get_mut(id).ok_or(SessionError::NotFound)?;
-        if session.state == SessionState::Active {
+        // A logon binds only a LoggedOff session. Locked/Disconnected sessions
+        // keep their identity/token and must go through Unlock, never be
+        // rebound by a new logon that would invalidate the active user.
+        if session.state != SessionState::LoggedOff {
             return Err(SessionError::AlreadyActive);
         }
         let generation = alloc_session_generation().ok_or(SessionError::AlreadyExists)?;
