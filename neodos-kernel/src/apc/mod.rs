@@ -13,6 +13,7 @@ use core::sync::atomic::Ordering;
 use crate::{test_case, test_eq, test_true};
 use crate::scheduler;
 use crate::irp::{IrpId, IrpStatus, irp_free};
+use crate::hal::x64::irql::{self, IrqlGuard, APC_LEVEL, DISPATCH_LEVEL};
 
 // ── Constants ──
 
@@ -164,10 +165,17 @@ pub fn has_pending_kernel_apcs() -> bool {
 /// Dispatch all kernel APCs for the current thread.
 /// Returns the number of APCs dispatched.
 pub fn dispatch_kernel_apcs() -> usize {
+    // NT semantics: APC delivery is only allowed below APC_LEVEL. Entering
+    // delivery at APC_LEVEL also blocks recursive/re-entrant APC dispatch
+    // from inside an APC callback while leaving device interrupts enabled.
+    if irql::current_irql() >= APC_LEVEL {
+        return 0;
+    }
+    let _delivery_guard = unsafe { IrqlGuard::raise(APC_LEVEL) };
     let mut count = 0;
     loop {
         let entry = {
-            let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
+            let old_irql = unsafe { crate::hal::irql::raise_irql(DISPATCH_LEVEL) };
             let result: Option<ApcEntry> = {
                 let s = scheduler::current_scheduler();
                 let mut lock = s.lock();
@@ -189,7 +197,7 @@ pub fn dispatch_kernel_apcs() -> usize {
         }
     }
     // Update apc_pending flag
-    let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
+    let old_irql = unsafe { crate::hal::irql::raise_irql(DISPATCH_LEVEL) };
     {
         let s = scheduler::current_scheduler();
         let mut lock = s.lock();
@@ -206,8 +214,12 @@ pub fn dispatch_kernel_apcs() -> usize {
 /// Dispatch one user APC for the current thread.
 /// Returns true if an APC was dispatched, false if queue empty.
 pub fn dispatch_one_user_apc() -> bool {
+    if irql::current_irql() >= APC_LEVEL {
+        return false;
+    }
+    let _delivery_guard = unsafe { IrqlGuard::raise(APC_LEVEL) };
     let entry = {
-        let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
+        let old_irql = unsafe { crate::hal::irql::raise_irql(DISPATCH_LEVEL) };
         let result: Option<ApcEntry> = {
             let s = scheduler::current_scheduler();
             let mut lock = s.lock();
@@ -516,6 +528,48 @@ fn test_apc_stress_100_concurrent_irps() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn test_apc_dispatch_uses_apc_irql_and_blocks_nesting() -> Result<(), &'static str> {
+    use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use crate::hal::x64::irql::{current_irql, PASSIVE_LEVEL, DISPATCH_LEVEL};
+    static OBSERVED: AtomicU8 = AtomicU8::new(0xFF);
+    static NESTED_COUNT: AtomicBool = AtomicBool::new(false);
+
+    fn callback(_ctx: *mut u8) {
+        OBSERVED.store(current_irql(), Ordering::Release);
+        // A recursive dispatch from inside an APC must be refused.
+        let nested = dispatch_kernel_apcs();
+        NESTED_COUNT.store(nested != 0, Ordering::Release);
+    }
+
+    let tid = crate::hal::without_interrupts(|| scheduler::current_tid());
+    test_eq!(current_irql(), PASSIVE_LEVEL);
+    test_true!(queue_kernel_apc(tid, callback, core::ptr::null_mut()));
+    let count = dispatch_kernel_apcs();
+    test_eq!(count, 1);
+    test_eq!(OBSERVED.load(Ordering::Acquire), APC_LEVEL);
+    test_true!(!NESTED_COUNT.load(Ordering::Acquire));
+    test_eq!(current_irql(), PASSIVE_LEVEL);
+
+    // At APC_LEVEL or above, pending APCs are not delivered.
+    static CALLED: AtomicBool = AtomicBool::new(false);
+    fn blocked_cb(_ctx: *mut u8) {
+        CALLED.store(true, Ordering::Release);
+    }
+    test_true!(queue_kernel_apc(tid, blocked_cb, core::ptr::null_mut()));
+    let old_apc = unsafe { crate::hal::irql::raise_irql(APC_LEVEL) };
+    test_eq!(dispatch_kernel_apcs(), 0);
+    test_true!(!CALLED.load(Ordering::Acquire));
+    unsafe { crate::hal::irql::lower_irql(old_apc) };
+    let old_disp = unsafe { crate::hal::irql::raise_irql(DISPATCH_LEVEL) };
+    test_eq!(dispatch_kernel_apcs(), 0);
+    test_true!(!CALLED.load(Ordering::Acquire));
+    unsafe { crate::hal::irql::lower_irql(old_disp) };
+    test_eq!(dispatch_kernel_apcs(), 1);
+    test_true!(CALLED.load(Ordering::Acquire));
+    test_eq!(current_irql(), PASSIVE_LEVEL);
+    Ok(())
+}
+
 pub fn register_tests() {
     test_case!("apc_kernel_dispatch_during_cleanup", {
         test_apc_kernel_dispatch_during_cleanup()?;
@@ -531,5 +585,8 @@ pub fn register_tests() {
     });
     test_case!("apc_stress_100_concurrent_irps", {
         test_apc_stress_100_concurrent_irps()?;
+    });
+    test_case!("apc_dispatch_uses_apc_irql_and_blocks_nesting", {
+        test_apc_dispatch_uses_apc_irql_and_blocks_nesting()?;
     });
 }

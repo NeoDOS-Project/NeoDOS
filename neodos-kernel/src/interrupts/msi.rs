@@ -50,6 +50,9 @@ lazy_static! {
         bm[0xF0] = true;
         bm[0xF1] = true;
         bm[0xF2] = true;
+        // Software profiling interrupt (PROFILE_LEVEL handler). Must never be
+        // assigned to a device MSI or the profile handler would be replaced.
+        bm[0xF3] = true;
         Mutex::new(bm)
     };
 }
@@ -70,6 +73,9 @@ pub fn msi_alloc_vector() -> Option<u8> {
 pub fn msi_free_vector(vector: u8) {
     let idx = vector as usize;
     if !(FIRST_MSI_VECTOR..MAX_VECTOR).contains(&idx) { return; }
+    // Fixed kernel vectors are permanently reserved and must never become
+    // allocatable even if a caller releases them by mistake.
+    if vector == 0x80 || (0xF0..=0xF3).contains(&vector) { return; }
     VECTOR_BITMAP.lock()[idx] = false;
 }
 
@@ -458,7 +464,7 @@ pub fn register_msi_tests() {
             match msi_alloc_vector() {
                 Some(v) => {
                     test_true!(v != 0x80);
-                    test_true!(!(0xF0..=0xF2).contains(&v));
+                    test_true!(!(0xF0..=0xF3).contains(&v));
                     allocated.push(v);
                 }
                 None => break,
@@ -483,8 +489,13 @@ pub fn register_msi_tests() {
 
     test_case!("msi_register_dispatch_unregister", {
         static CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        static OBSERVED_IRQL: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
         fn handler(_v: u8) {
             CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            OBSERVED_IRQL.store(
+                crate::hal::x64::irql::current_irql(),
+                core::sync::atomic::Ordering::Release,
+            );
         }
         let v = msi_alloc_vector().expect("no free MSI vector");
         test_true!(!crate::arch::x64::idt::msi_handler_registered(v));
@@ -492,6 +503,14 @@ pub fn register_msi_tests() {
         test_true!(crate::arch::x64::idt::msi_handler_registered(v));
         crate::arch::x64::idt::msi_dispatch(v);
         test_eq!(CALLS.load(core::sync::atomic::Ordering::Relaxed), 1u64);
+        test_eq!(
+            OBSERVED_IRQL.load(core::sync::atomic::Ordering::Acquire),
+            crate::hal::x64::irql::dirql_for_vector(v),
+        );
+        test_eq!(
+            crate::hal::x64::irql::current_irql(),
+            crate::hal::x64::irql::PASSIVE_LEVEL,
+        );
         crate::arch::x64::idt::msi_unregister_handler(v);
         test_true!(!crate::arch::x64::idt::msi_handler_registered(v));
         msi_free_vector(v);

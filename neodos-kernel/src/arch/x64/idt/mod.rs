@@ -15,6 +15,9 @@ use crate::exception::{
     DispatchResult,
     exception_dispatch,
 };
+use crate::hal::x64::irql::{
+    self, IrqlGuard, CLOCK_LEVEL, HIGH_LEVEL, IPI_LEVEL, PROFILE_LEVEL,
+};
 
 
 /// Exception/panic-safe CPU id: returns 0 before per-CPU GS is programmed so
@@ -322,6 +325,13 @@ lazy_static! {
                 .set_handler_addr(x86_64::VirtAddr::new(ipi_call_function_handler as *const () as u64));
         }
 
+        // Software-triggerable profiling interrupt (vector 0xF3) runs at
+        // PROFILE_LEVEL. Replaces the generic MSI stub for this reserved slot.
+        unsafe {
+            idt[PROFILE_VECTOR as usize]
+                .set_handler_addr(x86_64::VirtAddr::new(profile_interrupt_handler as *const () as u64));
+        }
+
         idt
     };
 }
@@ -472,6 +482,7 @@ extern "x86-interrupt" fn debug_handler(frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
+    let _irql = unsafe { IrqlGuard::raise(HIGH_LEVEL) };
     let rip = stack_frame.instruction_pointer.as_u64();
     let rsp = stack_frame.stack_pointer.as_u64();
     // #997: HPET timer 1 routes its comparator through the IOAPIC as NMI.
@@ -569,6 +580,7 @@ extern "x86-interrupt" fn device_not_available_handler(stack_frame: InterruptSta
 }
 
 extern "x86-interrupt" fn double_fault_handler(stack_frame: InterruptStackFrame, error_code: u64) -> ! {
+    let _irql = unsafe { IrqlGuard::raise(HIGH_LEVEL) };
     let rip = stack_frame.instruction_pointer.as_u64();
     let rsp = stack_frame.stack_pointer.as_u64();
     crate::raw_serial_println!(
@@ -782,6 +794,7 @@ extern "x86-interrupt" fn alignment_check_handler(stack_frame: InterruptStackFra
 }
 
 extern "x86-interrupt" fn machine_check_handler(stack_frame: InterruptStackFrame) -> ! {
+    let _irql = unsafe { IrqlGuard::raise(HIGH_LEVEL) };
     let rip = stack_frame.instruction_pointer.as_u64();
     let rsp = stack_frame.stack_pointer.as_u64();
     crate::raw_serial_println!("[FAULT] v=18 MACHINE_CHECK rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
@@ -835,6 +848,14 @@ unsafe fn prepare_timer_return(next: *mut crate::scheduler::Kthread) {
 
 #[no_mangle]
 pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
+    // The clock/timer ISR runs at CLOCK_LEVEL (NT x64 level 13), above every
+    // device DIRQL and below IPI/HIGH. The guard restores the interrupted
+    // context's IRQL on every return path.
+    let _irql = unsafe { IrqlGuard::raise(CLOCK_LEVEL) };
+    timer_handler_body(current_rsp)
+}
+
+fn timer_handler_body(current_rsp: u64) -> u64 {
     let old_thread = unsafe { crate::arch::x64::cpu_local::this_cpu_current_thread() };
     crate::invariants::timer_irq_enter();
     crate::invariants::irq_enter_check(32);
@@ -1454,6 +1475,7 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
 /// IPI handler for per-CPU reschedule (vector 0xF0).
 /// Called when a remote CPU wakes a thread on this CPU.
 extern "x86-interrupt" fn ipi_reschedule_handler(_: InterruptStackFrame) {
+    let _irql = unsafe { IrqlGuard::raise(IPI_LEVEL) };
     crate::scheduler::handle_resched_ipi();
     crate::hal::ack_irq(crate::arch::x64::ipi::IPI_RESCHEDULE);
 }
@@ -1461,6 +1483,7 @@ extern "x86-interrupt" fn ipi_reschedule_handler(_: InterruptStackFrame) {
 /// IPI handler for TLB shootdown (vector 0xF1).
 /// Invalidates TLB entries for a virtual address range and sends ACK.
 extern "x86-interrupt" fn ipi_tlb_shootdown_handler(_: InterruptStackFrame) {
+    let _irql = unsafe { IrqlGuard::raise(IPI_LEVEL) };
     crate::arch::x64::ipi::ipi_tlb_shootdown_handler_impl();
     crate::hal::ack_irq(crate::arch::x64::ipi::IPI_TLB_SHOOTDOWN);
 }
@@ -1468,6 +1491,7 @@ extern "x86-interrupt" fn ipi_tlb_shootdown_handler(_: InterruptStackFrame) {
 /// IPI handler for cross-CPU function call (vector 0xF2).
 /// Executes a registered function on the receiving CPU and sends ACK.
 extern "x86-interrupt" fn ipi_call_function_handler(_: InterruptStackFrame) {
+    let _irql = unsafe { IrqlGuard::raise(IPI_LEVEL) };
     crate::arch::x64::ipi::ipi_call_function_handler_impl();
     crate::hal::ack_irq(crate::arch::x64::ipi::IPI_CALL_FUNCTION);
 }
@@ -1475,6 +1499,7 @@ extern "x86-interrupt" fn ipi_call_function_handler(_: InterruptStackFrame) {
 
 
 extern "x86-interrupt" fn keyboard_handler(_: InterruptStackFrame) {
+    let _irql = unsafe { IrqlGuard::raise(irql::dirql_for_vector(33)) };
     // Read scancode directly from PS/2 controller
     let status: u8 = crate::hal::inb(0x64);
     let scancode = if (status & 0x01) != 0 {
@@ -1507,6 +1532,7 @@ extern "x86-interrupt" fn keyboard_handler(_: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn serial_handler(_: InterruptStackFrame) {
+    let _irql = unsafe { IrqlGuard::raise(irql::dirql_for_vector(36)) };
     while crate::hal::inb(0x3FD) & 1 != 0 {
         let byte = crate::hal::inb(0x3F8);
         let _ = crate::eventbus::EVENT_BUS.push_event(
@@ -1522,6 +1548,7 @@ extern "x86-interrupt" fn serial_handler(_: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn mouse_handler(_: InterruptStackFrame) {
+    let _irql = unsafe { IrqlGuard::raise(irql::dirql_for_vector(44)) };
     let status: u8 = crate::hal::inb(0x64);
     if (status & 0x01) != 0 {
         let byte = crate::hal::inb(0x60);
@@ -1619,6 +1646,8 @@ pub fn msi_handler_registered(vector: u8) -> bool {
 /// If no handler is registered the spurious interrupt is silently discarded.
 #[no_mangle]
 pub extern "C" fn msi_dispatch(vector: u8) {
+    // Device MSI handlers execute at their vector's DIRQL (3..=11).
+    let _irql = unsafe { IrqlGuard::raise(irql::dirql_for_vector(vector)) };
     let handler = {
         let table = MSI_HANDLER_TABLE.lock();
         table[vector as usize]
@@ -1662,4 +1691,39 @@ extern "x86-interrupt" fn msi_generic_handler(_frame: InterruptStackFrame) {
         return; // LAPIC unavailable / not an MSI vector
     }
     msi_dispatch(vector);
+}
+
+/// Reserved vector for the software-triggerable profiling interrupt.
+pub const PROFILE_VECTOR: u8 = 0xF3;
+
+static PROFILE_SAMPLES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PROFILE_LAST_RIP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PROFILE_LAST_IRQL: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Profiling interrupt handler: runs at PROFILE_LEVEL and records the sample
+/// point. Higher than any DIRQL, lower than CLOCK/IPI/HIGH.
+extern "x86-interrupt" fn profile_interrupt_handler(frame: InterruptStackFrame) {
+    let _irql = unsafe { IrqlGuard::raise(PROFILE_LEVEL) };
+    PROFILE_SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    PROFILE_LAST_RIP.store(
+        frame.instruction_pointer.as_u64(),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    PROFILE_LAST_IRQL.store(
+        unsafe { crate::hal::x64::irql::current_irql() },
+        core::sync::atomic::Ordering::Release,
+    );
+}
+
+/// Raise a profiling interrupt and return once the sample was recorded.
+/// Returns the observed `(sample_count, sampled_rip, observed_irql)`.
+pub fn request_profile_sample() -> (u64, u64, u8) {
+    unsafe {
+        core::arch::asm!("int $0xF3", options(nostack));
+    }
+    (
+        PROFILE_SAMPLES.load(core::sync::atomic::Ordering::Acquire),
+        PROFILE_LAST_RIP.load(core::sync::atomic::Ordering::Acquire),
+        PROFILE_LAST_IRQL.load(core::sync::atomic::Ordering::Acquire),
+    )
 }

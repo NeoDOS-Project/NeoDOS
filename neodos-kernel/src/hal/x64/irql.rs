@@ -4,11 +4,16 @@
 //! can fire. Higher IRQL levels mask more interrupts:
 //!
 //! ```text
-//! PASSIVE  (0) — normal kernel/user code, all interrupts enabled
-//! APC      (1) — APC delivery, most device interrupts enabled
-//! DISPATCH (2) — DPC delivery + scheduler, timer/device IRQs masked
-//! DIRQL    (3–11) — device interrupt handlers (mapped to vectors 32–40)
-//! HIGH     (15) — NMI, machine check
+//! PASSIVE  (0)  — normal kernel/user code, all interrupts enabled
+//! APC      (1)  — APC delivery in progress, device interrupts enabled but
+//!                 nested APC delivery is blocked
+//! DISPATCH (2)  — DPC delivery + scheduler, timer/device IRQs masked
+//! DIRQL    (3–11) — device interrupt handlers, mapped per vector by
+//!                 [`dirql_for_vector`]
+//! PROFILE  (12) — profiling interrupt/sample handler
+//! CLOCK    (13) — timer/clock interrupt
+//! IPI      (14) — inter-processor interrupt handlers
+//! HIGH     (15) — NMI, machine check, double fault
 //! ```
 //!
 //! On x86-64:
@@ -35,8 +40,42 @@ pub const DISPATCH_LEVEL: u8 = 2;
 /// Minimum DIRQL — device interrupt handler level.
 pub const DIRQL_BASE: u8 = 3;
 
-/// Maximum IRQL (NMI, machine check).
+/// First DIRQL level used by device interrupt handlers.
+pub const DIRQL_LOWEST: u8 = DIRQL_BASE;
+/// Highest DIRQL level (x64 NT uses 9 DIRQL priorities: 3..=11).
+pub const DIRQL_HIGHEST: u8 = 11;
+/// Number of distinct DIRQL priorities.
+pub const DIRQL_COUNT: u8 = DIRQL_HIGHEST - DIRQL_LOWEST + 1;
+/// Profiling interrupt level (below CLOCK, above all device DIRQLs).
+pub const PROFILE_LEVEL: u8 = 12;
+/// Timer/clock interrupt level.
+pub const CLOCK_LEVEL: u8 = 13;
+/// Inter-processor interrupt level.
+pub const IPI_LEVEL: u8 = 14;
+/// Maximum IRQL (NMI, machine check, double fault).
 pub const HIGH_LEVEL: u8 = 15;
+/// Highest valid IRQL value.
+pub const MAX_IRQL: u8 = HIGH_LEVEL;
+
+/// True for an in-range x64 IRQL (0..=15).
+#[inline]
+pub const fn is_valid_irql(level: u8) -> bool {
+    level <= MAX_IRQL
+}
+
+/// Deterministic DIRQL assignment for a hardware interrupt vector.
+///
+/// Legacy vectors 32..=40 map one-to-one onto DIRQL 3..=11; higher vectors
+/// (including MSI 48..=255) hash across the same nine DIRQL priorities so
+/// every DIRQL level has a concrete vector mapping. The timer vector is
+/// handled separately at [`CLOCK_LEVEL`].
+#[inline]
+pub const fn dirql_for_vector(vector: u8) -> u8 {
+    if vector < 32 {
+        return DIRQL_BASE;
+    }
+    DIRQL_BASE + ((vector - 32) % DIRQL_COUNT)
+}
 
 // ── Platform IRQL functions ───────────────────────────────────────────
 
@@ -51,22 +90,29 @@ pub const HIGH_LEVEL: u8 = 15;
 /// returned old level.
 #[inline(always)]
 pub unsafe fn raise_irql(new_level: u8) -> u8 {
+    // Hardware/software invariant: IRQL is a 4-bit priority (0..=15). An
+    // out-of-range request saturates to HIGH_LEVEL instead of corrupting the
+    // token or leaving the CPU in an undefined priority.
+    let new_level = if new_level > MAX_IRQL { MAX_IRQL } else { new_level };
     let old_level = cpu_local::this_cpu_irql();
     let mut restore_if = false;
     if new_level > old_level {
-        cpu_local::this_cpu_set_irql(new_level);
         if new_level >= DISPATCH_LEVEL {
-            // Remember whether *this* raise turned interrupts off. The
-            // per-CPU IRQL value is not part of a thread's context, so after
-            // a context switch `lower_irql` cannot infer it from the per-CPU
-            // counter alone. Encoding the IF state in the token returned to
-            // the caller (which lives on that thread's stack) makes the
-            // restore immune to IRQL drift across switches (#902: netpump
-            // resumed with IF=0 and spun forever because `lower_irql` saw a
-            // stale PASSIVE counter and skipped the STI).
+            // Disable interrupts BEFORE publishing the new IRQL: publishing
+            // first left a window where a timer IRQ could enter with IF=1 and
+            // current_irql already at DISPATCH, then return with stale IRQL
+            // (user page faults bugchecked at IRQL 2 and kernels wedged).
+            // Remember whether *this* raise turned interrupts off: the per-CPU
+            // IRQL value is not part of a thread context, so `lower_irql`
+            // restores IF from this token (#902).
             let was_enabled = (crate::hal::raw::raw_read_rflags() & 0x200) != 0;
-            disable_interrupts();
+            if was_enabled {
+                disable_interrupts();
+            }
+            cpu_local::this_cpu_set_irql(new_level);
             restore_if = was_enabled;
+        } else {
+            cpu_local::this_cpu_set_irql(new_level);
         }
     }
     old_level | if restore_if { 0x80 } else { 0 }
@@ -81,10 +127,38 @@ pub unsafe fn raise_irql(new_level: u8) -> u8 {
 /// `old_level` must be the value returned by a prior `raise_irql` call.
 #[inline(always)]
 pub unsafe fn lower_irql(token: u8) {
-    let old_level = token & 0x7f;
+    let raw = token & 0x7f;
+    let old_level = if raw > MAX_IRQL { MAX_IRQL } else { raw };
     cpu_local::this_cpu_set_irql(old_level);
     if token & 0x80 != 0 {
         enable_interrupts();
+    }
+}
+
+/// RAII IRQL guard: raises to `level` on construction and restores the
+/// previous level/IF state on drop. Intended for interrupt handlers (which
+/// have many early returns) and scoped kernel critical sections.
+pub struct IrqlGuard {
+    token: u8,
+}
+
+impl IrqlGuard {
+    /// Raise the current CPU to `level`.
+    ///
+    /// # Safety
+    /// Must be used only where the caller is allowed to change IRQL (normal
+    /// kernel context or an interrupt handler); the guard must be dropped on
+    /// the same CPU.
+    #[inline]
+    pub unsafe fn raise(level: u8) -> Self {
+        Self { token: raise_irql(level) }
+    }
+}
+
+impl Drop for IrqlGuard {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe { lower_irql(self.token); }
     }
 }
 
