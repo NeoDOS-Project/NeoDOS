@@ -562,7 +562,8 @@ indefinite).
   timer ids are never reused. Expiry publishes a consumable pending signal
   under the timer manager; `ObWait` atomically consumes it or blocks with its
   deadline armed under `SCHEDULER -> TIMER_MANAGER`, so an expiry before
-  registration is never lost and multiple waiters consume one signal each.
+  registration is never lost. Periodic expiries wake one waiter per consumable
+  signal; an expired one-shot stays latched for all waiters until Start/free.
 - **Thread**: signaled on termination (join); an already-terminated or absent
   thread returns immediately (#1138).
 - **Semaphore**: signaled when count > 0.

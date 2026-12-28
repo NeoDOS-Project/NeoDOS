@@ -145,13 +145,22 @@ fn teb_invoke_exception_handler(
     }
 
     let teb = teb_base as *const Teb;
-    let exception_list: Option<&'static ExceptionFrame>;
-    unsafe {
-        exception_list = (*teb).exception_list;
-    }
+    // The TEB lives in a user-accessible page (#639): kernel reads must open a
+    // SMAP window or every user exception turns into a recursive #PF here.
+    let exception_list = crate::hal::safe::with_user_access(|| unsafe {
+        (*teb).exception_list
+    });
 
     let mut current = exception_list;
     while let Some(frame) = current {
+        // The chain is built from kernel heap frames; reject a tampered TEB
+        // pointer into user memory before dereferencing it.
+        let frame_addr = frame as *const ExceptionFrame as u64;
+        if crate::arch::x64::vmm::effective_user_access(
+            crate::arch::x64::vmm::active_root(), frame_addr,
+        ).is_some() {
+            return ExceptionAction::Terminate;
+        }
         if let Some(handler_fn) = frame.handler_fn {
             let action_raw = handler_fn(exception_type, fault_addr, fault_code);
             let action = match action_raw {
@@ -188,17 +197,19 @@ pub fn set_thread_exception_handler(
     }
 
     let teb = teb_base as *mut Teb;
-    unsafe {
-        let current_list = (*teb).exception_list;
-        // Allocate a new ExceptionFrame from the slab allocator
-        let frame = alloc::boxed::Box::new(ExceptionFrame {
-            prev_frame: current_list,
-            handler_fn,
-            exception_type: 0,
-        });
-        let frame_ptr = Box::into_raw(frame);
+    let current_list = crate::hal::safe::with_user_access(|| unsafe {
+        (*teb).exception_list
+    });
+    // Allocate a new ExceptionFrame from the slab allocator
+    let frame = alloc::boxed::Box::new(ExceptionFrame {
+        prev_frame: current_list,
+        handler_fn,
+        exception_type: 0,
+    });
+    let frame_ptr = Box::into_raw(frame);
+    crate::hal::safe::with_user_access(|| unsafe {
         (*teb).exception_list = Some(&*frame_ptr);
-    }
+    });
     0
 }
 
@@ -266,8 +277,8 @@ pub fn exception_dispatch(
             }
             ExceptionAction::Terminate => {
                 kerror!(LogSubsys::Exception,
-                    "User exception unhandled (Terminate): type={} rip={:#x} fault=0x{:x} fcode={} pid={} tid={} cpu={}",
-                    exception_type, rip, fault_addr, fault_code,
+                    "User exception unhandled (Terminate): type={} rip={:#x} rsp={:#x} err={:#x} fault=0x{:x} fcode={} pid={} tid={} cpu={}",
+                    exception_type, rip, rsp, error_code, fault_addr, fault_code,
                     crate::scheduler::current_pid(),
                     crate::scheduler::current_tid(),
                     unsafe { crate::arch::x64::cpu_local::this_cpu_id() });

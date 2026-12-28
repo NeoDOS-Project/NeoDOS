@@ -109,14 +109,45 @@ impl Scheduler {
         }
     }
 
-    /// Deliver all pending destroyed-object wait aborts. Must be called with
-    /// the scheduler lock held.
+    /// Conservative recovery for a normal socket wake dropped on ring
+    /// saturation. Socket waits are level-triggered: a spurious wake makes the
+    /// caller re-check readiness and wait again, while dropping the wake could
+    /// strand it indefinitely. Only socket wait reasons are signalled here.
+    fn reconcile_socket_normal_wakes(&mut self) {
+        use crate::kwait::WaitReason;
+        for k in self.kthreads.iter_mut().flatten() {
+            if !matches!(k.state, ThreadState::Blocked { .. }) {
+                continue;
+            }
+            let Some(magic) = k.waiting_for else { continue; };
+            let Some(reason) = WaitReason::decode_magic(magic) else { continue; };
+            if !matches!(
+                reason,
+                WaitReason::SocketRead { .. }
+                    | WaitReason::SocketConnect { .. }
+                    | WaitReason::SocketAccept { .. }
+                    | WaitReason::SocketWrite { .. }
+            ) {
+                continue;
+            }
+            k.waiting_for = None;
+            crate::kwait::clear_waiter_timeout(k, magic);
+            Self::make_thread_ready(k);
+        }
+    }
+
+    /// Deliver all pending destroyed-object wait aborts and normal wake
+    /// obligations. Must be called with the scheduler lock held.
     pub(crate) fn drain_deferred_wakes(&mut self) {
         loop {
             let (next, overflow) = {
                 let mut q = crate::scheduler::DEFERRED_WAKES.lock();
                 let next = q.pop();
-                let overflow = if next.is_none() { q.take_overflow() } else { false };
+                let overflow = if next.is_none() {
+                    q.take_overflow()
+                } else {
+                    (false, false)
+                };
                 (next, overflow)
             };
             if let Some(w) = next {
@@ -127,8 +158,14 @@ impl Scheduler {
                 }
                 continue;
             }
-            if overflow {
+            let (abort_overflow, normal_overflow) = overflow;
+            if abort_overflow {
                 self.reconcile_destroyed_waiters();
+            }
+            if normal_overflow {
+                self.reconcile_socket_normal_wakes();
+            }
+            if abort_overflow || normal_overflow {
                 continue;
             }
             break;

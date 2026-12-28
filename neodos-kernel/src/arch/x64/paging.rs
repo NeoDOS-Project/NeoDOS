@@ -1090,7 +1090,21 @@ pub fn register_slot_tests() {
         crate::test_true!(vmm::leaf_entry_matches(cur, new));
         let restored = vmm::leaf_entry_restore(old, cur);
         crate::test_eq!(restored & !vmm::PTE_LEAF_HW_BITS, old & !vmm::PTE_LEAF_HW_BITS);
-        crate::test_eq!(restored & vmm::PTE_LEAF_HW_BITS, cur & vmm::PTE_LEAF_HW_BITS);
+        crate::test_eq!(
+            restored & vmm::PTE_LEAF_HW_BITS,
+            (old | cur) & vmm::PTE_LEAF_HW_BITS
+        );
+        // Dirty/Accessed present on the old mapping survive a rollback even
+        // when the temporary entry was not accessed/written (e.g. unmap
+        // restored after a failed shootdown).
+        let old_ad = old | vmm::PTE_ACCESSED | vmm::PTE_DIRTY;
+        let restored_old = vmm::leaf_entry_restore(old_ad, 0);
+        crate::test_eq!(
+            restored_old & vmm::PTE_LEAF_HW_BITS,
+            vmm::PTE_ACCESSED | vmm::PTE_DIRTY
+        );
+        let restored_table = vmm::table_entry_restore(new | vmm::PTE_ACCESSED, 0);
+        crate::test_eq!(restored_table & vmm::PTE_ACCESSED, vmm::PTE_ACCESSED);
         // Concurrent modification (different physical frame/flags) must not
         // match and therefore must never be clobbered by rollback.
         let concurrent = vmm::make_entry(0x400000, vmm::PTE_PRESENT);

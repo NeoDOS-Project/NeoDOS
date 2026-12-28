@@ -192,6 +192,19 @@ impl TimerManager {
             }
         }
     }
+
+    /// How many queued waiters one expiry may wake: periodic timers consume
+    /// the single coalesced pending signal (one waiter), while expired
+    /// one-shot timers stay latched and release all waiters queued at expiry.
+    fn expiry_wake_limit(&self, public_id: u32) -> Option<u32> {
+        let slot = self.slot_for_public_id(public_id)?;
+        let t = self.timers.get(slot)?;
+        if t.timer_type == TimerType::Periodic {
+            Some(t.pending)
+        } else {
+            None
+        }
+    }
 }
 
 /// IRQ-safe leaf lock (never acquire SCHEDULER while holding it; canonical
@@ -390,8 +403,10 @@ pub fn tick_at(now_ms: u64) {
     let count = mgr.tick_collect_at(now_ms, &mut expired);
     for &public_id in &expired[..count] {
         let reason = WaitReason::Timer { timer_id: public_id };
-        // Timer expiration releases all queued waiters (oneshot stays latched).
-        let woken = kwait::wake_waiters_n_locked(&mut sched, &reason, None);
+        // One-shot expiration is latched (all queued waiters observe it);
+        // periodic expiration carries one consumable signal per expiry.
+        let limit = mgr.expiry_wake_limit(public_id);
+        let woken = kwait::wake_waiters_n_locked(&mut sched, &reason, limit);
         if woken > 0 {
             mgr.subtract_pending(public_id, woken);
         }
@@ -626,6 +641,83 @@ pub fn register_timer_tests() {
             s.current_tid = orig.1;
         });
         crate::kwait::cancel_deadlines_for_tid(crate::scheduler::BOOT_TID);
+        let _ = free_timer_for_test(timer_id);
+    });
+
+    test_case!("timer_periodic_wakes_one_waiter_per_signal", {
+        use crate::scheduler::{Kthread, ThreadState};
+        let timer_id = alloc_timer(0xFFFF_FE6A, 10, true).unwrap();
+        let magic = WaitReason::Timer { timer_id }.encode_magic();
+        let other_tid = 0xFFFF_FE60u32;
+        let (orig, slot2, pushed) = crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            let mut other = Kthread::new_ring3(other_tid, other_tid, 0x400000, 0x800000);
+            other.cpu = 0;
+            other.waiting_for = Some(magic);
+            other.state = ThreadState::Blocked { waiting_for: magic };
+            let (slot2, pushed) = if let Some(slot) =
+                s.kthreads.iter().position(|k| k.is_none())
+            {
+                s.kthreads[slot] = Some(alloc::boxed::Box::new(other));
+                (slot, false)
+            } else {
+                s.kthreads.push(Some(alloc::boxed::Box::new(other)));
+                (s.kthreads.len() - 1, true)
+            };
+            let saved_tid = s.current_tid;
+            s.current_tid = crate::scheduler::BOOT_TID;
+            let k = s.kthreads[0].as_mut().unwrap();
+            let saved = (k.state, k.waiting_for, k.wait_generation,
+                k.timed_out.load(core::sync::atomic::Ordering::Relaxed),
+                k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed));
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            k.waiting_for = Some(magic);
+            k.state = ThreadState::Blocked { waiting_for: magic };
+            ((saved, saved_tid), slot2, pushed)
+        });
+        test_true!(start_timer_at(timer_id, 100));
+        tick_at(110);
+        let (boot_state, other_state) = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler().lock();
+            (s.kthreads[0].as_ref().unwrap().state,
+             s.kthreads[slot2].as_ref().unwrap().state)
+        });
+        let ready_count = [boot_state, other_state]
+            .iter().filter(|st| **st == ThreadState::Ready).count();
+        test_eq!(ready_count, 1);
+        test_eq!(public_timer_pending(timer_id), 0);
+
+        // Next period publishes another consumable signal for the remaining
+        // blocked waiter.
+        tick_at(120);
+        let other_state = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler().lock();
+            s.kthreads[slot2].as_ref().unwrap().state
+        });
+        test_eq!(other_state, ThreadState::Ready);
+        test_eq!(public_timer_pending(timer_id), 0);
+
+        crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            let k = s.kthreads[0].as_mut().unwrap();
+            k.state = orig.0.0;
+            k.waiting_for = orig.0.1;
+            k.wait_generation = orig.0.2;
+            k.timed_out.store(orig.0.3, core::sync::atomic::Ordering::Relaxed);
+            k.wait_timeout_result.store(orig.0.4, core::sync::atomic::Ordering::Relaxed);
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            s.current_tid = orig.1;
+            if let Some(other) = s.kthreads[slot2].as_ref() {
+                crate::scheduler::Scheduler::remove_from_run_queue(other);
+            }
+            if pushed {
+                let _ = s.kthreads.pop();
+            } else {
+                s.kthreads[slot2] = None;
+            }
+        });
+        crate::kwait::cancel_deadlines_for_tid(crate::scheduler::BOOT_TID);
+        crate::kwait::cancel_deadlines_for_tid(other_tid);
         let _ = free_timer_for_test(timer_id);
     });
 

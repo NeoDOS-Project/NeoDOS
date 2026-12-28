@@ -723,6 +723,10 @@ struct DeferredWakes {
     /// obligation is NOT lost: the drain path reconciles every blocked waiter
     /// against the authoritative dispatcher-object liveness tables.
     overflow: bool,
+    /// Set when an evicted obligation was a normal wake (not an abort). The
+    /// drain path conservatively re-signals all blocked socket waiters, whose
+    /// readiness checks are level-triggered.
+    overflow_normal: bool,
     overflow_events: u64,
 }
 
@@ -733,6 +737,7 @@ impl DeferredWakes {
             head: 0,
             len: 0,
             overflow: false,
+            overflow_normal: false,
             overflow_events: 0,
         }
     }
@@ -756,7 +761,9 @@ impl DeferredWakes {
                     DEFERRED_WAKE_CAP);
             }
             self.overflow = true;
-            let _ = result;
+            if result == crate::scheduler::WAIT_RESULT_NONE {
+                self.overflow_normal = true;
+            }
             return;
         }
         let idx = (self.head + self.len) % DEFERRED_WAKE_CAP;
@@ -774,11 +781,14 @@ impl DeferredWakes {
         Some(e)
     }
 
-    fn take_overflow(&mut self) -> bool {
-        core::mem::replace(&mut self.overflow, false)
+    fn take_overflow(&mut self) -> (bool, bool) {
+        (
+            core::mem::replace(&mut self.overflow, false),
+            core::mem::replace(&mut self.overflow_normal, false),
+        )
     }
 
-    fn is_empty(&self) -> bool { self.len == 0 && !self.overflow }
+    fn is_empty(&self) -> bool { self.len == 0 && !self.overflow && !self.overflow_normal }
 }
 
 static DEFERRED_WAKES: crate::hal::x64::irql::IfMutex<DeferredWakes> =

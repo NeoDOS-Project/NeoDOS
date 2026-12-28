@@ -2333,6 +2333,37 @@ pub fn register() {
     });
 
 
+    test_case!("idle_preempt_clears_running_before_dispatch", {
+        let mut sched = Scheduler::new();
+        sched.next_tid = 4;
+        // Local scheduler idle is slot 1, tid IDLE_TID; give it a dispatchable
+        // context and make it the current Running thread.
+        set_test_current(&mut sched, IDLE_TID);
+        // A non-idle user thread ready on this CPU.
+        add_test_thread(&mut sched, 2, 1, 0x400000, PRIORITY_NORMAL, ThreadState::Ready);
+        // Simulate the idle-preempt IRQ handoff: save live rsp and mark idle
+        // not-Running before schedule() commits the next thread.
+        if let Some(k) = sched.current_kthread_mut() {
+            k.rsp = 0x800000;
+            k.yield_requested = false;
+            if k.state == ThreadState::Running {
+                k.state = ThreadState::Ready;
+            }
+        }
+        let next = sched.schedule();
+        let next_tid = unsafe { (*next).tid };
+        test_eq!(next_tid, 2);
+        test_eq!(sched.find_kthread(IDLE_TID).unwrap().state, ThreadState::Ready);
+        test_eq!(sched.find_kthread(2).unwrap().state, ThreadState::Running);
+        let running = sched.kthreads.iter().flatten()
+            .filter(|k| k.state == ThreadState::Running && k.cpu == 0).count();
+        test_eq!(running, 1);
+        crate::arch::x64::cpu_local::with_runqueue(
+            unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as usize,
+            |rq| rq.clear(),
+        );
+    });
+
     test_case!("deferred_wake_overflow_reconciles_destroyed_waiter", {
         // Make sure no stale obligations from earlier tests remain.
         let mut sched = Scheduler::new();

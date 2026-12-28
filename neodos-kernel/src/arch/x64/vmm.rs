@@ -111,7 +111,9 @@ pub fn table_entry_restore(old: u64, current: u64) -> u64 {
     if old & PTE_PRESENT == 0 {
         return old & !PTE_ACCESSED;
     }
-    (old & !PTE_ACCESSED) | (current & PTE_ACCESSED)
+    // Preserve hardware Accessed already observed on the old mapping as well
+    // as any Accessed the temporary mapping accumulated before rollback.
+    (old & !PTE_ACCESSED) | ((old | current) & PTE_ACCESSED)
 }
 
 /// Compose a leaf rollback value while preserving hardware-owned A/D bits.
@@ -122,7 +124,9 @@ pub fn leaf_entry_restore(old: u64, current: u64) -> u64 {
     if old & PTE_PRESENT == 0 {
         return old & !PTE_LEAF_HW_BITS;
     }
-    (old & !PTE_LEAF_HW_BITS) | (current & PTE_LEAF_HW_BITS)
+    // Restore must not forget Accessed/Dirty that the old live mapping already
+    // had: union them with hardware bits accumulated by the temporary entry.
+    (old & !PTE_LEAF_HW_BITS) | ((old | current) & PTE_LEAF_HW_BITS)
 }
 
 /// Build a raw entry from a physical address and flags.

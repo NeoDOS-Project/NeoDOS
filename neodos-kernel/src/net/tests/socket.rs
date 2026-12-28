@@ -250,6 +250,59 @@ pub fn register() {
     });
 
 
+    test_case!("socket_overflow_reconciles_live_normal_wake", {
+        use crate::scheduler::ThreadState;
+        crate::object::register_socket_liveness_hook(
+            crate::net::socket::socket_exists_public);
+        let sid = crate::net::socket::socket_alloc(SocketType::Udp).unwrap();
+        let magic = crate::kwait::WaitReason::SocketRead { socket_id: sid }.encode_magic();
+        let saved = crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            let saved_tid = s.current_tid;
+            s.current_tid = crate::scheduler::BOOT_TID;
+            let k = s.kthreads[0].as_mut().unwrap();
+            let saved = (
+                k.state, k.waiting_for, k.wait_generation,
+                k.timed_out.load(core::sync::atomic::Ordering::Relaxed),
+                k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed),
+            );
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            k.state = ThreadState::Blocked { waiting_for: magic };
+            k.waiting_for = Some(magic);
+            (saved, saved_tid)
+        });
+        crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            s.drain_deferred_wakes();
+            crate::scheduler::deferred_wake_fill_for_test(
+                0x9200_0000_0000_0000, crate::scheduler::MAX_KTHREADS);
+            // Live socket: liveness reconciliation cannot help; the normal
+            // wake obligation must be recovered even after ring overflow.
+            crate::scheduler::wake_or_defer_magic(magic);
+            let (overflow, _) = crate::scheduler::deferred_wake_overflow_stats();
+            assert!(overflow);
+            assert_eq!(
+                s.kthreads[0].as_ref().unwrap().state,
+                ThreadState::Blocked { waiting_for: magic }
+            );
+            s.drain_deferred_wakes();
+            let k = s.kthreads[0].as_ref().unwrap();
+            assert_eq!(k.state, ThreadState::Ready);
+            assert_eq!(k.waiting_for, None);
+            assert!(!k.timed_out.load(core::sync::atomic::Ordering::Relaxed));
+            let k = s.kthreads[0].as_mut().unwrap();
+            k.state = saved.0.0;
+            k.waiting_for = saved.0.1;
+            k.wait_generation = saved.0.2;
+            k.timed_out.store(saved.0.3, core::sync::atomic::Ordering::Relaxed);
+            k.wait_timeout_result.store(saved.0.4, core::sync::atomic::Ordering::Relaxed);
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            s.current_tid = saved.1;
+        });
+        crate::kwait::cancel_deadlines_for_tid(crate::scheduler::BOOT_TID);
+        socket_free(sid);
+    });
+
     test_case!("socket_overflow_reconciles_destroyed_waiter_normal_wake", {
         use crate::scheduler::ThreadState;
         crate::object::register_socket_liveness_hook(
