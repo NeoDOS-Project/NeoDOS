@@ -79,7 +79,7 @@ pub fn dump_forensic_info() {
     let _ = writeln!(w, "--- Scheduler state ---");
     let ticks = crate::hal::get_ticks();
     let _ = writeln!(w, "  Timer ticks: {}", ticks);
-    if let Some(sched) = crate::scheduler::current_scheduler().try_lock() {
+    if let Some(sched) = crate::scheduler::try_lock_for_panic() {
         let _ = writeln!(w, "  Current TID: {}  Next TID: {}  Next PID: {}", sched.current_tid, sched.next_tid, sched.next_pid);
         for (i, t) in sched.kthreads.iter().enumerate() {
             if let Some(k) = t {
@@ -113,25 +113,27 @@ pub fn dump_forensic_info() {
     let _ = writeln!(w, "--- KPRCB per CPU ---");
     for cpu in 0..crate::arch::x64::cpu_local::MAX_CPUS {
         let kprcb = unsafe { crate::arch::x64::cpu_local::KPRCB_PAGES[cpu] };
-        if kprcb == 0 { continue; }
-        let cur = unsafe {
-            core::ptr::read_volatile(
-                (kprcb + crate::arch::x64::cpu_local::OFFSET_CURRENT_THREAD as u64) as *const u64)
-        };
-        let pid = unsafe {
-            core::ptr::read_volatile(
-                (kprcb + crate::arch::x64::cpu_local::OFFSET_CURRENT_PID as u64) as *const u32)
-        };
-        let idle = unsafe {
-            core::ptr::read_volatile(
-                (kprcb + crate::arch::x64::cpu_local::OFFSET_IDLE as u64) as *const u8)
-        };
-        let valid_cur = cur >= 0x1000
-            && cur <= 0x1_0000_0000u64.saturating_sub(
-                core::mem::size_of::<crate::scheduler::Kthread>() as u64);
-        let (tid, rsp, ks_top) = if cur != 0 && valid_cur {
-            let k = cur as *const crate::scheduler::Kthread;
-            unsafe { ((*k).tid, (*k).rsp, (*k).kernel_stack_top) }
+        if kprcb == 0 || !crate::arch::x64::paging::kernel_identity_range_mapped(kprcb, 0x1000) {
+            continue;
+        }
+        let cur = crate::crash::safe_read_u64(
+            kprcb + crate::arch::x64::cpu_local::OFFSET_CURRENT_THREAD as u64).unwrap_or(0);
+        let pid = crate::crash::safe_read_u32(
+            kprcb + crate::arch::x64::cpu_local::OFFSET_CURRENT_PID as u64).unwrap_or(0);
+        let idle = crate::crash::safe_read_u8(
+            kprcb + crate::arch::x64::cpu_local::OFFSET_IDLE as u64).unwrap_or(0);
+        let valid_cur = cur != 0
+            && crate::arch::x64::paging::kernel_identity_range_mapped(
+                cur, core::mem::size_of::<crate::scheduler::Kthread>() as u64);
+        let (tid, rsp, ks_top) = if valid_cur {
+            (
+                crate::crash::safe_read_u32(
+                    cur + core::mem::offset_of!(crate::scheduler::Kthread, tid) as u64).unwrap_or(0),
+                crate::crash::safe_read_u64(
+                    cur + core::mem::offset_of!(crate::scheduler::Kthread, rsp) as u64).unwrap_or(0),
+                crate::crash::safe_read_u64(
+                    cur + core::mem::offset_of!(crate::scheduler::Kthread, kernel_stack_top) as u64).unwrap_or(0),
+            )
         } else {
             (0u32, 0u64, 0u64)
         };

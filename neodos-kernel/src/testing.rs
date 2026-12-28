@@ -302,6 +302,8 @@ pub fn register_tests() {
     crate::security::register_security_tests();
     // A2.1: PCIe ECAM tests
     crate::hal::pci::register_tests();
+    // Bounded UART polling (panic/emergency serial reliability)
+    crate::arch::x64::serial::register_tests();
     // HPET/MCFG ownership tests
     crate::timers::hpet::register_tests();
     // Timer source / HAL clock-rate consistency

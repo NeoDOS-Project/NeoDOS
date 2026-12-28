@@ -1,5 +1,25 @@
 use core::fmt;
 
+/// Maximum poll iterations for one UART status bit, shared by normal and
+/// panic/emergency writers so a missing or wedged COM port cannot hang.
+const UART_POLL_LIMIT: u32 = 1_000_000;
+
+fn wait_uart_status(
+    mut status: impl FnMut() -> u8,
+    mask: u8,
+    limit: u32,
+) -> bool {
+    let mut spins = 0u32;
+    while (status() & mask) == 0 {
+        spins = spins.wrapping_add(1);
+        if spins >= limit {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
 pub struct SerialPort {
     port: u16,
 }
@@ -32,13 +52,19 @@ impl SerialPort {
     }
 
     pub fn send(&self, data: u8) {
-        while (self.line_status() & 0x20) == 0 {}
+        // Bounded poll: an absent/stuck UART must never hang the panic path
+        // (or normal boot) indefinitely. THRE (bit 5) clears briefly while a
+        // byte is shifting; 1M spin_loop iterations is far above a 38400-baud
+        // byte time yet still bounded if the port never responds.
+        if !wait_uart_status(|| self.line_status(), 0x20, UART_POLL_LIMIT) {
+            return;
+        }
         crate::hal::outb(self.port, data);
     }
 
     pub fn flush(&self) {
-        // Wait until transmitter is completely empty
-        while (self.line_status() & 0x40) == 0 {}
+        // Wait until transmitter is completely empty, bounded.
+        let _ = wait_uart_status(|| self.line_status(), 0x40, UART_POLL_LIMIT);
     }
     
 }
@@ -76,8 +102,12 @@ lazy_static! {
 }
 
 pub fn init() {
+    // Initialize COM1 directly without touching the lazy SERIAL1 static: this
+    // runs during early boot and from reject_boot_abi() before any subsystem
+    // or allocator is ready.
+    let port = SerialPort::new(0x3F8);
     unsafe {
-        SERIAL1.lock().init();
+        port.init();
     }
 }
 
@@ -160,6 +190,36 @@ macro_rules! serial_print {
 macro_rules! serial_println {
     () => ($crate::serial_print!("\n"));
     ($($arg:tt)*) => ($crate::serial_print!("{}\n", format_args!($($arg)*)));
+}
+
+/// Regression tests for bounded UART polling.
+pub fn register_tests() {
+    use crate::test_case;
+    use crate::test_true;
+    test_case!("uart_poll_is_bounded_without_hardware", {
+        let mut calls = 0u32;
+        let ok = wait_uart_status(
+            || {
+                calls += 1;
+                0
+            },
+            0x20,
+            16,
+        );
+        test_true!(!ok);
+        test_true!(calls == 16);
+        let mut calls2 = 0u32;
+        let ok2 = wait_uart_status(
+            || {
+                calls2 += 1;
+                0x20
+            },
+            0x20,
+            16,
+        );
+        test_true!(ok2);
+        test_true!(calls2 == 1);
+    });
 }
 
 /// Lock-free serial print. Safe to call from exception/panic handlers even if

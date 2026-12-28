@@ -159,6 +159,8 @@ pub fn crash_dump_area_ptr() -> *mut u8 {
     CRASH_DUMP_AREA_BASE as *mut u8
 }
 
+static CRASH_DUMP_READY: AtomicBool = AtomicBool::new(false);
+
 pub fn init_crash_dump_area() {
     let base = crash_dump_area_ptr();
     let header_size = size_of::<CrashDumpHeader>();
@@ -169,6 +171,7 @@ pub fn init_crash_dump_area() {
     unsafe {
         core::ptr::write_bytes(base, 0, CRASH_DUMP_AREA_SIZE as usize);
     }
+    CRASH_DUMP_READY.store(true, Ordering::Release);
     kinfo!(LogSubsys::Kernel, "Crash dump area @ 0x{:x} ({} KB)",
         CRASH_DUMP_AREA_BASE, CRASH_DUMP_AREA_SIZE / 1024);
 }
@@ -248,8 +251,7 @@ fn fill_header(header: &mut CrashDumpHeader, cause: u32, param: &[u64; 4],
             0
         };
     }
-    let s = crate::scheduler::current_scheduler();
-    if let Some(mut sched) = s.try_lock() {
+    if let Some(mut sched) = crate::scheduler::try_lock_for_panic() {
         header.current_tid = sched.current_tid;
         header.current_pid = sched.current_pid();
         if let Some(k) = sched.current_kthread_mut() {
@@ -395,6 +397,16 @@ pub fn dump_header_to_serial(header: &CrashDumpHeader) {
 }
 
 pub fn write_ram_dump(header: &CrashDumpHeader) {
+    // Explicit subsystem + active-mapping readiness: do not fault while trying
+    // to persist a crash dump before the crash area is initialized/mapped.
+    if !CRASH_DUMP_READY.load(Ordering::Acquire)
+        || !crate::arch::x64::paging::kernel_identity_range_mapped(
+            CRASH_DUMP_AREA_BASE,
+            size_of::<CrashDumpHeader>() as u64,
+        )
+    {
+        return;
+    }
     let dst = crash_dump_area_ptr();
     let header_bytes = unsafe {
         core::slice::from_raw_parts(
@@ -503,11 +515,44 @@ pub fn dump_watchdog(rip: u64, rsp: u64, event_id: u64) {
 }
 
 pub fn is_crash_dump_present() -> bool {
+    if !CRASH_DUMP_READY.load(Ordering::Acquire)
+        || !crate::arch::x64::paging::kernel_identity_range_mapped(CRASH_DUMP_AREA_BASE, 4)
+    {
+        return false;
+    }
     unsafe {
         let ptr = crash_dump_area_ptr() as *const u32;
         let magic = ptr.read_unaligned();
         magic == u32::from_le_bytes(CRASH_DUMP_MAGIC)
     }
+}
+
+/// Validated fixed-width reads for panic/forensic paths. They verify the
+/// address is actually mapped supervisor identity memory in the active page
+/// tables before touching it (no blind dereference of RSP/CR3/KPRCB values).
+pub fn safe_read_u8(addr: u64) -> Option<u8> {
+    if !crate::arch::x64::paging::kernel_identity_range_mapped(addr, 1) {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_volatile(addr as *const u8) })
+}
+
+pub fn safe_read_u32(addr: u64) -> Option<u32> {
+    if addr & 3 != 0
+        || !crate::arch::x64::paging::kernel_identity_range_mapped(addr, 4)
+    {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_volatile(addr as *const u32) })
+}
+
+pub fn safe_read_u64(addr: u64) -> Option<u64> {
+    if addr & 7 != 0
+        || !crate::arch::x64::paging::kernel_identity_range_mapped(addr, 8)
+    {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_volatile(addr as *const u64) })
 }
 
 pub fn read_dump_header() -> Option<CrashDumpHeader> {
