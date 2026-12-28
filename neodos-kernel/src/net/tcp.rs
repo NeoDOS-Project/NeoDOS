@@ -1461,7 +1461,13 @@ pub fn tcp_orphan_consume_data(tcp_id: u32, seq: u32, len: usize) {
         if seq == conn.recv_seq {
             conn.recv_seq = conn.recv_seq.wrapping_add(len as u32);
         }
-        (conn.local, conn.remote, conn.send_seq, conn.recv_seq, conn.window)
+        (
+            conn.local,
+            conn.remote,
+            conn.send_seq,
+            conn.recv_seq,
+            adv_window(conn.recv_buf.len()),
+        )
     };
     let (local, remote, send_seq, recv_seq, window) = reply;
     let nic = tcp_nic_for(tcp_id);
