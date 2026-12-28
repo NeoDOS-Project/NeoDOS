@@ -54,6 +54,13 @@ To preserve fairness, a popped candidate whose priority is lower than the global
 the queue and selection falls through to the global priority scan instead of
 starving a higher-priority Ready thread (#382).
 
+If a priority sub-queue is full (64 entries), `enqueue_to_cpu_run_queue` does
+not drop the thread: it marks `Kthread::run_queue_deferred` and increments
+`RUNQUEUE_OVERFLOW`. While any Ready thread is deferred, the scheduler skips
+both queue fast paths and uses the global priority scan, preserving priority and
+starvation guarantees under saturation. `validate_runqueue_invariants` accepts
+a Ready deferred thread only with zero queue entries.
+
 ---
 
 ## Thread Lifecycle
@@ -213,6 +220,10 @@ The expired thread transitions to Ready and is **re-enqueued** into the owning
 CPU's priority run queue (`k.cpu` is re-homed to the running CPU first), so the
 next `schedule()` picks it up on the fast path. Kernel/idle threads and threads
 inside a preemption-disabled section keep the historical behaviour.
+
+The global aging cadence increments only on the BSP; each CPU still performs its
+own timeslice/accounting tick from its local timer and applies the shared aging
+scan once per real interval rather than N times faster with N CPUs.
 
 ### #338: Ring-0 interruption must not publish a Ready dispatch frame
 
@@ -648,3 +659,26 @@ Current kernel tests cover:
   cubiertos por `lock_order`.
 - `IPI_RESCHEDULE` marca `need_resched` y publica el idle `Ready` con slice 0
   para que el siguiente tick lo preemplace; el watchdog NMI no depende del tick.
+
+## Related hardening invariants
+
+- **SMP queue ownership and IPI generations.** Call-function slots are published,
+  claimed, acknowledged and cancelled under a per-slot IRQ-safe mutex with
+  monotonic generations, so a late IPI from an old request can never execute or
+  acknowledge a newer one. TLB shootdown slots use the same generation/ACK
+  discipline; timed-out requests are retracted and drained before reuse.
+- **Waiting on destroyed objects.** Timers, semaphores and pipes use monotonic
+  public ids (independent of reusable manager slots). Object destruction wakes
+  blocked waiters with a staged error result via `abort_or_defer_wait`, using an
+  allocation-free deferred queue when the caller already holds the scheduler
+  lock. Check-after-publish rechecks close the wait-readiness race.
+- **IRQ-safe locks and timers.** ZOMBIE_QUEUE, OB_TABLE, OB_SECURITY,
+  OB_NAMESPACE, pipe, semaphore and timer managers are IRQ-safe; the timer ISR
+  steps to DISPATCH before bounded per-CPU DPC dispatch and scheduler work, and
+  context switches disarm the timer's IRQL guard instead of restoring the
+  interrupted thread's token onto the incoming thread.
+- **Context switch FPU/SIMD.** Timer, exception and syscall-return switches all
+  save/restore the thread's FXSAVE area. Syscall returns also apply fresh
+  timeslice/dispatch accounting (`account_dispatch`) on manual fallback paths.
+
+See `docs/scheduler/invariants.md` for the full invariant list and checkpoints.
