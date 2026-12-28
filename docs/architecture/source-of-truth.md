@@ -218,8 +218,9 @@ allocate a new monotonic generation (or clear the slot), so stale tokens and
 inherited child tokens can never revalidate across session-id reuse. Lock
 clears the published `Active` bit for the same still-bound incarnation (tokens
 are denied while locked); Unlock re-authenticates the session user and may
-restore `Active` only for that exact object/generation, never for a destroyed,
-logged-off or rebound one. Legacy unbound SYSTEM/session 0 and session 1 tokens
+restore `Active` only for that exact object/generation and unchanged state
+epoch (so an in-flight authentication cannot undo a newer Lock), never for a
+destroyed, logged-off or rebound one. Legacy unbound SYSTEM/session 0 and session 1 tokens
 remain valid; all real sessions require `id >= 2` and an active matching
 generation.
 

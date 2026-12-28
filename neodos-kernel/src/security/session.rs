@@ -109,6 +109,9 @@ pub struct Session {
     pub token: Option<Token>,
     /// Monotonic logon sequence (0 until the first logon).
     pub login_tick: u64,
+    /// Monotonic state-transition counter used to reject stale unlock
+    /// authentications that raced with a subsequent lock.
+    pub state_epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +200,7 @@ impl SessionManager {
             user_sid: None,
             token: None,
             login_tick: 0,
+            state_epoch: 0,
         });
         Ok(id)
     }
@@ -217,6 +221,7 @@ impl SessionManager {
             session.user_sid = Some(entry.sid);
             session.login_tick = logons;
             session.token = Some(token.clone());
+            session.state_epoch = session.state_epoch.wrapping_add(1);
         }
         self.logons = logons;
         SESSION_ACTIVE.fetch_or(bit(id), Ordering::Release);
@@ -290,6 +295,7 @@ impl SessionManager {
             return Err(SessionError::NotActive);
         }
         session.state = SessionState::Locked;
+        session.state_epoch = session.state_epoch.wrapping_add(1);
         SESSION_ACTIVE.fetch_and(!bit(id), Ordering::Release);
         publish_slot(id, session.generation, false);
         Ok(())
@@ -313,6 +319,7 @@ impl SessionManager {
         session.token = None;
         session.user_sid = None;
         session.login_tick = 0;
+        session.state_epoch = session.state_epoch.wrapping_add(1);
         SESSION_ACTIVE.fetch_and(!bit(id), Ordering::Release);
         publish_slot(id, new_generation, false);
         Ok(())
@@ -325,18 +332,21 @@ impl SessionManager {
         ob_id: u64,
         id: u32,
         generation: u64,
+        expected_epoch: u64,
         username: &str,
     ) -> Result<(), SessionError> {
         let idx = self.find_exact_index(ob_id, id, generation)?;
         let session = &self.sessions[idx];
         if session.token.is_none()
             || session.state != SessionState::Locked
+            || session.state_epoch != expected_epoch
             || session.username != username
         {
             return Err(SessionError::NotActive);
         }
         let session = &mut self.sessions[idx];
         session.state = SessionState::Active;
+        session.state_epoch = session.state_epoch.wrapping_add(1);
         SESSION_ACTIVE.fetch_or(bit(id), Ordering::Release);
         publish_slot(id, session.generation, true);
         Ok(())
@@ -348,6 +358,7 @@ impl SessionManager {
             return Err(SessionError::NotActive);
         }
         session.state = state;
+        session.state_epoch = session.state_epoch.wrapping_add(1);
         let generation = session.generation;
         if state == SessionState::Active {
             SESSION_ACTIVE.fetch_or(bit(id), Ordering::Release);
@@ -456,13 +467,13 @@ pub fn token_session_valid(token: &Token) -> bool {
 /// Unlock a locked session by re-authenticating its user. The bound token is
 /// kept; only the `Active` bit is restored.
 pub fn unlock(session_id: u32, password: &[u8]) -> Result<(), SessionError> {
-    let (username, generation) = {
+    let (username, generation, epoch) = {
         let mgr = crate::security::SESSIONS.lock();
         let session = mgr.get(session_id).ok_or(SessionError::NotFound)?;
         if session.token.is_none() || session.state != SessionState::Locked {
             return Err(SessionError::NotActive);
         }
-        (session.username.clone(), session.generation)
+        (session.username.clone(), session.generation, session.state_epoch)
     };
     if username.is_empty() {
         return Err(SessionError::NotActive);
@@ -479,6 +490,7 @@ pub fn unlock(session_id: u32, password: &[u8]) -> Result<(), SessionError> {
     let session = mgr.get(session_id).ok_or(SessionError::NotFound)?;
     if session.generation != generation
         || session.state != SessionState::Locked
+        || session.state_epoch != epoch
         || session.username != username
         || session.token.is_none()
     {
@@ -527,7 +539,7 @@ pub fn unlock_for_ob(
     generation: u64,
     password: &[u8],
 ) -> Result<(), SessionError> {
-    let username = {
+    let (username, epoch) = {
         let mgr = crate::security::SESSIONS.lock();
         let idx = mgr
             .sessions
@@ -538,7 +550,7 @@ pub fn unlock_for_ob(
         if s.token.is_none() || s.state != SessionState::Locked {
             return Err(SessionError::NotActive);
         }
-        s.username.clone()
+        (s.username.clone(), s.state_epoch)
     };
     if username.is_empty() {
         return Err(SessionError::NotActive);
@@ -551,7 +563,7 @@ pub fn unlock_for_ob(
     }
     crate::security::SESSIONS
         .lock()
-        .apply_unlock_for_ob(ob_id, id, generation, &username)
+        .apply_unlock_for_ob(ob_id, id, generation, epoch, &username)
 }
 
 /// Cleanup hook for `\Session\{id}` object destruction.
@@ -802,26 +814,38 @@ pub fn register_session_tests() {
         // Exact-instance lock works, and stale unlock cannot reactivate after
         // logoff + rebind.
         let current_gen = mgr.get(id).unwrap().generation;
+        let old_epoch = mgr.get(id).unwrap().state_epoch;
         mgr.lock_for_caller(9201, id, current_gen, &new_token, 9).unwrap();
         test_eq!(mgr.get(id).unwrap().state, SessionState::Locked);
         // Locking revokes token authorization while preserving the same
         // incarnation for a password re-authenticated unlock.
         test_false!(mgr.allows_token(&new_token));
         test_eq!(
-            mgr.apply_unlock_for_ob(old_ob, id, old_gen, "NeoDOS"),
+            mgr.apply_unlock_for_ob(old_ob, id, old_gen, old_epoch, "NeoDOS"),
             Err(SessionError::NotFound)
         );
         test_eq!(
-            mgr.apply_unlock_for_ob(9201, id, current_gen, "amartinper"),
+            mgr.apply_unlock_for_ob(9201, id, current_gen, old_epoch, "amartinper"),
             Err(SessionError::NotActive)
         );
-        mgr.apply_unlock_for_ob(9201, id, current_gen, "Administrator").unwrap();
+        // Stale authentication epoch must not undo a newer Lock (ABA).
+        mgr.apply_unlock_for_ob(9201, id, current_gen, mgr.get(id).unwrap().state_epoch, "Administrator").unwrap();
+        let epoch_before_relock = mgr.get(id).unwrap().state_epoch;
+        mgr.lock_for_caller(9201, id, current_gen, &new_token, 9).unwrap();
+        test_eq!(
+            mgr.apply_unlock_for_ob(9201, id, current_gen, epoch_before_relock, "Administrator"),
+            Err(SessionError::NotActive)
+        );
+        test_eq!(mgr.get(id).unwrap().state, SessionState::Locked);
+        mgr.apply_unlock_for_ob(
+            9201, id, current_gen, mgr.get(id).unwrap().state_epoch, "Administrator",
+        ).unwrap();
         test_eq!(mgr.get(id).unwrap().state, SessionState::Active);
         test_true!(mgr.allows_token(&new_token));
         mgr.logoff_for_caller(9201, id, current_gen, &new_token, 9).unwrap();
         test_false!(mgr.allows_token(&new_token));
         test_eq!(
-            mgr.apply_unlock_for_ob(9201, id, current_gen, "NeoDOS"),
+            mgr.apply_unlock_for_ob(9201, id, current_gen, epoch_before_relock, "NeoDOS"),
             Err(SessionError::NotFound)
         );
         mgr.remove_by_ob(9201);
