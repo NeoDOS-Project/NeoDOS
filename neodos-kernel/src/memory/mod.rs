@@ -284,24 +284,29 @@ fn overlaps_window(start: u64, size: u64) -> bool {
 /// Subtract `[rs, re)` from `segments[..*count]`, splitting or dropping
 /// overlapping runs. Used for firmware-reserved and virtual-alias windows so
 /// neither the bitmap nor the buddy allocator can use those frames.
+const MAX_CLEAN_SEGMENTS: usize = 80; // 64 firmware runs + reserved/alias splits
+
 fn subtract_clean_range(segments: &mut [(u64, u64)], count: &mut usize, rs: u64, re: u64) {
     // Output into a scratch array: splitting one segment into two would
     // otherwise overwrite not-yet-read entries in the in-place buffer.
-    let mut out = [(0u64, 0u64); 64];
+    let mut out = [(0u64, 0u64); MAX_CLEAN_SEGMENTS];
     let mut n = 0usize;
     for k in 0..*count {
         let (s, e) = segments[k];
+        let push = |out: &mut [(u64, u64); MAX_CLEAN_SEGMENTS], n: &mut usize, v: (u64, u64)| {
+            if *n < MAX_CLEAN_SEGMENTS {
+                out[*n] = v;
+                *n += 1;
+            }
+        };
         if e <= rs || s >= re {
-            out[n] = (s, e);
-            n += 1;
+            push(&mut out, &mut n, (s, e));
         } else {
             if s < rs {
-                out[n] = (s, rs);
-                n += 1;
+                push(&mut out, &mut n, (s, rs));
             }
             if e > re {
-                out[n] = (re, e);
-                n += 1;
+                push(&mut out, &mut n, (re, e));
             }
         }
     }
@@ -483,7 +488,7 @@ pub fn init(boot_info: &crate::BootInfo) {
         fb_reserved,
     ];
 
-    let mut clean_segments: [(u64, u64); 64] = [(0, 0); 64];
+    let mut clean_segments: [(u64, u64); MAX_CLEAN_SEGMENTS] = [(0, 0); MAX_CLEAN_SEGMENTS];
     let mut clean_count = 0usize;
     for &region in free_regions.iter().take(free_count) {
         if let Some((start, end)) = region {
@@ -559,10 +564,10 @@ pub fn init(boot_info: &crate::BootInfo) {
     // Initialise the buddy bitmap
     buddy::init_bitmap(bitmap_phys as *mut u64, bitmap_words);
 
-    let mut buddy_regions: [(u64, u64); 64] = [(0, 0); 64];
+    let mut buddy_regions: [(u64, u64); MAX_CLEAN_SEGMENTS] = [(0, 0); MAX_CLEAN_SEGMENTS];
     let mut buddy_count = 0usize;
     for &(s, e) in clean_segments[..clean_count].iter() {
-        if e > s && buddy_count < 64 {
+        if e > s && buddy_count < MAX_CLEAN_SEGMENTS {
             buddy_regions[buddy_count] = (s, e);
             buddy_count += 1;
         }
@@ -991,7 +996,8 @@ pub fn register_stress_tests() {
     });
 
     test_case!("memory_bitmap_clean_segments_split_around_windows", {
-        let mut seg = [(USER_WINDOW.0, CRASH_DUMP_WINDOW.1), (0, 0), (0, 0)];
+        let mut seg = [(0u64, 0u64); MAX_CLEAN_SEGMENTS];
+        seg[0] = (USER_WINDOW.0, CRASH_DUMP_WINDOW.1);
         let mut count = 1usize;
         subtract_clean_range(&mut seg, &mut count, USER_WINDOW.0, USER_WINDOW.1);
         subtract_clean_range(&mut seg, &mut count, CRASH_DUMP_WINDOW.0, CRASH_DUMP_WINDOW.1);
