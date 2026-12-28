@@ -242,6 +242,9 @@ pub enum ObSetInfoClass {
     /// Dismiss the bootloader splash and reveal the interactive console.
     /// Empty payload; target `\Global\Info\VtInfo`.
     DismissBootSplash = 71,
+    /// Publish a suspended process's initial thread Ready so pipeline stages
+    /// run concurrently. Empty payload; target a Process object; idempotent.
+    ProcessActivate = 72,
 }
 
 /// Backward-compatible constants for `ObSetInfoClass`.
@@ -258,6 +261,7 @@ pub mod ob_set_info_class {
     pub const SET_CWD: ObSetInfoClass = ObSetInfoClass::SetCwd;
     pub const SET_FOREGROUND: ObSetInfoClass = ObSetInfoClass::SetForegroundProcess;
     pub const DISMISS_BOOT_SPLASH: ObSetInfoClass = ObSetInfoClass::DismissBootSplash;
+    pub const PROCESS_ACTIVATE: ObSetInfoClass = ObSetInfoClass::ProcessActivate;
     pub const SET_VOLUME_LABEL: ObSetInfoClass = ObSetInfoClass::SetVolumeLabel;
     pub const TIMER_START: ObSetInfoClass = ObSetInfoClass::TimerStart;
     pub const TIMER_CANCEL: ObSetInfoClass = ObSetInfoClass::TimerCancel;
@@ -812,6 +816,39 @@ pub fn sys_ob_wait(fd: u8) -> Result<(), i64> {
     if r < 0 { Err(r) } else { Ok(()) }
 }
 
+/// Result of [`ob_terminate_and_reap`]. A timeout is never conflated with a
+/// confirmed stop; callers must keep the handle open and retry until success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminateReapError {
+    /// ProcessTerminate failed (e.g. access denied or unsupported).
+    Terminate(i64),
+    /// Terminate succeeded but the bounded wait timed out; child may run.
+    Timeout,
+    /// The wait itself failed with an unexpected syscall error.
+    Wait(i64),
+}
+
+/// Request termination and wait (bounded) for confirmed stop. Does not close
+/// the handle; callers close it only after `Ok(())`. Exit status/NoEnt from
+/// ProcessTerminate is tolerated only when the wait confirms the object is
+/// already signaled.
+pub fn ob_terminate_and_reap(fd: u8, timeout_ms: u64) -> Result<(), TerminateReapError> {
+    // A bounded wait is mandatory: timeout_ms == 0 means "indefinite" in the
+    // wait syscall and would block cleanup forever.
+    if timeout_ms == 0 {
+        return Err(TerminateReapError::Wait(crate::syscall::EINVAL));
+    }
+    let term = sys_ob_set_info(fd, ObSetInfoClass::ProcessTerminate, &[]);
+    match sys_ob_wait_timeout(fd, timeout_ms) {
+        Ok(()) => Ok(()),
+        Err(e) if e == crate::syscall::ETIMEDOUT => match term {
+            Ok(()) => Err(TerminateReapError::Timeout),
+            Err(te) => Err(TerminateReapError::Terminate(te)),
+        },
+        Err(e) => Err(TerminateReapError::Wait(e)),
+    }
+}
+
 /// sys_ob_wait with a finite timeout (milliseconds; 0 = indefinite).
 /// On expiry the call returns `Err(ETIMEDOUT)` (`-17`); a `Ok(())` means the
 /// object was actually ready.
@@ -820,6 +857,15 @@ pub fn sys_ob_wait_timeout(fd: u8, timeout_ms: u64) -> Result<(), i64> {
     let fd_ptr = handles.as_ptr() as u64;
     let r = unsafe { ob_syscall_4!(45, 1u64, fd_ptr, 0u64, timeout_ms) };
     if r < 0 { Err(r) } else { Ok(()) }
+}
+
+/// Publish a suspended process's initial thread (`Suspended -> Ready`).
+/// `ObCreate(Process)` returns with the child suspended until `ObWait` or this
+/// explicit activation, so a parent can set up all pipeline stages/handles and
+/// then start every stage concurrently. Idempotent; a no-op for an already
+/// running or finished process.
+pub fn ob_activate_process(fd: u8) -> Result<(), i64> {
+    sys_ob_set_info(fd, ObSetInfoClass::ProcessActivate, &[])
 }
 
 /// sys_ob_wait with **write intent** (`wait_type = 2`, milliseconds; 0 =

@@ -31,20 +31,23 @@ pub(super) fn dispatch(
 ) -> u64 {
     match info_class {
         _ if info_class == ObInfoClass::SessionInfo as u32 => {
-            let session_id = match crate::security::session::id_for_ob(entry.object_id) {
-                Some(id) => id,
-                None => return err_to_u64(SyscallError::Inval),
-            };
+            let (session_id, session_generation) =
+                match crate::security::session::lifetime_for_ob(entry.object_id) {
+                    Some(v) => v,
+                    None => return err_to_u64(SyscallError::Inval),
+                };
             let (state, vt_num, is_admin, login_tick, username, user_sid) = {
                 let mgr = crate::security::SESSIONS.lock();
                 let s = match mgr.get(session_id) {
-                    Some(s) => s,
-                    None => return err_to_u64(SyscallError::NoEnt),
+                    Some(s) if s.generation == session_generation => s,
+                    _ => return err_to_u64(SyscallError::NoEnt),
                 };
                 (
                     s.state,
                     s.vt_num,
-                    s.token.as_ref().is_some_and(|t| t.is_admin_token()),
+                    s.token.as_ref().is_some_and(|t| {
+                        t.is_effective_admin() && t.session_generation == s.generation
+                    }),
                     s.login_tick,
                     s.username.clone(),
                     s.user_sid,
@@ -56,8 +59,10 @@ pub(super) fn dispatch(
                 lock.eprocesses
                     .iter()
                     .filter(|e| {
-                        e.as_ref()
-                            .is_some_and(|ep| ep.token.session_id == session_id)
+                        e.as_ref().is_some_and(|ep| {
+                            ep.token.session_id == session_id
+                                && ep.token.session_generation == session_generation
+                        })
                     })
                     .count() as u32
             });
@@ -167,14 +172,14 @@ pub(super) fn dispatch(
             if entry.obj_type() != Some(crate::object::ObType::Pipe) {
                 return err_to_u64(SyscallError::Inval);
             }
-            let pipe_id = entry.native_id().unwrap_or(0) as u8;
+            let pipe_id = entry.native_id().unwrap_or(0) as u16;
             let capacity = crate::object::pipe::PIPE_BUF_SIZE;
-            let read_refs = crate::object::pipe::pipe_peek_read_ready(pipe_id)
-                .map(|_| 1u32).unwrap_or(0);
+            let (read_refs, write_refs) =
+                crate::object::pipe::pipe_refcounts(pipe_id).unwrap_or((0, 0));
             let info = ObPipeInfo {
                 capacity: capacity as u32,
-                read_refs,
-                write_refs: 0,
+                read_refs: read_refs as u32,
+                write_refs: write_refs as u32,
             };
             let sz = core::mem::size_of::<ObPipeInfo>();
             if buf_size < sz { return err_to_u64(SyscallError::Inval); }
@@ -438,6 +443,17 @@ pub(super) fn dispatch(
             };
             if obj.obj_type != crate::object::ObType::Key || obj.native_id != 11 {
                 return err_to_u64(SyscallError::Inval);
+            }
+            // Revalidate the object's current DACL and caller token (same
+            // policy as DismissBootSplash): a revoked DACL or logged-off
+            // session must not keep reading splash state via a stale handle.
+            let token = crate::security::current_token();
+            if !crate::object::ob_check_access(
+                entry.object_id,
+                &token,
+                crate::security::acl::ACCESS_READ,
+            ) {
+                return err_to_u64(SyscallError::Acces);
             }
             if buf_size < 1 {
                 return err_to_u64(SyscallError::Inval);

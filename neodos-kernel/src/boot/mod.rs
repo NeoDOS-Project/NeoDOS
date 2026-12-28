@@ -983,16 +983,21 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         }
     };
     crate::serial_println!("[INIT_DEBUG] after process create: pid={}", pid);
+    crate::usermode::set_neoinit_pid(pid);
+    if crate::usermode::finalize_process_inherited(pid).is_err() {
+        let _ = crate::usermode::abort_process_creation(pid);
+        crate::console::dismiss_boot_splash();
+        println!("[!] Failed to finalize NeoInit process");
+        println!("[!] Ring 3 init process required. Halting.");
+        crate::hal::halt();
+    }
 
     crate::serial_println!("[BOOT_PROGRESS] NEOINIT_RING3");
 
         println!("[+] NeoInit PID {} entered at entry=0x{:x}", pid, entry);
         kinfo!(LogSubsys::Init, "[THREAD] NeoInit started (PID={})", pid);
 
-    // Mark NeoInit as Running so sm_start_auto_services doesn't spawn a duplicate
-    services::sm_mark_neoinit_running(pid);
-
-    // Mark NeoInit as Running so sm_start_auto_services doesn't spawn a duplicate
+    // Mark NeoInit as Running so sm_start_auto_services doesn't spawn a duplicate.
     services::sm_mark_neoinit_running(pid);
 
     // Start auto-start services (System/Auto start types in dependency order)
@@ -1082,6 +1087,18 @@ pub fn register_boot_tests() {
         let mut other_release = valid;
         other_release.header.release_version = 0x1234;
         test_true!(unsafe { libboot_abi::validate_boot_ptr(&other_release as *const BootInfo) }.is_ok());
+
+        #[repr(align(16))]
+        struct AlignedBootInfo([u8; 128]);
+        let mut raw = AlignedBootInfo([0u8; 128]);
+        unsafe {
+            core::ptr::write_unaligned(raw.0.as_mut_ptr().add(4) as *mut BootInfo, valid);
+            let misaligned = raw.0.as_ptr().add(4) as *const BootInfo;
+            test_true!(matches!(
+                libboot_abi::validate_boot_ptr(misaligned),
+                Err(libboot_abi::BootAbiError::MisalignedPointer { .. })
+            ));
+        }
         test_eq!(core::mem::size_of::<BootInfo>(), libboot_abi::BOOTINFO_STRUCT_SIZE as usize);
         test_eq!(core::mem::size_of::<crate::graphics::FramebufferInfo>(), libboot_abi::FRAMEBUFFER_INFO_SIZE as usize);
     });

@@ -89,6 +89,15 @@ cannot run to release it, and the CPU is wedged. Concretely:
 > `format!` or allocates. Framebuffer output is best-effort with `try_lock`
 > only and is skipped until the framebuffer mapping was committed; crash dumps
 > are written to the RAM buffer and raw serial regardless of framebuffer state.
+> `Emergency` is terminal: `commit_mapping`, `finish_splash_dismiss` (CAS),
+> `disable` and renderer readiness revalidation never overwrite it or draw after
+> a transition. The panic path never triggers lazy scheduler initialization
+> (`scheduler::is_initialized` / `try_lock_for_panic`), checks explicit
+> crash-area readiness before writing the RAM dump, validates RSP/RBP/CR3/KPRCB
+> and Kthread addresses by walking the active page tables, and every UART status
+> poll is bounded so absent serial hardware cannot hang the kernel.
+> Normal renderer users revalidate `ConsoleReady` + `RENDERER_READY` after
+> acquiring the renderer lock.
 
 **INV-4. NO SCHEDULER INVOCATION FROM RING 0 (KERNEL) EXCEPT EXPLICIT SITES.**
 The scheduler is invoked at exactly these points:
@@ -143,6 +152,95 @@ access path (`ObOpen`, read/write, create, delete, rename, directory destroy and
 traversal) MUST evaluate `SeAccessCheck` before acting. `security_id = 0` uses
 the safe default descriptor; it is never a bypass. New files receive an owner
 descriptor from the creating token.
+
+**INV-15. PROCESS PUBLICATION IS FINALIZED AND AUTHORIZED.**
+A process exists as `Initializing` with private kernel objects only; it MUST NOT be
+inserted into `\Process\<pid>`, become visible as a usable object, or execute
+before the final security token, argv, inherited standard streams and process
+SecurityDescriptor are installed. `ProcessActivate` and `ObWait` MUST refuse an
+`Initializing` target, MUST check the handle access mask AND revalidate the
+current DACL through `ob_check_access`, and MAY activate only a finalized
+`Suspended` process. Failed finalization/creation MUST roll back every acquired
+resource and reference.
+
+**INV-16. OB REFERENCES ARE RELEASED EXACTLY ONCE AT QUIESCENCE.**
+Scheduler-owned process/thread Ob references are owned until the single
+quiescent completion point (no CPU executes the pid and address-space teardown
+succeeded). Teardown/recycle retries MUST be idempotent (`Option::take`-style
+ownership transfer), MUST NOT remove/close refs twice, and MUST keep completion
+objects alive while valid user handles remain open. `thread_count == 0` alone
+is never process completion.
+
+**INV-17. KWAIT DEADLINES ARE IRQ-SAFE AND BOUNDED.**
+The deadline registry is fixed-size (no heap allocation in IRQ sweeps) and
+acquired with IRQ-safe synchronization at non-IRQ sites. The timer-IRQ sweep
+MUST use `try_lock` on scheduler then deadline registry and leave expired
+entries queued when contended (no blocking, no reinsertion), preserving
+generation ABA checks, exact cancellation and one terminal result per wait.
+Deadlines of terminated/reclaimed threads are cancelled. Lock order is
+`SCHEDULER -> WAIT_DEADLINES`.
+
+**INV-18. CUSTOM ASM RUST ENTRY STUBS CLEAR DF.**
+Every custom asm stub that calls Rust (timer, syscall, user-return, AP entry,
+probe helpers) MUST execute `cld` before entering Rust: compiler_builtins
+`memmove`/`memset` use `std`/`rep stos` assuming DF=0, and an IRQ taken while
+DF=1 corrupts its own stack.
+
+**INV-19. TLB SHOOTDOWN PRESERVES CALLER IF/IRQL.**
+`tlb_shootdown` and cross-CPU wait loops MUST NOT forcibly enable interrupts
+(`sti`) while the caller may hold `SCHEDULER`, `USER_MEMORY_LOCK` or any other
+non-IRQ-safe lock. Concurrent senders with IF=0 service inbound shootdown
+slots inline while spinning, and hardware/frame reclamation waits for the ACK
+or times out fail-closed.
+
+**INV-20. QUERY, THREAD AND USER CREATE ENFORCE LIVE AUTHORIZATION.**
+Process/Thread queries require a handle with READ access and a live DACL grant;
+reclaimed/terminated objects never report Ready. User `ObCreate` cannot populate
+protected kernel namespace prefixes (`\Process`, `\Ob`, `\Device`, ...).
+User `ObCreate(Thread)` publishes one authoritative Thread object with an
+explicit owner/DACL only after its creator handle and distinct stack slice are
+reserved; failures never leave a runnable orphan.
+
+**INV-21. USER STACKS AND KERNEL STACKS HAVE EXPLICIT OWNERSHIP.**
+Every process user stack is owned by a per-process `UserStackTable`
+(`Free -> Reserved -> Active -> Releasing -> Free`) independent of
+`thread_count`, with unique disjoint regions and a guard page; a region returns
+to `Free` only after the reaper confirms thread quiescence and sanitizes its
+pages. Kernel stacks are allocated without large stack temporaries, registered
+in the lock-free live-stack registry while owned, and the kernel heap region is
+reserved in the buddy allocator so physical frames cannot overlap live heap
+objects.
+
+**INV-22. SESSION TOKENS ARE BOUND TO A LIFETIME GENERATION.**
+Authorization MUST validate a token's `session_generation` against the
+lock-free per-slot `(generation, active)` record. Destroy, logoff, lock and
+rebind allocate a new monotonic generation (or clear the slot), so stale tokens
+and inherited child tokens can never revalidate across session-id reuse.
+Legacy unbound SYSTEM/session 0 and session 1 tokens remain valid; all real
+sessions require `id >= 2` and an active matching generation.
+
+**INV-23. TIMER EXPIRATION USES A CONSUMABLE SIGNAL.**
+Timer expiry publishes a pending signal under `TIMER_MANAGER`; `ObWait(Timer)`
+performs consume-or-block atomically under `SCHEDULER -> TIMER_MANAGER` (with
+in-waiter deadline arming), and the timer IRQ uses non-blocking `try_lock` and
+retries on the next tick when contended. Restart/cancel clear stale pending
+signals, public timer ids never alias reused slots, and multiple waiters wake
+one consumable signal at a time.
+
+**INV-24. PAGE-TABLE FRAMES ARE OWNED AND NEVER RECLAIMED EARLY.**
+Page-table frames are allocated/freed by the VMM, registered in the lock-free
+page-table ownership bitmap for panic validation, and only freed after
+`PAGE_TABLE_LOCK` confirms the root is not installing or active; `install_root`
+is serialized with root destruction. Mapping/split rollbacks MUST validate the
+current entry before restoring, retry remote shootdown for rollback, and
+quarantine a table frame after an unconfirmed shootdown. Failed shoots never
+clobber concurrent PTE changes.
+
+**INV-25. REQUIRED GUEST MARKERS ARE LINE-ATOMIC.**
+Required probe and suite completion markers are emitted in a single console
+write on their own line (leading CRLF), so concurrent serial output cannot
+prefix/torn them; NeoDev still requires whole-line exact markers and never
+accepts prompt or partial text as success.
 
 **INV-14. BOOT ABI IS SHARED, HEADER-VALIDATED AND VERSIONED SEPARATELY.**
 `BootInfo`, `FramebufferInfo`, their constants and layout assertions MUST live
@@ -248,6 +346,14 @@ Terminated ──→ (recycled)          (waitpid or cleanup_terminated_process)
 **Rule 4.1.2**: `Terminated` processes hold no resources except their scheduler slot
 and kernel stack. Those are freed in `cleanup_terminated_process`.
 **Rule 4.1.3**: `Blocked` MUST store `waiting_for: u64` to identify the wake source.
+**Rule 4.1.4 (Termination vs quiescence)**: `ThreadState::Terminated` means execution
+termination was requested, not that the CPU has stopped executing the thread. A
+remote-killed or exiting thread becomes join-complete only after the reaper
+confirms no CPU is running it (`Kthread::execution_stopped == true`), at which
+point ThreadJoin and ChildExit waiters are woken and the Service Manager is
+notified. Thread/Process completion objects are released with `ob_close_object`
+(not `ob_destroy_object`) by the scheduler so an outstanding waiter handle keeps
+the object alive with its native PID/TID until the handle is closed.
 
 ### 4.2 Handle Table
 
@@ -794,6 +900,19 @@ enum WaitReason {
     Alertable,         // Alertable wait (APC dispatch)
 }
 ```
+
+**Synchronization contract (v0.57+)**: Every wait operation receives a unique
+monotonic `Kthread::wait_generation` while the scheduler lock is held. Deadline
+entries carry `(magic, tid, generation, deadline)`; a real wake clears
+`waiting_for`, the generation-matched deadline and any staged timeout result,
+while an expiry only wakes when `(magic, tid, generation)` still matches. Lock
+order is `SCHEDULER -> WAIT_DEADLINES`; deadline sweeps take `WAIT_DEADLINES`
+only to pop an expired entry and release it before taking the scheduler lock.
+The timer-IRQ sweep uses `try_lock` on both locks and re-registers an entry for
+the next tick if the scheduler lock is contended (never blocks in IRQ). Each
+wait has exactly one terminal `Blocked -> Ready` transition: normal wake,
+semaphore/permit wake (`kwait_wake_n`) or timeout expiry. `kwait_wake` and
+`kwait_wake_n` share the same per-waiter wake path.
 
 **Rule 12.1.1**: KWait encodes the reason type as a 32-bit tag in the upper
 32 bits (0x0001–0x000E) and the full instance ID in the lower 32 bits:

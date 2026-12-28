@@ -43,6 +43,17 @@ fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
 }
 
+/// Emit a marker as one atomic write starting on its own line, so partial
+/// output from another concurrent process (e.g. netd) cannot prefix it.
+fn write_marker(s: &[u8]) {
+    let mut buf = [0u8; 256];
+    let n = s.len().min(250);
+    buf[..2].copy_from_slice(b"\r\n");
+    buf[2..2 + n].copy_from_slice(&s[..n]);
+    buf[2 + n..4 + n].copy_from_slice(b"\r\n");
+    write_str(&buf[..4 + n]);
+}
+
 fn cmd_result(name: &[u8], ok: bool) {
     write_str(tr_id!(IDS_HEADER).as_bytes());
     write_str(name);
@@ -99,20 +110,20 @@ fn run_nem_auth_probe() -> u32 {
     write_str(b"[NEMAUTH] start\r\n");
     match syscall::sys_ob_create(NEM_PROBE_PATH, syscall::ob_type::DRIVER, None, 0) {
         Err(e) if e == EPERM => {
-            write_str(b"[NEMAUTH] PASS non-admin denied with EPERM\r\n");
+            write_marker(b"[NEMAUTH] PASS non-admin denied with EPERM");
             0
         }
         Err(e) if e == syscall::EIO || e == syscall::ENOENT => {
-            write_str(b"[NEMAUTH] PASS admin authorized (loader reached)\r\n");
+            write_marker(b"[NEMAUTH] PASS admin authorized (loader reached)");
             0
         }
         Err(_) => {
-            write_str(b"[NEMAUTH] FAIL unexpected error\r\n");
+            write_marker(b"[NEMAUTH] FAIL unexpected error");
             1
         }
         Ok(fd) => {
             let _ = syscall::sys_close(fd);
-            write_str(b"[NEMAUTH] FAIL driver was loaded\r\n");
+            write_marker(b"[NEMAUTH] FAIL driver was loaded");
             1
         }
     }
@@ -843,7 +854,7 @@ fn try_bad_nem(name: &str, bad_reloc: bool) -> bool {
 
     let _ = syscall::ob_file_delete(fd);
     if ok {
-        write_str(b"[NEMLOAD] PASS rejected\r\n");
+        write_marker(b"[NEMLOAD] PASS rejected");
     } else {
         write_str(b"[NEMLOAD] FAIL unexpected result\r\n");
     }
@@ -862,7 +873,7 @@ fn run_nem_loader_probe() -> u32 {
         failed += 1;
     }
     if failed == 0 {
-        write_str(b"[NEMLOAD] PASS both malformed images rejected\r\n");
+        write_marker(b"[NEMLOAD] PASS both malformed images rejected");
     }
     failed
 }
@@ -1038,9 +1049,27 @@ fn run_pack_probe() -> u32 {
     }
 
 
-    // Install both catalogs into the real Globalization tree, then read back.
+    // Install both catalogs into an isolated writable temp tree, then read
+    // back. Using the real Globalization tree made the probe depend on the
+    // optional locale-pack layout and mutated system locale state; C:\Temp is
+    // always present and reset per fresh test image.
+    const PACK_BASE: &str = "C:\\Temp\\packprobe";
+    let _ = syscall::sys_ob_create(
+        &alloc::format!("\\Global\\FileSystem\\{}", PACK_BASE),
+        syscall::ob_type::DIRECTORY,
+        None,
+        0,
+    );
+    let locale_dir = alloc::format!("{}\\{}", PACK_BASE, "es-ES");
+    let _ = syscall::sys_ob_create(
+        &alloc::format!("\\Global\\FileSystem\\{}", locale_dir),
+        syscall::ob_type::DIRECTORY,
+        None,
+        0,
+    );
     for (entry, (_, data)) in manifest.files.iter().zip(files.iter()) {
-        let path = alloc::format!("C:\\NeoDOS\\System\\Globalization\\{}", entry.path);
+        let leaf = entry.path.rsplit('/').next().unwrap_or(entry.path);
+        let path = alloc::format!("{}\\{}", locale_dir, leaf);
         let fd = match pack_write_file(&path, data) {
             Ok(fd) => fd,
             Err(_) => {
@@ -1119,7 +1148,7 @@ fn run_pack_probe() -> u32 {
         return 1;
     }
 
-    write_str(b"[PACK] PASS manifest/signature/install/corrupt/traversal\r\n");
+    write_marker(b"[PACK] PASS manifest/signature/install/corrupt/traversal");
     0
 }
 
@@ -1767,7 +1796,7 @@ fn run_async_probe() -> u32 {
     }
 
     let _ = syscall::ob_file_delete(fd);
-    write_str(b"[AIO] PASS async write/read/completion\r\n");
+    write_marker(b"[AIO] PASS async write/read/completion");
     0
 }
 
@@ -1823,7 +1852,7 @@ fn run_storage_probe() -> u32 {
     }
 
     let _ = syscall::sys_close(fd);
-    write_str(b"[STORAGE] PASS disks/partitions/volumes/mounts\r\n");
+    write_marker(b"[STORAGE] PASS disks/partitions/volumes/mounts");
     0
 }
 
@@ -1873,11 +1902,194 @@ fn run_wait_read_victim() -> u32 {
         match syscall::sys_read(0, &mut buf) {
             Ok(0) => break,
             Ok(n) => total += n,
-            Err(_) => break,
+            Err(e) => {
+                write_str(b"[WAITREAD] error ");
+                write_i64(e);
+                write_str(b"\r\n");
+                return 1;
+            }
         }
     }
-    let _ = total;
-    write_str(b"[WAITREAD] eof-ok\r\n");
+    write_str(b"[WAITREAD] eof-ok len=");
+    write_i64(total as i64);
+    write_str(b"\r\n");
+    0
+}
+
+// ── Pipeline payload helpers (PIPEGEN/PIPECOPY/PIPESLOW/PIPESINK/PIPEEXIT) ──
+
+const PIPE_GEN_ARG: &[u8] = b"PIPEGEN";
+const PIPE_COPY_ARG: &[u8] = b"PIPECOPY";
+const PIPE_SLOW_ARG: &[u8] = b"PIPESLOW";
+const PIPE_SINK_ARG: &[u8] = b"PIPESINK";
+const PIPE_EXIT_ARG: &[u8] = b"PIPEEXIT";
+
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+
+fn pattern_byte(i: u64) -> u8 {
+    let v = i.wrapping_mul(37) ^ (i >> 8) ^ (i >> 16);
+    ((v & 0xFF) as u8).wrapping_add(11)
+}
+
+fn fnv_step(h: u64, b: u8) -> u64 {
+    (h ^ b as u64).wrapping_mul(FNV_PRIME)
+}
+
+fn expected_pattern_hash(n: u64) -> u64 {
+    let mut h = FNV_OFFSET;
+    for i in 0..n {
+        h = fnv_step(h, pattern_byte(i));
+    }
+    h
+}
+
+fn write_hex_u64(v: u64) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[15 - i] = DIGITS[((v >> (i * 4)) & 0xF) as usize];
+    }
+    write_str(&out);
+}
+
+fn write_stderr(s: &[u8]) {
+    let _ = syscall::sys_write(2, s);
+}
+
+/// Write the whole buffer to `fd`, surfacing EPIPE/incomplete writes so a
+/// pipeline producer can react when its consumer exits early.
+fn write_all_fd(fd: u8, buf: &[u8]) -> Result<(), i64> {
+    let mut off = 0usize;
+    while off < buf.len() {
+        let want = (buf.len() - off).min(4096);
+        match syscall::sys_write(fd, &buf[off..off + want]) {
+            Ok(0) => return Err(syscall::EPIPE),
+            Ok(n) if n <= want => off += n,
+            Ok(_) => return Err(syscall::EINVAL),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn run_pipe_gen(n: u32) -> u32 {
+    let mut buf = [0u8; 4096];
+    let mut off = 0u64;
+    let total = n as u64;
+    while off < total {
+        let want = (total - off).min(buf.len() as u64) as usize;
+        for i in 0..want {
+            buf[i] = pattern_byte(off + i as u64);
+        }
+        match write_all_fd(1, &buf[..want]) {
+            Ok(()) => off += want as u64,
+            Err(e) if e == syscall::EPIPE => {
+                write_stderr(b"[PIPEGEN] epipe\r\n");
+                return 0;
+            }
+            Err(e) => {
+                write_stderr(b"[PIPEGEN] write error ");
+                write_i64(e);
+                write_stderr(b"\r\n");
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+fn run_pipe_copy() -> u32 {
+    let mut buf = [0u8; 4096];
+    loop {
+        match syscall::sys_read(0, &mut buf) {
+            Ok(0) => return 0,
+            Ok(n) => match write_all_fd(1, &buf[..n]) {
+                Ok(()) => {}
+                Err(e) if e == syscall::EPIPE => {
+                    write_stderr(b"[PIPECOPY] epipe\r\n");
+                    return 0;
+                }
+                Err(e) => {
+                    write_stderr(b"[PIPECOPY] write error ");
+                    write_i64(e);
+                    write_stderr(b"\r\n");
+                    return 1;
+                }
+            },
+            Err(e) => {
+                write_stderr(b"[PIPECOPY] read error ");
+                write_i64(e);
+                write_stderr(b"\r\n");
+                return 1;
+            }
+        }
+    }
+}
+
+fn run_pipe_slow(ms: u32) -> u32 {
+    let mut buf = [0u8; 4096];
+    loop {
+        let _ = syscall::sys_sleep_ms(ms as u64);
+        match syscall::sys_read(0, &mut buf) {
+            Ok(0) => return 0,
+            Ok(n) => match write_all_fd(1, &buf[..n]) {
+                Ok(()) => {}
+                Err(e) if e == syscall::EPIPE => {
+                    write_stderr(b"[PIPESLOW] epipe\r\n");
+                    return 0;
+                }
+                Err(e) => {
+                    write_stderr(b"[PIPESLOW] write error ");
+                    write_i64(e);
+                    write_stderr(b"\r\n");
+                    return 1;
+                }
+            },
+            Err(e) => {
+                write_stderr(b"[PIPESLOW] read error ");
+                write_i64(e);
+                write_stderr(b"\r\n");
+                return 1;
+            }
+        }
+    }
+}
+
+fn run_pipe_sink(expected: u32) -> u32 {
+    let mut buf = [0u8; 4096];
+    let mut len = 0u64;
+    let mut hash = FNV_OFFSET;
+    loop {
+        match syscall::sys_read(0, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    hash = fnv_step(hash, b);
+                }
+                len += n as u64;
+            }
+            Err(e) => {
+                write_stderr(b"[PIPESINK] read error ");
+                write_i64(e);
+                write_stderr(b"\r\n");
+                return 1;
+            }
+        }
+    }
+    let exp_hash = expected_pattern_hash(expected as u64);
+    let matched = len == expected as u64 && hash == exp_hash;
+    write_str(b"[PIPESINK] len=");
+    write_i64(len as i64);
+    write_str(b" hash=");
+    write_hex_u64(hash);
+    write_str(if matched { b" match=1\r\n" } else { b" match=0\r\n" });
+    if matched { 0 } else { 1 }
+}
+
+fn run_pipe_exit() -> u32 {
+    let mut buf = [0u8; 32];
+    let _ = syscall::sys_read(0, &mut buf);
     0
 }
 
@@ -1904,7 +2116,28 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
         .any(|w| w.iter().zip(needle.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b)))
 }
 
+fn ob_fs_path<'a>(path: &str, out: &'a mut [u8; 512]) -> Option<&'a str> {
+    const PREFIX: &[u8] = b"\\Global\\FileSystem\\";
+    let bytes = path.as_bytes();
+    if PREFIX.len() + bytes.len() >= out.len() {
+        return None;
+    }
+    out[..PREFIX.len()].copy_from_slice(PREFIX);
+    out[PREFIX.len()..PREFIX.len() + bytes.len()].copy_from_slice(bytes);
+    core::str::from_utf8(&out[..PREFIX.len() + bytes.len()]).ok()
+}
+
+fn delete_probe_file(path: &str) {
+    let mut buf = [0u8; 512];
+    if let Some(ob_path) = ob_fs_path(path, &mut buf) {
+        if let Ok(fd) = syscall::sys_ob_open(ob_path, syscall::ob_access::ALL) {
+            let _ = syscall::ob_file_delete(fd);
+        }
+    }
+}
+
 fn write_probe_file(path: &str, data: &[u8]) -> bool {
+    delete_probe_file(path);
     let fd = match syscall::ob_file_create(path) {
         Ok(fd) => fd,
         Err(_) => return false,
@@ -1914,23 +2147,45 @@ fn write_probe_file(path: &str, data: &[u8]) -> bool {
     ok
 }
 
-/// Run `neoshell /C <line>` with stdout captured through a pipe. The shell
-/// exits only after its command/pipeline children have completed.
-fn run_shell_capture(
-    line: &[u8],
-    pipe_name: &str,
-    out: &mut [u8],
-    timeout_ms: u64,
-) -> Result<usize, i64> {
+fn ensure_temp_dir() -> bool {
+    let ob_path = "\\Global\\FileSystem\\C:\\Temp";
+    match syscall::sys_ob_create(ob_path, 11, None, 0) {
+        Ok(fd) => { let _ = syscall::sys_close(fd); true }
+        Err(e) if e == syscall::EEXIST => true,
+        Err(_) => false,
+    }
+}
+
+static PROBE_PIPE_SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn create_probe_pipe(tag: &str) -> Result<(u8, u8), i64> {
+    let pid = syscall::sys_getpid();
+    let seq = PROBE_PIPE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let name = alloc::format!("\\Pipe\\wt{}_{}_{}", pid, seq, tag);
     let mut pfd = [0u64; 2];
-    syscall::sys_ob_create(pipe_name, syscall::ob_type::PIPE, Some(&mut pfd), 0)?;
-    let rd = pfd[0] as u8;
-    let wr = pfd[1] as u8;
+    syscall::sys_ob_create(&name, syscall::ob_type::PIPE, Some(&mut pfd), 0)?;
+    Ok((pfd[0] as u8, pfd[1] as u8))
+}
+
+struct ShellCapture {
+    len: usize,
+    wait_ms: u64,
+}
+
+struct StartedCapture {
+    fd: u8,
+    rd: u8,
+}
+
+fn start_shell_capture(line: &[u8]) -> Result<StartedCapture, i64> {
+    let (rd, wr) = create_probe_pipe("cap")?;
     let mut args = [0u8; 256];
     args[..3].copy_from_slice(b"/C ");
     let n = line.len().min(args.len() - 4);
     args[3..3 + n].copy_from_slice(&line[..n]);
-    let attrs = 0xFFu64 | ((wr as u64) << 8) | (0xFFu64 << 16);
+    // Capture stdout and stderr into the same pipe so child diagnostics
+    // (EPIPE markers, shell errors) are observable to the test.
+    let attrs = 0xFFu64 | ((wr as u64) << 8) | ((wr as u64) << 16);
     let fd = match wait_probe_spawn(NEOSHELL_OB_PATH, &args[..3 + n], attrs) {
         Ok(f) => f,
         Err(e) => {
@@ -1940,217 +2195,341 @@ fn run_shell_capture(
         }
     };
     let _ = syscall::sys_close(wr);
-    let wait_res = syscall::sys_ob_wait_timeout(fd, timeout_ms);
+    Ok(StartedCapture { fd, rd })
+}
+
+fn finish_shell_capture(
+    started: StartedCapture,
+    out: &mut [u8],
+    timeout_ms: u64,
+) -> Result<ShellCapture, i64> {
+    let wait_start = syscall::ob_uptime_ms().unwrap_or(0);
+    let wait_res = syscall::sys_ob_wait_timeout(started.fd, timeout_ms);
+    let wait_ms = syscall::ob_uptime_ms().unwrap_or(wait_start).saturating_sub(wait_start);
     if wait_res == Err(syscall::ETIMEDOUT) {
-        wait_probe_terminate(fd);
+        wait_probe_terminate(started.fd);
     }
-    let _ = syscall::sys_close(fd);
+    let _ = syscall::sys_close(started.fd);
     if let Err(e) = wait_res {
-        let _ = syscall::sys_close(rd);
+        let _ = syscall::sys_close(started.rd);
         return Err(e);
     }
     let mut total = 0usize;
     while total < out.len() {
-        match syscall::sys_read(rd, &mut out[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(_) => break,
+        let mut poll = [syscall::PollFd { fd: started.rd as i32, events: syscall::POLLIN, revents: 0 }];
+        match syscall::sys_poll(&mut poll, 1000) {
+            Ok(1) if poll[0].revents & syscall::POLLIN != 0 => {
+                match syscall::sys_read(started.rd, &mut out[total..]) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(_) => break,
+                }
+            }
+            _ => break,
         }
     }
-    let _ = syscall::sys_close(rd);
-    Ok(total)
+    let _ = syscall::sys_close(started.rd);
+    Ok(ShellCapture { len: total, wait_ms })
+}
+
+/// Run `neoshell /C <line>` with stdout/stderr captured through a pipe. The
+/// shell exits only after its command/pipeline children have completed.
+fn run_shell_capture(
+    line: &[u8],
+    out: &mut [u8],
+    timeout_ms: u64,
+) -> Result<ShellCapture, i64> {
+    let started = start_shell_capture(line)?;
+    finish_shell_capture(started, out, timeout_ms)
+}
+
+fn payload_marker(n: u64) -> alloc::string::String {
+    alloc::format!("[PIPESINK] len={} hash={:016x} match=1", n, expected_pattern_hash(n))
+}
+
+fn check_payload_output(out: &[u8], n: u64) -> bool {
+    let marker = payload_marker(n);
+    contains_ci(out, marker.as_bytes())
+}
+
+fn wait_test_result(name: &[u8], ok: bool, failed: &mut u32) {
+    write_str(b"[WAITTEST] ");
+    if ok {
+        write_str(b"PASS ");
+    } else {
+        write_str(b"FAIL ");
+        *failed += 1;
+    }
+    write_str(name);
+    write_str(b"\r\n");
 }
 
 fn run_wait_test_probe() -> u32 {
     write_str(b"[WAITTEST] start\r\n");
     let mut failed = 0u32;
+    let temp_ok = ensure_temp_dir();
 
     // 1. Indefinite sys_ob_wait must not return after the old accidental 1 ms.
-    let start = syscall::ob_uptime_ms().unwrap_or(0);
     match wait_probe_spawn(CMDTEST_OB_PATH, b"WAITSLEEP 120", 0xFFFFFF) {
         Ok(fd) => {
+            // Measure only the wait: spawn cost must not count as elapsed time.
+            let start = syscall::ob_uptime_ms().unwrap_or(0);
             let r = syscall::sys_ob_wait(fd);
             let elapsed = syscall::ob_uptime_ms().unwrap_or(start).saturating_sub(start);
-            if r.is_ok() && elapsed >= 80 {
-                write_str(b"[WAITTEST] PASS wait_indefinite_child\r\n");
-            } else {
-                if r.is_err() || elapsed < 80 { wait_probe_terminate(fd); }
-                write_str(b"[WAITTEST] FAIL wait_indefinite_child\r\n");
-                failed += 1;
-            }
+            let ok = r.is_ok() && elapsed >= 80 && elapsed <= 2000;
+            if !ok && r.is_err() { wait_probe_terminate(fd); }
+            wait_test_result(b"wait_indefinite_child", ok, &mut failed);
             let _ = syscall::sys_close(fd);
         }
-        Err(_) => {
-            write_str(b"[WAITTEST] FAIL wait_indefinite_spawn\r\n");
-            failed += 1;
-        }
+        Err(_) => wait_test_result(b"wait_indefinite_spawn", false, &mut failed),
     }
 
-    // 2. Finite timeout returns ETIMEDOUT and the second wait completes.
-    let start = syscall::ob_uptime_ms().unwrap_or(0);
+    // 2. Finite timeout returns ETIMEDOUT within bounds and the second wait completes.
     match wait_probe_spawn(CMDTEST_OB_PATH, b"WAITSLEEP 120", 0xFFFFFF) {
         Ok(fd) => {
+            let start = syscall::ob_uptime_ms().unwrap_or(0);
             let first = syscall::sys_ob_wait_timeout(fd, 20);
-            let elapsed = syscall::ob_uptime_ms().unwrap_or(start).saturating_sub(start);
+            let first_elapsed = syscall::ob_uptime_ms().unwrap_or(start).saturating_sub(start);
+            let start2 = syscall::ob_uptime_ms().unwrap_or(0);
             let second = syscall::sys_ob_wait_timeout(fd, 2000);
-            if first == Err(syscall::ETIMEDOUT) && elapsed >= 10 && second.is_ok() {
-                write_str(b"[WAITTEST] PASS wait_timeout_etimedout\r\n");
-            } else {
-                if first == Ok(()) || second.is_err() { wait_probe_terminate(fd); }
-                write_str(b"[WAITTEST] FAIL wait_timeout_etimedout\r\n");
-                failed += 1;
+            let second_elapsed = syscall::ob_uptime_ms().unwrap_or(start2).saturating_sub(start2);
+            let total_elapsed = first_elapsed.saturating_add(second_elapsed);
+            let ok = first == Err(syscall::ETIMEDOUT)
+                && first_elapsed >= 8
+                && first_elapsed <= 1000
+                && second.is_ok()
+                && second_elapsed <= 2000
+                && total_elapsed >= 100;
+            if !ok && (first != Err(syscall::ETIMEDOUT) || second.is_err()) {
+                wait_probe_terminate(fd);
             }
+            wait_test_result(b"wait_timeout_etimedout", ok, &mut failed);
             let _ = syscall::sys_close(fd);
         }
-        Err(_) => {
-            write_str(b"[WAITTEST] FAIL wait_timeout_spawn\r\n");
-            failed += 1;
-        }
+        Err(_) => wait_test_result(b"wait_timeout_spawn", false, &mut failed),
     }
 
-    // 3. BootSplash query on \Global\Info\VtInfo (read handle only).
-    let splash_ok = match syscall::sys_ob_open("\\Global\\Info\\VtInfo", syscall::ob_access::READ) {
+    // 3. BootSplash query on \Global\Info\VtInfo (read handle only) and the
+    //    userland helper must agree with the raw byte (both active/inactive).
+    let splash_state = libneodos::console::boot_splash_active();
+    let splash_raw = match syscall::sys_ob_open("\\Global\\Info\\VtInfo", syscall::ob_access::READ) {
         Ok(fd) => {
             let mut byte = [0xFFu8; 1];
-            let r = syscall::sys_ob_query_info(
-                fd,
-                syscall::ObInfoClass::BootSplash,
-                &mut byte,
-            );
+            let r = syscall::sys_ob_query_info(fd, syscall::ObInfoClass::BootSplash, &mut byte);
             let _ = syscall::sys_close(fd);
-            r == Ok(1) && byte[0] <= 1
+            if r == Ok(1) && byte[0] <= 1 { Some(byte[0] != 0) } else { None }
         }
-        Err(_) => false,
+        Err(_) => None,
     };
     let splash_reject = match syscall::sys_ob_open("\\Global\\Info\\VtInfo", syscall::ob_access::WRITE) {
         Ok(fd) => {
             let mut byte = [0u8; 1];
-            let r = syscall::sys_ob_query_info(
-                fd,
-                syscall::ObInfoClass::BootSplash,
-                &mut byte,
-            );
+            let r = syscall::sys_ob_query_info(fd, syscall::ObInfoClass::BootSplash, &mut byte);
             let _ = syscall::sys_close(fd);
             r.is_err()
         }
         Err(_) => false,
     };
-    if splash_ok && splash_reject {
-        write_str(b"[WAITTEST] PASS boot_splash_query\r\n");
-    } else {
-        write_str(b"[WAITTEST] FAIL boot_splash_query\r\n");
-        failed += 1;
-    }
+    let splash_ok = splash_raw.is_some() && splash_reject && splash_state == splash_raw;
+    wait_test_result(b"boot_splash_query", splash_ok, &mut failed);
 
     // 4. Shell sequencing and cd commit after successful child completion.
     let script_ok = b"SET PATH=C:\\NeoDOS\\System;C:\\NeoDOS\\System\\Tools\r\nCD C:\\Temp\r\nCWD\r\n";
     let mut out = [0u8; 1024];
-    let mut cd_ok = write_probe_file("C:\\Temp\\WT_CD_OK.CMD", script_ok);
+    let mut cd_ok = temp_ok && write_probe_file("C:\\Temp\\WT_CD_OK.CMD", script_ok);
     if cd_ok {
-        match run_shell_capture(b"CALL \\Temp\\WT_CD_OK.CMD", "\\Pipe\\wt_cap0", &mut out, 5000) {
-            Ok(n) => cd_ok = contains_ci(&out[..n], b"C:\\Temp"),
+        match run_shell_capture(b"CALL \\Temp\\WT_CD_OK.CMD", &mut out, 5000) {
+            Ok(c) => cd_ok = contains_ci(&out[..c.len], b"C:\\Temp"),
             Err(_) => cd_ok = false,
         }
     }
-    if cd_ok {
-        write_str(b"[WAITTEST] PASS shell_cd_commit\r\n");
-    } else {
-        write_str(b"[WAITTEST] FAIL shell_cd_commit\r\n");
-        failed += 1;
-    }
+    wait_test_result(b"shell_cd_commit", cd_ok, &mut failed);
 
     // 5. Failed cd must not commit a bogus path.
     let script_bad = b"SET PATH=C:\\NeoDOS\\System;C:\\NeoDOS\\System\\Tools\r\nCD C:\\Temp\r\nCD C:\\NO_SUCH_WT_DIR\r\nCWD\r\n";
-    let mut cd_bad_ok = write_probe_file("C:\\Temp\\WT_CD_BAD.CMD", script_bad);
+    let mut cd_bad_ok = temp_ok && write_probe_file("C:\\Temp\\WT_CD_BAD.CMD", script_bad);
     if cd_bad_ok {
-        match run_shell_capture(b"CALL \\Temp\\WT_CD_BAD.CMD", "\\Pipe\\wt_cap1", &mut out, 5000) {
-            Ok(n) => cd_bad_ok = contains_ci(&out[..n], b"C:\\Temp"),
+        match run_shell_capture(b"CALL \\Temp\\WT_CD_BAD.CMD", &mut out, 5000) {
+            Ok(c) => cd_bad_ok = contains_ci(&out[..c.len], b"C:\\Temp"),
             Err(_) => cd_bad_ok = false,
         }
     }
-    if cd_bad_ok {
-        write_str(b"[WAITTEST] PASS shell_cd_failure_keeps_cwd\r\n");
-    } else {
-        write_str(b"[WAITTEST] FAIL shell_cd_failure_keeps_cwd\r\n");
-        failed += 1;
-    }
+    wait_test_result(b"shell_cd_failure_keeps_cwd", cd_bad_ok, &mut failed);
 
     // 6. Pipeline: wait for ALL children (the slow last stage bounds exit time).
-    let start = syscall::ob_uptime_ms().unwrap_or(0);
     let pipeline_wait = match run_shell_capture(
         b"VER | CMDTEST WAITSLEEP 200",
-        "\\Pipe\\wt_cap2",
         &mut out,
         5000,
     ) {
-        Ok(_) => {
-            let elapsed = syscall::ob_uptime_ms().unwrap_or(start).saturating_sub(start);
-            elapsed >= 150
-        }
+        Ok(c) => c.wait_ms >= 150 && c.wait_ms <= 5000,
         Err(_) => false,
     };
-    if pipeline_wait {
-        write_str(b"[WAITTEST] PASS pipeline_waits_all_children\r\n");
-    } else {
-        write_str(b"[WAITTEST] FAIL pipeline_waits_all_children\r\n");
-        failed += 1;
-    }
+    wait_test_result(b"pipeline_waits_all_children", pipeline_wait, &mut failed);
 
     // 7. Pipeline closes parent pipe ends: the reader sees EOF and exits.
     let pipeline_eof = match run_shell_capture(
         b"VER | CMDTEST WAITREAD",
-        "\\Pipe\\wt_cap3",
         &mut out,
         5000,
     ) {
-        Ok(n) => contains_ci(&out[..n], b"[WAITREAD] eof-ok"),
+        Ok(c) => contains_ci(&out[..c.len], b"[WAITREAD] eof-ok len=")
+            && !contains_ci(&out[..c.len], b"eof-ok len=0"),
         Err(_) => false,
     };
-    if pipeline_eof {
-        write_str(b"[WAITTEST] PASS pipeline_pipe_eof_cleanup\r\n");
-    } else {
-        write_str(b"[WAITTEST] FAIL pipeline_pipe_eof_cleanup\r\n");
-        failed += 1;
+    wait_test_result(b"pipeline_pipe_eof_cleanup", pipeline_eof, &mut failed);
+
+    // 8. Pipeline payload integrity across 3 stages (binary pattern + FNV-1a):
+    //    <4 KiB, >4 KiB, 64 KiB and 1 MiB must survive backpressure/partial I/O.
+    for &(n, timeout_ms, name) in &[
+        (1000u32, 5000u64, "pipeline_payload_lt4k"),
+        (16384u32, 10000u64, "pipeline_payload_gt4k"),
+        (65536u32, 15000u64, "pipeline_payload_64k"),
+        (1048576u32, 60000u64, "pipeline_payload_1m"),
+    ] {
+        let line = alloc::format!(
+            "CMDTEST PIPEGEN {} | CMDTEST PIPECOPY | CMDTEST PIPESINK {}",
+            n, n
+        );
+        let ok = match run_shell_capture(line.as_bytes(), &mut out, timeout_ms) {
+            Ok(c) => check_payload_output(&out[..c.len], n as u64),
+            Err(_) => false,
+        };
+        wait_test_result(name.as_bytes(), ok, &mut failed);
     }
 
-    // 8. NeoLogon keeps its session alive until the child exits. Skipped only
-    // when the graphical splash is active (neologon would dismiss it early).
-    if libneodos::console::boot_splash_active() == Some(true) {
-        write_str(b"[WAITTEST] SKIP logon_session_lifetime (splash active)\r\n");
-    } else {
-        let mut inpipe = [0u64; 2];
-        let mut logon_ok = false;
-        if syscall::sys_ob_create("\\Pipe\\wt_login", syscall::ob_type::PIPE, Some(&mut inpipe), 0).is_ok() {
-            let rd = inpipe[0] as u8;
-            let wr = inpipe[1] as u8;
-            let _ = syscall::sys_write(wr, b"\n\n");
-            let _ = syscall::sys_close(wr);
-            let attrs = (rd as u64) | (0xFFu64 << 8) | (0xFFu64 << 16);
-            let start = syscall::ob_uptime_ms().unwrap_or(0);
-            match wait_probe_spawn(NEOLOGON_OB_PATH, b"cmdtest WAITSLEEP 150", attrs) {
-                Ok(fd) => {
-                    let _ = syscall::sys_close(rd);
-                    let r = syscall::sys_ob_wait_timeout(fd, 5000);
-                    let elapsed = syscall::ob_uptime_ms().unwrap_or(start).saturating_sub(start);
-                    if r == Err(syscall::ETIMEDOUT) { wait_probe_terminate(fd); }
-                    let _ = syscall::sys_close(fd);
-                    logon_ok = r.is_ok() && elapsed >= 100;
-                }
-                Err(_) => {
-                    let _ = syscall::sys_close(rd);
+    // 9. Slow consumer: producer must block on the full pipe and resume on wakeups.
+    let slow_ok = match run_shell_capture(
+        b"CMDTEST PIPEGEN 65536 | CMDTEST PIPESLOW 2 | CMDTEST PIPESINK 65536",
+        &mut out,
+        15000,
+    ) {
+        Ok(c) => c.wait_ms >= 15
+            && c.wait_ms <= 15000
+            && check_payload_output(&out[..c.len], 65536),
+        Err(_) => false,
+    };
+    wait_test_result(b"pipeline_slow_consumer", slow_ok, &mut failed);
+
+    // 10. Early consumer termination: producer gets EPIPE instead of hanging.
+    let early_ok = match run_shell_capture(
+        b"CMDTEST PIPEGEN 1048576 | CMDTEST PIPEEXIT",
+        &mut out,
+        10000,
+    ) {
+        Ok(c) => c.wait_ms <= 5000 && contains_ci(&out[..c.len], b"[PIPEGEN] epipe"),
+        Err(_) => false,
+    };
+    wait_test_result(b"pipeline_early_consumer_exit", early_ok, &mut failed);
+
+    // 11. Failed child creation (unresolved stage): created stages are
+    //     terminated/reaped, pipe names freed, and the shell returns promptly.
+    let failed_spawn_ok = match run_shell_capture(
+        b"CMDTEST WAITSLEEP 5000 | NO_SUCH_PIPE_COMMAND_XYZ",
+        &mut out,
+        8000,
+    ) {
+        Ok(c) => c.wait_ms < 2000
+            && contains_ci(&out[..c.len], b"Bad command"),
+        Err(_) => false,
+    };
+    wait_test_result(b"pipeline_failed_child_creation", failed_spawn_ok, &mut failed);
+
+    // 12. Failed child creation at ObCreate (invalid NXE): same cleanup path.
+    let bad_nxe = temp_ok && write_probe_file("C:\\Programs\\wtbadpipe.nxe", b"not-an-elf");
+    let mut failed_create_ok = false;
+    if bad_nxe {
+        match run_shell_capture(
+            b"CMDTEST WAITSLEEP 5000 | WTBADPIPE",
+            &mut out,
+            8000,
+        ) {
+            Ok(c) => {
+                failed_create_ok = c.wait_ms < 2000
+                    && contains_ci(&out[..c.len], b"Bad command");
+            }
+            Err(_) => failed_create_ok = false,
+        }
+        delete_probe_file("C:\\Programs\\wtbadpipe.nxe");
+        // Ensure the failed pipeline did not leak pipe slots/names.
+        if failed_create_ok {
+            let line = b"CMDTEST PIPEGEN 1000 | CMDTEST PIPECOPY | CMDTEST PIPESINK 1000";
+            failed_create_ok = match run_shell_capture(line, &mut out, 5000) {
+                Ok(c) => check_payload_output(&out[..c.len], 1000),
+                Err(_) => false,
+            };
+        }
+    }
+    wait_test_result(b"pipeline_failed_create_cleanup", failed_create_ok, &mut failed);
+
+    // 13. Concurrent pipelines: two shells run concurrently with different
+    //     payload sizes (per-process args) and unique pipe names.
+    let line_a = b"CMDTEST PIPEGEN 32768 | CMDTEST PIPECOPY | CMDTEST PIPESINK 32768";
+    let line_b = b"CMDTEST PIPEGEN 40000 | CMDTEST PIPECOPY | CMDTEST PIPESINK 40000";
+    let mut out_a = [0u8; 512];
+    let mut out_b = [0u8; 512];
+    let mut concurrent_ok = false;
+    match (start_shell_capture(line_a), start_shell_capture(line_b)) {
+        (Ok(a), Ok(b)) => {
+            let act_a = syscall::ob_activate_process(a.fd).is_ok();
+            let act_b = syscall::ob_activate_process(b.fd).is_ok();
+            let ra = finish_shell_capture(a, &mut out_a, 15000);
+            let rb = finish_shell_capture(b, &mut out_b, 15000);
+            if act_a && act_b {
+                if let (Ok(ca), Ok(cb)) = (ra, rb) {
+                    concurrent_ok = check_payload_output(&out_a[..ca.len], 32768)
+                        && check_payload_output(&out_b[..cb.len], 40000);
                 }
             }
         }
-        if logon_ok {
-            write_str(b"[WAITTEST] PASS logon_session_lifetime\r\n");
-        } else {
-            write_str(b"[WAITTEST] FAIL logon_session_lifetime\r\n");
-            failed += 1;
+        (a, b) => {
+            if let Ok(a) = a {
+                let _ = syscall::sys_close(a.fd);
+                let _ = syscall::sys_close(a.rd);
+            }
+            if let Ok(b) = b {
+                let _ = syscall::sys_close(b.fd);
+                let _ = syscall::sys_close(b.rd);
+            }
+        }
+    }
+    wait_test_result(b"pipeline_concurrent", concurrent_ok, &mut failed);
+
+    // 14. NeoLogon keeps its session alive until the child exits. Skip only
+    //     when the splash is honestly reported active; unavailable/false must
+    //     execute (no stale-state skip).
+    match libneodos::console::boot_splash_active() {
+        Some(true) => {
+            write_str(b"[WAITTEST] SKIP logon_session_lifetime (splash active)\r\n");
+        }
+        Some(false) => {
+            let mut logon_ok = false;
+            if let Ok((rd, wr)) = create_probe_pipe("login") {
+                let _ = syscall::sys_write(wr, b"\n\n");
+                let _ = syscall::sys_close(wr);
+                let attrs = (rd as u64) | (0xFFu64 << 8) | (0xFFu64 << 16);
+                match wait_probe_spawn(NEOLOGON_OB_PATH, b"cmdtest WAITSLEEP 150", attrs) {
+                    Ok(fd) => {
+                        let _ = syscall::sys_close(rd);
+                        let start = syscall::ob_uptime_ms().unwrap_or(0);
+                        let r = syscall::sys_ob_wait_timeout(fd, 5000);
+                        let elapsed = syscall::ob_uptime_ms().unwrap_or(start).saturating_sub(start);
+                        if r == Err(syscall::ETIMEDOUT) { wait_probe_terminate(fd); }
+                        let _ = syscall::sys_close(fd);
+                        logon_ok = r.is_ok() && elapsed >= 100 && elapsed <= 5000;
+                    }
+                    Err(_) => { let _ = syscall::sys_close(rd); }
+                }
+            }
+            wait_test_result(b"logon_session_lifetime", logon_ok, &mut failed);
+        }
+        None => {
+            wait_test_result(b"logon_session_lifetime_splash_query", false, &mut failed);
         }
     }
 
     if failed == 0 {
-        write_str(b"[WAITTEST] PASS\r\n");
+        write_marker(b"[WAITTEST] PASS");
         0
     } else {
         write_str(b"[WAITTEST] FAIL\r\n");
@@ -2258,6 +2637,27 @@ pub extern "C" fn _start() -> ! {
             syscall::sys_exit(run_wait_sleep_victim(ms));
         }
     }
+    if libneodos::args::trim_ascii(&raw_args) == PIPE_COPY_ARG {
+        syscall::sys_exit(run_pipe_copy());
+    }
+    if libneodos::args::trim_ascii(&raw_args) == PIPE_EXIT_ARG {
+        syscall::sys_exit(run_pipe_exit());
+    }
+    if let Some(n) = parse_after_space(&raw_args, PIPE_GEN_ARG) {
+        if libneodos::args::trim_ascii(&raw_args).starts_with(PIPE_GEN_ARG) {
+            syscall::sys_exit(run_pipe_gen(n));
+        }
+    }
+    if let Some(n) = parse_after_space(&raw_args, PIPE_SINK_ARG) {
+        if libneodos::args::trim_ascii(&raw_args).starts_with(PIPE_SINK_ARG) {
+            syscall::sys_exit(run_pipe_sink(n));
+        }
+    }
+    if let Some(ms) = parse_after_space(&raw_args, PIPE_SLOW_ARG) {
+        if libneodos::args::trim_ascii(&raw_args).starts_with(PIPE_SLOW_ARG) {
+            syscall::sys_exit(run_pipe_slow(ms));
+        }
+    }
     if libneodos::args::trim_ascii(&raw_args) == SMP_KILL_ARG {
         syscall::sys_exit(run_smp_kill_probe());
     }
@@ -2349,14 +2749,11 @@ pub extern "C" fn _start() -> ! {
     if ok { passed += 1 } else { failed += 1 }
     cmd_result(b"PING", ok);
 
-    write_str(tr_id!(IDS_HEADER).as_bytes());
     if failed == 0 {
-        write_str(tr_id!(IDS_ALL_PASSED).as_bytes());
+        write_marker(tr_id!(IDS_ALL_PASSED).as_bytes());
     } else {
-        write_str(tr_id!(IDS_SOME_FAILED).as_bytes());
+        write_marker(tr_id!(IDS_SOME_FAILED).as_bytes());
     }
-    write_str(b"\r\n");
-    write_str(tr_id!(IDS_COMPLETE).as_bytes());
-    write_str(b"\r\n");
+    write_marker(tr_id!(IDS_COMPLETE).as_bytes());
     syscall::sys_exit(if failed == 0 { 0 } else { 1 })
 }

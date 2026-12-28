@@ -167,6 +167,12 @@ successful execution of tests.**
 ## Common mistakes
 
 - Introducing a lock inversion with `SCHEDULER`.
+- Treating `ThreadState::Terminated` as join-complete before the reaper confirms
+  `Kthread::execution_stopped`; release scheduler-owned Ob refs with
+  `ob_close_object`, not `ob_destroy_object`.
+- Waking a timed-out waiter by `(magic, tid)` alone: KWait deadlines carry the
+  per-thread `wait_generation`; lock order is `SCHEDULER -> WAIT_DEADLINES`,
+  and the timer IRQ sweep must use `try_lock` and re-register on contention.
 - Publishing a user thread `Ready` on a Ring-0 frame (must be Ring 3; see
   scheduler.md `#338`/`#474`).
 - Forgetting the IPI after thread migration.

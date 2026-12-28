@@ -72,6 +72,15 @@ fn user_byte_allowed(sched: &Scheduler, p: u64, write: bool) -> bool {
         return false;
     }
 
+    // Additional thread stacks live in the per-process arena; only regions
+    // currently owned/Active in this process's table are valid user pointers.
+    if crate::arch::x64::paging::is_thread_stack_arena(p) {
+        if ep.user_stacks.contains_active(p) {
+            return page_effective(p, write);
+        }
+        return false;
+    }
+
     // User slot code+stack, args page, TEB and loaded NXL slots only exist in
     // this root if they belong to this process.  Range checks keep stale PTEs
     // (if any) from authorizing unrelated addresses.
@@ -153,7 +162,10 @@ fn with_user_memory_locked<R>(
 
     let sched_guard = {
         let mut guard = None;
-        for _ in 0..1000 {
+        // Generous bounded spin: 1000 iterations was tiny under SMP and
+        // produced spurious EFAULT failures for valid user buffers when
+        // another CPU briefly held the scheduler lock during spawn storms.
+        for _ in 0..5_000_000 {
             if let Some(g) = crate::scheduler::current_scheduler().try_lock() {
                 guard = Some(g);
                 break;
@@ -172,7 +184,7 @@ fn with_user_memory_locked<R>(
 
     let mem_guard = {
         let mut guard = None;
-        for _ in 0..1000 {
+        for _ in 0..5_000_000 {
             if let Some(g) = USER_MEMORY_LOCK.try_lock() {
                 guard = Some(g);
                 break;

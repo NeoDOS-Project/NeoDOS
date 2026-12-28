@@ -433,12 +433,19 @@ impl ServiceManager {
             crate::usermode::CreateProcessError::InvalidElf => SmError::InvalidTransition,
             crate::usermode::CreateProcessError::SignatureRejected => SmError::InvalidTransition,
             crate::usermode::CreateProcessError::NoMemory => SmError::OutOfMemory,
+            crate::usermode::CreateProcessError::AccessDenied => SmError::InvalidTransition,
         })?;
 
+        // Publish the fully-initialized suspended process before activation:
+        // token/args/default stdio/SD and namespace must be complete first.
+        if crate::usermode::finalize_process_inherited(created.pid).is_err() {
+            let _ = crate::usermode::abort_process_creation(created.pid);
+            return Err(SmError::OutOfMemory);
+        }
         // The ObWait hand-off activates a Suspended child; services are not
         // spawned through ObWait, so publish the initial thread Ready now via
         // the shared activation path (single implementation).
-        crate::usermode::activate_process(created.pid);
+        let _ = crate::usermode::activate_process(created.pid);
 
         Ok(created.pid)
     }
@@ -635,6 +642,9 @@ impl ServiceManager {
 // ═══════════════════════════════════════════════════════════════════════
 
 lazy_static! {
-    pub static ref SERVICE_MANAGER: Mutex<ServiceManager> = Mutex::new(ServiceManager::new());
+    /// IRQ-safe: service operations may run with IF=1 in boot/syscall paths,
+    /// so the timer IRQ must not deadlock on a lock held on the same CPU.
+    pub static ref SERVICE_MANAGER: crate::hal::x64::irql::IfMutex<ServiceManager> =
+        crate::hal::x64::irql::IfMutex::new(ServiceManager::new());
 }
 

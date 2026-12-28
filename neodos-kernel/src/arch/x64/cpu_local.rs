@@ -392,7 +392,8 @@ pub struct Kprcb {
     pub idle: bool,                            // 0x014
     /// Per-CPU NEED_RESCHED flag (set by timer, cleared on syscall return).
     pub need_resched: bool,                    // 0x015
-    /// Current IRQL level (0=PASSIVE, 1=APC, 2=DISPATCH, 3+=DIRQL, 15=HIGH).
+    /// Current IRQL level (0=PASSIVE, 1=APC, 2=DISPATCH, 3..=11=DIRQL,
+    /// 12=PROFILE, 13=CLOCK, 14=IPI, 15=HIGH).
     pub current_irql: u8,                      // 0x016
     _pad0: u8,                                // 0x017
 

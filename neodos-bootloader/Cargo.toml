@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 libboot-abi = { path = "../libboot-abi" }
 uefi = { version = "0.37", features = ["alloc", "global_allocator", "logger", "panic_handler"] }
+uefi-raw = "0.14"
 log = "0.4.32"
 
 [profile.release]

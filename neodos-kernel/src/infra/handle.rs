@@ -107,10 +107,10 @@ impl HandleEntry {
     pub fn duplicate(&self) -> Self {
         if self.is_pipe_read() {
             crate::object::pipe::PIPE_MANAGER
-                .inc_read_ref(self.native_id().unwrap_or(0) as u8);
+                .inc_read_ref(self.native_id().unwrap_or(0) as u16);
         } else if self.is_pipe_write() {
             crate::object::pipe::PIPE_MANAGER
-                .inc_write_ref(self.native_id().unwrap_or(0) as u8);
+                .inc_write_ref(self.native_id().unwrap_or(0) as u16);
         }
         if self.has_ob_object() {
             let _ = crate::object::ob_reference(self.object_id);
@@ -123,10 +123,10 @@ impl HandleEntry {
     pub fn close(&mut self) {
         if self.is_pipe_read() {
             crate::object::pipe::PIPE_MANAGER
-                .dec_read_ref(self.native_id().unwrap_or(0) as u8);
+                .dec_read_ref(self.native_id().unwrap_or(0) as u16);
         } else if self.is_pipe_write() {
             crate::object::pipe::PIPE_MANAGER
-                .dec_write_ref(self.native_id().unwrap_or(0) as u8);
+                .dec_write_ref(self.native_id().unwrap_or(0) as u16);
         }
         if self.has_ob_object() {
             let _ = ob_close_object(self.object_id);
@@ -281,6 +281,16 @@ impl HandleTable {
             self.entries.resize(idx + 1, HandleEntry::closed());
         }
         self.entries[idx] = entry;
+    }
+
+    /// True when `alloc_handle` can succeed without growing past the 255 cap
+    /// given the current table state (preflight used under SCHEDULER lock to
+    /// make multi-step publication non-fallible after validation).
+    pub fn has_handle_capacity(&self) -> bool {
+        if (3..self.entries.len()).any(|i| !self.entries[i].is_open()) {
+            return true;
+        }
+        self.entries.len() <= 255
     }
 
     pub fn alloc_handle(&mut self, entry: HandleEntry) -> Option<u8> {

@@ -154,9 +154,9 @@ pub fn register_net_tests() {
 
     // ── #917: network locks must disable preemption ──
     // A syscall holds these locks with IF=0 (`int 0x80` gate). If a plain
-    // spinlock holder is descheduled, the only vCPU spins forever. Both locks
-    // are `PreemptMutex`, so the timer cannot switch the holder away while
-    // interrupts stay enabled (2-vCPU progress).
+    // spinlock holder is descheduled, the only vCPU spins forever. TCP, the
+    // socket table and the ARP cache are `PreemptMutex`, so the timer cannot
+    // switch a lock holder away while interrupts stay enabled (2-vCPU progress).
     test_case!("net_locks_disable_preemption", {
         use crate::scheduler::preempt_disabled;
         test_true!(!preempt_disabled());
@@ -167,6 +167,11 @@ pub fn register_net_tests() {
         test_true!(!preempt_disabled());
         {
             let _sockets = SOCKET_MANAGER.lock();
+            test_true!(preempt_disabled());
+        }
+        test_true!(!preempt_disabled());
+        {
+            let _arp = super::arp::ARP_CACHE.lock();
             test_true!(preempt_disabled());
         }
         test_true!(!preempt_disabled());

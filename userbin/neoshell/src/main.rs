@@ -35,6 +35,7 @@ fn run_startup_script() -> bool {
     }
     let mut sh = shell::Shell::new();
     sh.run_command(line);
+    sh.drain_pending();
     true
 }
 
@@ -52,6 +53,7 @@ pub extern "C" fn _start() -> ! {
     {
         let mut sh = shell::Shell::new();
         sh.run_command(&trimmed[3..]);
+        sh.drain_pending();
         libneodos::syscall::sys_exit(0);
     }
 

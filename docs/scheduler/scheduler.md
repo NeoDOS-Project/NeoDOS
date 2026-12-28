@@ -54,6 +54,13 @@ To preserve fairness, a popped candidate whose priority is lower than the global
 the queue and selection falls through to the global priority scan instead of
 starving a higher-priority Ready thread (#382).
 
+If a priority sub-queue is full (64 entries), `enqueue_to_cpu_run_queue` does
+not drop the thread: it marks `Kthread::run_queue_deferred` and increments
+`RUNQUEUE_OVERFLOW`. While any Ready thread is deferred, the scheduler skips
+both queue fast paths and uses the global priority scan, preserving priority and
+starvation guarantees under saturation. `validate_runqueue_invariants` accepts
+a Ready deferred thread only with zero queue entries.
+
 ---
 
 ## Thread Lifecycle
@@ -93,7 +100,14 @@ waiter, #920). The deadline table is swept from two places:
 
 Expiry marks `Kthread::timed_out` and makes the waiter Ready through the same
 enqueue path as `kwait_wake`; normal readiness clears the flag (a real wake
-supersedes a timeout). Because blocking is published lazily — the handler
+supersedes a timeout). Each wait operation carries a unique monotonic
+`Kthread::wait_generation`; deadlines are keyed by
+`(magic, tid, wait_generation, deadline)` so an expired deadline can never
+terminate a later wait that reuses the same magic/tid. Lock order is
+`SCHEDULER -> WAIT_DEADLINES`; the timer sweep uses `try_lock` for both and
+re-registers an expired entry on contention instead of blocking in IRQ.
+`ThreadJoin`/`ChildExit` completion is published only after the reaper confirms
+`execution_stopped`, never merely after `Terminated` is set. Because blocking is published lazily — the handler
 returns and `syscall_try_resched` switches away — the timeout result is written
 into the saved Ring 3 `RAX` slot by `syscall_apply_wait_result` on the return
 path (syscall, timer and exception dispatch). `sys_ob_wait` stages
@@ -120,6 +134,28 @@ spawn_kthread()          add_ring3_process()
 run queue of the current CPU, just like Ring 3 threads, so they use the O(1)
 fast path. The boot thread (TID 0) is never enqueued; the global priority scan
 remains the fairness backstop for threads not present in a per-CPU queue.
+
+**Syscall-return dispatch of kernel workers.** `syscall_try_resched` must
+dispatch a genuine non-idle Ring-0 kernel worker selected by
+`schedule_with_handoff(true, true)` even when a Ready Ring-3 fallback exists.
+Vetoing the worker behind that fallback starves `netpump`, `asyncio` and
+`writeback` on a single CPU: userland services call `sys_yield` continuously,
+so every syscall return picks Ring-3 again and the timer tick never gets a
+chance to switch to the worker. TCP payload flush/retransmit timers
+(`tcp_tick`) and async VFS completions then stall. The accepted worker runs
+one turn, calls `yield_current_thread()` (the switch happens on the next timer
+tick; the live Ring-0 frame is only published after the timer saves it, #338 /
+Phase 13-A) and is re-enqueued at the tail, so queued Ring-3 threads keep
+progressing. The explicit #355 idle hand-off remains the only way to dispatch
+this CPU's idle through a Ring-3 return, and a user thread interrupted inside a
+syscall (`is_kernel == false`) is still rejected.
+
+**Lock release ordering.** `PreemptMutex` and `IrqMutex` guards release the
+inner spin lock while preemption/interrupts are still disabled, then re-enable
+them. The reverse order left a window where the lock was still held while
+`preempt_disabled()` was false or IF was set; a timer tick could then switch the
+worker out mid-unlock (or an IRQ could re-enter the lock), leaving the lock
+locked forever.
 
 **Ring 3 threads** (`add_ring3_process`) DO enqueue themselves. This sends an
 `IPI_RESCHEDULE` to the target CPU on SMP systems. The IPI handler marks the
@@ -184,6 +220,10 @@ The expired thread transitions to Ready and is **re-enqueued** into the owning
 CPU's priority run queue (`k.cpu` is re-homed to the running CPU first), so the
 next `schedule()` picks it up on the fast path. Kernel/idle threads and threads
 inside a preemption-disabled section keep the historical behaviour.
+
+The global aging cadence increments only on the BSP; each CPU still performs its
+own timeslice/accounting tick from its local timer and applies the shared aging
+scan once per real interval rather than N times faster with N CPUs.
 
 ### #338: Ring-0 interruption must not publish a Ready dispatch frame
 
@@ -408,6 +448,13 @@ pub fn netpump_entry() -> ! {
 
 This is the Ring-0 data-plane worker. It is **not** the Ring 3 `netd` network
 service (#362/#372), which the kernel Service Manager launches separately.
+`yield_current_thread()` records `yield_requested` rather than switching
+in-place; the next timer tick (<=1 ms) performs the switch-out and publishes
+the saved Ring-0 frame. Because `tcp_tick()` only runs in `net_tick()`, the
+worker must be dispatched promptly by the syscall-return path as well (see
+"Syscall-return dispatch of kernel workers"): on a single CPU, preferring a
+continuously runnable Ring-3 thread over it leaves TCP payloads buffered in
+`send_buf` until probe timeouts expire, while `sys_yield` only polls RX.
 
 **Scheduler lock protection**: `spawn_net_kthread` wraps the lock acquisition in
 `without_interrupts`. This prevents a deadlock where the timer IRQ handler
@@ -612,3 +659,26 @@ Current kernel tests cover:
   cubiertos por `lock_order`.
 - `IPI_RESCHEDULE` marca `need_resched` y publica el idle `Ready` con slice 0
   para que el siguiente tick lo preemplace; el watchdog NMI no depende del tick.
+
+## Related hardening invariants
+
+- **SMP queue ownership and IPI generations.** Call-function slots are published,
+  claimed, acknowledged and cancelled under a per-slot IRQ-safe mutex with
+  monotonic generations, so a late IPI from an old request can never execute or
+  acknowledge a newer one. TLB shootdown slots use the same generation/ACK
+  discipline; timed-out requests are retracted and drained before reuse.
+- **Waiting on destroyed objects.** Timers, semaphores and pipes use monotonic
+  public ids (independent of reusable manager slots). Object destruction wakes
+  blocked waiters with a staged error result via `abort_or_defer_wait`, using an
+  allocation-free deferred queue when the caller already holds the scheduler
+  lock. Check-after-publish rechecks close the wait-readiness race.
+- **IRQ-safe locks and timers.** ZOMBIE_QUEUE, OB_TABLE, OB_SECURITY,
+  OB_NAMESPACE, pipe, semaphore and timer managers are IRQ-safe; the timer ISR
+  steps to DISPATCH before bounded per-CPU DPC dispatch and scheduler work, and
+  context switches disarm the timer's IRQL guard instead of restoring the
+  interrupted thread's token onto the incoming thread.
+- **Context switch FPU/SIMD.** Timer, exception and syscall-return switches all
+  save/restore the thread's FXSAVE area. Syscall returns also apply fresh
+  timeslice/dispatch accounting (`account_dispatch`) on manual fallback paths.
+
+See `docs/scheduler/invariants.md` for the full invariant list and checkpoints.

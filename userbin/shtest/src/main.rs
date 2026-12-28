@@ -24,6 +24,15 @@ fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
 }
 
+fn write_marker(s: &[u8]) {
+    let mut buf = [0u8; 256];
+    let n = s.len().min(250);
+    buf[..2].copy_from_slice(b"\r\n");
+    buf[2..2 + n].copy_from_slice(&s[..n]);
+    buf[2 + n..4 + n].copy_from_slice(b"\r\n");
+    write_str(&buf[..4 + n]);
+}
+
 fn test_result(passed: bool, name: &[u8]) {
     if passed {
         write_str(tr_id!(IDS_PASS).as_bytes());
@@ -130,12 +139,10 @@ pub extern "C" fn _start() -> ! {
     }
 
     if failed == 0 {
-        write_str(tr_id!(IDS_ALL_PASSED).as_bytes());
+        write_marker(tr_id!(IDS_ALL_PASSED).as_bytes());
     } else {
-        write_str(tr_id!(IDS_SOME_FAILED).as_bytes());
+        write_marker(tr_id!(IDS_SOME_FAILED).as_bytes());
     }
-    write_str(b"\r\n");
-    write_str(tr_id!(IDS_COMPLETE).as_bytes());
-    write_str(b"\r\n");
+    write_marker(tr_id!(IDS_COMPLETE).as_bytes());
     syscall::sys_exit(if failed == 0 { 0 } else { 1 })
 }

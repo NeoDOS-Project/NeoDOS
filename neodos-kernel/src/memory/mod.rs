@@ -5,16 +5,22 @@ pub mod layout;
 pub mod slab;
 
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 use lazy_static::lazy_static;
 use crate::log::LogSubsys;
 
 const PAGE_SIZE: u64 = 4096;
 
+const MEM_LOADER_CODE: u32 = 1;
+const MEM_LOADER_DATA: u32 = 2;
 const MEM_BOOT_SERVICES_CODE: u32 = 3;
 const MEM_BOOT_SERVICES_DATA: u32 = 4;
+const MEM_RUNTIME_SERVICES_CODE: u32 = 5;
+const MEM_RUNTIME_SERVICES_DATA: u32 = 6;
 const MEM_CONVENTIONAL: u32 = 7;
+const MEM_ACPI_RECLAIM: u32 = 9;
+const MEM_ACPI_NVS: u32 = 10;
 
 // Page-table entry bits used by the boot-time "is this frame safe to reuse"
 // walk (see `reserve_firmware_paging_frames`).
@@ -22,8 +28,59 @@ const PTE_PRESENT: u64 = 1 << 0;
 const PTE_WRITABLE: u64 = 1 << 1;
 const PTE_HUGE: u64 = 1 << 7;
 const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+// Huge leaves use bit 12 as PAT, not as an address bit.
+const PTE_HUGE_2M_ADDR_MASK: u64 = 0x000f_ffff_ffe0_0000;
+const PTE_HUGE_1G_ADDR_MASK: u64 = 0x000f_ffff_c000_0000;
 const HUGE_PAGE_2M: u64 = 0x20_0000;
 const HUGE_PAGE_1G: u64 = 0x4000_0000;
+
+/// Authoritative firmware-reported RAM ranges, kept lock-free so panic and
+/// emergency paths can reject MMIO/holes before dereferencing a frame.
+const MAX_RAM_REGIONS: usize = 256;
+static RAM_REGION_START: [AtomicU64; MAX_RAM_REGIONS] =
+    [const { AtomicU64::new(0) }; MAX_RAM_REGIONS];
+static RAM_REGION_END: [AtomicU64; MAX_RAM_REGIONS] =
+    [const { AtomicU64::new(0) }; MAX_RAM_REGIONS];
+static RAM_REGION_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn record_ram_region(start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let idx = RAM_REGION_COUNT.load(Ordering::Relaxed);
+    if idx >= MAX_RAM_REGIONS {
+        return; // fail closed: unrecorded regions are not trusted
+    }
+    RAM_REGION_START[idx].store(start, Ordering::Relaxed);
+    RAM_REGION_END[idx].store(end, Ordering::Release);
+    RAM_REGION_COUNT.store(idx + 1, Ordering::Release);
+}
+
+/// True when `[start, start + size)` lies wholly inside a firmware-reported
+/// usable RAM range. Lock-free and allocation-free: safe from panic paths.
+pub fn is_ram_range(start: u64, size: u64) -> bool {
+    if size == 0 {
+        return false;
+    }
+    let end = match start.checked_add(size) {
+        Some(e) => e,
+        None => return false,
+    };
+    let count = RAM_REGION_COUNT.load(Ordering::Acquire).min(MAX_RAM_REGIONS);
+    for i in 0..count {
+        let lo = RAM_REGION_START[i].load(Ordering::Relaxed);
+        let hi = RAM_REGION_END[i].load(Ordering::Acquire);
+        if start >= lo && end <= hi {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a whole 4 KiB frame is firmware-reported RAM.
+pub fn is_ram_frame(phys: u64) -> bool {
+    phys & (PAGE_SIZE - 1) == 0 && is_ram_range(phys, PAGE_SIZE)
+}
 
 /// Lowest physical address accepted for the buddy bitmap. Leaving the first
 /// MiB alone keeps the real-mode/SMP trampoline area untouched.
@@ -89,6 +146,7 @@ unsafe fn range_writable(start: u64, size: u64) -> bool {
 unsafe fn reserve_firmware_paging_frames() {
     let cr3 = crate::hal::read_cr3() & !0xFFF;
     buddy::mark_used_region(cr3, PAGE_SIZE);
+    let _ = crate::arch::x64::paging::mark_page_table_frame(cr3);
 
     let pml4 = cr3 as *const u64;
     for i in 0..512usize {
@@ -96,6 +154,7 @@ unsafe fn reserve_firmware_paging_frames() {
         if e1 & PTE_PRESENT == 0 { continue; }
         let pdpt_frame = e1 & PTE_ADDR_MASK;
         buddy::mark_used_region(pdpt_frame, PAGE_SIZE);
+        let _ = crate::arch::x64::paging::mark_page_table_frame(pdpt_frame);
 
         let pdpt = pdpt_frame as *const u64;
         for j in 0..512usize {
@@ -103,12 +162,13 @@ unsafe fn reserve_firmware_paging_frames() {
             if e2 & PTE_PRESENT == 0 { continue; }
             if e2 & PTE_HUGE != 0 {
                 if e2 & PTE_WRITABLE == 0 {
-                    buddy::mark_used_region(e2 & PTE_ADDR_MASK, HUGE_PAGE_1G);
+                    buddy::mark_used_region(e2 & PTE_HUGE_1G_ADDR_MASK, HUGE_PAGE_1G);
                 }
                 continue;
             }
             let pd_frame = e2 & PTE_ADDR_MASK;
             buddy::mark_used_region(pd_frame, PAGE_SIZE);
+            let _ = crate::arch::x64::paging::mark_page_table_frame(pd_frame);
 
             let pd = pd_frame as *const u64;
             for k in 0..512usize {
@@ -116,12 +176,13 @@ unsafe fn reserve_firmware_paging_frames() {
                 if e3 & PTE_PRESENT == 0 { continue; }
                 if e3 & PTE_HUGE != 0 {
                     if e3 & PTE_WRITABLE == 0 {
-                        buddy::mark_used_region(e3 & PTE_ADDR_MASK, HUGE_PAGE_2M);
+                        buddy::mark_used_region(e3 & PTE_HUGE_2M_ADDR_MASK, HUGE_PAGE_2M);
                     }
                     continue;
                 }
                 let pt_frame = e3 & PTE_ADDR_MASK;
                 buddy::mark_used_region(pt_frame, PAGE_SIZE);
+                let _ = crate::arch::x64::paging::mark_page_table_frame(pt_frame);
 
                 // 4 KiB leaves: coalesce adjacent read-only pages.
                 let pt = pt_frame as *const u64;
@@ -296,14 +357,27 @@ pub fn init(boot_info: &crate::BootInfo) {
     let mut free_regions: [Option<(u64, u64)>; 64] = [None; 64];
     let mut free_count = 0usize;
 
-    let mmap_addr = boot_info.memory_map_addr as usize;
-    let mmap_size = boot_info.memory_map_size as usize;
-    let desc_size = boot_info.memory_map_desc_size as usize;
+    let (Ok(mmap_addr), Ok(mmap_size), Ok(desc_size)) = (
+        usize::try_from(boot_info.memory_map_addr),
+        usize::try_from(boot_info.memory_map_size),
+        usize::try_from(boot_info.memory_map_desc_size),
+    ) else {
+        return;
+    };
 
-    if desc_size < size_of::<MemoryDescriptorV1>() || desc_size == 0 || mmap_size == 0 {
+    if mmap_addr == 0
+        || desc_size < size_of::<MemoryDescriptorV1>()
+        || desc_size == 0
+        || mmap_size == 0
+        || boot_info
+            .memory_map_addr
+            .checked_add(boot_info.memory_map_size)
+            .is_none()
+    {
         return;
     }
 
+    RAM_REGION_COUNT.store(0, Ordering::Relaxed);
     let mmap_bytes = unsafe { core::slice::from_raw_parts(mmap_addr as *const u8, mmap_size) };
     let entry_count = mmap_size / desc_size;
 
@@ -319,6 +393,18 @@ pub fn init(boot_info: &crate::BootInfo) {
         let total_for_this = (end - start).div_ceil(PAGE_SIZE);
         total_frames += total_for_this;
 
+        // Authoritative RAM set for panic/diagnostic validation: include all
+        // firmware RAM types (loader/boot/runtime/conventional/ACPI), exclude
+        // unusable(8), reserved(0) and MMIO/port/pal/persistent(11+).
+        if matches!(
+            desc.ty,
+            MEM_LOADER_CODE | MEM_LOADER_DATA
+                | MEM_BOOT_SERVICES_CODE | MEM_BOOT_SERVICES_DATA
+                | MEM_RUNTIME_SERVICES_CODE | MEM_RUNTIME_SERVICES_DATA
+                | MEM_CONVENTIONAL | MEM_ACPI_RECLAIM | MEM_ACPI_NVS
+        ) {
+            record_ram_region(start, end);
+        }
         if matches!(desc.ty, MEM_CONVENTIONAL | MEM_BOOT_SERVICES_CODE | MEM_BOOT_SERVICES_DATA) {
             usable_frames += total_for_this;
             if free_count < 64 {
@@ -333,12 +419,19 @@ pub fn init(boot_info: &crate::BootInfo) {
         }
     }
 
+    let fb_reserved = if boot_info.fb_info.is_valid() {
+        let base = boot_info.fb_info.base_address;
+        (base, base.saturating_add(boot_info.fb_info.size as u64))
+    } else {
+        // Invalid/missing framebuffer: reserve nothing (the (0, 0) empty range
+        // is a no-op in the segment subtraction below).
+        (0, 0)
+    };
     let reserved: &[(u64, u64)] = &[
         (0, 0x10_0000),
         (unsafe { &__kernel_start as *const u8 as u64 },
          unsafe { &__kernel_end as *const u8 as u64 }),
-        (boot_info.fb_info.base_address,
-         boot_info.fb_info.base_address.saturating_add(boot_info.fb_info.size as u64)),
+        fb_reserved,
     ];
 
     let mut clean_segments: [(u64, u64); 64] = [(0, 0); 64];
@@ -457,6 +550,14 @@ pub fn init(boot_info: &crate::BootInfo) {
     // and stacks, so the buddy allocator must never hand them to the kernel:
     // a page table or heap object placed there would be writable from Ring 3.
     buddy::mark_used_region(USER_WINDOW.0, USER_WINDOW.1 - USER_WINDOW.0);
+    // Kernel heap (36-52 MB) is a fixed identity-mapped virtual range owned by
+    // the kernel allocator; never hand its physical frames to buddies/user
+    // mappings (a zeroed user page or page table could corrupt live heap
+    // objects such as kernel stacks).
+    buddy::mark_used_region(
+        crate::memory::allocator::HEAP_START,
+        crate::memory::allocator::HEAP_SIZE,
+    );
     // Process heaps are identity-mapped USER_ACCESSIBLE; never hand their
     // frames to the kernel (SMAP fault / Ring 3 exposure).
     buddy::mark_used_region(
@@ -600,6 +701,11 @@ fn overlaps_user_window(addr: u64, size: u64) -> bool {
 
 pub fn allocate_frame() -> Option<u64> {
     let addr = buddy::allocate_frame()?;
+    if addr >= crate::memory::allocator::HEAP_START
+        && addr < crate::memory::allocator::HEAP_START + crate::memory::allocator::HEAP_SIZE
+    {
+        panic!("buddy allocator returned frame 0x{:x} inside kernel heap", addr);
+    }
     if overlaps_user_window(addr, PAGE_SIZE) {
         USER_WINDOW_ALLOCS.fetch_add(1, Ordering::Relaxed);
         panic!(
@@ -617,6 +723,11 @@ pub fn free_frame(phys: u64) {
 pub fn alloc_frames(order: usize) -> Option<u64> {
     let addr = buddy::alloc_frames(order)?;
     let size = PAGE_SIZE << order;
+    if addr + size > crate::memory::allocator::HEAP_START
+        && addr < crate::memory::allocator::HEAP_START + crate::memory::allocator::HEAP_SIZE
+    {
+        panic!("buddy allocator returned block 0x{:x}+0x{:x} inside kernel heap", addr, size);
+    }
     if overlaps_user_window(addr, size) {
         USER_WINDOW_ALLOCS.fetch_add(1, Ordering::Relaxed);
         panic!(
@@ -670,6 +781,17 @@ pub fn register_stress_tests() {
     // Regression for #714: the buddy bitmap must be sized from usable memory,
     // not from `phys_max` (which includes the multi-TiB PCIe ECAM window), and
     // must never be placed over firmware read-only frames.
+    test_case!("memory_ram_map_covers_loader_and_crash_area", {
+        // The kernel image/page tables/boot stack live in loader/boot-services
+        // memory from the firmware map; the fixed crash-dump area must also be
+        // firmware RAM, not an MMIO hole.
+        let rsp = unsafe { crate::hal::raw::raw_read_rsp() };
+        test_true!(is_ram_range(rsp.saturating_sub(0x1000) & !0xFFF, 0x1000));
+        test_true!(is_ram_range(0x0F00_0000, 0x1000));
+        // Known non-RAM address (top of identity window / no firmware RAM).
+        test_true!(!is_ram_range(0x1_0000_0000, 0x1000));
+    });
+
     test_case!("memory_bitmap_sized_by_usable", {
         // 512 MB of usable RAM -> 131072 frames -> 2048 words -> 16 KiB.
         test_eq!(bitmap_words_for(0x2000_0000), 2048);
@@ -680,6 +802,23 @@ pub fn register_stress_tests() {
 
     // Regression for #761: the identity-mapped user window must be reserved in
     // the buddy allocator, so no kernel allocation can alias Ring 3 memory.
+    test_case!("memory_kernel_heap_reserved_from_buddy", {
+        // The kernel heap is a fixed identity-mapped range owned by the slab
+        // allocator; its physical frames must never be handed out as generic
+        // user/page-table frames.
+        let start = crate::memory::allocator::HEAP_START;
+        let end = start + crate::memory::allocator::HEAP_SIZE;
+        test_true!(!buddy::is_free_frame(start));
+        test_true!(!buddy::is_free_frame(end - PAGE_SIZE));
+        let frames = 64usize;
+        for _ in 0..frames {
+            if let Some(p) = allocate_frame() {
+                test_true!(p < start || p >= end);
+                free_frame(p);
+            }
+        }
+    });
+
     test_case!("memory_user_window_reserved", {
         let base = crate::arch::x64::paging::USER_BASE;
         let limit = crate::arch::x64::paging::USER_LIMIT;

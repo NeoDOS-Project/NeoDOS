@@ -29,6 +29,11 @@ pub fn reset_panic_owner_for_test() {
     PANIC_OWNER.store(0, Ordering::Release);
 }
 
+#[doc(hidden)]
+pub fn reset_panic_class_for_test() {
+    PANIC_CLASS.store(0, Ordering::Release);
+}
+
 #[inline]
 pub fn set_panic_class(class: PanicClass) {
     PANIC_CLASS.store(class as u8, Ordering::SeqCst);
@@ -79,10 +84,17 @@ pub fn dump_forensic_info() {
     let _ = writeln!(w, "--- Scheduler state ---");
     let ticks = crate::hal::get_ticks();
     let _ = writeln!(w, "  Timer ticks: {}", ticks);
-    if let Some(sched) = crate::scheduler::current_scheduler().try_lock() {
+    if let Some(sched) = crate::scheduler::try_lock_for_panic() {
         let _ = writeln!(w, "  Current TID: {}  Next TID: {}  Next PID: {}", sched.current_tid, sched.next_tid, sched.next_pid);
         for (i, t) in sched.kthreads.iter().enumerate() {
             if let Some(k) = t {
+                let ptr = &**k as *const crate::scheduler::Kthread as u64;
+                if !crate::arch::x64::paging::kernel_identity_range_mapped(
+                    ptr, core::mem::size_of::<crate::scheduler::Kthread>() as u64,
+                ) {
+                    let _ = writeln!(w, "  [{}] <invalid Kthread pointer 0x{:x}>", i, ptr);
+                    continue;
+                }
                 let _ = writeln!(w, "  [{}] TID={} PID={} state={:?} cpu={} rsp=0x{:x} ks_top=0x{:x} ks_size={} idle={} ticks={} name={}",
                     i, k.tid, k.pid, k.state, k.cpu, k.rsp, k.kernel_stack_top, k.kernel_stack_size, k.is_idle, k.cpu_ticks, k.name());
             }
@@ -92,9 +104,17 @@ pub fn dump_forensic_info() {
         // (kernel-stack UAF), which produces wild RIPs on a later dispatch.
         for (i, a_opt) in sched.kthreads.iter().enumerate() {
             let Some(a) = a_opt else { continue };
+            let aptr = &**a as *const crate::scheduler::Kthread as u64;
+            if !crate::arch::x64::paging::kernel_identity_range_mapped(
+                aptr, core::mem::size_of::<crate::scheduler::Kthread>() as u64,
+            ) { continue; }
             if a.state == crate::scheduler::ThreadState::Terminated { continue; }
             for (j, b_opt) in sched.kthreads.iter().enumerate().skip(i + 1) {
                 let Some(b) = b_opt else { continue };
+                let bptr = &**b as *const crate::scheduler::Kthread as u64;
+                if !crate::arch::x64::paging::kernel_identity_range_mapped(
+                    bptr, core::mem::size_of::<crate::scheduler::Kthread>() as u64,
+                ) { continue; }
                 if b.state == crate::scheduler::ThreadState::Terminated { continue; }
                 if a.kernel_stack_top != 0 && a.kernel_stack_top == b.kernel_stack_top {
                     let _ = writeln!(w, "  [DUP_KSTOP] tid={} pid={} <-> tid={} pid={} ks_top=0x{:x}",
@@ -113,25 +133,30 @@ pub fn dump_forensic_info() {
     let _ = writeln!(w, "--- KPRCB per CPU ---");
     for cpu in 0..crate::arch::x64::cpu_local::MAX_CPUS {
         let kprcb = unsafe { crate::arch::x64::cpu_local::KPRCB_PAGES[cpu] };
-        if kprcb == 0 { continue; }
-        let cur = unsafe {
-            core::ptr::read_volatile(
-                (kprcb + crate::arch::x64::cpu_local::OFFSET_CURRENT_THREAD as u64) as *const u64)
-        };
-        let pid = unsafe {
-            core::ptr::read_volatile(
-                (kprcb + crate::arch::x64::cpu_local::OFFSET_CURRENT_PID as u64) as *const u32)
-        };
-        let idle = unsafe {
-            core::ptr::read_volatile(
-                (kprcb + crate::arch::x64::cpu_local::OFFSET_IDLE as u64) as *const u8)
-        };
-        let valid_cur = cur >= 0x1000
-            && cur <= 0x1_0000_0000u64.saturating_sub(
-                core::mem::size_of::<crate::scheduler::Kthread>() as u64);
-        let (tid, rsp, ks_top) = if cur != 0 && valid_cur {
-            let k = cur as *const crate::scheduler::Kthread;
-            unsafe { ((*k).tid, (*k).rsp, (*k).kernel_stack_top) }
+        if kprcb == 0
+            || kprcb & 0xFFF != 0
+            || !crate::arch::x64::paging::kernel_identity_range_mapped(kprcb, 0x1000)
+        {
+            continue;
+        }
+        let cur = crate::arch::x64::paging::safe_read_u64(
+            kprcb + crate::arch::x64::cpu_local::OFFSET_CURRENT_THREAD as u64).unwrap_or(0);
+        let pid = crate::arch::x64::paging::safe_read_u32(
+            kprcb + crate::arch::x64::cpu_local::OFFSET_CURRENT_PID as u64).unwrap_or(0);
+        let idle = crate::arch::x64::paging::safe_read_u8(
+            kprcb + crate::arch::x64::cpu_local::OFFSET_IDLE as u64).unwrap_or(0);
+        let valid_cur = cur != 0
+            && crate::arch::x64::paging::kernel_identity_range_mapped(
+                cur, core::mem::size_of::<crate::scheduler::Kthread>() as u64);
+        let (tid, rsp, ks_top) = if valid_cur {
+            (
+                crate::arch::x64::paging::safe_read_u32(
+                    cur + core::mem::offset_of!(crate::scheduler::Kthread, tid) as u64).unwrap_or(0),
+                crate::arch::x64::paging::safe_read_u64(
+                    cur + core::mem::offset_of!(crate::scheduler::Kthread, rsp) as u64).unwrap_or(0),
+                crate::arch::x64::paging::safe_read_u64(
+                    cur + core::mem::offset_of!(crate::scheduler::Kthread, kernel_stack_top) as u64).unwrap_or(0),
+            )
         } else {
             (0u32, 0u64, 0u64)
         };
@@ -210,12 +235,11 @@ pub struct PanicSignature {
 
 // ── Classification engine ───────────────────────────────────────────
 
-const SIGNATURES: &[PanicSignature] = &[
-    // IRETQ instruction in syscall epilogue (~0x20xxxx range)
-    PanicSignature { rip_lower: 0x4000000, rip_upper: 0x4010000, classification: PanicClass::InvalidIretq, description: "IRETQ in kernel text range (v0.40)" },
-];
-
 /// Classify a panic based on RIP, exception vector, and error code.
+///
+/// Architecture-level classification must not guess from broad hard-coded RIP
+/// ranges (the old `0x4000000..0x4010000` range misclassified every kernel
+/// fault as `InvalidIretq`); the exception vector/error code is authoritative.
 /// `rip` — instruction pointer at panic,
 /// `vector` — CPU exception vector (0..31) or 0 if not an exception.
 /// `error_code` — CPU error code, if any.
@@ -225,13 +249,7 @@ pub fn classify(rip: u64, vector: u8, error_code: u64, is_double_fault: bool) ->
         return PanicClass::DoubleFault;
     }
 
-    // Match against known signatures by RIP range
-    for sig in SIGNATURES {
-        if rip >= sig.rip_lower && rip < sig.rip_upper {
-            return sig.classification;
-        }
-    }
-
+    let _ = rip;
     // Classify by exception vector
     match vector {
         0x0D => {

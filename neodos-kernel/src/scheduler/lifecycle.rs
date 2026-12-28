@@ -3,7 +3,6 @@ use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use alloc::collections::VecDeque;
-use spin::Mutex;
 use lazy_static::lazy_static;
 use crate::log::LogSubsys;
 use crate::object::{self, ObType};
@@ -141,7 +140,11 @@ impl ZombieQueue {
 }
 
 lazy_static! {
-    static ref ZOMBIE_QUEUE: Mutex<ZombieQueue> = Mutex::new(ZombieQueue::new());
+    // IRQ-safe: the idle loop and scheduler paths inspect this queue while
+    // interrupts may be enabled; a timer IRQ must never re-enter a plain mutex
+    // held by the interrupted context (INV-3 / rule 3.5.1).
+    static ref ZOMBIE_QUEUE: crate::hal::x64::irql::IfMutex<ZombieQueue> =
+        crate::hal::x64::irql::IfMutex::new(ZombieQueue::new());
 }
 
 /// Snapshot the zombie queue state and lifecycle counters.
@@ -225,7 +228,9 @@ pub fn defer_reap_with_scheduler(sched: &mut Scheduler, pid: u32) {
                     "stale zombie pid {} dropped from queue after reclaim miss",
                     pid_to_reclaim);
             }
-            continue;
+            // A failed recycle may depend on another CPU leaving the root; do
+            // not spin retrying the same PID while holding the scheduler lock.
+            break;
         }
     }
 }
@@ -238,6 +243,15 @@ pub fn zombie_queue_len() -> usize {
 /// True when `pid` is queued in the process-global zombie queue (diagnostics).
 pub fn zombie_queue_contains(pid: u32) -> bool {
     ZOMBIE_QUEUE.lock().contains(pid)
+}
+
+/// Remove `pid` from the zombie queue after a direct `recycle_terminated`
+/// success so no stale obligation remains for a validly reclaimed process.
+pub(crate) fn zombie_remove_recycled(pid: u32) {
+    let mut q = ZOMBIE_QUEUE.lock();
+    if let Some(pos) = q.pids.iter().position(|&p| p == pid) {
+        let _ = q.take_at(pos);
+    }
 }
 
 /// Reclaim eligible zombies from the idle loop (safe point on the idle stack).
@@ -324,7 +338,9 @@ pub fn reap_pending_zombies(sched: &mut Scheduler, exclude_pid: u32) {
                     "stale zombie pid {} already reaped; dropping stale queue entry",
                     pid);
             }
-            continue;
+            // Retry on a later schedule/idle drain, never spin here with the
+            // scheduler lock held.
+            break;
         }
         // Continue loop to reap the next eligible zombie.
     }
@@ -346,7 +362,8 @@ pub(crate) struct QuarantinedStack {
 /// generous; crossing it means an owner CPU is stuck and is surfaced via metrics.
 const KSTACK_QUARANTINE_CAP: usize = crate::arch::x64::cpu_local::MAX_CPUS * 4;
 
-static KSTACK_QUARANTINE: Mutex<Vec<QuarantinedStack>> = Mutex::new(Vec::new());
+static KSTACK_QUARANTINE: crate::hal::x64::irql::IfMutex<Vec<QuarantinedStack>> =
+    crate::hal::x64::irql::IfMutex::new(Vec::new());
 static KSTACK_Q_CURRENT: AtomicU64 = AtomicU64::new(0);
 static KSTACK_Q_PUSHES: AtomicU64 = AtomicU64::new(0);
 static KSTACK_Q_DRAINED: AtomicU64 = AtomicU64::new(0);
@@ -421,25 +438,39 @@ pub fn quarantine_push_for_test() -> u64 {
 /// them (guards on `user_slot.take()`, `heap_base != 0`, empty mmap, closed
 /// handles). Used by `recycle_terminated` and `kill_pid` so resources are freed
 /// exactly once regardless of which path reclaims the process.
-fn free_eprocess_resources(eproc: &mut Eprocess, pipe_wakes: &mut Vec<u8>) -> bool {
+fn free_eprocess_resources(
+    eproc: &mut Eprocess,
+    pipe_wakes: &mut Vec<crate::object::pipe::PipeWake>,
+) -> bool {
     // Address-space teardown is centralized in the paging layer.  A private
     // root owns all user frames/TEB/stack/heap/mmap and page-table pages, so it
     // must be destroyed as a unit after the current CPU leaves it and only
     // when no other CPU still has it installed.
     let root = eproc.address_space.root;
     if root != 0 {
+        // Two-phase teardown: preflight every failure condition BEFORE any
+        // destructive action (section-view removal, CR3 switch, page-table
+        // mutation). A deferred retry must observe exactly the same state.
+        let root_aligned = root & crate::arch::x64::vmm::PTE_ADDR_MASK;
+        let kroot = crate::arch::x64::paging::kernel_pml4();
+        if root_aligned == 0
+            || root_aligned == kroot
+            || crate::arch::x64::vmm::active_root() == root_aligned
+            || crate::arch::x64::vmm::is_root_active(root_aligned)
+            || !crate::arch::x64::vmm::root_is_registered(root_aligned)
+        {
+            kwarn!(LogSubsys::Sched,
+                "pid {} address space still active/unregistered; deferring teardown", eproc.pid);
+            return false;
+        }
         // Drop section-view metadata bound to this root BEFORE the page tables
         // are freed, so a later section destroy cannot touch a recycled root.
         let _ = crate::object::section::drop_views_for_root(root);
-        if crate::arch::x64::vmm::active_root() == root {
-            let kroot = crate::arch::x64::paging::kernel_pml4();
-            crate::arch::x64::vmm::install_root(kroot);
-        }
         if !crate::arch::x64::paging::destroy_address_space(root) {
-            // Never free metadata while a CPU still uses the root; the caller
-            // must defer recycle (zombie path) and retry later.
+            // Preflight passed but a concurrent installer won the race; the
+            // zombie path retries (section views are idempotent metadata).
             kwarn!(LogSubsys::Sched,
-                "pid {} address space still active on a CPU; deferring teardown", eproc.pid);
+                "pid {} address space became active during teardown; deferring", eproc.pid);
             return false;
         }
         eproc.address_space.root = 0;
@@ -476,11 +507,14 @@ fn free_eprocess_resources(eproc: &mut Eprocess, pipe_wakes: &mut Vec<u8>) -> bo
     for i in 0..eproc.handle_table.len() {
         let h = eproc.handle_table[i];
         if h.is_pipe_read() {
-            crate::object::pipe::PIPE_MANAGER.dec_read_ref(h.native_id().unwrap_or(0) as u8);
+            let pipe_id = h.native_id().unwrap_or(0) as u16;
+            if crate::object::pipe::PIPE_MANAGER.dec_read_ref_deferred(pipe_id) {
+                pipe_wakes.push(crate::object::pipe::PipeWake { pipe_id, writers: true });
+            }
         } else if h.is_pipe_write() {
-            let pipe_id = h.native_id().unwrap_or(0) as u8;
+            let pipe_id = h.native_id().unwrap_or(0) as u16;
             if crate::object::pipe::PIPE_MANAGER.dec_write_ref_deferred(pipe_id) {
-                pipe_wakes.push(pipe_id);
+                pipe_wakes.push(crate::object::pipe::PipeWake { pipe_id, writers: false });
             }
         }
         // Drop the handle's Ob reference for every object type, including
@@ -491,16 +525,254 @@ fn free_eprocess_resources(eproc: &mut Eprocess, pipe_wakes: &mut Vec<u8>) -> bo
         }
         eproc.handle_table.set(i as u8, crate::handle::HandleEntry::closed());
     }
+    // The private root (or legacy ranges) has been destroyed: no user stack
+    // mapping/ownership can survive process teardown.
+    eproc.user_stacks.reset_free();
     true
 }
 
+/// Result of attempting to activate a process's initial thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessActivationOutcome {
+    /// Suspended fully-initialized process became Runnable.
+    Activated,
+    /// Already runnable/running/terminating/finished (idempotent no-op).
+    AlreadyActive,
+    /// Process exists but is still `Initializing`; never activate it.
+    NotReady,
+    /// No EPROCESS with that PID exists (idempotent no-op).
+    NotFound,
+}
+
+/// Errors from the process initialization/publication step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalizeProcessError {
+    NotFound,
+    NotInitializing,
+    NoOb,
+    Namespace,
+    Security,
+    NoMem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadCreateError {
+    NoProcess,
+    BadState,
+    InvalidEntry,
+    StackExhausted,
+    NoMem,
+    Security,
+    TableFull,
+}
+
+/// Release the scheduler's own Ob references for a process exactly once.
+/// Safe to call on repeated teardown retries: fields are `take()`n before the
+/// close, so outstanding user handles keep the Completion objects alive and a
+/// second teardown attempt is a no-op (never a duplicate decrement).
+fn release_process_ob_refs(ep: &mut Eprocess) {
+    if let Some(ob_id) = ep.ob_id.take() {
+        let ns_path = alloc::format!("\\Process\\{}", ep.pid);
+        if let Ok(found) = crate::object::namespace::ob_lookup_path(&ns_path) {
+            if found == ob_id {
+                let _ = crate::object::namespace::ob_remove_object(&ns_path);
+            }
+        }
+        let _ = object::ob_close_object(ob_id);
+    }
+    if let Some(kid) = ep.obj_id.take() {
+        let _ = object::ob_close_object(kid);
+    }
+}
+
+/// Release the scheduler's own Thread/Process Ob reference exactly once.
+fn release_thread_ob_ref(th: &mut Kthread) {
+    if let Some(kid) = th.obj_id.take() {
+        let _ = object::ob_close_object(kid);
+    }
+}
+
 impl Scheduler {
+    /// Install the final security token/args/stdio, attach the process DACL,
+    /// publish `\\Process\\<pid>` and move `Initializing -> Suspended`.
+    ///
+    /// The caller must hold the scheduler lock (or call through the
+    /// `usermode::finalize_process_*` wrappers). On failure every mutation is
+    /// rolled back: the process stays `Initializing` and unpublished.
+    pub fn finalize_process_initialization(
+        &mut self,
+        pid: u32,
+        token_override: Option<crate::security::token::Token>,
+        args: &[u8; 256],
+        stdio: Option<&mut [crate::handle::HandleEntry; 3]>,
+        creator_token: &crate::security::token::Token,
+    ) -> Result<ObId, FinalizeProcessError> {
+        self.finalize_process_initialization_inner(
+            pid, token_override, args, stdio, creator_token, false,
+        ).map(|(id, _)| id)
+    }
+
+    /// Transactional variant for `ObCreate(Process)`: the creator's handle is
+    /// reserved inside the same scheduler critical section as SD/namespace
+    /// publication, so the child is never externally activatable without a
+    /// valid creator handle and there is no fallible post-publish step.
+    pub fn finalize_process_initialization_with_handle(
+        &mut self,
+        pid: u32,
+        token_override: Option<crate::security::token::Token>,
+        args: &[u8; 256],
+        stdio: Option<&mut [crate::handle::HandleEntry; 3]>,
+        creator_token: &crate::security::token::Token,
+    ) -> Result<(ObId, u8), FinalizeProcessError> {
+        self.finalize_process_initialization_inner(
+            pid, token_override, args, stdio, creator_token, true,
+        ).map(|(id, fd)| (id, fd.expect("handle requested")))
+    }
+
+    fn finalize_process_initialization_inner(
+        &mut self,
+        pid: u32,
+        token_override: Option<crate::security::token::Token>,
+        args: &[u8; 256],
+        mut stdio: Option<&mut [crate::handle::HandleEntry; 3]>,
+        creator_token: &crate::security::token::Token,
+        want_creator_handle: bool,
+    ) -> Result<(ObId, Option<u8>), FinalizeProcessError> {
+        let ep_idx = self.eprocesses.iter().position(|e| {
+            e.as_ref().is_some_and(|ep| ep.pid == pid)
+        }).ok_or(FinalizeProcessError::NotFound)?;
+        let (ob_id, child_token) = {
+            let ep = self.eprocesses[ep_idx].as_ref().unwrap();
+            if ep.state != crate::scheduler::types::ProcessState::Initializing {
+                return Err(FinalizeProcessError::NotInitializing);
+            }
+            let ob_id = ep.ob_id.ok_or(FinalizeProcessError::NoOb)?;
+            (ob_id, token_override.clone().unwrap_or_else(|| ep.token.clone()))
+        };
+        if !crate::security::session::token_session_valid(creator_token)
+            || !crate::security::session::token_session_valid(&child_token)
+        {
+            return Err(FinalizeProcessError::Security);
+        }
+        // Preflight creator handle capacity before any externally visible
+        // mutation (same scheduler lock serializes handle-table allocation).
+        let creator_idx = if want_creator_handle {
+            let cur_pid = self.current_pid();
+            let idx = self.eprocesses.iter().position(|e| {
+                e.as_ref().is_some_and(|ep| ep.pid == cur_pid)
+            }).ok_or(FinalizeProcessError::NoOb)?;
+            if !self.eprocesses[idx].as_ref().unwrap().handle_table.has_handle_capacity() {
+                return Err(FinalizeProcessError::NoMem);
+            }
+            Some(idx)
+        } else {
+            None
+        };
+
+        let sd = crate::security::access::descriptor_for_process(creator_token, &child_token);
+        crate::object::ob_set_security(ob_id, sd).map_err(|_| FinalizeProcessError::Security)?;
+
+        // Snapshot mutable state for exact rollback on namespace failure.
+        let (old_token, old_args, old_stdio) = {
+            let ep = self.eprocesses[ep_idx].as_ref().unwrap();
+            (
+                ep.token.clone(),
+                ep.args,
+                [
+                    ep.handle_table.get(0),
+                    ep.handle_table.get(1),
+                    ep.handle_table.get(2),
+                ],
+            )
+        };
+        let caller_stdio_snapshot = stdio.as_ref().map(|entries| **entries);
+        {
+            let ep = self.eprocesses[ep_idx].as_mut().unwrap();
+            if let Some(token) = token_override {
+                ep.token = token;
+            }
+            ep.args.copy_from_slice(args);
+            if let Some(entries) = stdio.as_deref_mut() {
+                for i in 0..3 {
+                    ep.handle_table.set(i as u8, entries[i]);
+                    entries[i] = crate::handle::HandleEntry::closed();
+                }
+            }
+        }
+
+        // Reserve the creator handle/reference before publishing the namespace
+        // entry; the preflight above guarantees the table operation succeeds.
+        let mut creator_handle: Option<(usize, u8)> = None;
+        if let Some(cidx) = creator_idx {
+            if crate::object::ob_reference(ob_id).is_err() {
+                self.rollback_finalize_state(ep_idx, old_token, old_args, old_stdio,
+                    stdio, caller_stdio_snapshot);
+                return Err(FinalizeProcessError::NoOb);
+            }
+            let entry = crate::handle::HandleEntry::ob_object(
+                ob_id, crate::security::acl::ACCESS_ALL,
+            );
+            let fd = self.eprocesses[cidx]
+                .as_mut()
+                .and_then(|ep| ep.handle_table.alloc_handle(entry));
+            match fd {
+                Some(fd) => creator_handle = Some((cidx, fd)),
+                None => {
+                    let _ = crate::object::ob_close_object(ob_id);
+                    self.rollback_finalize_state(ep_idx, old_token, old_args, old_stdio,
+                        stdio, caller_stdio_snapshot);
+                    return Err(FinalizeProcessError::NoMem);
+                }
+            }
+        }
+
+        let ns_path = alloc::format!("\\Process\\{}", pid);
+        if crate::object::namespace::ob_insert_object(&ns_path, ob_id).is_err() {
+            if let Some((cidx, fd)) = creator_handle.take() {
+                if let Some(ep) = self.eprocesses[cidx].as_mut() {
+                    ep.handle_table.set(fd, crate::handle::HandleEntry::closed());
+                }
+                let _ = crate::object::ob_close_object(ob_id);
+            }
+            self.rollback_finalize_state(ep_idx, old_token, old_args, old_stdio,
+                stdio, caller_stdio_snapshot);
+            return Err(FinalizeProcessError::Namespace);
+        }
+        let ep = self.eprocesses[ep_idx].as_mut().unwrap();
+        ep.state = crate::scheduler::types::ProcessState::Suspended;
+        Ok((ob_id, creator_handle.map(|(_, fd)| fd)))
+    }
+
+    fn rollback_finalize_state(
+        &mut self,
+        ep_idx: usize,
+        old_token: crate::security::token::Token,
+        old_args: [u8; 256],
+        old_stdio: [crate::handle::HandleEntry; 3],
+        stdio: Option<&mut [crate::handle::HandleEntry; 3]>,
+        caller_snapshot: Option<[crate::handle::HandleEntry; 3]>,
+    ) {
+        if let Some(ep) = self.eprocesses[ep_idx].as_mut() {
+            ep.token = old_token;
+            ep.args = old_args;
+            for i in 0..3 {
+                ep.handle_table.set(i as u8, old_stdio[i]);
+            }
+        }
+        if let (Some(entries), Some(snapshot)) = (stdio, caller_snapshot) {
+            *entries = snapshot;
+        }
+    }
+
     /// Find the first free slot index in eprocesses vec, growing if full.
     /// P0.2: use try_reserve to avoid panic on OOM (was push() panic).
     pub fn alloc_eprocess_slot(&mut self) -> Option<usize> {
         if let Some(pos) = self.eprocesses.iter().position(|e| e.is_none()) {
             Some(pos)
         } else {
+            if self.eprocesses.len() >= crate::scheduler::MAX_EPROCESSES {
+                return None;
+            }
             let idx = self.eprocesses.len();
             if self.eprocesses.try_reserve(1).is_err() { return None; }
             self.eprocesses.push(None);
@@ -514,6 +786,9 @@ impl Scheduler {
         if let Some(pos) = self.kthreads.iter().position(|t| t.is_none()) {
             Some(pos)
         } else {
+            if self.kthreads.len() >= crate::scheduler::MAX_KTHREADS {
+                return None;
+            }
             let idx = self.kthreads.len();
             if self.kthreads.try_reserve(1).is_err() { return None; }
             self.kthreads.push(None);
@@ -531,6 +806,11 @@ impl Scheduler {
         heap_base: u64,
         parent_pid: u32,
     ) -> Result<u32, &'static str> {
+        // IDs are monotonic and never reused (ABA safety). Refuse allocation
+        // when the u32 namespace is exhausted instead of wrapping to 0/older.
+        if self.next_pid == u32::MAX || self.next_tid == u32::MAX {
+            return Err("PID/TID space exhausted");
+        }
         // Find free slots first before consuming PID/TID
         let ep_slot = self.alloc_eprocess_slot()
             .ok_or("EPROCESS table full")?;
@@ -544,6 +824,7 @@ impl Scheduler {
         self.next_tid += 1;
 
         let mut eproc = Eprocess::new_ring3(pid, slot_idx, cwd_drive, cwd_path, heap_base, parent_pid);
+        eproc.user_stacks.set_initial_owner(tid);
         let mut thread = Kthread::new_ring3(tid, pid, entry, user_stack_top);
 
         let name = alloc::format!("eproc/{}", pid);
@@ -551,25 +832,11 @@ impl Scheduler {
             eproc.obj_id = Some(kid);
         }
 
-        // OB-046: Register process in Ob namespace
+        // Private process object; namespace publication is deferred to
+        // finalize_process_initialization after token/args/stdio/SD install.
         let ob_name = alloc::format!("proc/{}", pid);
-        match object::ob_create_object(ObType::Process, &ob_name, pid as u64, 0, None) {
-            Ok(ob_id) => {
-                let ns_path = alloc::format!("\\Process\\{}", pid);
-                match crate::object::namespace::ob_insert_object(&ns_path, ob_id) {
-                    Ok(_) => {
-                        kinfo!(LogSubsys::Sched, "PID {} -> \\Process\\{} OK (ob_id={})", pid, pid, ob_id);
-                        eproc.ob_id = Some(ob_id);
-                    }
-                    Err(e) => {
-                        kerror!(LogSubsys::Sched, "PID {} -> \\Process\\{} FAILED: {}", pid, pid, e);
-                        let _ = object::ob_close_object(ob_id);
-                    }
-                }
-            }
-            Err(e) => {
-                kerror!(LogSubsys::Sched, "PID {} ob_create FAILED: {:?}", pid, e);
-            }
+        if let Ok(ob_id) = object::ob_create_object(ObType::Process, &ob_name, pid as u64, 0, None) {
+            eproc.ob_id = Some(ob_id);
         }
 
         let tname = alloc::format!("kthread/{}", tid);
@@ -634,35 +901,55 @@ impl Scheduler {
             kerror!(LogSubsys::Sched, "[BUGCHECK] TID=NEW kernel_stack_top=0");
             return Err("kernel_stack_top is 0");
         }
+        if self.next_pid == u32::MAX || self.next_tid == u32::MAX {
+            return Err("PID/TID space exhausted");
+        }
+
+        // Reserve both table slots before creating any Ob object or taking a
+        // PID/TID. A failed reservation must not leak `eproc/<pid>`,
+        // `proc/<pid>`, `kthread/<tid>` or a namespace entry.
+        let ep_slot = self.resolve_eprocess_slot()?;
+        let th_slot = self.resolve_kthread_slot()?;
 
         let pid = self.next_pid;
-        self.next_pid += 1;
-
         let tid = self.next_tid;
-        self.next_tid += 1;
 
+        const _: () = ();
+        let made_obj = obj_id.is_none();
+        let made_ob = ob_id.is_none();
+        let made_thread = thread_obj_id.is_none();
         // F-04: create Ob objects inside the lock with the *real* pid/tid.
-        // Previously they were created outside with a guessed pid (peek), causing
-        // duplicate names and native_id drift under concurrent spawns.
-        // Now we create them here atomically, so no race and no leak on failure.
-        if obj_id.is_none() {
+        // The process object is deliberately NOT inserted into
+        // `\Process\<pid>` here: it remains in `Initializing` until
+        // `finalize_process_initialization` installs the final token, argv,
+        // stdio handles and security descriptor. Any failure closes every
+        // object created so far (transactional rollback).
+        if made_obj {
             let name = alloc::format!("eproc/{}", pid);
-            if let Ok(id) = object::ob_create_object(object::ObType::Process, &name, pid as u64, 0, None) {
-                obj_id = Some(id);
+            match object::ob_create_object(object::ObType::Process, &name, pid as u64, 0, None) {
+                Ok(id) => obj_id = Some(id),
+                Err(_) => return Err("NoMem for process Ob object"),
             }
         }
-        if ob_id.is_none() {
+        if made_ob {
             let ob_name = alloc::format!("proc/{}", pid);
-            if let Ok(id) = object::ob_create_object(object::ObType::Process, &ob_name, pid as u64, 0, None) {
-                let ns_path = alloc::format!("\\Process\\{}", pid);
-                let _ = crate::object::namespace::ob_insert_object(&ns_path, id);
-                ob_id = Some(id);
+            match object::ob_create_object(object::ObType::Process, &ob_name, pid as u64, 0, None) {
+                Ok(id) => ob_id = Some(id),
+                Err(_) => {
+                    if let Some(id) = obj_id.take() { let _ = object::ob_close_object(id); }
+                    return Err("NoMem for process namespace Ob object");
+                }
             }
         }
-        if thread_obj_id.is_none() {
+        if made_thread {
             let tname = alloc::format!("kthread/{}", tid);
-            if let Ok(id) = object::ob_create_object(object::ObType::Thread, &tname, tid as u64, 0, None) {
-                thread_obj_id = Some(id);
+            match object::ob_create_object(object::ObType::Thread, &tname, tid as u64, 0, None) {
+                Ok(id) => thread_obj_id = Some(id),
+                Err(_) => {
+                    if let Some(id) = ob_id.take() { let _ = object::ob_close_object(id); }
+                    if let Some(id) = obj_id.take() { let _ = object::ob_close_object(id); }
+                    return Err("NoMem for thread Ob object");
+                }
             }
         }
         crate::serial_println!("[SPAWN] pid={} tid={} name={} obj_id={:?} ob_id={:?} thread_obj_id={:?}", pid, tid, name, obj_id, ob_id, thread_obj_id);
@@ -681,6 +968,7 @@ impl Scheduler {
             mmap_next: crate::arch::x64::paging::MMAP_BASE,
             thread_count: 1,
             exit_code: 0,
+            state: crate::scheduler::types::ProcessState::Initializing,
             kill_pending: false,
             obj_id,
             ob_id,
@@ -688,6 +976,7 @@ impl Scheduler {
             token: parent_token,
             vt_num: 0,
             args: [0u8; 256],
+            user_stacks: crate::scheduler::user_stack::UserStackTable::for_process(Some(slot_idx)),
         };
 
         let mut thread = Kthread::new_ring3_with_stack(tid, pid, entry, rsp, kernel_stack_top, kernel_stack);
@@ -695,26 +984,35 @@ impl Scheduler {
         // Phase 14-A: the process's initial thread inherits the process name.
         thread.name = crate::scheduler::types::KernelName::from_path(name);
         thread.state = ThreadState::Suspended;
+        eproc.user_stacks.set_initial_owner(tid);
 
-        // Find slots (no alloc — we pre-reserved via ensure_slots). Err instead
-        // of panic if the precondition does not hold (NEODOS-08 / #638).
-        let ep_slot = self.resolve_eprocess_slot()?;
-        let th_slot = self.resolve_kthread_slot()?;
+        self.next_pid += 1;
+        self.next_tid += 1;
         self.put_eprocess(ep_slot, eproc);
         self.put_kthread(th_slot, Box::new(thread));
 
-        kinfo!(LogSubsys::Sched, "PID {} -> \\Process\\{} OK", pid, pid);
+        kdebug!(LogSubsys::Sched, "PID {} created (Initializing, private Ob {})", pid,
+            if obj_id.is_some() { "yes" } else { "no" });
         crate::trace_sched!(1, pid, 0);
         Ok(pid)
     }
 
-    /// Publish a freshly-created process's initial thread as `Ready`
-    /// (`Suspended -> Ready`). Idempotent: returns `true` only when a
-    /// `Suspended` thread for `pid` was activated. This is the single
-    /// activation path shared by the `ObWait` hand-off and the Service
-    /// Manager; it does not enqueue twice (a thread already `Ready`/`Running`
-    /// is left untouched).
-    pub fn activate_suspended_process(&mut self, pid: u32) -> bool {
+    /// Publish a fully-initialized suspended process's initial thread as
+    /// `Ready` (`Suspended -> Runnable -> Ready`). Idempotent: only a process
+    /// in `ProcessState::Suspended` can activate. `Initializing` is refused
+    /// until `finalize_process_initialization` installed token/args/stdio/SD
+    /// and published the namespace object.
+    pub fn process_activation_outcome(&mut self, pid: u32) -> ProcessActivationOutcome {
+        let Some(ep) = self.find_eprocess(pid) else {
+            return ProcessActivationOutcome::NotFound;
+        };
+        match ep.state {
+            crate::scheduler::types::ProcessState::Initializing => {
+                return ProcessActivationOutcome::NotReady;
+            }
+            crate::scheduler::types::ProcessState::Suspended => {}
+            _ => return ProcessActivationOutcome::AlreadyActive,
+        }
         let mut activated = false;
         for k in self.kthreads.iter_mut().flatten() {
             if k.pid == pid && k.state == ThreadState::Suspended {
@@ -722,7 +1020,19 @@ impl Scheduler {
                 activated = true;
             }
         }
-        activated
+        if activated {
+            if let Some(ep) = self.find_eprocess_mut(pid) {
+                ep.state = crate::scheduler::types::ProcessState::Runnable;
+            }
+            ProcessActivationOutcome::Activated
+        } else {
+            ProcessActivationOutcome::AlreadyActive
+        }
+    }
+
+    /// Compatibility boolean wrapper used by tests and internal callers.
+    pub fn activate_suspended_process(&mut self, pid: u32) -> bool {
+        matches!(self.process_activation_outcome(pid), ProcessActivationOutcome::Activated)
     }
 
     /// #501: mark the Ring-3 bootstrap hand-off *target* thread `Running`.
@@ -737,14 +1047,31 @@ impl Scheduler {
     ///
     /// Returns `true` when a thread with `target_tid` was found.
     pub fn mark_handoff_target_running(&mut self, target_tid: u32) -> bool {
-        match self.find_kthread_mut(target_tid) {
+        let found = match self.find_kthread_mut(target_tid) {
             Some(k) => {
+                // A hand-off target must not remain stale in a run queue if it
+                // was already activated/Ready, and it is committed Running so
+                // it needs the same fresh slice/accounting/priority baseline as
+                // any other dispatch.
+                Self::remove_from_run_queue(k);
                 crate::scheduler::diag::run_ev(crate::scheduler::diag::RUN_SITE_USERMODE, k);
                 k.state = ThreadState::Running;
+                Self::account_dispatch(k);
                 true
             }
             None => false,
+        };
+        if found {
+            let pid = self.find_kthread(target_tid).map(|k| k.pid).unwrap_or(0);
+            if let Some(ep) = self.find_eprocess_mut(pid) {
+                if ep.state == crate::scheduler::types::ProcessState::Runnable
+                    || ep.state == crate::scheduler::types::ProcessState::Suspended
+                {
+                    ep.state = crate::scheduler::types::ProcessState::Running;
+                }
+            }
         }
+        found
     }
 
     /// Ensure the eprocesses and kthreads Vecs have at least one free slot,
@@ -776,34 +1103,210 @@ impl Scheduler {
     }
 
     /// Add an additional thread to an existing EPROCESS (Ring 3).
-    pub fn add_thread_to_process(&mut self, pid: u32, entry: u64, user_stack: u64) -> Option<u32> {
-        let tid = self.next_tid;
-        self.next_tid += 1;
-
+    /// Legacy/test helper: validates the process before consuming a TID so a
+    /// failed allocation cannot leak IDs, and only publishes the thread after
+    /// all potentially failing steps succeed.
+    pub fn add_thread_to_process(&mut self, pid: u32, entry: u64, _user_stack: u64) -> Option<u32> {
+        let ep_idx = self.eprocesses.iter().position(|e| {
+            e.as_ref().is_some_and(|ep| ep.pid == pid)
+        })?;
+        let _slot_idx = self.eprocesses[ep_idx].as_ref()?.user_slot?;
+        if self.next_tid == u32::MAX {
+            return None;
+        }
         let th_slot = self.alloc_kthread_slot()?;
-
-        let mut thread = Kthread::new_ring3(tid, pid, entry, user_stack);
-
+        let tid = self.next_tid;
+        let (stack_id, region) = self.eprocesses[ep_idx]
+            .as_mut()?
+            .user_stacks
+            .reserve(tid)?;
+        let mut thread = Kthread::new_ring3(tid, pid, entry, region.usable_top);
         let tname = alloc::format!("kthread/{}", tid);
         if let Ok(kid) = object::ob_create_object(ObType::Thread, &tname, tid as u64, 0, None) {
             thread.obj_id = Some(kid);
         }
-
-        // Now borrow eprocess to update thread_count and retrieve user_slot
-        let _slot_idx = {
-            let eproc = self.find_eprocess_mut(pid)?;
+        let activated = self.eprocesses[ep_idx]
+            .as_mut()
+            .is_some_and(|eproc| eproc.user_stacks.activate(stack_id, tid, region.generation));
+        if !activated {
+            // Roll back the reservation and any Ob thread object created for
+            // the failed publication; no slot/state may become visible.
+            if let Some(kid) = thread.obj_id.take() {
+                let _ = object::ob_close_object(kid);
+            }
+            if let Some(eproc) = self.eprocesses[ep_idx].as_mut() {
+                let _ = eproc.user_stacks.abort_reservation(stack_id, tid, region.generation);
+            }
+            drop(thread);
+            return None;
+        }
+        if let Some(eproc) = self.eprocesses[ep_idx].as_mut() {
             eproc.thread_count += 1;
-            eproc.user_slot?
-        };
-
-        // Additional threads become runnable through the common transition.
+        }
+        self.next_tid += 1;
         thread.state = ThreadState::Suspended;
         self.put_kthread(th_slot, Box::new(thread));
         if let Some(k) = self.kthreads[th_slot].as_mut() {
             Self::make_thread_ready(k);
         }
-
         Some(tid)
+    }
+
+    /// Transactional `ObCreate(Thread)` for the current process: one
+    /// authoritative Thread object with an explicit owner/DACL, a creator
+    /// handle/reserved reference, a distinct per-thread user stack slice and
+    /// entry validation. The thread becomes Ready only after every fallible
+    /// step succeeded; failures roll back the object/handle/slot exactly once.
+    pub fn create_thread_in_current_process(
+        &mut self,
+        entry: u64,
+        creator_token: &crate::security::token::Token,
+    ) -> Result<(u32, u8), ThreadCreateError> {
+        use crate::arch::x64::paging::MAX_BIN_SIZE;
+        let pid = self.current_pid();
+        let ep_idx = self.eprocesses.iter().position(|e| {
+            e.as_ref().is_some_and(|ep| ep.pid == pid)
+        }).ok_or(ThreadCreateError::NoProcess)?;
+        let (slot_idx, ep_token, root) = {
+            let ep = self.eprocesses[ep_idx].as_ref().unwrap();
+            match ep.state {
+                crate::scheduler::types::ProcessState::Runnable
+                | crate::scheduler::types::ProcessState::Running => {}
+                _ => return Err(ThreadCreateError::BadState),
+            }
+            let slot = ep.user_slot.ok_or(ThreadCreateError::NoProcess)?;
+            (slot, ep.token.clone(), ep.address_space.root)
+        };
+        let code_base = crate::arch::x64::paging::user_slot_code_base(slot_idx);
+        if entry < code_base || entry >= code_base + MAX_BIN_SIZE {
+            return Err(ThreadCreateError::InvalidEntry);
+        }
+        if !self.eprocesses[ep_idx].as_ref().unwrap().handle_table.has_handle_capacity() {
+            return Err(ThreadCreateError::TableFull);
+        }
+        if self.next_tid == u32::MAX {
+            return Err(ThreadCreateError::NoMem);
+        }
+        let tid = self.next_tid;
+        // Transactional stack-ownership reservation: independent of
+        // thread_count, unique region, guard page, mapped/zeroed before the
+        // thread can become visible.
+        let (stack_id, region, was_mapped) = {
+            let ep = self.eprocesses[ep_idx].as_mut().unwrap();
+            let (id, region) = ep.user_stacks.reserve(tid)
+                .ok_or(ThreadCreateError::StackExhausted)?;
+            let was_mapped = region.mapped;
+            (id, region, was_mapped)
+        };
+        let mut newly_mapped = false;
+        if root != 0 && !was_mapped {
+            if !crate::arch::x64::paging::map_thread_stack_in_root(
+                root, region.usable_base, region.usable_top, region.guard_base,
+            ) {
+                if let Some(ep) = self.eprocesses[ep_idx].as_mut() {
+                    let _ = ep.user_stacks.abort_reservation(stack_id, tid, region.generation);
+                }
+                return Err(ThreadCreateError::NoMem);
+            }
+            newly_mapped = true;
+            if let Some(ep) = self.eprocesses[ep_idx].as_mut() {
+                ep.user_stacks.mark_mapped(stack_id);
+            }
+        }
+        let rollback_stack = |this: &mut Scheduler| {
+            if newly_mapped && root != 0 {
+                let _ = crate::arch::x64::paging::release_owned_pages_in_root(
+                    root, region.usable_base, region.usable_top,
+                );
+            }
+            if let Some(ep) = this.eprocesses[ep_idx].as_mut() {
+                let _ = ep.user_stacks.abort_reservation(stack_id, tid, region.generation);
+                if newly_mapped {
+                    // Re-insertion after clearing `mapped` for an unmapped
+                    // reservation keeps future reuse from assuming present.
+                    if let Some(r) = ep.user_stacks.region_mut(stack_id) {
+                        r.mapped = false;
+                    }
+                }
+            }
+        };
+
+        let th_slot = match self.alloc_kthread_slot() {
+            Some(s) => s,
+            None => {
+                rollback_stack(self);
+                return Err(ThreadCreateError::NoMem);
+            }
+        };
+        let ob_id = match object::ob_create_object(
+            ObType::Thread,
+            &alloc::format!("thread/{}", tid),
+            tid as u64,
+            0,
+            None,
+        ) {
+            Ok(id) => id,
+            Err(_) => {
+                rollback_stack(self);
+                return Err(ThreadCreateError::NoMem);
+            }
+        };
+        let sd = crate::security::access::descriptor_for_process(creator_token, &ep_token);
+        if crate::object::ob_set_security(ob_id, sd).is_err() {
+            let _ = object::ob_close_object(ob_id);
+            rollback_stack(self);
+            return Err(ThreadCreateError::Security);
+        }
+        if object::ob_reference(ob_id).is_err() {
+            let _ = object::ob_close_object(ob_id);
+            rollback_stack(self);
+            return Err(ThreadCreateError::NoMem);
+        }
+        let handle_entry = crate::handle::HandleEntry::ob_object(
+            ob_id, crate::security::acl::ACCESS_ALL,
+        );
+        let fd = self.eprocesses[ep_idx]
+            .as_mut()
+            .and_then(|ep| ep.handle_table.alloc_handle(handle_entry));
+        let fd = match fd {
+            Some(fd) => fd,
+            None => {
+                // Drop the handle reference and the scheduler reference.
+                let _ = object::ob_close_object(ob_id);
+                let _ = object::ob_close_object(ob_id);
+                rollback_stack(self);
+                return Err(ThreadCreateError::TableFull);
+            }
+        };
+        let mut thread = Kthread::new_ring3(tid, pid, entry, region.usable_top);
+        thread.obj_id = Some(ob_id);
+        thread.state = ThreadState::Suspended;
+        let activated = self.eprocesses[ep_idx]
+            .as_mut()
+            .is_some_and(|ep| ep.user_stacks.activate(stack_id, tid, region.generation));
+        if !activated {
+            // The handle and the thread's Ob reference were already created;
+            // undo both exactly once before releasing the stack reservation.
+            if let Some(ep) = self.eprocesses[ep_idx].as_mut() {
+                ep.handle_table.set(fd, crate::handle::HandleEntry::closed());
+            }
+            // One close drops the handle reference, the other the Thread
+            // object's initial reference (thread.obj_id).
+            let _ = object::ob_close_object(ob_id);
+            let _ = object::ob_close_object(ob_id);
+            rollback_stack(self);
+            return Err(ThreadCreateError::NoMem);
+        }
+        if let Some(ep) = self.eprocesses[ep_idx].as_mut() {
+            ep.thread_count += 1;
+        }
+        self.next_tid += 1;
+        self.put_kthread(th_slot, Box::new(thread));
+        if let Some(k) = self.kthreads[th_slot].as_mut() {
+            Self::make_thread_ready(k);
+        }
+        crate::scheduler::request_resched();
+        Ok((tid, fd))
     }
 
     pub fn spawn_kthread(&mut self, entry: u64, priority: u8) -> Option<u32> {
@@ -812,7 +1315,17 @@ impl Scheduler {
 
     /// Phase 14-A: kernel-thread spawn with an explicit bounded name.
     pub fn spawn_kthread_named(&mut self, entry: u64, priority: u8, name: &str) -> Option<u32> {
-        let th_slot = self.alloc_kthread_slot()?;
+        if self.next_pid == u32::MAX || self.next_tid == u32::MAX {
+            return None;
+        }
+        let th_slot = match self.alloc_kthread_slot() {
+            Some(s) => s,
+            None => return None,
+        };
+        let ep_slot = match self.alloc_eprocess_slot() {
+            Some(s) => s,
+            None => return None,
+        };
         let tid = self.next_tid;
         self.next_tid += 1;
 
@@ -837,6 +1350,8 @@ impl Scheduler {
             cpu_time: 0,
             cpu_time_base: Kthread::CPU_TIME_UNSET,
             waiting_for: None,
+            wait_generation: 0,
+            execution_stopped: false,
             priority,
             base_priority: priority,
             time_slice_remaining: TIME_SLICES[priority as usize],
@@ -852,14 +1367,15 @@ impl Scheduler {
             is_idle: false,
             is_kernel: true,
             yield_requested: false,
+            run_queue_deferred: core::sync::atomic::AtomicBool::new(false),
             timed_out: core::sync::atomic::AtomicBool::new(false),
             wait_timeout_result: core::sync::atomic::AtomicU64::new(crate::scheduler::types::WAIT_RESULT_NONE),
             name: crate::scheduler::types::KernelName::from_path(name),
         };
 
-        let ep_slot = self.alloc_eprocess_slot()?;
-        self.put_eprocess(ep_slot, Eprocess::new_kernel(self.next_pid));
+        let pid = self.next_pid;
         self.next_pid += 1;
+        self.put_eprocess(ep_slot, Eprocess::new_kernel(pid));
         self.put_kthread(th_slot, Box::new(kthread));
         // Fase 3 P1/P5: capturar frame inicial 18 slots y canary
         let (kptr, base, top, init_rsp, ent) = {
@@ -883,6 +1399,21 @@ impl Scheduler {
     }
 
     // ── Kill / Recycle ──
+
+    /// Wake pipe readers/writers whose end closed during teardown. The
+    /// scheduler lock is already held by the caller, so this uses the
+    /// scheduler-local wake helper instead of KWait's public locking wrappers.
+    fn wake_pipe_waits(&mut self, wakes: &[crate::object::pipe::PipeWake]) {
+        for wake in wakes {
+            let reason = if wake.writers {
+                crate::kwait::WaitReason::PipeWrite { pipe_id: wake.pipe_id }
+            } else {
+                crate::kwait::WaitReason::PipeRead { pipe_id: wake.pipe_id }
+            };
+            self.wake_blocked_on_magic(reason.encode_magic());
+            crate::scheduler::request_resched();
+        }
+    }
 
     /// Wake all threads blocked in `ObWait(Thread)`.  Used when kill terminates
     /// threads so ThreadJoin waiters cannot remain blocked forever (#945 D945-2).
@@ -909,24 +1440,15 @@ impl Scheduler {
         if pid == 0 { return false; }
         // INV-10 (source-of-truth.md): NeoInit (PID 1) must never be killed.
         // Refuse silently; callers treat `false` as "not killed".
-        if pid == INIT_PID { return false; }
-
-        // Unregister EPROCESS from Ob (OB-046)
-        for ep in self.eprocesses.iter().flatten() {
-            if ep.pid == pid {
-                if let Some(kid) = ep.obj_id {
-                    let _ = object::ob_destroy_object(kid);
-                }
-                if let Some(ob_id) = ep.ob_id {
-                    let _ = object::ob_close_object(ob_id);
-                    let ns_path = alloc::format!("\\Process\\{}", pid);
-                    let _ = crate::object::namespace::ob_remove_object(&ns_path);
-                }
-                break;
-            }
+        if pid == INIT_PID
+            || (crate::usermode::neoinit_pid() != 0
+                && pid == crate::usermode::neoinit_pid())
+        {
+            return false;
         }
 
-        // Collect thread TIDs
+        // Collect thread TIDs first: a missing process (or an already
+        // reclaimed one) has no side effects and must return false.
         let tids = self.thread_tids_for_pid(pid);
         if tids.is_empty() { return false; }
 
@@ -934,6 +1456,20 @@ impl Scheduler {
         let ep_idx = self.eprocesses.iter().position(|e| {
             e.as_ref().is_some_and(|ep| ep.pid == pid)
         });
+        if let Some(idx) = ep_idx {
+            if self.eprocesses[idx].as_ref().is_some_and(|ep| ep.kill_pending) {
+                // Repeated kill request while deferred teardown is in flight.
+                return true;
+            }
+            if let Some(ep) = self.eprocesses[idx].as_mut() {
+                ep.state = crate::scheduler::types::ProcessState::Terminating;
+                for tid in &tids {
+                    ep.user_stacks.mark_releasing_for_tid(*tid);
+                }
+                // Ob refs and namespace remain owned until quiescent recycle;
+                // repeated kill requests below are safe no-ops.
+            }
+        }
 
         // F-02-B / #945: if any thread of this pid is executing (or its root is
         // still active on a CPU), mark it Terminated but defer resource release,
@@ -949,22 +1485,24 @@ impl Scheduler {
                 }
                 deferred_kill = true;
             } else {
-                let mut pipe_wakes = Vec::new();
+                let mut pipe_wakes: Vec<crate::object::pipe::PipeWake> = Vec::new();
                 let freed = match self.eprocesses[ep_idx].as_mut() {
                     Some(eproc) => free_eprocess_resources(eproc, &mut pipe_wakes),
                     None => true,
                 };
-                for pipe_id in pipe_wakes {
-                    let magic = crate::kwait::WaitReason::PipeRead { pipe_id: pipe_id as u16 }.encode_magic();
-                    self.wake_blocked_on_magic(magic);
-                    crate::scheduler::request_resched();
-                }
+                self.wake_pipe_waits(&pipe_wakes);
                 if freed {
-                    self.eprocesses[ep_idx] = None;
+                    if let Some(eproc) = self.eprocesses[ep_idx].as_mut() {
+                        release_process_ob_refs(eproc);
+                        eproc.state = crate::scheduler::types::ProcessState::Quiescent;
+                    }
+                    self.clear_eprocess_slot(ep_idx);
+                    zombie_remove_recycled(pid);
                 } else {
                     if let Some(eproc) = self.eprocesses[ep_idx].as_mut() {
                         eproc.exit_code = -1;
                         eproc.kill_pending = true;
+                        eproc.state = crate::scheduler::types::ProcessState::Terminating;
                     }
                     deferred_kill = true;
                 }
@@ -977,15 +1515,22 @@ impl Scheduler {
         let mut victim_cpus: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
         for tid in &tids {
             if let Some(th) = self.find_kthread_mut(*tid) {
-                if let Some(kid) = th.obj_id {
-                    let _ = object::ob_destroy_object(kid);
-                }
+                crate::kwait::cancel_deadlines_for_tid(*tid);
+                // A Ready thread must leave its CPU run queue even when the
+                // process is not currently executing on any CPU (immediate
+                // kill): otherwise a stale TID remains enqueued after the
+                // KTHREAD slot is recycled.
+                Self::remove_from_run_queue(th);
                 if deferred_kill {
-                    Self::remove_from_run_queue(th);
                     th.state = ThreadState::Terminated;
+                    th.execution_stopped = false;
                     victim_cpus.push(th.cpu);
                 } else {
+                    // Completion is immediate (no CPU owns the pid): release
+                    // the scheduler's Thread reference exactly once now.
+                    release_thread_ob_ref(th);
                     th.state = ThreadState::Terminated;
+                    th.execution_stopped = true;
                 }
             }
             if deferred_kill {
@@ -1076,21 +1621,6 @@ impl Scheduler {
     pub fn recycle_terminated(&mut self, pid: u32) -> bool {
         if pid == 0 { return false; }
 
-        // Unregister from Ob (OB-046)
-        for ep in self.eprocesses.iter().flatten() {
-            if ep.pid == pid {
-                if let Some(kid) = ep.obj_id {
-                    let _ = object::ob_destroy_object(kid);
-                }
-                if let Some(ob_id) = ep.ob_id {
-                    let _ = object::ob_close_object(ob_id);
-                    let ns_path = alloc::format!("\\Process\\{}", pid);
-                    let _ = crate::object::namespace::ob_remove_object(&ns_path);
-                }
-                break;
-            }
-        }
-
         // Remove eprocess slot
         let ep_idx = self.eprocesses.iter().position(|e| {
             e.as_ref().is_some_and(|ep| ep.pid == pid)
@@ -1104,42 +1634,60 @@ impl Scheduler {
             // already be done by terminate_current).  If a CPU still uses the
             // root, keep the whole EPROCESS/threads so the zombie queue retries
             // instead of leaking frames/handles or dropping the obligation.
-            let mut pipe_wakes = Vec::new();
+            let mut pipe_wakes: Vec<crate::object::pipe::PipeWake> = Vec::new();
             let freed = match self.eprocesses[ep_idx].as_mut() {
                 Some(ep) => free_eprocess_resources(ep, &mut pipe_wakes),
                 None => true,
             };
-            for pipe_id in pipe_wakes {
-                let magic = crate::kwait::WaitReason::PipeRead { pipe_id: pipe_id as u16 }.encode_magic();
-                self.wake_blocked_on_magic(magic);
-                crate::scheduler::request_resched();
-            }
+            self.wake_pipe_waits(&pipe_wakes);
             if !freed {
                 return false;
             }
-            if deferred_kill {
-                // The victim has left every CPU: only now publish the exit to
-                // ObWait/ThreadJoin waiters and the Service Manager (#945 D945-4).
+            // Freeing the address space/resources succeeded and the slot is
+            // quiescent: release the scheduler's Ob refs exactly once now.
+            if let Some(ep) = self.eprocesses[ep_idx].as_mut() {
+                // Closed user handles were already dropped by
+                // free_eprocess_resources; process Ob refs are still ours.
+                release_process_ob_refs(ep);
+                ep.state = crate::scheduler::types::ProcessState::Quiescent;
+            }
+            let exit_code = if deferred_kill {
+                // The victim has left every CPU: mark the process dead now,
+                // before publishing completion.
                 if let Some(ep) = self.eprocesses[ep_idx].as_mut() {
                     ep.thread_count = 0;
                     ep.exit_code = -1;
                     ep.kill_pending = false;
                 }
-                self.wake_thread_join_waiters(&tids);
-                self.wake_waiters(pid);
-                crate::services::notify_process_exit(pid, -1);
+                -1
+            } else {
+                self.eprocesses[ep_idx]
+                    .as_ref()
+                    .map_or(-1, |ep| ep.exit_code)
+            };
+            // Quiescence confirmed by the caller (no CPU runs this pid and its
+            // address-space root is no longer active): mark every thread
+            // stopped before signaling joiners/process waiters. Completion is
+            // published only here, never at initial termination request.
+            for tid in &tids {
+                if let Some(th) = self.find_kthread_mut(*tid) {
+                    th.state = ThreadState::Terminated;
+                    th.execution_stopped = true;
+                    crate::kwait::cancel_deadlines_for_tid(*tid);
+                    release_thread_ob_ref(th);
+                }
             }
+            self.wake_thread_join_waiters(&tids);
+            self.wake_waiters(pid);
+            crate::services::notify_process_exit(pid, exit_code);
             // Remove all remaining threads (should be 0 at this point)
             for tid in &tids {
                 let th_idx = self.kthreads.iter().position(|t| {
                     t.as_ref().is_some_and(|k| k.tid == *tid)
                 });
                 if let Some(th_idx) = th_idx {
-                    // Unregister thread Ob
                     if let Some(th) = self.kthreads[th_idx].as_mut() {
-                        if let Some(kid) = th.obj_id {
-                            let _ = object::ob_destroy_object(kid);
-                        }
+                        release_thread_ob_ref(th);
                         // #476 H1 experiment: do not free a stack another CPU
                         // is still abandoning (leaked instead).
                         Self::guard_kstack_reclaim(th);
@@ -1147,8 +1695,12 @@ impl Scheduler {
                     self.clear_kthread_slot(th_idx);
                 }
             }
+            if let Some(ep) = self.eprocesses[ep_idx].as_mut() {
+                ep.state = crate::scheduler::types::ProcessState::Reclaimed;
+            }
             // Drop eprocess (frees handle_table Vec, mmap_regions Vec, cwd_path String)
             self.clear_eprocess_slot(ep_idx);
+            zombie_remove_recycled(pid);
             crate::trace_sched!(3, pid, 0); // RECYCLE_SLOT
             true
         } else {
@@ -1176,58 +1728,46 @@ impl Scheduler {
             (self.current_tid, self.current_pid())
         };
         if tid == 0 || pid == 0 { return None; }
-        // Remove from runqueue using the correct Kthread (per-CPU tid)
+        // Remove from runqueue using the correct Kthread (per-CPU tid).
+        // execution_stopped stays false until a later schedule reaps this tid
+        // on another stack (this CPU is still executing the termination path).
         if let Some(k) = self.find_kthread_mut(tid) {
             Self::remove_from_run_queue(k);
             k.state = ThreadState::Terminated;
+            k.execution_stopped = false;
         } else if let Some(k) = self.current_kthread_mut() {
             // Fallback (should not happen)
             Self::remove_from_run_queue(k);
             k.state = ThreadState::Terminated;
+            k.execution_stopped = false;
         }
+        crate::kwait::cancel_deadlines_for_tid(tid);
         // #765: the stack of this thread is still the live context of this
         // CPU. Defer reclamation to a later schedule() on another stack.
         self.reap_pending.push(tid);
         let mut do_reap: Option<u32> = None;
-        let mut pipe_wakes: Vec<u8> = Vec::new();
+        let mut pipe_wakes: Vec<crate::object::pipe::PipeWake> = Vec::new();
         if let Some(ep) = self.find_eprocess_mut(pid) {
             ep.thread_count = ep.thread_count.saturating_sub(1);
             ep.exit_code = exit_code;
+            ep.user_stacks.mark_releasing_for_tid(tid);
             if ep.thread_count == 0 {
+                ep.state = crate::scheduler::types::ProcessState::Terminating;
                 // Free all external resources through the single idempotent
                 // teardown path (including the private address-space root).
                 // A false result leaves the EPROCESS for the zombie retry.
                 let _ = free_eprocess_resources(ep, &mut pipe_wakes);
-                // Wake ChildExit waiters
-                let ce_magic = crate::kwait::WaitReason::ChildExit { pid }.encode_magic();
-                for k in self.kthreads.iter_mut().flatten() {
-                    if k.waiting_for == Some(ce_magic) && matches!(k.state, ThreadState::Blocked { .. }) {
-                        k.waiting_for = None;
-                        crate::kwait::clear_waiter_timeout(k, ce_magic);
-                        Self::make_thread_ready(k);
-                    }
-                }
-                // #374: notify the Service Manager that this process exited.
-                // Deferred and lock-free here (we hold the scheduler lock); the
-                // restart policy is applied later from syscall context.
-                crate::services::notify_process_exit(pid, exit_code);
+                // Process/Thread completion is published by the reaper only
+                // after quiescence is confirmed (no CPU still executing this
+                // pid/thread). Schedule the zombie here.
                 do_reap = Some(pid);
             }
         }
-        for pipe_id in pipe_wakes {
-            let magic = crate::kwait::WaitReason::PipeRead { pipe_id: pipe_id as u16 }.encode_magic();
-            self.wake_blocked_on_magic(magic);
-            crate::scheduler::request_resched();
-        }
-        // Wake ThreadJoin waiters for this tid
-        let tj_magic = crate::kwait::WaitReason::ThreadJoin { tid }.encode_magic();
-        for k in self.kthreads.iter_mut().flatten() {
-            if k.waiting_for == Some(tj_magic) && matches!(k.state, ThreadState::Blocked { .. }) {
-                k.waiting_for = None;
-                crate::kwait::clear_waiter_timeout(k, tj_magic);
-                Self::make_thread_ready(k);
-            }
-        }
+        // Pipe readers/writers were already woken by the teardown path. Thread
+        // joiners are NOT woken here: execution_stopped is still false while
+        // this CPU runs the termination path; the reaper publishes completion
+        // after quiescence.
+        self.wake_pipe_waits(&pipe_wakes);
         // Check waitpid global
         if let Some(ep) = self.find_eprocess(pid) {
             if ep.thread_count == 0 && pid == crate::usermode::current_wait_pid() {
@@ -1273,26 +1813,40 @@ impl Scheduler {
     }
 
     pub fn recycle_thread(&mut self, tid: u32) -> bool {
-        // Unregister thread Ob
-        if let Some(th) = self.find_kthread(tid) {
-            if let Some(kid) = th.obj_id {
-                let _ = object::ob_destroy_object(kid);
-            }
-        }
         let th_idx = self.kthreads.iter().position(|t| {
             t.as_ref().is_some_and(|k| k.tid == tid)
         });
-        if let Some(th_idx) = th_idx {
+        let Some(th_idx) = th_idx else { return false };
+        // Mark quiescent and publish ThreadJoin completion before releasing the
+        // slot. The scheduler's own Ob reference is dropped with ob_close so an
+        // outstanding joiner handle keeps the completion object alive.
+        let mut owner_pid = 0u32;
+        if let Some(th) = self.kthreads[th_idx].as_mut() {
+            owner_pid = th.pid;
+            th.execution_stopped = true;
+            crate::kwait::cancel_deadlines_for_tid(tid);
+            release_thread_ob_ref(th);
             // #476 H1 experiment: guard the stack before dropping.
-            if let Some(th) = self.kthreads[th_idx].as_mut() {
-                Self::guard_kstack_reclaim(th);
-            }
-            self.clear_kthread_slot(th_idx);
-            crate::trace_sched!(3, tid as u64, 1);
-            true
-        } else {
-            false
+            Self::guard_kstack_reclaim(th);
         }
+        // User-stack ownership is released only here, after this thread is
+        // quiescent on every CPU; sanitize pages before the region becomes
+        // reusable by a later thread. Process teardown resets the table.
+        if let Some(ep) = self.find_eprocess_mut(owner_pid) {
+            ep.user_stacks.mark_releasing_for_tid(tid);
+            if let Some(region) = ep.user_stacks.release_for_tid(tid) {
+                let root = ep.address_space.root;
+                if root != 0 && region.mapped {
+                    crate::arch::x64::paging::sanitize_thread_stack_in_root(
+                        root, region.usable_base, region.usable_top,
+                    );
+                }
+            }
+        }
+        self.wake_thread_join_waiters(&[tid]);
+        self.clear_kthread_slot(th_idx);
+        crate::trace_sched!(3, tid as u64, 1);
+        true
     }
 
     // ── Wake helpers ──

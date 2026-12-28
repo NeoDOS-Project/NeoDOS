@@ -52,7 +52,7 @@ pub(super) fn dispatch(
             let initial_count = (attrs & 0xFFFF) as i32;
             let max_count = ((attrs >> 16) & 0xFFFF) as i32;
             let ob_id = match crate::object::ob_create_object_path(
-                &path_str, obj_type, attrs as u32,
+                &path_str, obj_type, u32::MAX,
                 Some(&crate::object::semaphore::SEMAPHORE_OPS),
             ) {
                 Ok(id) => id,

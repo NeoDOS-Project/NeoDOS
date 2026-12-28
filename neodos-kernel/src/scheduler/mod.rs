@@ -12,6 +12,7 @@ pub mod queue;
 pub mod smp;
 pub mod aging;
 pub mod lifecycle;
+pub mod user_stack;
 pub mod wake;
 pub use wake::set_foreground_clear_hook;
 pub mod schedule;
@@ -19,7 +20,7 @@ pub mod snapshot;
 pub mod accounting;
 pub mod diag;
 
-pub use types::{Kthread, Eprocess, ThreadState, MmapRegion, KernelName, NAME_MAX, KERNEL_STACK_SIZE, IDLE_STACK_SIZE, IDLE_TIME_SLICE, PRIORITY_HIGH, PRIORITY_ABOVE_NORMAL, PRIORITY_NORMAL, PRIORITY_IDLE, PRIORITY_COUNT, TIME_SLICES, BOOT_TID, IDLE_TID, AGING_INTERVAL_TICKS, MAX_STARVATION_TICKS, TEB_SIZE, STACK_CANARY, WAIT_RESULT_NONE};
+pub use types::{Kthread, Eprocess, ThreadState, ProcessState, MmapRegion, KernelName, NAME_MAX, KERNEL_STACK_SIZE, IDLE_STACK_SIZE, IDLE_TIME_SLICE, PRIORITY_HIGH, PRIORITY_ABOVE_NORMAL, PRIORITY_NORMAL, PRIORITY_IDLE, PRIORITY_COUNT, TIME_SLICES, BOOT_TID, IDLE_TID, AGING_INTERVAL_TICKS, MAX_STARVATION_TICKS, MAX_KTHREADS, TEB_SIZE, STACK_CANARY, WAIT_RESULT_NONE};
 pub use stack::{AlignedKStack, check_kernel_stack_canary, check_kernel_stack_canary_sized, kernel_stack_canary_addr, spawn_net_kthread, init_ring3_frame};
 pub use schedule::{sched_forensic_enable, sched_forensic_verbose_enable, sched_forensic_verbose};
 pub use snapshot::{
@@ -194,14 +195,14 @@ impl<T> PreemptMutex<T> {
     pub fn lock(&self) -> PreemptMutexGuard<'_, T> {
         preempt_disable();
         let lock = self.inner.lock();
-        PreemptMutexGuard { lock }
+        PreemptMutexGuard { lock: Some(lock) }
     }
 
     #[inline]
     pub fn try_lock(&self) -> Option<PreemptMutexGuard<'_, T>> {
         preempt_disable();
         match self.inner.try_lock() {
-            Some(lock) => Some(PreemptMutexGuard { lock }),
+            Some(lock) => Some(PreemptMutexGuard { lock: Some(lock) }),
             None => {
                 preempt_enable();
                 None
@@ -212,24 +213,32 @@ impl<T> PreemptMutex<T> {
 
 /// Guard returned by [`PreemptMutex::lock`]; re-enables preemption on drop.
 pub struct PreemptMutexGuard<'a, T: 'a + ?Sized> {
-    lock: spin::MutexGuard<'a, T, spin::relax::Spin>,
+    /// Option so `Drop` can release the spin lock *before* re-enabling
+    /// preemption. Re-enabling first left a window where the lock was still
+    /// held while `preempt_disabled()` was already false: a timer tick with
+    /// `yield_requested` set could switch the kernel worker out mid-guard and
+    /// leave a network/KWait lock permanently locked (SMP1 hang).
+    lock: Option<spin::MutexGuard<'a, T, spin::relax::Spin>>,
 }
 
 impl<'a, T: ?Sized> core::ops::Deref for PreemptMutexGuard<'a, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        &self.lock
+        self.lock.as_ref().expect("PreemptMutexGuard released")
     }
 }
 
 impl<'a, T: ?Sized> core::ops::DerefMut for PreemptMutexGuard<'a, T> {
     fn deref_mut(&mut self) -> &mut T {
-        &mut self.lock
+        self.lock.as_mut().expect("PreemptMutexGuard released")
     }
 }
 
 impl<'a, T: ?Sized> Drop for PreemptMutexGuard<'a, T> {
     fn drop(&mut self) {
+        // Release the spin lock while preemption is still disabled, then allow
+        // the scheduler to deschedule this thread.
+        drop(self.lock.take());
         preempt_enable();
     }
 }
@@ -238,11 +247,27 @@ impl<'a, T: ?Sized> Drop for PreemptMutexGuard<'a, T> {
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use crate::id_index::IdIndex;
+
+/// Upper bound on EPROCESS slots (each process owns at least one KTHREAD, so
+/// this matches MAX_KTHREADS and keeps both tables and their indexes bounded).
+pub const MAX_EPROCESSES: usize = MAX_KTHREADS;
+
+/// IdIndex keys are ID+1 so every u32 ID (including 0) is representable.
+#[inline]
+fn id_key(id: u32) -> u64 { id as u64 + 1 }
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use spin::Mutex;
 use lazy_static::lazy_static;
 use crate::log::LogSubsys;
+
+/// Panic-safe scheduler identity snapshot (see `Scheduler::panic_snapshot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PanicSnapshot {
+    pub current_tid: u32,
+    pub current_pid: u32,
+    pub thread_state: u8,
+}
 
 pub struct Scheduler {
     pub eprocesses: Vec<Option<Eprocess>>,
@@ -284,7 +309,7 @@ macro_rules! with_current {
 #[allow(clippy::new_without_default)]
 impl Scheduler {
     pub fn find_eprocess_mut(&mut self, pid: u32) -> Option<&mut Eprocess> {
-        if let Some(idx) = self.pid_index.get(pid as u64) {
+        if let Some(idx) = self.pid_index.get(id_key(pid)) {
             if self.eprocesses.get(idx).and_then(|e| e.as_ref()).is_some_and(|ep| ep.pid == pid) {
                 return self.eprocesses.get_mut(idx).and_then(|e| e.as_mut());
             }
@@ -295,7 +320,7 @@ impl Scheduler {
     }
 
     pub fn find_eprocess(&self, pid: u32) -> Option<&Eprocess> {
-        if let Some(idx) = self.pid_index.get(pid as u64) {
+        if let Some(idx) = self.pid_index.get(id_key(pid)) {
             if let Some(ep) = self.eprocesses.get(idx).and_then(|e| e.as_ref()) {
                 if ep.pid == pid { return Some(ep); }
             }
@@ -306,7 +331,7 @@ impl Scheduler {
     }
 
     pub fn find_kthread_mut(&mut self, tid: u32) -> Option<&mut Kthread> {
-        if let Some(idx) = self.tid_index.get(tid as u64) {
+        if let Some(idx) = self.tid_index.get(id_key(tid)) {
             if self.kthreads.get(idx).and_then(|t| t.as_ref()).is_some_and(|k| k.tid == tid) {
                 return self.kthreads.get_mut(idx).and_then(|t| t.as_mut().map(|k| &mut **k));
             }
@@ -317,7 +342,7 @@ impl Scheduler {
     }
 
     pub fn find_kthread(&self, tid: u32) -> Option<&Kthread> {
-        if let Some(idx) = self.tid_index.get(tid as u64) {
+        if let Some(idx) = self.tid_index.get(id_key(tid)) {
             if let Some(k) = self.kthreads.get(idx).and_then(|t| t.as_ref()) {
                 if k.tid == tid { return Some(k); }
             }
@@ -417,6 +442,17 @@ impl Scheduler {
     }
 
     /// F-01: per-CPU view of current PID.
+    /// Allocation-free, non-panicking snapshot for the panic path. Reads only
+    /// fields protected by the already-held scheduler lock and never goes
+    /// through KPRCB validation / fallback panics.
+    pub fn panic_snapshot(&self) -> PanicSnapshot {
+        let tid = self.current_tid;
+        match self.find_kthread(tid) {
+            Some(k) => PanicSnapshot { current_tid: tid, current_pid: k.pid, thread_state: k.state.to_u8() },
+            None => PanicSnapshot { current_tid: tid, current_pid: 0, thread_state: 0 },
+        }
+    }
+
     pub fn current_pid(&self) -> u32 {
         self.current_pid_checked("current_pid")
     }
@@ -469,6 +505,7 @@ impl Scheduler {
                 crate::arch::x64::cpu_local::cpu_run_queue_mut(0).clear();
             }
         }
+        crate::scheduler::queue::reset_deferred_ready_for_new_scheduler();
         let mut eprocesses = Vec::with_capacity(32);
         let mut kthreads = Vec::with_capacity(64);
 
@@ -487,6 +524,13 @@ impl Scheduler {
         // runs on the BSP stack), so the exact value is irrelevant as
         // long as it is a valid, mapped address != 0.
         let boot_ks_top = crate::hal::bootstrap_stack_top();
+        // Register the reserved BSP bootstrap stack range so panic stack reads
+        // are positively verified across the full boot/test call depth.
+        let _ = crate::scheduler::stack::register_live_stack(
+            crate::scheduler::stack::BOOT_STACK_TOP
+                - crate::scheduler::stack::BOOT_STACK_REGION_SIZE as u64,
+            crate::scheduler::stack::BOOT_STACK_TOP,
+        );
         let boot_eproc = Eprocess::new_kernel(0);
         let boot_thread = Kthread {
             rax: 0, rbx: 0, rcx: 0, rdx: 0,
@@ -504,6 +548,8 @@ impl Scheduler {
             cpu_time: 0,
             cpu_time_base: Kthread::CPU_TIME_UNSET,
             waiting_for: None,
+            wait_generation: 0,
+            execution_stopped: false,
             priority: PRIORITY_NORMAL,
             base_priority: PRIORITY_NORMAL,
             time_slice_remaining: TIME_SLICES[PRIORITY_NORMAL as usize],
@@ -523,6 +569,7 @@ impl Scheduler {
             is_idle: false,
             is_kernel: true,
             yield_requested: false,
+            run_queue_deferred: core::sync::atomic::AtomicBool::new(false),
             timed_out: core::sync::atomic::AtomicBool::new(false),
             wait_timeout_result: core::sync::atomic::AtomicU64::new(WAIT_RESULT_NONE),
             name: KernelName::from_str("boot"),
@@ -538,10 +585,12 @@ impl Scheduler {
         // here and give the Kthread the *exact* owned size so the canary checker
         // inspects the idle stack bottom (not `ks_top - KERNEL_STACK_SIZE`).
         unsafe { crate::scheduler::stack::init_idle_stack_canary(); }
-        let idle_stack_top = unsafe {
+        let idle_stack_base = unsafe {
             crate::scheduler::stack::IDLE_STACK.as_ptr() as u64
-                + crate::scheduler::stack::IDLE_STACK_SIZE as u64
         };
+        let idle_stack_top = idle_stack_base
+            + crate::scheduler::stack::IDLE_STACK_SIZE as u64;
+        let _ = crate::scheduler::stack::register_live_stack(idle_stack_base, idle_stack_top);
         let idle_thread = Kthread::new_idle(
             IDLE_TID, 0,
             crate::scheduler::stack::idle_task as *const () as u64,
@@ -557,7 +606,7 @@ impl Scheduler {
             kthreads.push(Some(Box::new(mut_idle)));
         }
 
-        Scheduler {
+        let mut sched = Scheduler {
             eprocesses,
             kthreads,
             current_tid: BOOT_TID,
@@ -568,28 +617,61 @@ impl Scheduler {
             pid_index: IdIndex::new(),
             tid_index: IdIndex::new(),
             reap_pending: Vec::new(),
-        }
+        };
+        // Seed indexes for the boot EPROCESS/KTHREAD (slot 0) and idle thread
+        // (slot 1) so every live object is authoritatively indexed from start.
+        sched.pid_index.insert(id_key(0), 0);
+        sched.tid_index.insert(id_key(BOOT_TID), 0);
+        sched.tid_index.insert(id_key(IDLE_TID), 1);
+        sched
     }
 
     /// NEODOS-05 (#635): slot writers that keep the id indexes consistent.
     pub(crate) fn put_kthread(&mut self, slot: usize, k: Box<Kthread>) {
         let tid = k.tid;
+        if let Some(old) = self.kthreads.get(slot).and_then(|s| s.as_ref()) {
+            if old.tid != tid {
+                self.tid_index.remove(id_key(old.tid));
+            }
+        }
+        if let Some(prev) = self.tid_index.get(id_key(tid)) {
+            if prev != slot {
+                self.tid_index.remove(id_key(tid));
+            }
+        }
+        if self.kthreads.len() <= slot { self.kthreads.resize_with(slot + 1, || None); }
         self.kthreads[slot] = Some(k);
-        self.tid_index.insert(tid as u64, slot);
+        self.tid_index.insert(id_key(tid), slot);
     }
     pub(crate) fn clear_kthread_slot(&mut self, slot: usize) {
-        if let Some(k) = self.kthreads[slot].take() {
-            self.tid_index.remove(k.tid as u64);
+        if let Some(k) = self.kthreads.get_mut(slot).and_then(|s| s.take()) {
+            crate::scheduler::queue::clear_deferred_ready(&k);
+            if self.tid_index.get(id_key(k.tid)) == Some(slot) {
+                self.tid_index.remove(id_key(k.tid));
+            }
         }
     }
     pub(crate) fn put_eprocess(&mut self, slot: usize, ep: Eprocess) {
         let pid = ep.pid;
+        if let Some(old) = self.eprocesses.get(slot).and_then(|s| s.as_ref()) {
+            if old.pid != pid {
+                self.pid_index.remove(id_key(old.pid));
+            }
+        }
+        if let Some(prev) = self.pid_index.get(id_key(pid)) {
+            if prev != slot {
+                self.pid_index.remove(id_key(pid));
+            }
+        }
+        if self.eprocesses.len() <= slot { self.eprocesses.resize_with(slot + 1, || None); }
         self.eprocesses[slot] = Some(ep);
-        self.pid_index.insert(pid as u64, slot);
+        self.pid_index.insert(id_key(pid), slot);
     }
     pub(crate) fn clear_eprocess_slot(&mut self, slot: usize) {
-        if let Some(ep) = self.eprocesses[slot].take() {
-            self.pid_index.remove(ep.pid as u64);
+        if let Some(ep) = self.eprocesses.get_mut(slot).and_then(|s| s.take()) {
+            if self.pid_index.get(id_key(ep.pid)) == Some(slot) {
+                self.pid_index.remove(id_key(ep.pid));
+            }
         }
     }
     pub fn has_non_idle_processes(&self) -> bool {
@@ -608,23 +690,134 @@ impl Scheduler {
 
 }
 
-lazy_static! {
-    static ref SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler::new());
+/// Explicit one-time scheduler singleton.
+///
+/// `spin::Once` publishes the value only after `Scheduler::new()` has returned
+/// and the `Once` status is `Complete`; `get()` never initializes and never
+/// blocks. The panic path uses `get()` + `try_lock()` so it can neither trigger
+/// lazy allocation nor spin behind an in-progress initializer on another CPU.
+static SCHEDULER: spin::Once<Mutex<Scheduler>> = spin::Once::new();
+
+// ── Deferred wait-abort delivery (object destruction under SCHEDULER lock) ──
+//
+// Destroying a dispatcher object (Timer/Semaphore) may happen while the caller
+// already holds the global scheduler lock (process teardown closes Ob handles
+// through `free_eprocess_resources`). Re-acquiring SCHEDULER there would
+// self-deadlock, while skipping the wake would leave a waiter parked forever
+// (or let a recycled object id satisfy a stale waiter). Bound the obligation
+// in a fixed-size queue (no allocation in IRQ/teardown) and drain it from
+// every scheduler/timer pass, where the scheduler lock is already held.
+#[derive(Clone, Copy)]
+struct DeferredWake {
+    magic: u64,
+    result: u64,
+}
+
+const DEFERRED_WAKE_CAP: usize = MAX_KTHREADS;
+
+struct DeferredWakes {
+    entries: [DeferredWake; DEFERRED_WAKE_CAP],
+    head: usize,
+    len: usize,
+    dropped: u64,
+}
+
+impl DeferredWakes {
+    const fn new() -> Self {
+        Self {
+            entries: [DeferredWake { magic: 0, result: 0 }; DEFERRED_WAKE_CAP],
+            head: 0,
+            len: 0,
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, magic: u64, result: u64) {
+        if self.len >= DEFERRED_WAKE_CAP {
+            self.dropped += 1;
+            // Lock-free diagnostic: this path can run in IRQ/teardown context.
+            crate::raw_serial_println!(
+                "[SCHED] deferred wake queue full (cap={} dropped={}) magic=0x{:x}",
+                DEFERRED_WAKE_CAP, self.dropped, magic);
+            return;
+        }
+        let idx = (self.head + self.len) % DEFERRED_WAKE_CAP;
+        self.entries[idx] = DeferredWake { magic, result };
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<DeferredWake> {
+        if self.len == 0 {
+            return None;
+        }
+        let e = self.entries[self.head];
+        self.head = (self.head + 1) % DEFERRED_WAKE_CAP;
+        self.len -= 1;
+        Some(e)
+    }
+
+    fn is_empty(&self) -> bool { self.len == 0 }
+}
+
+static DEFERRED_WAKES: crate::hal::x64::irql::IfMutex<DeferredWakes> =
+    crate::hal::x64::irql::IfMutex::new(DeferredWakes::new());
+
+/// Enqueue a wait-abort notification (destroyed dispatcher object). Safe from
+/// IRQ/teardown context: never blocks on SCHEDULER and allocates nothing.
+pub(crate) fn defer_wait_abort(magic: u64, result: u64) {
+    DEFERRED_WAKES.lock().push(magic, result);
+}
+
+/// Wake blocked waiters for a destroyed object now when the scheduler lock is
+/// uncontended; otherwise record a deferred abort. The scheduler lock may be
+/// held by this CPU, so only `try_lock` is attempted.
+pub(crate) fn abort_or_defer_wait(magic: u64, result: u64) {
+    let old_irql = unsafe { crate::hal::x64::irql::raise_irql(crate::hal::x64::irql::DISPATCH_LEVEL) };
+    if let Some(mut sched) = current_scheduler().try_lock() {
+        sched.abort_blocked_on_magic(magic, result);
+        drop(sched);
+        unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+    } else {
+        unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+        defer_wait_abort(magic, result);
+    }
+}
+
+pub(crate) fn deferred_wakes_pending() -> bool {
+    !DEFERRED_WAKES.lock().is_empty()
+}
+
+/// Whether the scheduler singleton is already completely constructed.
+/// Allocation-free, non-blocking and safe in panic/early-boot paths.
+pub fn is_initialized() -> bool {
+    SCHEDULER.get().is_some()
+}
+
+/// Best-effort scheduler lock for panic/forensic paths: never triggers lazy
+/// initialization and only uses `try_lock` so it cannot deadlock on another
+/// CPU holding the scheduler lock.
+pub fn try_lock_for_panic() -> Option<spin::MutexGuard<'static, Scheduler, spin::relax::Spin>> {
+    SCHEDULER.get()?.try_lock()
 }
 
 /// True when any live process holds an open handle on `drive`.
 pub fn drive_has_open_handles(drive: u8) -> bool {
-    let sched = current_scheduler();
-    let sched = sched.lock();
-    sched
-        .eprocesses
-        .iter()
-        .flatten()
-        .any(|ep| ep.handle_table.any_on_drive(drive))
+    // May be called from normal kernel/FS context with interrupts enabled.
+    // Disable interrupts around SCHEDULER so a timer IRQ can never re-enter
+    // the non-reentrant scheduler mutex on the same CPU.
+    crate::hal::without_interrupts(|| {
+        let sched = current_scheduler();
+        let sched = sched.lock();
+        sched
+            .eprocesses
+            .iter()
+            .flatten()
+            .any(|ep| ep.handle_table.any_on_drive(drive))
+    })
 }
 
 pub fn current_scheduler() -> &'static Mutex<Scheduler> {
-    &SCHEDULER
+    SCHEDULER.call_once(|| Mutex::new(Scheduler::new()))
 }
 
 // ── SMP test isolation ──
@@ -666,37 +859,43 @@ pub fn sync_bsp_identity() {
     if crate::hal::safe::GsBase::read() == 0 {
         return;
     }
-    let s = current_scheduler();
-    let lock = s.lock();
-    if let Some(k) = lock.find_kthread(BOOT_TID) {
-        let ptr = k as *const Kthread as *mut Kthread;
-        unsafe {
-            crate::arch::x64::cpu_local::sync_per_cpu_current(ptr, k.pid);
+    crate::hal::without_interrupts(|| {
+        let s = current_scheduler();
+        let lock = s.lock();
+        if let Some(k) = lock.find_kthread(BOOT_TID) {
+            let ptr = k as *const Kthread as *mut Kthread;
+            unsafe {
+                crate::arch::x64::cpu_local::sync_per_cpu_current(ptr, k.pid);
+            }
         }
-    }
+    });
 }
 
 /// Phase 7 diagnostic: dump every KTHREAD (tid/pid/state/cpu/rsp) plus each
 /// per-CPU runqueue's TIDs. Read-only, used by Ctrl+Alt+V / syscall 99 to
 /// localize a consumer that never wakes. No scheduler behavior change.
 pub fn sched_dump() {
-    let s = SCHEDULER.lock();
-    crate::serial_println!("[SCHED_DUMP] current_tid={} next_tid={} schedule_count={}",
-        s.current_tid, s.next_tid, s.schedule_count);
-    for k_opt in s.kthreads.iter() {
-        if let Some(k) = k_opt {
-            let st = match k.state {
-                ThreadState::Ready => "READY",
-                ThreadState::Running => "RUNNING",
-                ThreadState::Blocked { .. } => "BLOCKED",
-                ThreadState::Suspended => "SUSPENDED",
-                ThreadState::Terminated => "TERMINATED",
-            };
-            crate::serial_println!("[SCHED_DUMP] tid={} pid={} state={} cpu={} prio={} rsp=0x{:x} wait={:?}",
-                k.tid, k.pid, st, k.cpu, k.priority, k.rsp, k.waiting_for);
+    // Diagnostic may be invoked from IRQ/Ctrl+Alt+V context: mask interrupts
+    // while taking the non-reentrant scheduler lock. Stay allocation-free
+    // because this path can run in IRQ context.
+    crate::hal::without_interrupts(|| {
+        let s = current_scheduler().lock();
+        crate::serial_println!("[SCHED_DUMP] current_tid={} next_tid={} schedule_count={}",
+            s.current_tid, s.next_tid, s.schedule_count);
+        for k_opt in s.kthreads.iter() {
+            if let Some(k) = k_opt {
+                let st = match k.state {
+                    ThreadState::Ready => "READY",
+                    ThreadState::Running => "RUNNING",
+                    ThreadState::Blocked { .. } => "BLOCKED",
+                    ThreadState::Suspended => "SUSPENDED",
+                    ThreadState::Terminated => "TERMINATED",
+                };
+                crate::serial_println!("[SCHED_DUMP] tid={} pid={} state={} cpu={} prio={} rsp=0x{:x} wait={:?}",
+                    k.tid, k.pid, st, k.cpu, k.priority, k.rsp, k.waiting_for);
+            }
         }
-    }
-    drop(s);
+    });
     // Best-effort lock-free read: this diagnostic is called from IRQ context
     // (Ctrl+Alt+V) and MUST NOT spin on RUNQUEUE_LOCKS held by the interrupted
     // context (self-deadlock). try_lock and skip if busy.
@@ -779,8 +978,13 @@ pub fn cleanup_terminated_process(pid: u32) {
             // F-02-B: the pid still has a thread executing on some CPU (SMP).
             // Do not drop its kernel stack now; defer reclaim to the reaper.
             crate::scheduler::lifecycle::defer_reap_with_scheduler(&mut *sched, pid);
-        } else {
-            sched.recycle_terminated(pid);
+        } else if sched.recycle_terminated(pid) {
+            // Direct recycle succeeded: remove the queued obligation so the
+            // reaper does not count a valid reclamation as a stale zombie.
+            crate::scheduler::lifecycle::zombie_remove_recycled(pid);
+        } else if sched.find_eprocess(pid).is_some() {
+            // Failed (active root): keep an explicit retry obligation.
+            crate::scheduler::lifecycle::defer_reap_with_scheduler(&mut *sched, pid);
         }
     }
     unsafe { crate::hal::irql::lower_irql(old_irql) };
@@ -789,7 +993,7 @@ pub fn cleanup_terminated_process(pid: u32) {
 /// Get current thread's EPROCESS CWD.
 pub fn get_current_cwd() -> (u8, String) {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let lock = SCHEDULER.lock();
+    let lock = current_scheduler().lock();
     let result = if let Some(ep) = lock.current_eprocess() {
         (ep.cwd_drive, ep.cwd_path.clone())
     } else {
@@ -807,7 +1011,7 @@ pub fn set_current_cwd(drive: u8, path: &str) {
 
 pub fn set_cwd_for_pid(pid: u32, drive: u8, path: &str) -> bool {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let mut lock = SCHEDULER.lock();
+    let mut lock = current_scheduler().lock();
     let result = if let Some(ep) = lock.find_eprocess_mut(pid) {
         ep.cwd_drive = drive;
         ep.cwd_path = path.to_string();
@@ -822,7 +1026,7 @@ pub fn set_cwd_for_pid(pid: u32, drive: u8, path: &str) -> bool {
 
 pub fn current_process_heap_range() -> (u64, u64) {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let lock = SCHEDULER.lock();
+    let lock = current_scheduler().lock();
     let result = if let Some(ep) = lock.current_eprocess() {
         (ep.heap_base, ep.heap_break)
     } else {
@@ -835,7 +1039,7 @@ pub fn current_process_heap_range() -> (u64, u64) {
 
 pub fn current_vt_num() -> u8 {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let lock = SCHEDULER.lock();
+    let lock = current_scheduler().lock();
     let result = if let Some(ep) = lock.current_eprocess() { ep.vt_num } else { 0 };
     drop(lock);
     unsafe { crate::hal::irql::lower_irql(old_irql) };
@@ -844,7 +1048,7 @@ pub fn current_vt_num() -> u8 {
 
 pub fn set_current_heap_break(new_break: u64) {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let mut lock = SCHEDULER.lock();
+    let mut lock = current_scheduler().lock();
     if let Some(ep) = lock.current_eprocess_mut() {
         ep.heap_break = new_break;
     }
@@ -854,7 +1058,7 @@ pub fn set_current_heap_break(new_break: u64) {
 
 pub fn current_process_mmap_regions() -> Vec<MmapRegion> {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let lock = SCHEDULER.lock();
+    let lock = current_scheduler().lock();
     let result = if let Some(ep) = lock.current_eprocess() {
         ep.mmap_regions.clone()
     } else {
@@ -867,7 +1071,7 @@ pub fn current_process_mmap_regions() -> Vec<MmapRegion> {
 
 pub fn add_current_mmap_region(region: MmapRegion) -> Option<u64> {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let mut lock = SCHEDULER.lock();
+    let mut lock = current_scheduler().lock();
     let _mem_guard = crate::syscall::util::USER_MEMORY_LOCK.lock();
     let result = if let Some(ep) = lock.current_eprocess_mut() {
         // #763: the scheduler owns base assignment; a caller-supplied base of 0
@@ -884,7 +1088,7 @@ pub fn add_current_mmap_region(region: MmapRegion) -> Option<u64> {
 
 pub fn remove_current_mmap_region(base: u64) -> Option<MmapRegion> {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let mut lock = SCHEDULER.lock();
+    let mut lock = current_scheduler().lock();
     let _mem_guard = crate::syscall::util::USER_MEMORY_LOCK.lock();
     let result = if let Some(ep) = lock.current_eprocess_mut() {
         ep.mmap_remove(base)
@@ -903,19 +1107,18 @@ pub fn free_current_mmap_pages(base: u64, len: u64) {
 
 /// Find a thread's TEB base address.
 pub fn current_teb_base() -> u64 {
-    // F-01: try per-CPU first
-    if let Some(tid) = crate::arch::x64::cpu_local::try_per_cpu_tid() {
-        let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-        let lock = SCHEDULER.lock();
-        let result = lock.find_kthread(tid).map(|k| k.teb_base).unwrap_or(0);
-        drop(lock);
-        unsafe { crate::hal::irql::lower_irql(old_irql) };
-        if result != 0 { return result; }
-    }
+    // Prefer this CPU's KPRCB identity. Do not fall back to the global
+    // current_tid when per-CPU identity exists: kernel/idle threads legitimately
+    // have teb_base == 0, and falling back could return another CPU's user TEB.
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let lock = SCHEDULER.lock();
-    let result = lock.find_kthread(lock.current_tid).map(|k| k.teb_base).unwrap_or(0);
-    drop(lock);
+    let result = {
+        let lock = current_scheduler().lock();
+        if let Some(tid) = crate::arch::x64::cpu_local::try_per_cpu_tid() {
+            lock.find_kthread(tid).map(|k| k.teb_base).unwrap_or(0)
+        } else {
+            lock.find_kthread(lock.current_tid).map(|k| k.teb_base).unwrap_or(0)
+        }
+    };
     unsafe { crate::hal::irql::lower_irql(old_irql) };
     result
 }
@@ -926,8 +1129,11 @@ pub fn current_pid() -> u32 {
     if let Some(pid) = crate::arch::x64::cpu_local::try_per_cpu_pid() {
         return pid;
     }
+    if !is_initialized() {
+        return 0;
+    }
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let lock = SCHEDULER.lock();
+    let lock = current_scheduler().lock();
     let result = lock.current_pid();
     drop(lock);
     unsafe { crate::hal::irql::lower_irql(old_irql) };
@@ -938,8 +1144,11 @@ pub fn current_tid() -> u32 {
     if let Some(tid) = crate::arch::x64::cpu_local::try_per_cpu_tid() {
         return tid;
     }
+    if !is_initialized() {
+        return 0;
+    }
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let result = SCHEDULER.lock().current_tid;
+    let result = current_scheduler().lock().current_tid;
     unsafe { crate::hal::irql::lower_irql(old_irql) };
     result
 }
@@ -1005,6 +1214,12 @@ pub fn request_resched() {
 /// lock is busy, the tick path still observes NEED_RESCHED.
 pub fn handle_resched_ipi() {
     unsafe { crate::arch::x64::cpu_local::this_cpu_set_need_resched(true); }
+    // Never publish the idle thread Ready while this CPU is inside a
+    // preempt-disabled (lock-holding) critical section. The timer's idle
+    // preemption branch also checks preempt_disabled and need_resched.
+    if crate::scheduler::preempt_disabled() {
+        return;
+    }
     if let Some(mut sched) = current_scheduler().try_lock() {
         let tid = crate::arch::x64::cpu_local::try_per_cpu_tid()
             .unwrap_or(sched.current_tid);

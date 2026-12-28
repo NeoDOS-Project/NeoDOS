@@ -32,6 +32,38 @@ static SESSION_REGISTERED: AtomicU64 = AtomicU64::new(0);
 /// Bit `id` is set while the session is `Active` (token usable).
 static SESSION_ACTIVE: AtomicU64 = AtomicU64::new(0);
 
+/// Lock-free authoritative lifetime record per slot, packed as
+/// `(generation << 1) | active`. Readers load once with Acquire; writers
+/// publish state+generation in one Release store. Generation 0/inactive means
+/// no bound token can be valid for that slot.
+static SESSION_SLOT_STATE: [AtomicU64; MAX_SESSIONS + 1] =
+    [const { AtomicU64::new(0) }; MAX_SESSIONS + 1];
+/// Monotonic lifetime generation source (never reused across destroy/rebind).
+static NEXT_SESSION_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_session_generation() -> Option<u64> {
+    // Keep generation in 1..=(u64::MAX >> 1) so `gen << 1 | active` fits.
+    NEXT_SESSION_GENERATION
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |g| {
+            if g == 0 || g >= (u64::MAX >> 1) { None } else { Some(g + 1) }
+        })
+        .ok()
+        .map(|g| g.max(1))
+}
+
+fn publish_slot(id: u32, generation: u64, active: bool) {
+    if id as usize <= MAX_SESSIONS && generation <= (u64::MAX >> 1) {
+        let v = (generation << 1) | u64::from(active);
+        SESSION_SLOT_STATE[id as usize].store(v, Ordering::Release);
+    }
+}
+
+fn clear_slot(id: u32) {
+    if id as usize <= MAX_SESSIONS {
+        SESSION_SLOT_STATE[id as usize].store(0, Ordering::Release);
+    }
+}
+
 fn bit(id: u32) -> u64 {
     1u64 << id
 }
@@ -62,6 +94,8 @@ impl SessionState {
 #[derive(Clone, Debug)]
 pub struct Session {
     pub id: u32,
+    /// Stable lifetime generation for this session incarnation/logon.
+    pub generation: u64,
     /// Object Manager id of the backing `ObType::Session` object.
     pub ob_id: u64,
     pub state: SessionState,
@@ -159,9 +193,12 @@ impl SessionManager {
                     .ok_or(SessionError::AlreadyExists)?
             }
         };
+        let generation = alloc_session_generation().ok_or(SessionError::AlreadyExists)?;
         SESSION_REGISTERED.fetch_or(bit(id), Ordering::Release);
+        publish_slot(id, generation, false);
         self.sessions.push(Session {
             id,
+            generation,
             ob_id,
             state: SessionState::LoggedOff,
             vt_num,
@@ -174,14 +211,20 @@ impl SessionManager {
         Ok(id)
     }
 
-    /// Bind an authenticated entry to the session.
+    /// Bind an authenticated entry to the session with a fresh lifetime
+    /// generation; old tokens from any earlier logon/rebind never match again.
     pub fn bind(&mut self, id: u32, entry: &crate::security::sam::SamEntry) -> Result<Token, SessionError> {
         let logons = self.logons + 1;
-        let token = Token::from_sam(entry, id);
         let session = self.get_mut(id).ok_or(SessionError::NotFound)?;
-        if session.state == SessionState::Active {
+        // A logon binds only a LoggedOff session. Locked/Disconnected sessions
+        // keep their identity/token and must go through Unlock, never be
+        // rebound by a new logon that would invalidate the active user.
+        if session.state != SessionState::LoggedOff {
             return Err(SessionError::AlreadyActive);
         }
+        let generation = alloc_session_generation().ok_or(SessionError::AlreadyExists)?;
+        let token = Token::from_sam_bound(entry, id, generation);
+        session.generation = generation;
         session.state = SessionState::Active;
         session.username = entry.username.clone();
         session.user_sid = Some(entry.sid);
@@ -189,6 +232,7 @@ impl SessionManager {
         session.token = Some(token.clone());
         self.logons = logons;
         SESSION_ACTIVE.fetch_or(bit(id), Ordering::Release);
+        publish_slot(id, generation, true);
         Ok(token)
     }
 
@@ -198,10 +242,13 @@ impl SessionManager {
             return Err(SessionError::NotActive);
         }
         session.state = state;
+        let generation = session.generation;
         if state == SessionState::Active {
             SESSION_ACTIVE.fetch_or(bit(id), Ordering::Release);
+            publish_slot(id, generation, true);
         } else {
             SESSION_ACTIVE.fetch_and(!bit(id), Ordering::Release);
+            publish_slot(id, generation, false);
         }
         Ok(())
     }
@@ -209,12 +256,15 @@ impl SessionManager {
     /// Drop the bound token and invalidate every token already handed out for
     /// this session. The entry stays registered until the object is destroyed.
     pub fn logoff(&mut self, id: u32) -> Result<(), SessionError> {
+        let generation = alloc_session_generation().ok_or(SessionError::AlreadyExists)?;
         let session = self.get_mut(id).ok_or(SessionError::NotFound)?;
+        session.generation = generation;
         session.state = SessionState::LoggedOff;
         session.token = None;
         session.user_sid = None;
         session.login_tick = 0;
         SESSION_ACTIVE.fetch_and(!bit(id), Ordering::Release);
+        publish_slot(id, generation, false);
         Ok(())
     }
 
@@ -226,6 +276,7 @@ impl SessionManager {
     pub fn remove_by_ob(&mut self, ob_id: u64) -> bool {
         if let Some(idx) = self.sessions.iter().position(|s| s.ob_id == ob_id) {
             let id = self.sessions[idx].id;
+            clear_slot(id);
             self.sessions.remove(idx);
             SESSION_ACTIVE.fetch_and(!bit(id), Ordering::Release);
             SESSION_REGISTERED.fetch_and(!bit(id), Ordering::Release);
@@ -235,10 +286,13 @@ impl SessionManager {
         }
     }
 
-    /// A session is only usable while it exists and is `Active`; unknown ids
-    /// (legacy unbound tokens, session 0) are not restricted here.
+    /// Check a token against the authoritative lifetime record.
     pub fn allows_token(&self, token: &Token) -> bool {
-        allows_token_session(token.session_id)
+        allows_token(token)
+    }
+
+    pub fn lifetime_for_ob(&self, ob_id: u64) -> Option<(u32, u64)> {
+        self.find_by_ob(ob_id).map(|s| (s.id, s.generation))
     }
 }
 
@@ -254,35 +308,40 @@ pub fn logon(session_id: u32, username: &str, password: &[u8]) -> Result<Token, 
     crate::security::SESSIONS.lock().bind(session_id, &entry)
 }
 
-/// Lock-free session validity: only registered sessions can be invalid, a
-/// logged-off/locked one denies its tokens, and unknown ids keep the legacy
-/// (unbound) behaviour.
-pub fn allows_token_session(session_id: u32) -> bool {
-    if session_id < SESSION_ID_MIN || session_id as usize > MAX_SESSIONS {
-        return true;
+/// Lock-free token validity bound to the exact session lifetime generation.
+/// Generation 0 is accepted only for legacy unbound SYSTEM/session 0 and
+/// legacy session 1; bound tokens require the slot to be Active with the exact
+/// generation currently published. Destroyed, logged-off, locked or reused
+/// slots never revalidate an older token.
+pub fn allows_token(token: &Token) -> bool {
+    if token.session_generation == 0 {
+        return token.session_id <= 1;
     }
-    if SESSION_REGISTERED.load(Ordering::Acquire) & bit(session_id) == 0 {
-        return true;
+    let id = token.session_id;
+    if id < SESSION_ID_MIN || id as usize > MAX_SESSIONS {
+        return false;
     }
-    SESSION_ACTIVE.load(Ordering::Acquire) & bit(session_id) != 0
+    let rec = SESSION_SLOT_STATE[id as usize].load(Ordering::Acquire);
+    let active = rec & 1 != 0;
+    let generation = rec >> 1;
+    active && generation != 0 && generation == token.session_generation
 }
 
-/// True when the token's session has not been logged off. Tokens that are not
-/// bound to a registered session (session 0, or phase-1 tokens) stay valid.
+/// True when the token's session lifetime is still the active incarnation.
 pub fn token_session_valid(token: &Token) -> bool {
-    allows_token_session(token.session_id)
+    allows_token(token)
 }
 
 /// Unlock a locked session by re-authenticating its user. The bound token is
 /// kept; only the `Active` bit is restored.
 pub fn unlock(session_id: u32, password: &[u8]) -> Result<(), SessionError> {
-    let username = {
+    let (username, generation) = {
         let mgr = crate::security::SESSIONS.lock();
         let session = mgr.get(session_id).ok_or(SessionError::NotFound)?;
-        if session.token.is_none() {
+        if session.token.is_none() || session.state != SessionState::Locked {
             return Err(SessionError::NotActive);
         }
-        session.username.clone()
+        (session.username.clone(), session.generation)
     };
     if username.is_empty() {
         return Err(SessionError::NotActive);
@@ -293,9 +352,23 @@ pub fn unlock(session_id: u32, password: &[u8]) -> Result<(), SessionError> {
         db.authenticate(&username, password)
             .map_err(SessionError::Auth)?;
     }
-    crate::security::SESSIONS
-        .lock()
-        .set_state(session_id, SessionState::Active)
+    // Revalidate that the exact same session incarnation is still Locked
+    // after releasing the lock for authentication.
+    let mut mgr = crate::security::SESSIONS.lock();
+    let session = mgr.get(session_id).ok_or(SessionError::NotFound)?;
+    if session.generation != generation
+        || session.state != SessionState::Locked
+        || session.username != username
+        || session.token.is_none()
+    {
+        return Err(SessionError::NotActive);
+    }
+    mgr.set_state(session_id, SessionState::Active)
+}
+
+/// Resolve an Ob handle to `(session_id, lifetime_generation)`.
+pub fn lifetime_for_ob(ob_id: u64) -> Option<(u32, u64)> {
+    crate::security::SESSIONS.lock().lifetime_for_ob(ob_id)
 }
 
 /// Session id backing an Object Manager object.
@@ -319,7 +392,7 @@ pub fn destroy_session(ob_id: u64) {
 }
 
 pub fn register_session_tests() {
-    use crate::{test_eq, test_false, test_true};
+    use crate::{test_eq, test_false, test_ne, test_true};
     use crate::test_case;
 
     test_case!("sam_password_verification", {
@@ -448,5 +521,70 @@ pub fn register_session_tests() {
         // must deny before the descriptor is consulted.
         test_false!(se_access_check(&token, None, ACCESS_READ));
         crate::security::SESSIONS.lock().remove_by_ob(902);
+    });
+
+
+    test_case!("session_generation_id_reuse_and_stale_admin", {
+        let mut mgr = SessionManager::new();
+        let id = mgr.register(None, 910, 0, 0).unwrap();
+        let admin = {
+            let db = SAM_DB.lock();
+            db.find_by_username("Administrator").unwrap().clone()
+        };
+        let token1 = mgr.bind(id, &admin).unwrap();
+        test_true!(token1.is_admin_token());
+        test_true!(token1.is_effective_admin());
+        test_true!(mgr.allows_token(&token1));
+
+        // Destroy the object and reuse the exact same numeric id: the old
+        // admin token must never regain authority in the new incarnation.
+        test_true!(mgr.remove_by_ob(910));
+        test_false!(mgr.allows_token(&token1));
+        test_false!(token1.is_effective_admin());
+        let id2 = mgr.register(Some(id), 911, 0, 0).unwrap();
+        test_eq!(id2, id);
+        test_false!(mgr.allows_token(&token1));
+        let token2 = mgr.bind(id2, &admin).unwrap();
+        test_eq!(token2.session_id, id);
+        test_ne!(token1.session_generation, token2.session_generation);
+        test_true!(mgr.allows_token(&token2));
+        test_false!(mgr.allows_token(&token1));
+        test_false!(token1.is_effective_admin());
+        test_true!(token2.is_effective_admin());
+
+        // Logoff and rebind advance the generation again; stale token2 dies.
+        mgr.logoff(id2).unwrap();
+        test_false!(mgr.allows_token(&token2));
+        test_false!(token2.is_effective_admin());
+        let token3 = mgr.bind(id2, &admin).unwrap();
+        test_ne!(token2.session_generation, token3.session_generation);
+        test_true!(mgr.allows_token(&token3));
+        test_false!(mgr.allows_token(&token2));
+
+        // Inherited child tokens keep the same lifetime and are revoked with it.
+        let inherited = Token::inherit_from(&token3);
+        test_true!(mgr.allows_token(&inherited));
+        mgr.remove_by_ob(911);
+        test_false!(mgr.allows_token(&inherited));
+        test_false!(mgr.allows_token(&token3));
+    });
+
+    test_case!("legacy_system_and_session_one_tokens_remain_valid", {
+        let system = Token::new_system();
+        test_true!(allows_token(&system));
+        test_true!(system.is_effective_admin());
+        let admin = Token::new_admin();
+        test_true!(allows_token(&admin));
+        let user = Token::new_user();
+        test_true!(allows_token(&user));
+        // A token claiming a generation without a live slot is rejected.
+        let mut forged = Token::new_user();
+        forged.session_id = 5;
+        forged.session_generation = 12345;
+        test_false!(allows_token(&forged));
+        test_false!(forged.is_effective_admin());
+        let mut forged_system = Token::new_system();
+        forged_system.session_generation = 7;
+        test_false!(allows_token(&forged_system));
     });
 }

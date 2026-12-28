@@ -353,7 +353,7 @@ pub fn clear_screen() {
 /// while graphical rendering is blocked (`Dismissing`), and only then is the
 /// framebuffer cleared and `ConsoleReady` published.
 pub fn dismiss_boot_splash() -> bool {
-    with_console_lock(|| {
+    let promoted = with_console_lock(|| {
         if !crate::graphics::try_begin_splash_dismiss() {
             return false;
         }
@@ -365,7 +365,14 @@ pub fn dismiss_boot_splash() -> bool {
         ansi::reset_ansi_state();
         crate::input::reset_vt_state();
         crate::graphics::finish_splash_dismiss()
-    })
+    });
+    if promoted {
+        // Affirmative, machine-checkable hand-off evidence for readiness
+        // tests; only the real console dismissal path emits it, never a
+        // synthetic state-machine test or Emergency transition.
+        crate::serial_println!("[console] splash state=ConsoleReady");
+    }
+    promoted
 }
 
 /// Panic-path reveal: switch graphics to Emergency and best-effort clear the

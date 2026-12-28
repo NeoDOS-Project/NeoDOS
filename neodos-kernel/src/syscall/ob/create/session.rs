@@ -15,8 +15,10 @@ use crate::scheduler;
 struct SessionObOps;
 
 impl crate::object::ObOperations for SessionObOps {
-    fn on_destroy(&self, _id: crate::object::ObId, native_id: u64) {
-        crate::security::session::destroy_session(native_id);
+    fn on_destroy(&self, id: crate::object::ObId, _native_id: u64) {
+        // SessionManager keys sessions by their backing ObId, not the numeric
+        // session id stored in native_id.
+        crate::security::session::destroy_session(id);
     }
 }
 

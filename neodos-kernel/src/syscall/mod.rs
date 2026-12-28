@@ -510,15 +510,12 @@ pub fn check_syscall_permission(num: u64, is_admin: bool) -> Result<(), u64> {
 }
 
 pub(crate) fn is_current_admin() -> bool {
-    crate::hal::without_interrupts(|| {
+    let token = crate::hal::without_interrupts(|| {
         let s = crate::scheduler::current_scheduler();
         let lock = s.lock();
-        if let Some(ep) = lock.current_eprocess() {
-            ep.token.is_admin_token()
-        } else {
-            false
-        }
-    })
+        lock.current_eprocess().map(|ep| ep.token.clone())
+    });
+    token.is_some_and(|t| t.is_effective_admin())
 }
 
 #[no_mangle]

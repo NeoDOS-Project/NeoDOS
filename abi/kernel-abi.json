@@ -22,7 +22,7 @@
     "syscalls": 37,
     "ob_types": 24,
     "ob_info_classes": 63,
-    "ob_set_info_classes": 65
+    "ob_set_info_classes": 66
   },
   "syscalls": [
     { "rax": 0, "name": "exit", "handler": "handler_exit", "permission": "user" },
@@ -219,6 +219,7 @@
     { "value": 68, "name": "StorageMount" },
     { "value": 69, "name": "StorageFormat" },
     { "value": 70, "name": "StoragePartition" },
-    { "value": 71, "name": "DismissBootSplash" }
+    { "value": 71, "name": "DismissBootSplash" },
+    { "value": 72, "name": "ProcessActivate" }
   ]
 }

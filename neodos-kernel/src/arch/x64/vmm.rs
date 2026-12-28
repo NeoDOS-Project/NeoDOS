@@ -33,14 +33,30 @@ pub const PTE_WRITABLE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;
 pub const PTE_PWT: u64 = 1 << 3;
 pub const PTE_PCD: u64 = 1 << 4;
+/// Bit 7: PS (huge page) in PDE/PD, but PAT index bit in a 4 KiB PTE.
 pub const PTE_HUGE: u64 = 1 << 7;
+/// Explicit alias for bit 7 when used as the 4 KiB PAT index.
+pub const PTE_PAT_4K: u64 = 1 << 7;
+/// PAT index bit in 2 MiB/1 GiB huge PDEs/PDPTEs.
+pub const PTE_PAT_HUGE: u64 = 1 << 12;
 pub const PTE_GLOBAL: u64 = 1 << 8;
+/// Hardware-set Accessed/Dirty bits. Non-leaf entries only have Accessed;
+/// leaf PTEs (4 KiB and huge) have both Accessed and Dirty.
+pub const PTE_ACCESSED: u64 = 1 << 5;
+pub const PTE_DIRTY: u64 = 1 << 6;
+pub const PTE_LEAF_HW_BITS: u64 = PTE_ACCESSED | PTE_DIRTY;
 /// Software bit: the leaf physical frame is owned by the address space.
 pub const PTE_SW_OWNED: u64 = 1 << 9;
 /// Software bit: the leaf physical frame is an immutable shared page.
 pub const PTE_SW_SHARED: u64 = 1 << 10;
 pub const PTE_NX: u64 = 1 << 63;
 pub const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+/// Physical-address mask for a 2 MiB huge PDE leaf.  Bits 12..20 are not part
+/// of the address: bit 12 is PAT and bits 13..20 are reserved.  Using
+/// `PTE_ADDR_MASK` here would fold PAT=1 into the physical base (+0x1000).
+pub const PTE_HUGE_2M_ADDR_MASK: u64 = 0x000f_ffff_ffe0_0000;
+/// Physical-address mask for a 1 GiB huge PDPTE leaf (bit 12 is PAT).
+pub const PTE_HUGE_1G_ADDR_MASK: u64 = 0x000f_ffff_c000_0000;
 
 /// Raw flags for an intermediate (PDPT/PD) table entry.
 #[inline]
@@ -54,10 +70,59 @@ pub const fn entry_present(entry: u64) -> bool {
     entry & PTE_PRESENT != 0
 }
 
-/// Physical address encoded in a table entry.
+/// Physical address encoded in a table entry (4 KiB leaf or table pointer).
+/// Do not use this on a huge leaf: bit 12 is the PAT bit there and is excluded
+/// by [`entry_addr_2m`]/[`entry_addr_1g`].
 #[inline]
 pub const fn entry_addr(entry: u64) -> u64 {
     entry & PTE_ADDR_MASK
+}
+
+/// Physical base of a 2 MiB huge leaf entry (excludes PAT bit 12).
+#[inline]
+pub const fn entry_addr_2m(entry: u64) -> u64 {
+    entry & PTE_HUGE_2M_ADDR_MASK
+}
+
+/// Physical base of a 1 GiB huge leaf entry (excludes PAT bit 12).
+#[inline]
+pub const fn entry_addr_1g(entry: u64) -> u64 {
+    entry & PTE_HUGE_1G_ADDR_MASK
+}
+
+/// True when a non-leaf table entry still denotes the expected publication.
+/// Hardware may set Accessed (but never Dirty) on a paging-structure entry.
+#[inline]
+pub fn table_entry_matches(current: u64, expected: u64) -> bool {
+    (current & !PTE_ACCESSED) == (expected & !PTE_ACCESSED)
+}
+
+/// True when a leaf PTE (4 KiB or huge) still denotes the expected mapping.
+/// Hardware may set Accessed and Dirty at any time after installation.
+#[inline]
+pub fn leaf_entry_matches(current: u64, expected: u64) -> bool {
+    (current & !PTE_LEAF_HW_BITS) == (expected & !PTE_LEAF_HW_BITS)
+}
+
+/// Compose a non-leaf rollback value while preserving the hardware-owned
+/// Accessed bit from the current entry.
+#[inline]
+pub fn table_entry_restore(old: u64, current: u64) -> u64 {
+    if old & PTE_PRESENT == 0 {
+        return old & !PTE_ACCESSED;
+    }
+    (old & !PTE_ACCESSED) | (current & PTE_ACCESSED)
+}
+
+/// Compose a leaf rollback value while preserving hardware-owned A/D bits.
+/// A non-present rollback target never inherits A/D bits (which would leave
+/// stray non-zero bits in an absent entry).
+#[inline]
+pub fn leaf_entry_restore(old: u64, current: u64) -> u64 {
+    if old & PTE_PRESENT == 0 {
+        return old & !PTE_LEAF_HW_BITS;
+    }
+    (old & !PTE_LEAF_HW_BITS) | (current & PTE_LEAF_HW_BITS)
 }
 
 /// Build a raw entry from a physical address and flags.
@@ -127,6 +192,17 @@ pub fn install_root(root: u64) {
     let root = root & PTE_ADDR_MASK;
     let cpu = current_cpu_index();
     if ACTIVE_ROOT[cpu].load(Ordering::Acquire) == root {
+        return;
+    }
+    // Serialize root installation with destroy_address_space and root
+    // creation/unregistration. `destroy_address_space` holds PAGE_TABLE_LOCK
+    // while confirming no CPU is active and freeing tables, so an installer
+    // cannot slip in after the quiescence check. The kernel root is always
+    // installable; every private root must still be registered.
+    let _ptl = PAGE_TABLE_LOCK.lock();
+    if root != (crate::arch::x64::paging::kernel_pml4() & PTE_ADDR_MASK)
+        && !ROOTS.lock().contains(&root)
+    {
         return;
     }
     crate::hal::write_cr3(root);
@@ -203,12 +279,23 @@ pub fn alloc_zero_table() -> Option<u64> {
         return None;
     }
     let phys = p as u64;
+    if !crate::arch::x64::paging::mark_page_table_frame(phys) {
+        crate::hal::free_page(p);
+        return None;
+    }
     unsafe { core::ptr::write_bytes(phys as *mut u8, 0, PAGE_4K as usize); }
     Some(phys)
 }
 
-/// Return a table frame to the buddy allocator.
+/// Return a table frame to the buddy allocator after verifying that it is a
+/// currently owned page-table frame. Unmarked/double-freed frames are leaked
+/// fail-closed instead of corrupting the buddy allocator.
 pub fn free_table(phys: u64) {
+    if !crate::arch::x64::paging::unmark_page_table_frame(phys) {
+        crate::raw_serial_println!(
+            "[VMM] refusing to free unowned page-table frame 0x{:x}", phys);
+        return;
+    }
     crate::hal::free_page(phys as *mut u8);
 }
 
@@ -284,12 +371,13 @@ pub fn map_user_leaf_in_root(root: u64, virt: u64, phys: u64, flags: u64) -> Res
         // Split a huge identity leaf into 4 KiB identity leaves, then replace
         // the PDE.  Used by boot-test roots that still carry the kernel huge
         // map in a user range.
-        let huge_base = entry_addr(pde);
+        let huge_base = entry_addr_2m(pde);
         let huge_flags = pde & !(PTE_HUGE | PTE_ADDR_MASK);
+        let pat_4k = if pde & PTE_PAT_HUGE != 0 { PTE_PAT_4K } else { 0 };
         let pt_new = alloc_zero_table().ok_or(())?;
         for i in 0..512u64 {
             let leaf_phys = huge_base + i * PAGE_4K;
-            let leaf_flags = huge_flags & !(PTE_USER | PTE_SW_OWNED | PTE_SW_SHARED);
+            let leaf_flags = (huge_flags & !(PTE_USER | PTE_SW_OWNED | PTE_SW_SHARED)) | pat_4k;
             unsafe {
                 write_raw(pt_new, i as usize, make_entry(leaf_phys, leaf_flags | PTE_PRESENT));
             }
@@ -340,7 +428,7 @@ pub fn update_leaf_flags_in_root(root: u64, virt: u64, flags: u64) -> bool {
     }
     entry.set_addr(
         PhysAddr::new(entry_addr(raw)),
-        PageTableFlags::from_bits_truncate(flags & (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_GLOBAL | PTE_NX))
+        PageTableFlags::from_bits_truncate(flags & (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_PAT_4K | PTE_GLOBAL | PTE_NX))
             | PageTableFlags::from_bits_truncate(raw & (PTE_SW_OWNED | PTE_SW_SHARED)),
     );
     if root == active_root() {

@@ -65,7 +65,8 @@ pub(super) fn dispatch(
     if !handles(info_class) {
         return err_to_u64(SyscallError::Inval);
     }
-    if let Err(e) = sam_admin_allowed(crate::security::current_token().is_admin_token()) {
+    let caller = crate::security::current_token();
+    if let Err(e) = sam_admin_allowed(caller.is_effective_admin()) {
         return err_to_u64(e);
     }
     if entry.object_id == 0 {

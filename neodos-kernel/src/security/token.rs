@@ -49,6 +49,9 @@ pub fn token_may_impersonate_session(
     caller_pid: u32,
     owner_pid: u32,
 ) -> bool {
+    if !crate::security::session::token_session_valid(caller) {
+        return false;
+    }
     caller.is_admin_token()
         || caller_pid == owner_pid
         || (caller.privileges & SE_IMPERSONATE_PRIVILEGE) != 0
@@ -118,6 +121,10 @@ pub struct Token {
     pub groups: Vec<Sid>,
     pub privileges: u64,
     pub session_id: u32,
+    /// Monotonic session-lifetime generation (0 = unbound legacy/SYSTEM
+    /// sessions 0/1). Bound tokens are valid only while the session slot
+    /// atomically publishes this exact generation and Active state.
+    pub session_generation: u64,
     /// Mandatory Integrity Control level (admin = System, user = Medium).
     pub integrity_level: IntegrityLevel,
     /// System timestamp (TSC ticks) at token creation.
@@ -138,6 +145,7 @@ impl Token {
             groups: Vec::new(),
             privileges: if is_admin { SE_ADMIN_PRIVILEGES } else { SE_USER_PRIVILEGES },
             session_id: 0,
+            session_generation: 0,
             integrity_level: Self::default_integrity(is_admin),
             creation_time: token_timestamp(),
         }
@@ -150,6 +158,7 @@ impl Token {
             groups,
             privileges,
             session_id,
+            session_generation: 0,
             integrity_level: Self::default_integrity(is_admin),
             creation_time: token_timestamp(),
         }
@@ -163,6 +172,7 @@ impl Token {
             groups: alloc::vec![sid_builtin_users(), sid_builtin_administrators()],
             privileges: SE_ADMIN_PRIVILEGES,
             session_id: 0,
+            session_generation: 0,
             integrity_level: IntegrityLevel::System,
             creation_time: token_timestamp(),
         }
@@ -176,6 +186,7 @@ impl Token {
             groups: alloc::vec![sid_builtin_users(), sid_builtin_administrators()],
             privileges: SE_ADMIN_PRIVILEGES,
             session_id: 0,
+            session_generation: 0,
             integrity_level: IntegrityLevel::System,
             creation_time: token_timestamp(),
         }
@@ -189,6 +200,7 @@ impl Token {
             groups: alloc::vec![sid_builtin_users(), sid_interactive()],
             privileges: SE_USER_PRIVILEGES,
             session_id: 1,
+            session_generation: 0,
             integrity_level: IntegrityLevel::Medium,
             creation_time: token_timestamp(),
         }
@@ -213,13 +225,27 @@ impl Token {
             groups,
             privileges: if is_admin { SE_ADMIN_PRIVILEGES } else { SE_USER_PRIVILEGES },
             session_id,
+            session_generation: 0,
             integrity_level: Self::default_integrity(is_admin),
             creation_time: token_timestamp(),
         }
     }
 
+    /// Build a token bound to a concrete session lifetime generation.
+    pub fn from_sam_bound(entry: &SamEntry, session_id: u32, session_generation: u64) -> Self {
+        let mut token = Self::from_sam(entry, session_id);
+        token.session_generation = session_generation;
+        token
+    }
+
     pub fn is_admin_token(&self) -> bool {
         self.is_admin
+    }
+
+    /// Admin authority is effective only while the token's session lifetime
+    /// has not been revoked (logoff/destroy/lock/reused id).
+    pub fn is_effective_admin(&self) -> bool {
+        self.is_admin && crate::security::session::token_session_valid(self)
     }
 
     pub fn add_group(&mut self, group_sid: Sid) {
@@ -261,6 +287,7 @@ impl Token {
             groups: parent.groups.clone(),
             privileges: parent.privileges,
             session_id: parent.session_id,
+            session_generation: parent.session_generation,
             integrity_level: parent.integrity_level,
             creation_time: token_timestamp(),
         }

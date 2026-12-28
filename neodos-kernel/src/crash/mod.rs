@@ -137,14 +137,22 @@ fn write_serial_fmt(args: core::fmt::Arguments) {
     let _ = w.write_fmt(args);
 }
 
-/// Safely read an 8-byte word from a suspected stack address. Rejects
-/// unaligned, out-of-range, page-straddling and process-private virtual
-/// addresses so a corrupt RSP/RBP can never trigger a nested #PF inside panic.
+/// Safely read an 8-byte word from a suspected stack address. A forensic
+/// stack read is allowed only when `addr..addr+8` lies inside an explicitly
+/// verified live stack allocation for this CPU (current Kthread stack bounds,
+/// IST stack or BSP idle stack). Arbitrary kernel heap/MMIO/unowned addresses
+/// are rejected, while allocator-backed kernel stacks are accepted because
+/// ownership comes from the authoritative stack range, not allocator classes.
 pub fn safe_stack_word(addr: u64) -> Option<u64> {
     if addr & 7 != 0 || addr < 0x1000 {
         return None;
     }
     if (addr & (PAGE_4K - 1)) > PAGE_4K - 8 {
+        return None;
+    }
+    let end = addr.checked_add(8)?;
+    let (lo, hi) = panic_stack_bounds(addr);
+    if lo == 0 || hi <= lo || addr < lo || end > hi {
         return None;
     }
     if !crate::arch::x64::paging::kernel_identity_range_mapped(addr, 8) {
@@ -153,11 +161,71 @@ pub fn safe_stack_word(addr: u64) -> Option<u64> {
     Some(unsafe { core::ptr::read_volatile(addr as *const u64) })
 }
 
+/// Stack-bounded variant: additionally requires the full 8-byte read to lie
+/// inside the known current kernel stack `[lo, hi)`.
+pub fn safe_stack_word_bounded(addr: u64, lo: u64, hi: u64) -> Option<u64> {
+    let end = addr.checked_add(8)?;
+    if lo >= hi || addr < lo || end > hi {
+        return None;
+    }
+    safe_stack_word(addr)
+}
+
+fn panic_stack_bounds(fallback_rsp: u64) -> (u64, u64) {
+    // Prefer the current KThread's authoritative stack bounds when GS and the
+    // pointer are readable and the exact range is registered as a live stack.
+    if crate::hal::safe::GsBase::read() != 0 {
+        let kp = unsafe { crate::arch::x64::cpu_local::this_cpu_current_thread() } as u64;
+        let ksize = core::mem::size_of::<crate::scheduler::Kthread>() as u64;
+        if kp != 0
+            && crate::arch::x64::paging::kernel_identity_range_mapped(kp, ksize)
+        {
+            let top_off = core::mem::offset_of!(crate::scheduler::Kthread, kernel_stack_top) as u64;
+            let size_off = core::mem::offset_of!(crate::scheduler::Kthread, kernel_stack_size) as u64;
+            let top = crate::arch::x64::paging::safe_read_u64(kp + top_off).unwrap_or(0);
+            let sz = crate::arch::x64::paging::safe_read_u64(kp + size_off).unwrap_or(0);
+            if top != 0
+                && top % 16 == 0
+                && sz != 0
+                && sz <= 0x10000
+                && top >= sz
+                && fallback_rsp < top
+                && fallback_rsp >= top - sz
+                && crate::scheduler::stack::live_stack_range_matches(top - sz, top)
+                && crate::arch::x64::paging::kernel_identity_range_mapped(top - sz, sz)
+            {
+                return (top - sz, top);
+            }
+        }
+    }
+    // Current-CPU IST stacks (DF/NMI/MC) when the panic runs on one.
+    for idx in 0..=2u16 {
+        if let Some((lo, hi)) = crate::arch::x64::gdt::ist_stack_bounds(idx) {
+            if fallback_rsp >= lo && fallback_rsp < hi
+                && crate::scheduler::stack::live_stack_range_matches(lo, hi)
+            {
+                return (lo, hi);
+            }
+        }
+    }
+    // Any explicitly registered live kernel stack range (allocator-backed
+    // Kthread stacks, bootstrap/AP stacks, idle and IST stacks). Arbitrary
+    // heap or RAM outside registered live stacks is rejected fail-closed.
+    if let Some(range) = crate::scheduler::stack::live_stack_containing(fallback_rsp, 8) {
+        if crate::arch::x64::paging::kernel_identity_range_mapped(range.0, range.1 - range.0) {
+            return range;
+        }
+    }
+    (0, 0)
+}
+
 const PAGE_4K: u64 = 4096;
 
 pub fn crash_dump_area_ptr() -> *mut u8 {
     CRASH_DUMP_AREA_BASE as *mut u8
 }
+
+static CRASH_DUMP_READY: AtomicBool = AtomicBool::new(false);
 
 pub fn init_crash_dump_area() {
     let base = crash_dump_area_ptr();
@@ -169,6 +237,7 @@ pub fn init_crash_dump_area() {
     unsafe {
         core::ptr::write_bytes(base, 0, CRASH_DUMP_AREA_SIZE as usize);
     }
+    CRASH_DUMP_READY.store(true, Ordering::Release);
     kinfo!(LogSubsys::Kernel, "Crash dump area @ 0x{:x} ({} KB)",
         CRASH_DUMP_AREA_BASE, CRASH_DUMP_AREA_SIZE / 1024);
 }
@@ -182,26 +251,33 @@ fn fill_header(header: &mut CrashDumpHeader, cause: u32, param: &[u64; 4],
     header.cpu_count = crate::arch::x64::cpu_local::cpu_count();
     header.param = *param;
 
-    // Stack walk: capture return addresses from the stack
-    // We read stack frames (RBP chains) for the first 32 entries
+    // Stack walk: capture return addresses from the current stack only.
+    // Bounds come from the safe KThread descriptor when available; RBP must
+    // move strictly upward inside [stack_lo, stack_hi) to reject cycles and
+    // wild values.
+    let (stack_lo, stack_hi) = panic_stack_bounds(rsp);
     let stack_rbp: u64 = unsafe { crate::hal::raw::raw_read_rbp() };
     let mut rbp = stack_rbp;
     let mut depth = 0u32;
-    for i in 0..32 {
-        let next_rbp = match safe_stack_word(rbp) {
-            Some(v) => v,
-            None => break,
-        };
-        let stack_rip = match safe_stack_word(rbp.wrapping_add(8)) {
-            Some(v) => v,
-            None => break,
-        };
-        if next_rbp == rbp {
-            break;
+    if rbp >= stack_lo && rbp.saturating_add(16) <= stack_hi {
+        for i in 0..32 {
+            let next_rbp = match safe_stack_word_bounded(rbp, stack_lo, stack_hi) {
+                Some(v) => v,
+                None => break,
+            };
+            let stack_rip = match safe_stack_word_bounded(
+                rbp.wrapping_add(8), stack_lo, stack_hi,
+            ) {
+                Some(v) => v,
+                None => break,
+            };
+            if next_rbp <= rbp || next_rbp.saturating_add(8) > stack_hi {
+                break;
+            }
+            header.stack_trace[i] = stack_rip;
+            depth = (i + 1) as u32;
+            rbp = next_rbp;
         }
-        header.stack_trace[i] = stack_rip;
-        depth = (i + 1) as u32;
-        rbp = next_rbp;
     }
     header.stack_depth = depth;
 
@@ -248,13 +324,11 @@ fn fill_header(header: &mut CrashDumpHeader, cause: u32, param: &[u64; 4],
             0
         };
     }
-    let s = crate::scheduler::current_scheduler();
-    if let Some(mut sched) = s.try_lock() {
-        header.current_tid = sched.current_tid;
-        header.current_pid = sched.current_pid();
-        if let Some(k) = sched.current_kthread_mut() {
-            header.thread_state = k.state.to_u8();
-        }
+    if let Some(sched) = crate::scheduler::try_lock_for_panic() {
+        let snap = sched.panic_snapshot();
+        header.current_tid = snap.current_tid;
+        header.current_pid = snap.current_pid;
+        header.thread_state = snap.thread_state;
     }
 
     // PML4 copy. The PML4 physical page is only identity-accessible if it is
@@ -395,6 +469,16 @@ pub fn dump_header_to_serial(header: &CrashDumpHeader) {
 }
 
 pub fn write_ram_dump(header: &CrashDumpHeader) {
+    // Explicit subsystem + active-mapping readiness: do not fault while trying
+    // to persist a crash dump before the crash area is initialized/mapped.
+    if !CRASH_DUMP_READY.load(Ordering::Acquire)
+        || !crate::arch::x64::paging::kernel_identity_range_mapped(
+            CRASH_DUMP_AREA_BASE,
+            size_of::<CrashDumpHeader>() as u64,
+        )
+    {
+        return;
+    }
     let dst = crash_dump_area_ptr();
     let header_bytes = unsafe {
         core::slice::from_raw_parts(
@@ -503,6 +587,14 @@ pub fn dump_watchdog(rip: u64, rsp: u64, event_id: u64) {
 }
 
 pub fn is_crash_dump_present() -> bool {
+    if !CRASH_DUMP_READY.load(Ordering::Acquire)
+        || !crate::arch::x64::paging::kernel_identity_range_mapped(
+            CRASH_DUMP_AREA_BASE,
+            core::mem::size_of::<CrashDumpHeader>() as u64,
+        )
+    {
+        return false;
+    }
     unsafe {
         let ptr = crash_dump_area_ptr() as *const u32;
         let magic = ptr.read_unaligned();
@@ -673,10 +765,32 @@ pub fn register_crash_tests() {
         test_eq!(safe_stack_word(crate::arch::x64::paging::USER_BASE), None);
         test_eq!(safe_stack_word(crate::arch::x64::paging::PROCESS_HEAP_BASE), None);
         test_eq!(safe_stack_word(crate::arch::x64::paging::MMAP_BASE), None);
-        // A real kernel stack/local variable is readable.
+        // A real kernel stack/local variable is readable (even when the
+        // stack itself is backed by allocator memory).
+        // Kernel image, heap and reserved layout ranges are not stack frames.
+        test_eq!(safe_stack_word(0x0400_0000), None);
+        test_eq!(safe_stack_word(0x0F00_0000), None);
+        test_eq!(safe_stack_word(crate::memory::allocator::HEAP_START + 0x1000), None);
+        test_eq!(safe_stack_word(0x3000_0000), None);
+        // Bounded helper rejects values outside the active stack window.
         let local = 0x1122_3344_5566_7788u64;
         let addr = &local as *const u64 as u64;
         test_eq!(safe_stack_word(addr), Some(local));
+        test_eq!(safe_stack_word_bounded(addr, addr & !0xFFF, (addr + 0x1000) & !0xFFF), Some(local));
+        test_eq!(safe_stack_word_bounded(addr, addr + 0x10000, addr + 0x20000), None);
+        test_eq!(safe_stack_word_bounded(addr, 0x1000, 0x2000), None);
+
+        // Explicitly registered allocator-backed kernel stack is readable;
+        // unowned heap memory is rejected.
+        let mut kstack = crate::scheduler::stack::AlignedKStack::new_boxed();
+        let kaddr = kstack.0.as_mut_ptr() as u64 + 16;
+        let pattern = 0xA5A5_5A5A_1234_5678u64;
+        unsafe { (kaddr as *mut u64).write_volatile(pattern); }
+        test_eq!(safe_stack_word(kaddr), Some(pattern));
+        drop(kstack);
+        let unowned = alloc::vec![0u8; 4096];
+        let uaddr = ((unowned.as_ptr() as u64) + 16) & !7;
+        test_eq!(safe_stack_word(uaddr), None);
     });
 
     test_case!("crash_dump_serial_does_not_take_serial_lock", {

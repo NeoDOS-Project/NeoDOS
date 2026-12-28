@@ -278,6 +278,37 @@ pub fn descriptor_for_token(token: &Token) -> SecurityDescriptor {
     }
 }
 
+/// Descriptor for a newly created process object.
+///
+/// SYSTEM and Administrators always have full control. The creating token and
+/// the child's final token get full control over the process object so the
+/// creator can activate/terminate/wait on its child and the child keeps access
+/// to itself. Ordinary Users get read/query access only; a process created by
+/// SYSTEM/Administrators cannot be activated or terminated by a regular user.
+pub fn descriptor_for_process(creator: &Token, child: &Token) -> SecurityDescriptor {
+    let mut dacl = Acl::new();
+    dacl.insert_ace_canonical(Ace::allow(
+        crate::security::sid::sid_builtin_system(),
+        super::acl::ACCESS_ALL,
+    ));
+    dacl.insert_ace_canonical(Ace::allow(
+        crate::security::sid::sid_builtin_administrators(),
+        super::acl::ACCESS_ALL,
+    ));
+    dacl.insert_ace_canonical(Ace::allow(creator.sid, super::acl::ACCESS_ALL));
+    if child.sid != creator.sid {
+        dacl.insert_ace_canonical(Ace::allow(child.sid, super::acl::ACCESS_ALL));
+    }
+    dacl.insert_ace_canonical(Ace::allow(
+        crate::security::sid::sid_builtin_users(),
+        super::acl::ACCESS_READ,
+    ));
+    let mut sd = SecurityDescriptor::new().with_dacl(dacl);
+    sd.owner = Some(creator.sid);
+    sd.group = Some(crate::security::sid::sid_builtin_users());
+    sd
+}
+
 /// Descriptor for a user's private profile tree: owner full, Administrators
 /// and SYSTEM full, no Everyone access.
 pub fn descriptor_for_account(sid: crate::security::sid::Sid) -> SecurityDescriptor {

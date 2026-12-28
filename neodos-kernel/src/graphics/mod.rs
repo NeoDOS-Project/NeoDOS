@@ -142,10 +142,21 @@ pub fn emergency_active() -> bool {
 /// CPU (INV-3, Rule 3.5.1).
 #[inline]
 pub fn with_renderer<R>(f: impl FnOnce(Option<&Renderer>) -> R) -> R {
+    // Fast reject while splash/emergency/uncommitted; revalidated under the
+    // renderer lock below so a transition (dismiss/emergency/disable) that
+    // raced the fast check can never draw with stale permission.
     if !console_ready() {
         return f(None);
     }
-    crate::hal::without_interrupts(|| f(RENDERER.lock().as_ref()))
+    crate::hal::without_interrupts(|| {
+        let guard = RENDERER.lock();
+        if !RENDERER_READY.load(Ordering::Acquire)
+            || DISPLAY_STATE.load(Ordering::Acquire) != SplashState::ConsoleReady as u8
+        {
+            return f(None);
+        }
+        f(guard.as_ref())
+    })
 }
 
 /// Best-effort renderer access for the panic path: never blocks on `RENDERER`
@@ -156,6 +167,9 @@ pub(crate) fn with_renderer_try<R>(f: impl FnOnce(Option<&Renderer>) -> R) -> R 
     }
     crate::hal::without_interrupts(|| {
         let guard = RENDERER.try_lock();
+        if !RENDERER_READY.load(Ordering::Acquire) {
+            return f(None);
+        }
         f(guard.as_ref().and_then(|g| g.as_ref()))
     })
 }
@@ -191,6 +205,10 @@ pub fn commit_mapping() -> bool {
         }
         let splash = PENDING_SPLASH.load(Ordering::Acquire);
         let guard = RENDERER.lock();
+        // Emergency is terminal: never publish a normal renderer over it.
+        if DISPLAY_STATE.load(Ordering::Acquire) != SplashState::Inactive as u8 {
+            return false;
+        }
         let Some(r) = guard.as_ref() else {
             set_state(SplashState::Inactive);
             return false;
@@ -198,8 +216,21 @@ pub fn commit_mapping() -> bool {
         if !splash {
             r.clear(0x000000);
         }
+        let target = if splash { SplashState::Active } else { SplashState::ConsoleReady };
         RENDERER_READY.store(true, Ordering::Release);
-        set_state(if splash { SplashState::Active } else { SplashState::ConsoleReady });
+        if DISPLAY_STATE
+            .compare_exchange(
+                SplashState::Inactive as u8,
+                target as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            // A concurrent emergency won the state race: roll back readiness.
+            RENDERER_READY.store(false, Ordering::Release);
+            return false;
+        }
         true
     })
 }
@@ -238,8 +269,17 @@ pub fn finish_splash_dismiss() -> bool {
                 r.clear(0x000000);
             }
         }
-        DISPLAY_STATE.store(SplashState::ConsoleReady as u8, Ordering::Release);
-        true
+        // Compare-exchange instead of an unconditional store: if the panic
+        // path switched the display to terminal Emergency while we were
+        // clearing, Emergency must win and ConsoleReady must not be published.
+        DISPLAY_STATE
+            .compare_exchange(
+                SplashState::Dismissing as u8,
+                SplashState::ConsoleReady as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     })
 }
 
@@ -268,11 +308,18 @@ pub fn reveal_for_panic() {
 /// Best-effort panic text output: uses only `try_lock` and the dedicated
 /// emergency cursor; never mutates console/VT/ANSI state and never allocates.
 pub(crate) fn emergency_write_str(s: &str) {
-    if !RENDERER_READY.load(Ordering::Acquire) {
+    if display_state() != SplashState::Emergency
+        || !RENDERER_READY.load(Ordering::Acquire)
+    {
         return;
     }
     crate::hal::without_interrupts(|| {
         let Some(guard) = RENDERER.try_lock() else { return; };
+        if !RENDERER_READY.load(Ordering::Acquire)
+            || DISPLAY_STATE.load(Ordering::Acquire) != SplashState::Emergency as u8
+        {
+            return;
+        }
         let Some(r) = guard.as_ref() else { return; };
         if !r.fb.is_valid() {
             return;
@@ -314,7 +361,22 @@ pub(crate) fn emergency_write_str(s: &str) {
 pub fn disable() {
     let _ = PENDING_COMMIT.swap(false, Ordering::AcqRel);
     RENDERER_READY.store(false, Ordering::Release);
-    set_state(SplashState::Inactive);
+    // Emergency is terminal for normal display transitions.
+    let mut current = DISPLAY_STATE.load(Ordering::Acquire);
+    loop {
+        if current == SplashState::Emergency as u8 {
+            return;
+        }
+        match DISPLAY_STATE.compare_exchange_weak(
+            current,
+            SplashState::Inactive as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
     crate::hal::without_interrupts(|| *RENDERER.lock() = None);
 }
 
@@ -400,6 +462,31 @@ pub fn register_tests() {
 
     test_case!("framebuffer_splash_suppresses_console_renderer", {
         let saved_state = DISPLAY_STATE.load(Ordering::Acquire);
+        let saved_ready = RENDERER_READY.load(Ordering::Acquire);
+        let saved_renderer = crate::hal::without_interrupts(|| RENDERER.lock().take());
+        // Install a test renderer and mark it ready so the state *gating*
+        // (not whether the boot had a GOP) is what this test exercises. The
+        // no-GOP boot path leaves the renderer absent; `with_renderer` must
+        // still allow it in ConsoleReady whenever a committed renderer exists.
+        let test_fb = saved_renderer
+            .as_ref()
+            .map(|r| r.fb)
+            .unwrap_or(FramebufferInfo {
+                base_address: 0x1000,
+                size: 64,
+                width: 8,
+                height: 2,
+                stride: 8,
+                bpp: 32,
+                format: FB_FORMAT_BGR,
+                flags: 0,
+                _reserved: [0; 5],
+            });
+        crate::hal::without_interrupts(|| {
+            *RENDERER.lock() = Some(Renderer::new(test_fb));
+        });
+        RENDERER_READY.store(true, Ordering::Release);
+        let mut ok = true;
         for (st, expect_hidden) in [
             (SplashState::Inactive, true),
             (SplashState::Active, true),
@@ -409,14 +496,18 @@ pub fn register_tests() {
         ] {
             DISPLAY_STATE.store(st as u8, Ordering::Release);
             let hidden = with_renderer(|r| r.is_none());
-            test_eq!(hidden, expect_hidden);
-            let try_hidden = with_renderer_try(|r| r.is_none());
-            if st == SplashState::ConsoleReady || !RENDERER_READY.load(Ordering::Acquire) {
-                // In tests the real renderer may or may not be committed.
-                let _ = try_hidden;
+            if hidden != expect_hidden {
+                ok = false;
             }
+            // Exercise the panic-path accessor without asserting display gating.
+            let _ = with_renderer_try(|r| r.is_none());
         }
+        crate::hal::without_interrupts(|| {
+            *RENDERER.lock() = saved_renderer;
+        });
+        RENDERER_READY.store(saved_ready, Ordering::Release);
         DISPLAY_STATE.store(saved_state, Ordering::Release);
+        test_true!(ok);
     });
 
     test_case!("display_state_machine_atomic_idempotent_and_irq_safe", {
@@ -510,6 +601,31 @@ pub fn register_tests() {
         // Normal rendering is suppressed while emergency state is active.
         test_true!(with_renderer(|r| r.is_none()));
         // Restore.
+        crate::hal::without_interrupts(|| *RENDERER.lock() = saved_renderer);
+        RENDERER_READY.store(saved_ready, Ordering::Release);
+        DISPLAY_STATE.store(saved_state, Ordering::Release);
+    });
+
+    test_case!("display_emergency_is_terminal_for_commit_finish_and_disable", {
+        let saved_state = DISPLAY_STATE.load(Ordering::Acquire);
+        let saved_ready = RENDERER_READY.load(Ordering::Acquire);
+        let saved_pending = PENDING_COMMIT.load(Ordering::Acquire);
+        let saved_renderer = crate::hal::without_interrupts(|| RENDERER.lock().take());
+        DISPLAY_STATE.store(SplashState::Emergency as u8, Ordering::Release);
+        RENDERER_READY.store(false, Ordering::Release);
+        PENDING_COMMIT.store(true, Ordering::Release);
+        // commit_mapping must refuse to publish over terminal Emergency.
+        test_true!(!commit_mapping());
+        test_eq!(display_state(), SplashState::Emergency);
+        // finish_splash_dismiss must not overwrite Emergency nor claim success.
+        test_true!(!finish_splash_dismiss());
+        test_eq!(display_state(), SplashState::Emergency);
+        // disable() must keep Emergency as the terminal state.
+        disable();
+        test_eq!(display_state(), SplashState::Emergency);
+        test_true!(!RENDERER_READY.load(Ordering::Acquire));
+        // Restore live state.
+        PENDING_COMMIT.store(saved_pending, Ordering::Release);
         crate::hal::without_interrupts(|| *RENDERER.lock() = saved_renderer);
         RENDERER_READY.store(saved_ready, Ordering::Release);
         DISPLAY_STATE.store(saved_state, Ordering::Release);

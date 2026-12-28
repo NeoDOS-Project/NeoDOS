@@ -56,35 +56,49 @@ impl IdIndex {
         }
     }
 
-    /// Insert or update `k -> v`.
+    /// Insert or update `k -> v`. Reuses tombstones safely (never duplicates
+    /// an existing key behind a tombstone) and compacts when tombstone load
+    /// reaches 75% while live load is low, bounding table growth under churn.
     pub fn insert(&mut self, k: u64, v: usize) {
         debug_assert!(k != EMPTY && k != TOMBSTONE, "IdIndex key must be 1..u64::MAX");
         if (self.used + 1) * 4 >= self.keys.len() * 3 {
-            self.grow();
+            let live_with_new = if self.get(k).is_some() { self.len } else { self.len + 1 };
+            let new_cap = if live_with_new * 2 >= self.keys.len() {
+                self.keys.len() * 2
+            } else {
+                self.keys.len()
+            };
+            self.rehash(new_cap);
         }
         self.insert_no_grow(k, v);
     }
 
     fn insert_no_grow(&mut self, k: u64, v: usize) {
         let mut i = Self::hash(k) & self.mask;
+        let mut first_tombstone: Option<usize> = None;
         loop {
             let kk = self.keys[i];
-            if kk == EMPTY || kk == TOMBSTONE {
-                self.keys[i] = k;
-                self.vals[i] = v;
+            if kk == EMPTY {
+                let slot = first_tombstone.unwrap_or(i);
+                let was_empty = first_tombstone.is_none();
+                self.keys[slot] = k;
+                self.vals[slot] = v;
                 self.len += 1;
-                if kk == EMPTY { self.used += 1; }
+                if was_empty { self.used += 1; }
                 return;
             }
             if kk == k {
                 self.vals[i] = v;
                 return;
             }
+            if kk == TOMBSTONE && first_tombstone.is_none() {
+                first_tombstone = Some(i);
+            }
             i = (i + 1) & self.mask;
         }
     }
 
-    /// Remove `k` if present (leaves a tombstone).
+    /// Remove `k` if present (leaves a tombstone; compacts on later growth).
     pub fn remove(&mut self, k: u64) {
         let mut i = Self::hash(k) & self.mask;
         loop {
@@ -92,6 +106,7 @@ impl IdIndex {
             if kk == EMPTY { return; }
             if kk == k {
                 self.keys[i] = TOMBSTONE;
+                self.vals[i] = 0;
                 self.len -= 1;
                 return;
             }
@@ -99,8 +114,7 @@ impl IdIndex {
         }
     }
 
-    fn grow(&mut self) {
-        let new_cap = self.keys.len() * 2;
+    fn rehash(&mut self, new_cap: usize) {
         let old_keys = core::mem::replace(&mut self.keys, alloc::vec![EMPTY; new_cap]);
         let old_vals = core::mem::replace(&mut self.vals, alloc::vec![0usize; new_cap]);
         self.mask = new_cap - 1;
@@ -112,6 +126,7 @@ impl IdIndex {
             }
         }
     }
+
 }
 
 impl Default for IdIndex {
@@ -150,6 +165,29 @@ pub fn register_tests() {
         // Update in place.
         idx.insert(100, 42);
         test_eq!(idx.get(100), Some(42));
+    });
+
+    test_case!("neodos05_id_index_tombstone_reuse", {
+        let mut idx = IdIndex::new();
+        // Force collisions/probe chains and verify update behind a tombstone.
+        for k in 1..=64u64 { idx.insert(k, k as usize); }
+        idx.remove(1);
+        // Updating an existing key later in the same cluster must not duplicate.
+        idx.insert(2, 222);
+        test_eq!(idx.len(), 63);
+        test_eq!(idx.get(2), Some(222));
+        idx.insert(1, 111);
+        test_eq!(idx.len(), 64);
+        test_eq!(idx.get(1), Some(111));
+        // Churn: insert/remove the same key many times; capacity stays bounded.
+        let cap_before = idx.keys.len();
+        for i in 0..2000u64 {
+            idx.insert(1000, i as usize);
+            idx.remove(1000);
+        }
+        test_true!(idx.keys.len() <= cap_before);
+        test_eq!(idx.len(), 64);
+        for k in 1..=64u64 { test_true!(idx.get(k).is_some()); }
     });
 
     test_case!("neodos05_lookup_benchmark", {

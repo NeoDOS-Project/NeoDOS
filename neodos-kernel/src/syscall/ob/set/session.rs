@@ -29,7 +29,27 @@ fn session_id_of(entry: crate::handle::HandleEntry) -> Option<u32> {
 
 fn caller_controls(session_id: u32) -> bool {
     let token = crate::security::current_token();
-    token.is_admin_token() || token.session_id == session_id
+    if !crate::security::session::token_session_valid(&token) {
+        return false;
+    }
+    if token.is_admin_token() {
+        return true;
+    }
+    let pid = crate::hal::without_interrupts(|| {
+        crate::scheduler::current_scheduler().lock().current_pid()
+    });
+    let mgr = crate::security::SESSIONS.lock();
+    let Some(s) = mgr.get(session_id) else { return false; };
+    if token.session_id == session_id
+        && s.state == SessionState::Active
+        && token.session_generation == s.generation
+    {
+        return true;
+    }
+    // The process that created the session object may lock/logoff its own
+    // session (neologon creates a fresh session while its own token still
+    // belongs to the caller's session).
+    s.owner_pid == pid
 }
 
 /// Extract a NUL-terminated UTF-8 field from a fixed-size credentials buffer.
@@ -48,9 +68,19 @@ pub(super) fn dispatch(
     let Some(session_id) = session_id_of(entry) else {
         return err_to_u64(SyscallError::Inval);
     };
+    let require_write = |entry: &crate::handle::HandleEntry| -> bool {
+        if entry.object_id == 0 { return false; }
+        let token = crate::security::current_token();
+        entry.access & crate::security::acl::ACCESS_WRITE != 0
+            && crate::object::ob_check_access(
+                entry.object_id, &token, crate::security::acl::ACCESS_WRITE)
+    };
 
     match info_class {
         _ if info_class == ObSetInfoClass::SessionLogon as u32 => {
+            if !require_write(&entry) {
+                return err_to_u64(SyscallError::Perm);
+            }
             let size = core::mem::size_of::<ObSessionCredentials>();
             if buf_size < size {
                 return err_to_u64(SyscallError::Inval);
@@ -112,6 +142,9 @@ pub(super) fn dispatch(
             }
         }
         _ if info_class == ObSetInfoClass::SessionUnlock as u32 => {
+            if !require_write(&entry) {
+                return err_to_u64(SyscallError::Perm);
+            }
             let size = core::mem::size_of::<ObSessionCredentials>();
             if buf_size < size {
                 return err_to_u64(SyscallError::Inval);

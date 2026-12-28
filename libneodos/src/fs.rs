@@ -34,6 +34,7 @@ impl File {
                 want,
             );
             if ret < 0 {
+                if ret == syscall::EAGAIN { continue; }
                 return if total > 0 { Ok(total) } else { Err(ret) };
             }
             let n = ret as usize;
@@ -57,6 +58,7 @@ impl File {
                 want,
             );
             if ret < 0 {
+                if ret == syscall::EAGAIN { continue; }
                 return if total > 0 { Ok(total) } else { Err(ret) };
             }
             let n = ret as usize;

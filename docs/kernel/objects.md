@@ -281,7 +281,7 @@ Supports the following info classes:
 | 48 | Random | Fill the buffer from `\Device\Random` (kernel ChaCha20 DRBG). Returns the byte count; at most 4096 bytes per call (#712/M8). |
 | 49 | RandomCaps | `SysRandomCaps` (4 bytes: `hw_rdrand`, `hw_rdseed`, `pool_ready`, pad) — `\Device\Random`. Consumers that need a CSPRNG (TLS) fail closed unless a hardware source is reported (#712/M8). |
 | 50 | FileSecurity | `ObFileSecurity` (88 bytes: security_id, owner/group length, flags, owner/group SID bytes) for files/directories. Additive ABI extension; `security_id=0` reports the default descriptor (SYSTEM/Administrators). |
-| 63 | BootSplash | 1 byte on `\Global\Info\VtInfo` (Key `native_id = 11`): `1` while the bootloader splash is active, `0` when dismissed or never shown. Requires a handle opened with READ access (#1146). |
+| 63 | BootSplash | 1 byte on `\Global\Info\VtInfo` (Key `native_id = 11`): `1` while the bootloader splash is active, `0` when dismissed or never shown. Requires a handle opened with READ access and revalidates the current DACL/token like DismissBootSplash (#1146). |
 
 ### SMP observability (CpuStats = 24, ThreadStats = 25)
 
@@ -468,7 +468,7 @@ The struct layout is unchanged.
 
 ### ob_set_info (RAX=43)
 
-Supports 45 set classes:
+Supported set classes:
 
 | Class | Name | Description |
 | ------- | ------ | ------------- |
@@ -520,6 +520,11 @@ Supports 45 set classes:
 | 50 | DateTime | Set the system (RTC) clock from a `SysDateTime` (7 bytes) — `\Global\Info\DateTime` only, admin only |
 | 51 | SetForegroundProcess | Mark the target Process as the caller VT's foreground process (Ctrl+C target) — used by NeoShell |
 | 71 | DismissBootSplash | Dismiss the boot splash and reveal the interactive console (empty payload; target `\Global\Info\VtInfo`; requires `ACCESS_WRITE` on the handle plus a current DACL grant — SYSTEM/Administrators full, interactive sessions write, Users read-only). Idempotent and safe under concurrent calls. — NeoShell/NeoLogon/NeoUI |
+| 72 | ProcessActivate | Publish a freshly created suspended process's initial thread Ready (`Suspended -> Ready`) so pipeline stages can start concurrently after setup. Empty payload; target a Process object; idempotent (already active/finished is a no-op success). — NeoShell |
+
+Process objects carry an explicit lifecycle state (`Initializing`, `Suspended`, `Runnable`, `Running`, `Terminating`, `Quiescent`, `Reclaimed`). `Initializing` processes are private to the kernel scheduler: they are not inserted into `\Process\<pid>`, cannot be opened through the namespace, and both `ProcessActivate` and `ObWait` refuse activation until finalization installs the child security token, argv, inherited standard streams and a per-process SecurityDescriptor. `ProcessActivate` requires a handle opened with `ACCESS_WRITE` and revalidates the current DACL against the caller token; `ObWait` requires `ACCESS_READ` (and `ACCESS_WRITE` for automatic activation of a suspended process). `ProcessTerminate`, `SetForegroundProcess` and priority changes enforce the same handle-right + DACL contract. The per-process DACL grants SYSTEM/Administrators full control, the creator and child tokens full control, and ordinary Users read/query access. Failed finalization/creation rolls back the private objects, namespace entry, user slot and heap slot.
+
+Process creation (`sys_ob_create(PROCESS)`): the child is created `Suspended` and its streams (inherited `0xFF` or explicit open fds), token and argv are installed atomically before the handle is returned. Invalid argv user memory returns `EFAULT` before any process is created; explicit closed stream fds return `EBADF`; failures after process creation terminate/reap the suspended child and release inherited references so no orphan or leaked pipe/object reference remains. Activation happens via `ObWait` or `ObSetInfo(ProcessActivate=72)`.
 
 ### ob_enum (RAX=44)
 
@@ -549,7 +554,10 @@ indefinite).
   `Suspended` child.
 - **Pipe**: signaled when data is available (pipe read end).
 - **Event**: signaled on `set` (manual-reset stays set until cleared).
-- **Timer**: signaled on expiry.
+- **Timer**: signaled on expiry. Expiry publishes a consumable pending signal
+  under the timer manager; `ObWait` atomically consumes it or blocks with its
+  deadline armed under `SCHEDULER -> TIMER_MANAGER`, so an expiry before
+  registration is never lost and multiple waiters consume one signal each.
 - **Thread**: signaled on termination (join); an already-terminated or absent
   thread returns immediately (#1138).
 - **Semaphore**: signaled when count > 0.
@@ -645,3 +653,25 @@ The following are locked decisions for the Ob architecture (archived from
    migration. No flag day.
 10. **ObOperations trait is the extension point.** Custom `on_destroy` for
     type-specific cleanup. The trait can grow new methods as needed.
+
+## Stabilization contract (audit follow-up)
+
+- `ObQueryInfo(Process)` requires handle `ACCESS_READ` plus live `ob_check_access`; a missing/reclaimed EPROCESS or a `Terminating`/`Quiescent`/`Reclaimed` lifecycle state reports `state = 3` (Terminated), while `Initializing`/`Suspended` reports `2` (Blocked). Only non-terminated threads participate in live-state aggregation. `ObQueryInfo(Thread)` accepts Process or Thread handles, requires READ + live DACL, and reports `state = 4` (Terminated) rather than Ready when no live KTHREAD exists.
+- Process finalization installs SD/token/argv/stdio and reserves the creator handle/reference under one scheduler critical section before `\Process\<pid>` becomes visible; every failure path rolls back state, stdio entries, handle slots and namespace insertion.
+- Per-process user stacks are owned by a `UserStackTable` independent of
+  `thread_count`: unique disjoint regions with guard pages are reserved before
+  creation, activated only after mapping, and returned to `Free` only after the
+  reaper confirms quiescence and sanitizes the pages. Kernel stacks are
+  registered in the live-stack registry and allocated without large stack
+  temporaries; the kernel heap range is reserved from the buddy allocator.
+- Session tokens carry a monotonic `session_generation` validated against the
+  lock-free per-slot `(generation, active)` record; destroy, logoff, lock and
+  rebind advance/invalidate it so stale or inherited tokens never revalidate
+  across session-id reuse. Legacy SYSTEM/session 0/1 tokens remain valid.
+- Page-table frames are registered in a lock-free ownership bitmap; root
+  installation is serialized with teardown, map rollbacks validate current
+  entries and retry shootdown before freeing, and failed shoots quarantine
+  frames instead of returning them to the buddy allocator.
+- `ObCreate(Thread)` creates a single authoritative Thread object (`thread/<tid>`) with an owner/DACL, validates that the entry lies in the process code slot, allocates a distinct 64 KiB stack slice under the process stack top (initial + 3 additional threads), reserves the caller handle and only then publishes the thread Ready. Multiple user threads beyond the four slots fail with `NoMem` rather than sharing a stack.
+- User `ObCreate` rejects protected namespace paths (`\Process`, `\Ob`, `\Device`, `\Service`, `\Session`, ... except trusted internal Session/Service paths and VFS directory operations under `\Global\FileSystem`). Process image loading validates every ancestor directory for `ACCESS_EXECUTE` and the image for `ACCESS_READ|ACCESS_EXECUTE` using the caller token; a non-root caller with a vanished parent fails closed instead of inheriting SYSTEM.
+- Socket waits are level-triggered: post-block rechecks treat readiness, wait-reason change (`SocketConnect` to `SocketRead`), and socket disappearance (`Err`) as wake conditions. `socket_free` wakes every removed socket and accepted child; UDP delivery wakes readers; `socket_connect` returns failure if TCP has no connection object or `tcp_connect` fails.

@@ -24,6 +24,22 @@ impl Scheduler {
         found
     }
 
+    pub fn set_thread_priority(&mut self, tid: u32, priority: u8) -> bool {
+        if priority >= PRIORITY_COUNT { return false; }
+        let Some(k) = self.find_kthread_mut(tid) else { return false; };
+        let old_prio = k.priority;
+        k.priority = priority;
+        k.base_priority = priority;
+        let idx = priority as usize;
+        k.time_slice_remaining = TIME_SLICES[idx];
+        k.ticks_since_scheduled = 0;
+        if k.state == ThreadState::Ready && old_prio != priority {
+            Self::remove_from_run_queue(k);
+            Self::enqueue_to_cpu_run_queue(k);
+        }
+        true
+    }
+
     pub fn reset_time_slice(&mut self) {
         if let Some(k) = self.current_kthread_mut() {
             let idx = (k.priority as usize).min(PRIORITY_COUNT as usize - 1);

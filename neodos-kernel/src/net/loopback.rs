@@ -13,7 +13,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::scheduler::PreemptMutex;
 use lazy_static::lazy_static;
 use super::types::{Ipv4Addr, MacAddr};
 
@@ -26,7 +26,11 @@ pub const LOOPBACK_QUEUE_MAX: usize = 64;
 pub const LOOPBACK_NIC_ID: u32 = u32::MAX;
 
 lazy_static! {
-    static ref LOOPBACK_QUEUE: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
+    /// Preemption-safe: the queue is reached from syscall context (IF=0) and
+    /// from the preemptible netpump/tcp path (IF=1); a plain spinlock holder
+    /// descheduled on a single vCPU would deadlock the syscall.
+    static ref LOOPBACK_QUEUE: PreemptMutex<VecDeque<Vec<u8>>> =
+        PreemptMutex::new(VecDeque::new());
 }
 
 /// Virtual interface used as the `NetworkInterface` for dispatching loopback

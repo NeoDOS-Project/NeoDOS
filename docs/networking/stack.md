@@ -183,10 +183,27 @@ The loopback self-tests (`netcli`, `cmdtest` PING) bound their retries and
 print progress: a rare dropped loopback exchange on 2 vCPU must surface as a
 retry, not as a test-runner stall (#920).
 
+### RX pump and TCP tick scheduling on SMP1
+
+`network_poll_all()` drains NIC RX and loopback frames (also from the
+`sys_yield` syscall path), but `tcp_tick()` — payload flush from `send_buf`,
+retransmission, FIN and pending-ACK timers — runs only in `net_tick()` on the
+Ring-0 `netpump` worker. On a single vCPU, userland services (`dhcpd`, `netd`)
+keep calling `sys_yield`, so the syscall-return path must not veto a Ready
+genuine kernel worker behind a Ring-3 fallback; otherwise `netpump` (and
+`asyncio`/`writeback`) are starved, TCP payloads remain queued until the
+bounded `ob_wait` timeouts expire (`tcptest`/`netcli`/`netsrv` fail), and the
+AIO boot probe cannot complete. The scheduler accepts the worker for one turn,
+then re-enqueues it behind Ready Ring-3 threads after its yield.
+
 ### Blocking and timeouts
 
-The TCP connection table, the socket table and the TCP transmit lock are
-`PreemptMutex`es: acquiring them disables scheduler preemption. This matters
+The TCP connection table, the socket table, the ARP cache, the loopback queue
+and the TCP transmit lock are `PreemptMutex`es: acquiring them disables
+scheduler preemption. The ARP cache and loopback queue can be reached from
+the preemptible netpump/tcp path (IF=1) and from ARP/IPv4 RX or socket
+handling inside a syscall (IF=0); a plain spinlock allowed the worker to be
+preempted holding it and the single-vCPU syscall to spin forever on the lock. This matters
 because syscalls run with IF=0 (the `int 0x80` gate), so a plain spinlock held
 by a descheduled kernel thread would make the syscall spin forever on a single
 vCPU while the timer interrupt stays pending (NeoDOS #917). Preemption is

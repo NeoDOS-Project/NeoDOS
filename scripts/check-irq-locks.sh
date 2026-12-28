@@ -29,6 +29,7 @@ RULES=(
   'graphics::RENDERER (timer cursor blink / keyboard Alt+F1-F8 VT switch)|RENDERER\.lock\(\)|graphics/mod.rs arch/x64/paging.rs'
   'idt::MSI_HANDLER_TABLE (msi_dispatch runs in IRQ context)|MSI_HANDLER_TABLE\.lock\(\)|arch/x64/idt/mod.rs'
   'irp::IRP_POOL.inner (reachable from the timer IRQ DPC path)|IRP_POOL\.inner\.lock\(\)|irp/mod.rs'
+  'kwait::WAIT_DEADLINES (timer IRQ deadline sweep)|WAIT_DEADLINES\.lock\(\)|kwait/mod.rs'
 )
 
 rc=0
@@ -67,6 +68,18 @@ while IFS='|' read -r name pat allowed; do
     fi
   done < <(grep -rn --include='*.rs' -E "$pat" "$SRC" || true)
 done < <(printf '%s\n' "${RULES[@]}")
+
+# The timer-IRQ deadline sweep must contain only try_lock/non-blocking code;
+# a blocking .lock() or heap allocation in this function is a Rule 3.5.1/INV-2 bug.
+IRQ_SWEEP="$SRC/kwait/mod.rs"
+if [ -f "$IRQ_SWEEP" ]; then
+  count=$((count + 1))
+  sweep_body="$(awk '/^fn sweep_try_irq\(/{f=1} f{print} f&&/^}/{exit}' "$IRQ_SWEEP")"
+  if printf '%s\n' "$sweep_body" | grep -Eq '\.lock\(|Vec::|alloc::'; then
+    echo "IRQ-LOCK VIOLATION [Rule 3.5.1/INV-2]: kwait::sweep_try_irq contains blocking lock or allocation"
+    rc=1
+  fi
+fi
 
 if [ "$rc" -eq 0 ]; then
   echo "check-irq-locks: OK ($count IRQ-reachable lock rule(s))"

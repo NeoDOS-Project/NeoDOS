@@ -94,6 +94,15 @@ Legacy wrappers `getpid`, `pipe`, `spawn`, `readdir`, `waitpid`, `open`, `chdir`
 
 All use `int 0x80` via inline assembly.
 
+`sys_write(fd, buf)` loops the kernel's 4 KiB chunks, short/partial writes and
+`EAGAIN` backpressure retries until the whole buffer is accepted (or an error
+such as `EPIPE` on a closed pipe reader); it returns the partial count if an
+error happens after progress. `sys_read(fd, buf)` retries `EAGAIN` from parked
+stdin/pipe reads until data or EOF (`Ok(0)`, only after the last pipe writer
+closes). `sys_ob_create(PROCESS)` leaves the child suspended; use
+`ob_activate_process(fd)` (`ObSetInfoClass::ProcessActivate = 72`) to publish
+all pipeline stages Ready after setup, or let `sys_ob_wait` activate it.
+
 ### IO (`src/io.rs`)
 
 `Stdout`, `Stdin`, `Stderr` structs wrapping FDs 1, 0, 2 respectively. Each provides:
@@ -178,16 +187,23 @@ pub fn spinner_begin(title: &str);
 pub fn spinner_update();
 pub fn spinner_finish();
 pub fn dismiss_boot_splash();
+pub fn try_dismiss_boot_splash() -> Result<(), i64>;
 pub fn boot_splash_active() -> Option<bool>;
+pub fn boot_splash_active_checked() -> Result<bool, i64>;
 ```
 
-`dismiss_boot_splash()` sends `ObSetInfoClass::DismissBootSplash` to
-`\Global\Info\VtInfo` so the kernel clears the graphical boot splash and
-reveals the interactive console. Interactive UIs (NeoShell, NeoLogon, future
-NeoUI) call it once before their first prompt; repeated calls are no-ops.
-`boot_splash_active()` queries `ObInfoClass::BootSplash = 63` on the same
-object (`Some(true)` active, `Some(false)` dismissed/absent, `None` query error)
-and is used by NeoInit's bounded readiness supervision (#1146).
+`dismiss_boot_splash()` is the compatibility wrapper; `try_dismiss_boot_splash()`
+returns the real `ObOpen`/`DismissBootSplash`/close error. It targets
+`\Global\Info\VtInfo`, clears the graphical boot splash and reveals the
+interactive console. Interactive UIs (NeoShell, NeoLogon, future NeoUI) call it
+before their first prompt; repeated calls are no-ops. `boot_splash_active()`
+wraps `boot_splash_active_checked()`, which preserves `Err(EACCES/EPERM/ENOSYS/
+EINVAL/...)` so callers can distinguish access denied, unsupported kernels and
+generic query failure from a normal inactive splash. The kernel query
+revalidates the handle READ access, object type (`VtInfo`, `native_id=11`) and
+the object's current DACL against the caller token. NeoInit uses the checked
+variants for bounded readiness supervision, fallback dismissal retries and
+accurate failure reporting (#1146).
 
 `sys_ob_wait(fd)` passes `timeout_ms = 0` explicitly and blocks indefinitely
 until the object is signaled; `sys_ob_wait_timeout(fd, ms)` uses a finite

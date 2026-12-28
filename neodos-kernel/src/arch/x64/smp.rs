@@ -204,6 +204,7 @@ core::arch::global_asm!(
 
     ".code64",
     "ap_lm64_entry:",
+    "cld",
     // Marker 'L' for LM64
     "mov dx, 0x3F8",
     "mov al, 0x4C",
@@ -516,6 +517,7 @@ unsafe fn ap_enter_idle(idle: *mut crate::scheduler::Kthread) -> ! {
     crate::arch::x64::cpu_local::this_cpu_set_idle(true);
     crate::arch::x64::gdt::prepare_ring3_return(ks_top, tid, pid);
     core::arch::asm!(
+        "cld",
         "mov rsp, {0}",
         "call {clr}",
         "pop rax",
@@ -843,6 +845,13 @@ pub fn init_smp_with_ids(madt_ids: &[u32]) -> usize {
             match crate::memory::alloc_frames(2) {
                 Some(base) => {
                     *slot = base + AP_STACK_SIZE as u64;
+                    if !crate::scheduler::stack::register_live_stack(
+                        base, *slot,
+                    ) {
+                        crate::memory::free_frames(base, 2);
+                        *slot = 0;
+                        break;
+                    }
                     ap_stack_count += 1;
                     crate::serial_println!("[SMP] AP{} stack 0x{:x}..0x{:x}", cpu, base, *slot);
                 }
@@ -874,6 +883,7 @@ pub fn init_smp_with_ids(madt_ids: &[u32]) -> usize {
                     "Unsupported APIC topology for xAPIC trampoline; continuing single CPU");
                 for slot in AP_STACK_PTRS.iter_mut() {
                     if *slot != 0 {
+                        crate::scheduler::stack::unregister_live_stack(*slot - AP_STACK_SIZE as u64);
                         crate::memory::free_frames(*slot - AP_STACK_SIZE as u64, 2);
                         *slot = 0;
                     }

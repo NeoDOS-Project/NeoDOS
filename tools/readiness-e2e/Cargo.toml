@@ -1,0 +1,9 @@
+[package]
+name = "readiness-e2e"
+version = "0.1.0"
+edition = "2021"
+description = "Host-side E2E harness for NeoInit display readiness and fallback (#1146)"
+
+[[bin]]
+name = "readiness-e2e"
+path = "src/main.rs"

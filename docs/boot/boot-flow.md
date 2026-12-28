@@ -14,17 +14,29 @@ UEFI firmware (OVMF for QEMU) parses the GPT, finds the ESP (FAT32), and loads
    the first handle is unusable, enumerate all GOP handles via `find_handles`.
    Validate pixel format (`Rgb`/`Bgr` only; `Bitmask`/`BltOnly`/invalid rejected
    without touching `frame_buffer()`), non-zero dimensions, `stride >= width`,
-   checked `stride * height * 4` and non-null base/buffer capacity through
-   `libboot-abi` before accessing the framebuffer. With no usable GOP the
-   bootloader continues with `NO_GOP_FALLBACK`
+   checked `width * height * 4` and `stride * height * 4`, non-null base,
+   buffer capacity and `base + needed/capacity` address overflow through
+   `libboot-abi` before accessing the framebuffer. The raw 32-bit GOP
+   pixel-format field is read through the `repr(transparent)` `ModeInfo` ->
+   `uefi_raw::GraphicsOutputModeInformation` view and classified with
+   `gop_pixel_format_from_raw` instead of calling `ModeInfo::pixel_format()`
+   (which panics on invalid firmware discriminants in `uefi` 0.37); the
+   transparent cast is guarded by compile-time size/alignment assertions.
+   With no usable GOP the bootloader continues with `NO_GOP_FALLBACK`
 3. **Load kernel ELF** — read `\EFI\NeoDOS\kernel.elf` from ESP via
    `SimpleFileSystem` (regular files only; bounded/fallible allocation). Validate
    the kernel's `.neodos.boot` boot ABI marker (`magic`, `BOOT_ABI_VERSION`,
    `BOOTINFO_STRUCT_SIZE`) from the ELF64 section table and reject an
-   incompatible kernel before loading segments or jumping. Parse ELF header:
-   locate PT_LOAD segments, compute address range, allocate pages via
-   `AllocateType::Address` (fallback to `AnyPages` if exact address fails), copy
-   segment data, zero BSS
+   incompatible kernel before loading segments or jumping. Both marker and
+   segment loading validate the ELF64 little-endian x86-64 architecture
+   (`e_machine = 0x3e`) and reject malformed/truncated headers. `KernelElf::parse`
+   checks program-header table bounds/entry size, every `PT_LOAD` segment's
+   `filesz <= memsz`, `offset + filesz` file bounds, `vaddr + memsz` overflow,
+   alignment congruence, and that `e_entry` lies inside a `PT_LOAD` segment.
+   The bootloader computes the page range with checked arithmetic, allocates
+   via `AllocateType::Address` (fallback to `AnyPages` only if it returns the
+   same required base address), zeroes each segment's full `memsz` (including
+   BSS-only segments) and copies its `filesz` bytes
 4. **Load NeoDOS FS image** — read `\EFI\NeoDOS\neodos.fs` from ESP (regular
    files only; non-regular entries rejected without panic), allocate pages via
    `AllocateType::AnyPages`, copy image into allocated memory
@@ -130,13 +142,22 @@ the logo or duplicates the renderer. `FramebufferInfo.flags` bit 0
      splash is active, using bounded `sys_ob_wait_timeout` slices (100 ms).
      An inactive splash skips polling entirely, so successful boots are not
      delayed.
-   - If the spawned shell exits before dismissing, NeoInit dismisses once and
-     prints the accurate early-exit message. If the UI is still alive and has
-     not dismissed after a bounded deadline (8 s), NeoInit dismisses as a
-     fallback but keeps supervising the live child until it exits (never kills
-     it); custom/non-dismissing UIs therefore cannot leave the logo stuck.
-   - Spawn failures and short-lived child exits use bounded exponential backoff
-     (`sys_sleep_ms`, 100 ms → 2 s cap) to prevent respawn storms.
+   - If the spawned shell exits before dismissing, NeoInit attempts dismissal
+     and reports success/failure. Query failure is never treated as a
+     successful handoff: unsupported (`ENOSYS`/`EINVAL`), access denied
+     (`EACCES`/`EPERM`) and generic failures are distinguished, and fallback
+     dismissal is retried in bounded slices while the live child is supervised.
+   - If the UI is still alive and has not dismissed after a bounded deadline
+     (8 s), NeoInit attempts fallback dismissal (retrying every 1 s on failure)
+     but keeps supervising the live child until it exits (never kills it and
+     never respawns while it is alive); custom/non-dismissing UIs therefore
+     cannot leave the logo stuck.
+   - Spawn failures, wait failures and short-lived child exits use bounded
+     exponential backoff (`sys_sleep_ms`, 100 ms → 2 s cap) to prevent respawn
+     storms; a wait error terminates/reaps the child before returning.
+   - `tools/gen-hiv` supports `--default-shell` / `NEODOS_DEFAULT_SHELL` for
+     E2E tests with custom initial NXE applications (normal NeoShell,
+     crash/early-exit `cmdtest`, never-dismissing `dhcpd`).
 4. **Panics and critical boot failures** reveal diagnostics safely: the panic
    handler claims a single panic owner, enters `Emergency`, emits essential raw
    lock-free serial diagnostics first, then writes the crash dump/forensic dump
@@ -159,7 +180,7 @@ Sequence from `src/boot/mod.rs` `init()`:
 
 | Phase | Description | Key Code |
 | ------- | ------------- | ---------- |
-| 0 | Entry validation in `rust_start(*const BootInfo)`: read only the 16-byte header, verify magic, `BOOT_ABI_VERSION` and `BOOTINFO_STRUCT_SIZE` before forming a reference/reading fields. On mismatch: distinct LED pattern + raw serial diagnostic + halt. Release-version mismatch is only a warning in phase 1 | `rust_start()` |
+| 0 | Entry validation in `rust_start(*const BootInfo)`: reject null and misaligned pointers before dereferencing, read only the 16-byte header, verify magic, `BOOT_ABI_VERSION` and `BOOTINFO_STRUCT_SIZE` before forming a reference/reading fields. On mismatch: distinct LED pattern + raw serial diagnostic + halt. Release-version mismatch is only a warning in phase 1 | `rust_start()` |
 | 1 | Graphics init, Caps Lock LED on, RAM disk setup, serial init, boot benchmark init | `:113` |
 | 2 | GDT (5 selectors + TSS), IDT (exception + IRQ + INT 0x80 trampoline), MSI init, PIC remap (master 0x20, slave 0xA0) | `:148-158` |
 | 3 | HPET init (ACPI RSDP -> HPET table), APIC timer calibration -> APIC timer active (1 KHz bus), PS/2 controller + USB HID init | `:160-179` |
@@ -262,13 +283,17 @@ warning; binary compatibility is decided by magic, `BOOT_ABI_VERSION` and
   parses the ELF64 section header table (`validate_kernel_elf_marker`) and
   refuses to load/jump to a kernel with a missing, old or mismatched marker
   (`Status::ABORTED` plus serial error).
-- **Kernel entry (before any field read):** `rust_start(*const BootInfo)` reads
+- **Kernel entry (before any field read):** `rust_start(*const BootInfo)` rejects
+  a null or misaligned pointer before forming any typed reference, then reads
   only the 16-byte `BootHeader` from the raw pointer, checks magic,
   `BOOT_ABI_VERSION` and `BOOTINFO_STRUCT_SIZE` in that order, and only then
   forms `&BootInfo`. Incompatible headers never get interpreted as the current
   layout: the kernel sets a distinct LED pattern (magic/null `0b001`, ABI
-  version `0b010`, struct size `0b011`), prints a raw serial diagnostic and
-  halts.
+  version `0b010`, struct size `0b011`, misaligned pointer `0b100`; the byte-slice
+  validator also maps `TruncatedHeader` to `0b101`), prints a raw serial diagnostic and halts. A
+  misaligned pointer is rejected as `BootAbiError::MisalignedPointer` without
+  UB or a panic; `validate_boot_header_bytes` rejects slices shorter than 16
+  bytes as `TruncatedHeader`.
 - **Release version:** `BootHeader::release_version` vs `KERNEL_VERSION_CODE`
   mismatch is logged as an informational warning (`kwarn!`) after serial init.
 
@@ -305,9 +330,11 @@ LED code rather than misinterpreting fields.
 
 ### Validation results (branch `fix/boot-abi-gop-config`)
 
-- `cargo test --manifest-path libboot-abi/Cargo.toml`: 19 passed (layout,
-  headers, ABI validation, ELF marker, GOP validation including BltOnly/Bitmask
-  and absent GOP, `boot.cfg` limits/BOM/CRLF/UTF-8/malformed/duplicates).
+- `cargo test --manifest-path libboot-abi/Cargo.toml`: 27 passed (layout,
+  headers, ABI validation, misaligned/truncated BootInfo, ELF marker and
+  ELF64 x86-64 program-header validation, GOP raw pixel-format classification,
+  geometry/overflow/address checks including BltOnly/Bitmask and absent GOP,
+  `boot.cfg` limits/BOM/CRLF/UTF-8/malformed/duplicates).
 - `readelf -SW/-x .neodos.boot kernel.elf`: `.neodos.boot` 16 bytes at file
   offset `0x3c2d98`, bytes `4e444f53 41424900 02000000 78000000`
   (`"NDOSABI\0"`, ABI v2, struct_size 120).

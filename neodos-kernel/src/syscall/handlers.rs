@@ -91,9 +91,18 @@ pub(super) fn handler_write(regs: super::Registers) -> u64 {
         }
         len as u64
     } else if entry.is_pipe_write() {
-        match crate::object::pipe::PIPE_MANAGER.write(entry.native_id().unwrap_or(0) as u8, slice) {
+        let pipe_id = entry.native_id().unwrap_or(0) as u16;
+        match crate::object::pipe::PIPE_MANAGER.write(pipe_id, slice) {
             Ok(n) => n as u64,
-            Err(_) => err_to_u64(SyscallError::Pipe),
+            // Full pipe: park until a reader frees space (or closes) and report
+            // EAGAIN; userland retries. A closed reader is a real EPIPE.
+            Err(crate::object::pipe::PipeWriteError::Full) => {
+                crate::object::pipe::block_current_for_pipe_write(pipe_id);
+                err_to_u64(SyscallError::Again)
+            }
+            Err(crate::object::pipe::PipeWriteError::Closed) => {
+                err_to_u64(SyscallError::Pipe)
+            }
         }
     } else if entry.obj_type() == Some(crate::object::ObType::Filesystem) {
         let Some((drive_idx, inode_num)) = entry.live_fs_target() else {
@@ -163,6 +172,12 @@ pub(super) fn handler_read(regs: super::Registers) -> u64 {
     }
 
     if entry.is_stdin() {
+        if count == 0 {
+            return 0;
+        }
+        if !crate::syscall::util::is_user_ptr_writable(buf_ptr, count as u64) {
+            return err_to_u64(SyscallError::Fault);
+        }
         let vt = crate::scheduler::current_vt_num();
         kdebug!(LogSubsys::Syscall,
             "[READB] enter pid={} tid={} vt={} buf=0x{:x} count={}",
@@ -233,7 +248,15 @@ pub(super) fn handler_read(regs: super::Registers) -> u64 {
             Err(_) => err_to_u64(SyscallError::Fault),
         }
     } else if entry.is_pipe_read() {
-        let pipe_id = entry.native_id().unwrap_or(0) as u8;
+        if count == 0 {
+            return 0;
+        }
+        // Validate the destination before consuming pipe data so a faulting
+        // buffer cannot silently discard bytes.
+        if !crate::syscall::util::is_user_ptr_writable(buf_ptr, count as u64) {
+            return err_to_u64(SyscallError::Fault);
+        }
+        let pipe_id = entry.native_id().unwrap_or(0) as u16;
         let mut temp_buf = alloc::vec![0u8; count];
         match crate::object::pipe::PIPE_MANAGER.read(pipe_id, &mut temp_buf) {
             Ok(0) => {
@@ -541,8 +564,12 @@ pub(super) fn handler_sleep_ex(regs: super::Registers) -> u64 {
     let reason = crate::kwait::WaitReason::Sleep {
         id: crate::scheduler::current_tid(),
     };
-    let _armed = crate::kwait::kwait_block_with_deadline(reason, deadline);
-    0
+    match crate::kwait::kwait_block_with_deadline(reason, deadline) {
+        crate::kwait::KwaitBlockOutcome::DeadlineTableFull => {
+            err_to_u64(SyscallError::NoMem)
+        }
+        _ => 0,
+    }
 }
 
 pub(super) fn handler_set_exception_handler(regs: super::Registers) -> u64 {
@@ -624,6 +651,13 @@ fn poll_wait_reason(
             pipe_id: fd_entry.native_id().unwrap_or(0) as u16,
         });
     }
+    if fd_entry.is_pipe_write() {
+        if events & POLLOUT != 0 {
+            return Some(WaitReason::PipeWrite {
+                pipe_id: fd_entry.native_id().unwrap_or(0) as u16,
+            });
+        }
+    }
     if fd_entry.obj_type() == Some(crate::object::ObType::Socket) {
         let obj = crate::object::ob_lookup(fd_entry.object_id)?;
         let sid = obj.native_id as u32;
@@ -692,7 +726,7 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
                 rev |= POLLOUT;
             }
         } else if entry.is_pipe_read() {
-            let pipe_id = entry.native_id().unwrap_or(0) as u8;
+            let pipe_id = entry.native_id().unwrap_or(0) as u16;
             let ready = crate::object::pipe::pipe_peek_read_ready(pipe_id).unwrap_or(false);
             if ready && fd_entry.events & POLLIN != 0 {
                 rev |= POLLIN;
@@ -701,7 +735,13 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
                 rev |= POLLHUP;
             }
         } else if entry.is_pipe_write() {
-            if fd_entry.events & POLLOUT != 0 {
+            let pipe_id = entry.native_id().unwrap_or(0) as u16;
+            let read_closed = crate::object::pipe::pipe_peek_read_closed(pipe_id).unwrap_or(true);
+            if read_closed {
+                rev |= POLLERR;
+            } else if crate::object::pipe::pipe_peek_writable(pipe_id).unwrap_or(false)
+                && fd_entry.events & POLLOUT != 0
+            {
                 rev |= POLLOUT;
             }
         } else if entry.obj_type() == Some(crate::object::ObType::Filesystem)
@@ -749,11 +789,14 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
     // timeout), not an error. Single-fd polls also block on the object's own
     // wait reason so readiness wakes them early; multi-fd polls can only use
     // the timer (the caller re-evaluates readiness when it resumes).
+    let mut socket_write_wait = false;
     if ready_count == 0 && timeout > 0 {
         let reason = if nfds == 1 {
             let fd_entry = fds[0];
             if fd_entry.fd >= 0 {
                 let entry = current_handle_entry(fd_entry.fd as u8);
+                socket_write_wait = fd_entry.events & POLLOUT != 0
+                    && fd_entry.events & POLLIN == 0;
                 poll_wait_reason(entry, fd_entry.events)
             } else {
                 None
@@ -767,7 +810,45 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
             }
         };
         let deadline = crate::net::tcp::tcp_deadline_from_ms(timeout as u64);
-        let _armed = crate::kwait::kwait_block_with_deadline(reason, deadline);
+        if crate::kwait::kwait_block_with_deadline(reason, deadline)
+            == crate::kwait::KwaitBlockOutcome::DeadlineTableFull
+        {
+            return err_to_u64(SyscallError::NoMem);
+        }
+        // Close the poll check->block race for pipe readiness: if data/space/
+        // close arrived just before we parked, self-wake instead of waiting for
+        // the timeout.
+        match reason {
+            crate::kwait::WaitReason::PipeRead { pipe_id } => {
+                if matches!(
+                    crate::object::pipe::pipe_peek_read_ready(pipe_id),
+                    Some(true)
+                ) {
+                    crate::kwait::kwait_wake(&reason);
+                }
+            }
+            crate::kwait::WaitReason::PipeWrite { pipe_id } => {
+                if matches!(
+                    crate::object::pipe::pipe_peek_write_ready(pipe_id),
+                    Some(true)
+                ) {
+                    crate::kwait::kwait_wake(&reason);
+                }
+            }
+            crate::kwait::WaitReason::SocketRead { socket_id }
+            | crate::kwait::WaitReason::SocketConnect { socket_id }
+            | crate::kwait::WaitReason::SocketAccept { socket_id }
+            | crate::kwait::WaitReason::SocketWrite { socket_id } => {
+                let write_intent = socket_write_wait
+                    || matches!(reason, crate::kwait::WaitReason::SocketWrite { .. });
+                if crate::net::socket::socket_wait_needs_self_wake(
+                    socket_id, write_intent, reason,
+                ) {
+                    crate::kwait::kwait_wake(&reason);
+                }
+            }
+            _ => {}
+        }
     }
 
     ready_count

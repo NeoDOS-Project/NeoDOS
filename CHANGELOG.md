@@ -4,6 +4,123 @@
 
 ## Unreleased
 
+### Stabilization / security
+
+- **Process initialization contract.** Processes start `Initializing` with
+  private Ob objects only, are excluded from `\Process\<pid>` until final
+  token/argv/stdio/security-descriptor installation, and cannot be activated
+  through `ProcessActivate`/`ObWait` beforehand. Process operations enforce
+  handle access rights and current-DACL revalidation; creation/finalization
+  failures roll back every resource.
+- **Exactly-once Ob teardown and completion.** Scheduler-owned process/thread
+  references are released once at the quiescent completion point; repeated
+  kills, failed recycle retries, zombie reaping loops and premature completion
+  on `thread_count == 0` are fixed; retries preserve namespace/handles until
+  teardown succeeds.
+- **IRQ-safe KWait deadlines and atomic semaphores.** Deadline registry is a
+  fixed-size IRQ-safe table; timer sweeps use non-blocking `try_lock` with no
+  allocation/reinsertion; thread termination cancels deadlines. Semaphore
+  release/wait transfer permits atomically under the scheduler lock; sockets
+  recheck readiness after blocking to close check-before-block races.
+- **Residual #UD root cause.** Custom timer/syscall/user-return/AP/probe asm
+  entries now execute `cld`; compiler-builtins `memmove`/`memset` (`std`/`rep
+  stos`) could no longer corrupt the timer stack when interrupted with DF=1
+  (observed as Ring-0 `#UD rip=0x44b`).
+- **Panic/diagnostics hardening.** Lazy scheduler singleton uses `spin::Once`
+  and panic-safe snapshots; early exceptions avoid GS/scheduler lazy init;
+  stack walks validate known stack bounds; crash header/table reads are
+  validated; UART has a global emergency polling budget; panic classification
+  no longer guesses from stale RIP ranges.
+- **Framebuffer PAT / boot ELF validation.** 4 KiB PTE bit 7 is treated as PAT
+  (not huge), PAT is preserved across splits/updates, low framebuffer mappings
+  enforce writable; kernel ELF validation rejects non-executable/BSS entries,
+  overlapping/non-identity/W+X segments, and out-of-range load windows.
+- **Supervision hardening.** `libneodos::ob_terminate_and_reap` distinguishes
+  termination/wait/timeout; NeoInit/NeoShell/NeoLogon no longer respawn or log
+  off before confirmed stop, query session process count before logoff, and
+  report cleanup failures. NeoDev test validation now requires explicit
+  command/shell completion markers and all required guest probes; prompt or
+  shell startup no longer fabricates PASS, and DHCP failures return nonzero.
+
+### Stabilization follow-up (audit P0/P1)
+
+- **Huge-page PAT and paging hardening.** 2 MiB/1 GiB huge-leaf physical base
+  extraction masks PAT bit 12 (`entry_addr_2m`/`entry_addr_1g`); splits,
+  firmware RAM reservation and panic walks use the correct masks and reject
+  reserved bits. `create_address_space` rejects huge PDPT leaves, high
+  framebuffer verification requires WRITABLE, `protect_kernel_image` fails
+  closed if a split fails, and `set_pd_user_accessible` serializes, rejects
+  huge PDEs and performs remote TLB shootdown.
+- **Panic memory validation.** Firmware-reported RAM ranges are captured
+  lock-free and required before identity/diagnostic reads or page-table frame
+  dereferences, rejecting MMIO holes and kernel heap as stack memory. Panic
+  stack bounds use Kthread/IST/idle-stack ranges and fail closed otherwise;
+  UART emergency budget decrements atomically.
+- **TLB shootdown and SMP entry safety.** `tlb_shootdown` and
+  `call_function_async_wait` no longer force `sti`; shootdown waiters service
+  inbound shootdown slots inline, avoiding the SCHEDULER/USER_MEMORY_LOCK
+  IRQ inversion behind the residual SMP8 stall. Fixed SysV stack alignment in
+  timer/syscall/probe/user-entry stubs, added missing `cld` tails, per-CPU
+  probe cleanup and made `SERVICE_MANAGER` an IRQ-safe `IfMutex`.
+- **KWait capacity and explicit failure.** Deadline table capacity is tied to
+  `MAX_KTHREADS` (`1024`) plus legacy headroom; registration returns success
+  and a full table refuses to block finite waits, propagating `ENOMEM` from
+  `ObWait`/semaphore/sleep/poll/keyboard instead of parking without timeout.
+  Process waits reserve deadlines before activating a child, legacy entries
+  cannot wake generation-checked waiters, and IRP/APC wake paths clear stale
+  deadlines with IRQ-safe locking.
+- **Socket waitup races.** `socket_wait_reason` handles terminal/missing TCP
+  states and handshake transitions; post-block self-wake handles reason changes
+  (`SocketConnect -> SocketRead`), close/free (`Err`) and write waits in both
+  `ObWait` and `poll`; UDP delivery wakes readers, `socket_free` wakes every
+  freed socket/child, `socket_connect` propagates failure and closes wake
+  outside `SOCKET_MANAGER`.
+- **Transactional process/thread publication and query security.** Creator
+  handle/reference is reserved inside process finalization before namespace
+  publication with full rollback; thread creation creates one authoritative
+  Thread Ob with owner/DACL immediately before handle+Ready publication,
+  validates entry and distinct per-thread stack slices, and rolls back on
+  failure. Process/Thread queries require READ + live DACL and never report
+  reclaimed/terminated objects as Ready; ThreadPriority re-buckets Ready threads
+  and missing targets return errors.
+- **Namespace, image and session security.** User `ObCreate` rejects protected
+  namespace prefixes; process image loading enforces ancestor EXECUTE and
+  target READ|EXECUTE against VFS DACLs and fails closed when a non-root parent
+  disappears. Session logoff/lock accepts the session owner and destroyed
+  session ids remain fail-closed. Shell/NeoInit/NeoLogon retain unconfirmed
+  child handles with bounded/backoff cleanup (session logoff/drain cannot be
+  skipped), and `ob_terminate_and_reap` rejects timeout 0.
+
+### Final residual safety pass (P0/P1/P2)
+
+- **User stack ownership.** Per-process `UserStackTable` owns legacy and
+  arena stack regions with guards and generations, reserves before creation,
+  rolls back failed mappings, sanitizes/releases only after quiescent reaping,
+  and validates only active stacks in user-pointer checks.
+- **Page-table reclamation and install races.** `install_root` is serialized
+  with teardown; kernel/user map paths validate and roll back without
+  clobbering concurrent edits, retry rollback shootdowns, quarantine table
+  frames after unconfirmed shootdowns, and leaf mmap/heap frees clear PTEs under
+  `PAGE_TABLE_LOCK`. Added a lock-free page-table frame ownership registry for
+  panic validation.
+- **Session lifetime generations and timers.** Bound tokens carry monotonic
+  session generations validated across all authorization and process-spawn
+  paths; one-shot/periodic timers expose a consumable pending signal, unique
+  public ids, atomic consume-or-block waits, and IRQ-safe contention-retry
+  ticks. Kernel heap is reserved in the buddy allocator and live kernel stacks
+  are registered for panic reads; allocator stack creation no longer builds a
+  16 KiB temporary on a 16 KiB kernel stack.
+- **Scheduler indexes and introspection.** PIDs/TIDs are seeded and kept
+  authoritative across immediate kill, recycle, stale-slot replacement and id
+  reuse; `IdIndex` handles tombstone reuse and compaction, and tables are
+  bounded.
+- **Validation/readiness markers and NeoDev.** Required probe/suite markers are
+  emitted line-atomically; NeoDev strict campaigns emit one final verdict,
+  retain failed-attempt diagnostics, fail closed on cleanup/DHCP/exit errors,
+  and the readiness harness reports structured observation outcomes with
+  liveness heartbeats and respawn detection. Bumped userland binaries changed
+  by these fixes.
+
 ### Boot
 
 - **Boot ABI v2 con cabecera validada y marcador ELF (#1139).** Nuevo crate
@@ -23,9 +140,64 @@
   opcional con límite de 4096 bytes, rechazo seguro de no regulares, lectura
   acotada/asignación fallible y parser host-testeado en `libboot-abi` con
   fallback a defaults; el buffer del logo usa `try_reserve_exact`.
+- **Validación estricta de BootInfo/GOP/ELF.** `libboot-abi` rechaza punteros
+  `BootInfo` nulos/desalineados y cabeceras truncadas con errores propios, lee
+  el discriminante GOP crudo sin `ModeInfo::pixel_format()` (sin panic),
+  comprueba geometría/overflow/buffer del framebuffer y valida ELF64 x86-64
+  (cabecera, PHDR, `PT_LOAD`, entry); bootloader y kernel validan copias, BSS,
+  mapa de memoria y framebuffer antes de usarlos.
 
 ### Kernel
 
+- **KWait generations and ThreadJoin quiescence.** Each wait gets a unique
+  monotonic `wait_generation`; deadlines carry `(magic, tid, generation,
+  deadline)` so a stale timeout cannot wake a later wait that reuses the same
+  magic/tid. IRQ sweeps use `try_lock` and re-register on contention. ThreadJoin
+  and ChildExit complete only after the reaper confirms `execution_stopped`;
+  scheduler-owned completion objects are released with `ob_close_object`.
+- **Framebuffer mapping hardening.** UC- normalization preserves PCD/PWT/PAT
+  and A/D bits, split-leaf attributes are verified on the leaf, conflicting
+  aliases are rejected, failed rollback shootdowns quarantine the range, and
+  identity-range checks walk the active page tables.
+- **Panic path safety.** Panic diagnostics never lazily initialize the
+  scheduler, validate RSP/RBP/CR3/KPRCB/Kthread addresses through the active
+  mappings, skip crash-dump writes until the crash area is ready, and bound all
+  UART status polling.
+- **Splash hand-off races.** Display transitions use CAS so `Emergency` is
+  terminal, normal renderers revalidate readiness after taking the renderer
+  lock, and NeoInit uses checked BootSplash query/dismiss with accurate
+  early-exit, timeout, access-denied, unsupported and query-failure outcomes.
+  `tools/readiness-e2e` boots real images with custom `DefaultShell` overrides
+  for hand-off, early exit, never-dismissing fallback, spawn failure, no-GOP
+  and verbose boot.
+- **Pipeline concurrency and pipe semantics**: new additive
+  `ObSetInfoClass::ProcessActivate = 72` publishes a suspended child's initial
+  thread `Ready`, letting NeoShell activate all pipeline stages after setup so
+  >4 KiB payloads cannot deadlock against still-suspended readers. `sys_write`
+  now distinguishes a full pipe (`PipeWriteError::Full` -> `WaitReason::PipeWrite`
+  backpressure + `EAGAIN`) from a closed reader (`EPIPE`), wakes writers when a
+  reader frees space or closes, validates read buffers before consuming data,
+  fixes exact 4096-byte capacity, binds pipe slots to their owning object to
+  avoid late-destroy slot resets, and rolls back failed `ob_create(Pipe)`
+  output copies. `ObCreate(Process)` validates/copies argv before creation
+  (`EFAULT` on failure), validates inherited streams (`EBADF`), and tears down
+  suspended children/references on setup failure. `ObPipeInfo` reports real
+  refcounts.
+- **SMP1 network-lock preemption deadlock.** `ARP_CACHE` and the loopback
+  queue are now `PreemptMutex`es: `arp_tick`/netpump run preemptible with IF=1
+  while ARP/IPv4 RX inside `sys_yield` runs with IF=0 (`int 0x80`); a plain
+  spinlock allowed the holder to be descheduled and the single vCPU to spin
+  forever. The network-lock preemption test covers the ARP cache too.
+- **SMP1 kernel-worker starvation (netpump/asyncio/writeback).** The syscall
+  return path no longer defers a genuine Ring-0 kernel thread behind a Ready
+  Ring-3 fallback: on one vCPU, continuously yielding userland services kept
+  selecting Ring-3, starving `netpump` (`tcp_tick` payload flush/retransmit
+  timers), the async VFS worker and writeback. `tcptest`, `netcli`, `netsrv`
+  and `ASYNCTEST` now pass on SMP1. The explicit #355 idle hand-off remains
+  required for idle, and user threads interrupted in Ring 0 are still rejected.
+  `PreemptMutex` and `IrqMutex` guards now release the inner spin lock before
+  re-enabling preemption/interrupts; the old drop order could let a timer switch
+  out a kernel worker in the unlock window and leave a network/KWait lock locked.
 - **Framebuffer mapping lifecycle (#1141).** `configure_framebuffer` valida y
   planifica rangos bajos y >4 GiB antes de escribir tablas, rechaza ventanas de
   proceso/overflow, aplica UC- supervisor-only, propaga PDE/PDPT a raíces de
@@ -69,6 +241,17 @@
 
 ### Userland
 
+- **NeoShell pipeline activation/cleanup and unique pipes**: pipeline stages
+  are created with collision-free `\Pipe\p<pid>_<seq>_<idx>` names, all
+  activated via `ProcessActivate` before waiting, and partially spawned
+  pipelines terminate/reap created children and close pipe ends on any setup
+  failure. `libneodos` loops writes over partial/backpressure and retries
+  `EAGAIN` reads, exposes `ob_activate_process`, and adds `ProcessActivate`
+  to `ObSetInfoClass`. `cmdtest` (`WAITTEST`) now measures its own wait
+  durations with timeout bounds, handles splash active/inactive/unknown
+  honestly, and covers binary payloads <4 KiB/>4 KiB/64 KiB/1 MiB through
+  3-stage pipelines, slow consumers, early consumer exit (`EPIPE`), failed
+  child creation cleanup, and concurrent pipelines.
 - **Syscall register hardening (#1138)**: `libneodos` and `libneodos-nxl`
   wrappers explicitly write/zero all syscall argument registers (unused
   `RBX/RCX/RDX/R8/R9` and staging registers) before `int 0x80`; `sys_ob_wait`

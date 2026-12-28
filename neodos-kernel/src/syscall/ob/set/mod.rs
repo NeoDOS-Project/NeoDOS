@@ -57,6 +57,7 @@ pub fn set_class_handled(info_class: u32) -> bool {
 pub fn set_info_allows_empty_payload(info_class: u32) -> bool {
     info_class == ObSetInfoClass::FileDelete as u32
         || info_class == ObSetInfoClass::ProcessTerminate as u32
+        || info_class == ObSetInfoClass::ProcessActivate as u32
         || info_class == ObSetInfoClass::SetForegroundProcess as u32
         || info_class == ObSetInfoClass::DismissBootSplash as u32
         || info_class == ObSetInfoClass::SocketListen as u32
@@ -354,7 +355,8 @@ pub fn register_ob_set_tests() {
         for c in [
             0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
             22, 23, 24, 25, 26, 27, 28, 29, 33, 34, 35, 36, 37, 38, 39, 41, 42, 43, 44, 45,
-            46, 47, 49, 50, 51, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+            46, 47, 49, 50, 51, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
+            70, 71, 72,
         ] {
             test_true!(set_class_handled(c));
         }

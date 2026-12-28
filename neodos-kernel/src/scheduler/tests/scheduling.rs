@@ -144,6 +144,10 @@ pub fn register() {
     });
     test_case!("sched_activate_suspended_process_idempotent", {
         let mut sched = Scheduler::new();
+        let ep_slot = sched.alloc_eprocess_slot().unwrap();
+        let mut ep = Eprocess::new_ring3(2, 0, 2, "\\", 0x10000000, 0);
+        ep.state = crate::scheduler::types::ProcessState::Suspended;
+        sched.eprocesses[ep_slot] = Some(ep);
         add_test_thread(&mut sched, 3, 2, 0x400000, PRIORITY_NORMAL, ThreadState::Suspended);
 
         // First activation publishes the initial thread Ready.

@@ -28,6 +28,18 @@ use crate::redir;
 
 const LINE_BUF_SIZE: usize = 256;
 const ARGS_ADDR: u64 = 0x41F000;
+/// Maximum children one pipeline can create (`MAX_PIPELINE` pipes + 1 stage).
+/// The pending cleanup queue reserves exactly this capacity and external
+/// commands/pipelines are gated while any prior pending child exists.
+const MAX_CHILDREN: usize = MAX_PIPELINE + 1;
+const MAX_PENDING: usize = MAX_CHILDREN;
+
+#[derive(Clone, Copy)]
+struct PendingSlot {
+    fd: Option<u8>,
+    stop_confirmed: bool,
+}
+const EMPTY_PENDING: PendingSlot = PendingSlot { fd: None, stop_confirmed: false };
 
 // ── Public utilities (used by completion.rs) ─────
 
@@ -59,6 +71,12 @@ pub struct Shell {
     pending_len: usize,
     env: [EnvVar; MAX_ENV],
     env_count: usize,
+    pid: u32,
+    pipeline_seq: u64,
+    /// Children whose stop/close is not yet confirmed. Handles stay open (and
+    /// retried from idle/readline) until wait confirms quiescence and close
+    /// succeeds; never silently orphan a live child.
+    pending_fds: [PendingSlot; MAX_PENDING],
 }
 
 impl Shell {
@@ -67,6 +85,9 @@ impl Shell {
             line: [0; LINE_BUF_SIZE], pos: 0,
             pending: [0; LINE_BUF_SIZE], pending_len: 0,
             env: [EnvVar { key: [0;32], key_len:0, val:[0;128], val_len:0 }; MAX_ENV], env_count: 0,
+            pid: syscall::sys_getpid(),
+            pipeline_seq: 0,
+            pending_fds: [EMPTY_PENDING; MAX_PENDING],
         };
         let default_path = b"\\Programs";
         if let Ok(fd) = syscall::sys_cm_open_key(
@@ -92,6 +113,82 @@ impl Shell {
         }
         s.env_set(b"PATH", default_path);
         s
+    }
+
+    fn free_pending_slots(&self) -> usize {
+        self.pending_fds.iter().filter(|s| s.fd.is_none()).count()
+    }
+
+    /// Reserve cleanup capacity before creating/activating children. The
+    /// caller refuses to start a new external command/pipeline unless the
+    /// queue can hold every child it may create.
+    fn reserve_pending_capacity(&self, needed: usize) -> bool {
+        self.free_pending_slots() >= needed
+    }
+
+    /// Transfer ownership of an unconfirmed child handle into the persistent
+    /// queue. Capacity is reserved before creation; if it is ever exhausted
+    /// anyway, block and retry existing entries rather than dropping or closing
+    /// the live handle.
+    fn track_pending(&mut self, fd: u8) {
+        loop {
+            for slot in self.pending_fds.iter_mut() {
+                if slot.fd.is_none() {
+                    slot.fd = Some(fd);
+                    slot.stop_confirmed = false;
+                    return;
+                }
+            }
+            // Defensive backpressure: never lose ownership. Retry existing
+            // slots until one frees; report periodically.
+            self.retry_pending();
+            if self.reserve_pending_capacity(1) { continue; }
+            write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+            write_err(b"\r\n");
+            let _ = syscall::sys_sleep_ms(20);
+            let _ = syscall::sys_yield();
+        }
+    }
+
+    fn pending_count(&self) -> usize {
+        self.pending_fds.iter().filter(|s| s.fd.is_some()).count()
+    }
+
+    /// Retry pending stop/close once per slot. A slot distinguishes confirmed
+    /// execution stop (wait returned Ok) from close-pending so a dead child
+    /// with a failed close is not repeatedly terminated. Failures keep the
+    /// handle and slot until both wait and close are confirmed.
+    fn retry_pending(&mut self) {
+        for slot in self.pending_fds.iter_mut() {
+            let Some(fd) = slot.fd else { continue; };
+            if !slot.stop_confirmed {
+                if syscall::ob_terminate_and_reap(fd, 250).is_ok() {
+                    slot.stop_confirmed = true;
+                } else {
+                    continue;
+                }
+            }
+            if slot.stop_confirmed && syscall::sys_close(fd).is_ok() {
+                *slot = EMPTY_PENDING;
+            }
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending_count() > 0
+    }
+
+    /// Keep servicing pending children until all stop/close are confirmed.
+    /// Used by `/C` and startup-script paths so they never exit while a child
+    /// may still be alive (which would let the kernel close handles for us).
+    pub fn drain_pending(&mut self) {
+        while self.has_pending() {
+            self.retry_pending();
+            if self.has_pending() {
+                let _ = syscall::sys_sleep_ms(50);
+                let _ = syscall::sys_yield();
+            }
+        }
     }
 
     fn env_get(&self, key: &[u8]) -> Option<&[u8]> {
@@ -157,6 +254,9 @@ impl Shell {
             if b < 0 {
                 empty_loops += 1;
                 if empty_loops > max_empty { max_empty = empty_loops; }
+                if empty_loops % 4096 == 0 && self.has_pending() {
+                    self.retry_pending();
+                }
                 // Fase 5: yield to avoid starvation (minimal fix)
                 let _ = syscall::sys_yield();
                 // Fase 4: log only on thresholds to avoid flood
@@ -344,6 +444,12 @@ impl Shell {
         let mut pp = [0usize; MAX_PIPELINE];
         let np = pipeline::parse_pipeline(trimmed, &mut pp);
         if np > 0 {
+            self.retry_pending();
+            if self.has_pending() {
+                write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+                write_err(b"\r\n");
+                return;
+            }
             self.execute_pipeline(trimmed, &pp[..np]); return;
         }
         if trimmed.len() == 2 && trimmed[1] == b':' {
@@ -365,6 +471,16 @@ impl Shell {
         let fds = parsed.fds;
         let mut cu = [0u8; 32];
         let cul = { let n = cmd_slice.len().min(31); cu[..n].copy_from_slice(&cmd_slice[..n]); make_ascii_uppercase(&mut cu[..n]); n };
+        let is_builtin = matches!(&cu[..cul], b"CWD" | b"SET" | b"LOCALE" | b"LANG" | b"EXIT" | b"ECHO" | b"CALL" | b"VTDIAG");
+        if !is_builtin {
+            self.retry_pending();
+            if self.has_pending() || !self.reserve_pending_capacity(1) {
+                fds.close_all();
+                write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+                write_err(b"\r\n");
+                return;
+            }
+        }
         match &cu[..cul] {
             b"CWD" => { fds.close_all(); self.cmd_cwd(); }
             b"SET" => { fds.close_all(); self.cmd_set(trimmed); }
@@ -431,9 +547,21 @@ impl Shell {
                                 // NeoShell and that would make Ctrl+C kill the shell.
                                 let _ = syscall::sys_ob_set_info(fd, syscall::ob_set_info_class::SET_FOREGROUND, &[]);
                                 let wait_res = syscall::sys_ob_wait(fd);
-                                if wait_res.is_err() {
+                                let wait_ok = wait_res.is_ok();
+                                let mut close_now = wait_ok;
+                                if !wait_ok {
                                     write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
                                     write_err(b"\r\n");
+                                    // Never leave a live child orphaned after a
+                                    // wait failure: terminate and confirm stop
+                                    // before closing the handle.
+                                    match syscall::ob_terminate_and_reap(fd, 5_000) {
+                                        Ok(()) => { close_now = true; }
+                                        Err(_) => {
+                                            self.track_pending(fd);
+                                            close_now = false;
+                                        }
+                                    }
                                 } else if iscd {
                                     let mut rb = [0u8; 256];
                                     unsafe { core::ptr::copy_nonoverlapping(ARGS_ADDR as *const u8, rb.as_mut_ptr(), 256); }
@@ -456,10 +584,19 @@ impl Shell {
                                         if !committed { write_err(tr_id!(IDS_CD_NOT_FOUND).as_bytes()); write_err(b"\r\n"); }
                                     }
                                 }
-                                let _ = syscall::sys_close(fd);
+                                if close_now && syscall::sys_close(fd).is_err() {
+                                    self.track_pending(fd);
+                                    write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+                                    write_err(b"\r\n");
+                                }
                                 ok = true;
                             }
-                            Err(_) => {}
+                            Err(_) => {
+                                fds.close_all();
+                                write_err(b"\r\n");
+                                write_err(tr_id!(IDS_BAD_COMMAND).as_bytes());
+                                write_err(b"\r\n");
+                            }
                         }
                         break;
                     }
@@ -474,42 +611,28 @@ impl Shell {
 
     fn execute_pipeline(&mut self, line: &[u8], pp: &[usize]) {
         let nc = pp.len() + 1;
+        if !self.reserve_pending_capacity(nc) {
+            write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+            write_err(b"\r\n");
+            return;
+        }
         let mut rf = [0xFFu8; MAX_PIPELINE];
         let mut wf = [0xFFu8; MAX_PIPELINE];
         let mut cf = [0xFFu8; MAX_PIPELINE + 1];
         let mut spawned = 0usize;
+        self.pipeline_seq = self.pipeline_seq.wrapping_add(1);
+        let seq = self.pipeline_seq;
+        let pid = self.pid;
 
-        // Create all pipe pairs up front.
+        // Create all pipe pairs up front with names unique to this shell
+        // process and pipeline (concurrent shells/pipelines must not collide
+        // in the \Pipe namespace).
         let mut pipe_err = false;
         for i in 0..pp.len() {
             let mut fds = [0u64; 2];
-            let mut pn = [0u8; 16];
-            pn[..7].copy_from_slice(b"\\Pipe\\p");
-            let mut pos = 7usize;
-            let mut v = i as u64;
-            if v == 0 {
-                pn[pos] = b'0';
-                pos += 1;
-            } else {
-                let mut d = [0u8; 4];
-                let mut nd = 0usize;
-                while v > 0 && nd < 4 {
-                    d[nd] = b'0' + (v % 10) as u8;
-                    v /= 10;
-                    nd += 1;
-                }
-                if pos + nd >= 15 {
-                    pipe_err = true;
-                    break;
-                }
-                for di in (0..nd).rev() {
-                    pn[pos] = d[di];
-                    pos += 1;
-                }
-            }
-            pn[pos] = 0;
-            let ps = unsafe { core::str::from_utf8_unchecked(&pn[..pos]) };
-            if syscall::sys_ob_create(ps, 4, Some(&mut fds), 0).is_err() {
+            let mut name_buf = [0u8; 32];
+            let name = make_pipe_name(&mut name_buf, pid, seq, i as u64);
+            if syscall::sys_ob_create(name, 4, Some(&mut fds), 0).is_err() {
                 pipe_err = true;
                 break;
             }
@@ -643,30 +766,91 @@ impl Shell {
             }
         }
 
-        // Close every remaining parent pipe end before waiting so readers see
-        // EOF even on a partial spawn error.
+        // Close every remaining parent pipe end before activation/waiting so
+        // readers see EOF and writers see EPIPE even on a partial spawn error.
         for j in 0..pp.len() {
             if rf[j] != 0xFF { let _ = syscall::sys_close(rf[j]); rf[j] = 0xFF; }
             if wf[j] != 0xFF { let _ = syscall::sys_close(wf[j]); wf[j] = 0xFF; }
         }
 
-        // Wait for ALL spawned children (even after a mid-pipeline error) and
-        // close every child handle. A wait failure is reported, not ignored.
+        if err {
+            // Partial pipeline: terminate and reap already-created (still
+            // suspended) children so nothing is left orphaned or blocked.
+            let wait_failed = terminate_children(&mut cf, spawned);
+            for i in 0..spawned {
+                if cf[i] != 0xFF { self.track_pending(cf[i]); }
+            }
+            if wait_failed || self.has_pending() {
+                write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+                write_err(b"\r\n");
+            }
+            return;
+        }
+
+        // Every stage is fully set up (args, streams, handles). Publish all
+        // initial threads Ready before waiting so writers and readers run
+        // concurrently: waiting sequentially would deadlock any stage that
+        // fills its pipe while later stages are still Suspended.
+        let mut activate_failed = false;
+        for i in 0..spawned {
+            let fd = cf[i];
+            if fd == 0xFF { continue; }
+            if syscall::sys_ob_set_info(
+                fd,
+                syscall::ob_set_info_class::PROCESS_ACTIVATE,
+                &[],
+            )
+            .is_err()
+            {
+                activate_failed = true;
+                break;
+            }
+        }
+        if activate_failed {
+            write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+            write_err(b"\r\n");
+            let wait_failed = terminate_children(&mut cf, spawned);
+            for i in 0..spawned {
+                if cf[i] != 0xFF { self.track_pending(cf[i]); }
+            }
+            if wait_failed || self.has_pending() {
+                write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+                write_err(b"\r\n");
+            }
+            return;
+        }
+
+        // Wait for ALL spawned children and close every child handle. A wait
+        // failure is reported, not ignored.
         let mut wait_failed = false;
         for i in 0..spawned {
             let fd = cf[i];
             if fd == 0xFF { continue; }
             if syscall::sys_ob_wait(fd).is_err() {
                 wait_failed = true;
+                // A failed wait does not prove the child stopped: terminate
+                // and confirm within a bound before closing/forgetting it.
+                if syscall::ob_terminate_and_reap(fd, 5_000).is_err() {
+                    // Keep the handle pending (not 0xFF) so the failure is
+                    // visible and the child is not silently orphaned.
+                    continue;
+                }
             }
-            let _ = syscall::sys_close(fd);
-            cf[i] = 0xFF;
+            if syscall::sys_close(fd).is_err() {
+                wait_failed = true;
+            } else {
+                cf[i] = 0xFF;
+            }
         }
-        if wait_failed {
+        for i in 0..spawned {
+            if cf[i] != 0xFF {
+                self.track_pending(cf[i]);
+            }
+        }
+        if wait_failed || self.has_pending() {
             write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
             write_err(b"\r\n");
         }
-        let _ = err;
     }
 
     fn cmd_cwd(&self) {
@@ -693,7 +877,15 @@ impl Shell {
         }
     }
 
-    fn cmd_exit(&self) -> ! { syscall::sys_exit(0) }
+    fn cmd_exit(&mut self) {
+        self.retry_pending();
+        if self.has_pending() {
+            write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+            write_err(b"\r\n");
+            return;
+        }
+        syscall::sys_exit(0)
+    }
 
     /// `LOCALE` built-in — inspect and change the system locale at runtime.
     ///
@@ -792,7 +984,14 @@ impl Shell {
 
     pub fn run(&mut self) -> ! {
         // The interactive UI is ready: replace the boot splash with the console.
-        libneodos::console::dismiss_boot_splash();
+        match libneodos::console::try_dismiss_boot_splash() {
+            Ok(()) => write_str(b"[neoshell] ready dismiss=ok\r\n"),
+            Err(e) => {
+                write_str(b"[neoshell] ready dismiss=FAILED errno ");
+                write_u64((-e) as u64);
+                write_str(b"\r\n");
+            }
+        }
         let mut vb = [0u8; 128];
         let ver = if let Ok(fd) = syscall::sys_ob_open("\\Global\\Info\\Version", syscall::ob_access::READ) {
             let b = if let Ok(n) = syscall::sys_ob_query_info(fd, syscall::ObInfoClass::Version, &mut vb) {
@@ -835,6 +1034,9 @@ impl Shell {
         }
 
         loop {
+            if self.has_pending() {
+                self.retry_pending();
+            }
             if my_session >= 2 {
                 let path = core::str::from_utf8(&session_path[..session_path_len]).unwrap_or("");
                 let alive = match syscall::sys_ob_open(path, syscall::ob_access::READ) {
@@ -848,6 +1050,13 @@ impl Shell {
                     Err(_) => false,
                 };
                 if !alive {
+                    self.retry_pending();
+                    if self.has_pending() {
+                        write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+                        write_err(b"\r\n");
+                        let _ = syscall::sys_sleep_ms(100);
+                        continue;
+                    }
                     write_str(b"\r\nSesion finalizada.\r\n");
                     syscall::sys_exit(0);
                 }
@@ -868,6 +1077,62 @@ impl Shell {
 }
 
 // ── Internal utilities ──────────────────────────
+
+/// Build a collision-free pipe name `\Pipe\p<pid>_<seq>_<idx>`.
+fn make_pipe_name<'a>(out: &'a mut [u8; 32], pid: u32, seq: u64, idx: u64) -> &'a str {
+    const PREFIX: &[u8] = b"\\Pipe\\p";
+    let mut pos = 0usize;
+    for &b in PREFIX {
+        if pos < out.len() - 1 { out[pos] = b; pos += 1; }
+    }
+    let push_dec = |mut v: u64, out: &mut [u8; 32], pos: &mut usize, sep: u8| {
+        if sep != 0 && *pos < out.len() - 1 { out[*pos] = sep; *pos += 1; }
+        let mut digits = [0u8; 20];
+        let mut nd = 0usize;
+        loop {
+            digits[nd] = b'0' + (v % 10) as u8;
+            nd += 1;
+            v /= 10;
+            if v == 0 { break; }
+        }
+        while nd > 0 && *pos < out.len() - 1 {
+            nd -= 1;
+            out[*pos] = digits[nd];
+            *pos += 1;
+        }
+    };
+    push_dec(pid as u64, out, &mut pos, 0);
+    push_dec(seq, out, &mut pos, b'_');
+    push_dec(idx, out, &mut pos, b'_');
+    out[pos] = 0;
+    unsafe { core::str::from_utf8_unchecked(&out[..pos]) }
+}
+
+/// Terminate and reap created pipeline children after a setup failure.
+fn terminate_children(cf: &mut [u8; MAX_PIPELINE + 1], spawned: usize) -> bool {
+    let mut failed = false;
+    for i in 0..spawned {
+        let fd = cf[i];
+        if fd == 0xFF { continue; }
+        match syscall::ob_terminate_and_reap(fd, 5_000) {
+            Ok(()) => {
+                if syscall::sys_close(fd).is_err() {
+                    failed = true;
+                } else {
+                    cf[i] = 0xFF;
+                }
+            }
+            Err(_) => {
+                // Timeout/terminate/wait error is not success; keep the handle
+                // pending instead of pretending the child was accounted for.
+                failed = true;
+            }
+        }
+    }
+    // Return true when cleanup failed so callers report it (old contract used
+    // inverted `wait_failed`; maintain that meaning: true = error).
+    failed
+}
 
 fn after_first_token(s: &[u8]) -> &[u8] {
     let t = trim_ascii(s);

@@ -120,6 +120,9 @@ unsafe fn install_ist_stacks(tss: *mut TaskStateSegment, cpu: usize) {
     let df_top = df_base as u64 + IST_STACK_SIZE as u64;
     let nmi_top = nmi_base as u64 + IST_STACK_SIZE as u64;
     let mc_top = mc_base as u64 + IST_STACK_SIZE as u64;
+    let _ = crate::scheduler::stack::register_live_stack(df_base as u64, df_top);
+    let _ = crate::scheduler::stack::register_live_stack(nmi_base as u64, nmi_top);
+    let _ = crate::scheduler::stack::register_live_stack(mc_base as u64, mc_top);
     (*tss).interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = VirtAddr::new(df_top);
     (*tss).interrupt_stack_table[NMI_IST_INDEX as usize] = VirtAddr::new(nmi_top);
     (*tss).interrupt_stack_table[MACHINE_CHECK_IST_INDEX as usize] = VirtAddr::new(mc_top);
@@ -138,6 +141,18 @@ pub fn ist_stack_top(software_index: u16) -> u64 {
             TSS.interrupt_stack_table[software_index as usize].as_u64()
         }
     }
+}
+
+/// Base/top bounds of the current CPU's IST stack for a software index.
+pub fn ist_stack_bounds(software_index: u16) -> Option<(u64, u64)> {
+    if software_index > 2 {
+        return None;
+    }
+    let top = ist_stack_top(software_index);
+    if top < IST_STACK_SIZE as u64 {
+        return None;
+    }
+    Some((top - IST_STACK_SIZE as u64, top))
 }
 
 pub fn init() {

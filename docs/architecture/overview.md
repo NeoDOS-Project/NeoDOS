@@ -157,9 +157,10 @@ Remaining fields:
 - `fs_image_addr: u64` / `fs_image_size: u64` — RAM disk buffer location
 - `acpi_rsdp_addr: u64` — ACPI RSDP (0 if not found)
 
-`rust_start` validates magic, boot ABI version and `struct_size` from the raw
-header before creating a `&BootInfo` or reading any other field; an incompatible
-layout is rejected with a distinct LED code, raw serial diagnostic and halt. A
+`rust_start` rejects null/misaligned pointers and validates magic, boot ABI
+version and `struct_size` from the raw header before creating a `&BootInfo` or
+reading any other field; an incompatible layout is rejected with a distinct LED
+code, raw serial diagnostic and halt. A
 release-version mismatch is only logged as a warning. The bootloader also
 validates the kernel's required `.neodos.boot` marker (`magic = "NDOSABI\0"`,
 ABI version, struct size) from the ELF section table before jumping, so an old
