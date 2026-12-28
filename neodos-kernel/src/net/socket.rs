@@ -288,6 +288,28 @@ pub fn socket_alloc(socket_type: SocketType) -> Option<u32> {
     SOCKET_MANAGER.lock().alloc_socket(socket_type)
 }
 
+/// If `socket_id` still sits in its listener's accept backlog, detach and
+/// free it (including its TCP connection). Returns true when handled so caller
+/// does not treat a never-accepted child as a live user socket.
+pub fn detach_backlog_child(socket_id: u32) -> bool {
+    let detached = {
+        let mut mgr = SOCKET_MANAGER.lock();
+        let Some(lid) = mgr.get_socket(socket_id).and_then(|s| s.listener_id) else {
+            return false;
+        };
+        let Some(l) = mgr.get_socket_mut(lid) else {
+            return false;
+        };
+        let before = l.accept_backlog.len();
+        l.accept_backlog.retain(|&x| x != socket_id);
+        l.accept_backlog.len() != before
+    };
+    if detached {
+        socket_free(socket_id);
+    }
+    detached
+}
+
 /// Abort blocked waits for a destroyed socket with a staged error result
 /// (never synthesize success). Uses the deferred ring when SCHEDULER is held.
 fn abort_socket_all(socket_id: u32, result: u64) {
@@ -1162,7 +1184,43 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
         }
         out
     };
-    let Some(hit) = hit else { return };
+    let Some(hit) = hit else {
+        // Socket already destroyed: still deliver ACK/FIN/RST to its orphan
+        // TCP connection so FIN/close completes and the slot is reaped.
+        if is_pure_syn {
+            return;
+        }
+        let orphan_tcp = {
+            let tcp = crate::net::tcp::TCP.lock();
+            tcp.connections.iter().flatten()
+                .find(|c| {
+                    c.reap_pending
+                        && c.local.port == dst_port
+                        && c.remote.port == src_port
+                        && c.remote.ip == src_ip
+                        && (c.local.ip == dst_ip || c.local.ip.is_unspecified())
+                })
+                .map(|c| c.id)
+        };
+        let Some(tcp_id) = orphan_tcp else { return };
+        if flags & crate::net::tcp::TCP_FLAG_RST != 0 {
+            crate::net::tcp::tcp_handle_reset(tcp_id);
+            crate::net::tcp::tcp_reap_orphans();
+            return;
+        }
+        if flags & crate::net::tcp::TCP_FLAG_ACK != 0 {
+            crate::net::tcp::tcp_handle_ack_orphan(tcp_id, seq, ack, window);
+        }
+        if flags & crate::net::tcp::TCP_FLAG_FIN != 0 {
+            crate::net::tcp::tcp_handle_fin(
+                tcp_id,
+                seq.wrapping_add(payload.len() as u32),
+                src_ip, dst_ip, src_port, dst_port,
+            );
+            crate::net::tcp::tcp_reap_orphans();
+        }
+        return;
+    };
     if is_pure_syn {
         // The listener stays in `Listen`; a distinct socket is created for the
         // incoming connection and queued for `accept`.

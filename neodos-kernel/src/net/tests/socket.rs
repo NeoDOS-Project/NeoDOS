@@ -400,6 +400,8 @@ pub fn register() {
             let mut tcp = TCP.lock();
             let c = tcp.get_connection_mut(tcp_id).unwrap();
             c.state = TcpState::SynReceived;
+            c.send_base = 2000;
+            c.send_seq = 2001;
         }
         {
             let mut mgr = SOCKET_MANAGER.lock();
@@ -459,6 +461,76 @@ pub fn register() {
         test_true!(TCP.lock().get_connection(tcp_id).unwrap().send_buf.is_empty());
         socket_free(sid);
         test_eq!(tcp_get_state(tcp_id), None);
+    });
+
+    test_case!("tcp_retry_exhaustion_removes_backlog_child", {
+        let listener = SOCKET_MANAGER.lock().alloc_socket(SocketType::Tcp).unwrap();
+        test_true!(socket_listen(listener));
+        let child = SOCKET_MANAGER.lock().alloc_socket(SocketType::Tcp).unwrap();
+        let tcp_id = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(child, tcp_id);
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::SynReceived;
+            c.send_base = 2000;
+            c.send_seq = 2001;
+            c.last_tx_tsc = 0;
+            c.retries = crate::net::tcp::TCP_MAX_RETRIES;
+        }
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            mgr.get_socket_mut(child).unwrap().listener_id = Some(listener);
+            mgr.get_socket_mut(listener).unwrap().accept_backlog.push(child);
+        }
+        tcp_tick();
+        let mgr = SOCKET_MANAGER.lock();
+        test_true!(mgr.get_socket(child).is_none());
+        test_true!(mgr.get_socket(listener).unwrap().accept_backlog.is_empty());
+        drop(mgr);
+        test_eq!(tcp_get_state(tcp_id), None);
+        socket_free(listener);
+    });
+
+    test_case!("tcp_orphan_ack_reaps_finwait2_immediately", {
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tcp_id = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tcp_id);
+        let local = SocketAddrV4::new(Ipv4Addr::localhost(), 40173);
+        let remote = SocketAddrV4::new(Ipv4Addr::localhost(), 50173);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid).unwrap();
+            s.direction = SocketDirection::Connected;
+            s.local = local;
+            s.remote = remote;
+        }
+        let fin_seq;
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::Established;
+            c.local = local;
+            c.remote = remote;
+            c.send_base = 100;
+            c.send_seq = 100;
+            c.recv_seq = 500;
+        }
+        socket_free(sid);
+        {
+            let tcp = TCP.lock();
+            let c = tcp.get_connection(tcp_id).unwrap();
+            test_eq!(c.state, TcpState::FinWait1);
+            test_true!(c.reap_pending);
+            fin_seq = c.send_seq;
+        }
+        let ack = crate::net::tcp::build_tcp_segment(
+            remote.ip.0, local.ip.0, remote.port, local.port,
+            500, fin_seq, crate::net::tcp::TCP_FLAG_ACK, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(remote.ip, local.ip, &ack);
+        test_eq!(tcp_get_state(tcp_id), None);
+        super::super::loopback::loopback_pump();
     });
 
     test_case!("socket_free_defers_abort_under_scheduler_lock", {

@@ -499,7 +499,14 @@ pub fn register() {
             c.retries = super::super::tcp::TCP_MAX_RETRIES;
         }
         tcp_tick();
-        test_eq!(tcp_get_state(srv_tcp), Some(TcpState::Closed));
+        // A half-open child that never reached accept is detached/freed so it
+        // cannot occupy the backlog forever.
+        test_eq!(tcp_get_state(srv_tcp), None);
+        {
+            let mgr = SOCKET_MANAGER.lock();
+            test_true!(mgr.get_socket(pending_sock).is_none());
+            test_true!(mgr.get_socket(srv_sock).unwrap().accept_backlog.is_empty());
+        }
 
         SOCKET_MANAGER.lock().free_socket(srv_sock);
         tcp_free_connection(srv_tcp);
