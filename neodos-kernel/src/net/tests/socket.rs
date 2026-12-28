@@ -561,8 +561,10 @@ pub fn register() {
         let seg = crate::net::tcp::build_tcp_segment(
             remote.ip.0, local.ip.0, remote.port, local.port,
             500, fin_seq,
-            crate::net::tcp::TCP_FLAG_ACK | crate::net::tcp::TCP_FLAG_FIN,
-            65535, &[],
+            crate::net::tcp::TCP_FLAG_ACK
+                | crate::net::tcp::TCP_FLAG_PSH
+                | crate::net::tcp::TCP_FLAG_FIN,
+            65535, b"x",
         );
         crate::net::socket::tcp_dispatch(remote.ip, local.ip, &seg);
         test_eq!(tcp_get_state(tcp_id), None);
@@ -590,6 +592,34 @@ pub fn register() {
             500, 100, crate::net::tcp::TCP_FLAG_FIN, 65535, &[],
         );
         crate::net::socket::tcp_dispatch(remote.ip, local.ip, &seg);
+        test_eq!(tcp_get_state(tcp_id), None);
+        super::super::loopback::loopback_pump();
+    });
+
+    test_case!("tcp_close_synreceived_releases_tcp_slot_immediately", {
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tcp_id = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tcp_id);
+        let local = SocketAddrV4::new(Ipv4Addr::localhost(), 40176);
+        let remote = SocketAddrV4::new(Ipv4Addr::localhost(), 50176);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid).unwrap();
+            s.direction = SocketDirection::Connecting;
+            s.local = local;
+            s.remote = remote;
+        }
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::SynReceived;
+            c.local = local;
+            c.remote = remote;
+            c.recv_seq = 500;
+            c.send_base = 2000;
+            c.send_seq = 2001;
+        }
+        socket_free(sid);
         test_eq!(tcp_get_state(tcp_id), None);
         super::super::loopback::loopback_pump();
     });

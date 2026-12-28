@@ -1211,6 +1211,9 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
         if flags & crate::net::tcp::TCP_FLAG_ACK != 0 {
             crate::net::tcp::tcp_handle_ack_orphan(tcp_id, seq, ack, window);
         }
+        if !payload.is_empty() {
+            crate::net::tcp::tcp_orphan_consume_data(tcp_id, seq, payload.len());
+        }
         if flags & crate::net::tcp::TCP_FLAG_FIN != 0 {
             crate::net::tcp::tcp_handle_fin(
                 tcp_id,

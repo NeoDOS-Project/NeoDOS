@@ -636,10 +636,21 @@ pub fn tcp_close(id: u32) {
                 }
                 TcpState::SynReceived => {
                     conn.state = TcpState::Closed;
+                    conn.send_buf.clear();
+                    conn.send_base = conn.send_seq;
                     conn.fin_pending = false;
+                    conn.ack_pending = false;
                     CloseOp::RstNow(
                         conn.local, conn.remote, conn.send_seq, conn.recv_seq,
                     )
+                }
+                TcpState::SynSent | TcpState::Listen => {
+                    conn.state = TcpState::Closed;
+                    conn.send_buf.clear();
+                    conn.send_base = conn.send_seq;
+                    conn.fin_pending = false;
+                    conn.ack_pending = false;
+                    CloseOp::None
                 }
                 _ => {
                     conn.state = TcpState::Closed;
@@ -1436,6 +1447,35 @@ pub fn tcp_handle_ack_orphan(
     }
     // Reaping is deferred to the caller after it processes any FIN carried in
     // the same segment (ACK|FIN must not free the connection before its FIN).
+}
+
+/// Advance an orphan's receive sequence for in-order payload and ACK it so a
+/// FIN carried in the same segment can be consumed afterwards.
+pub fn tcp_orphan_consume_data(tcp_id: u32, seq: u32, len: usize) {
+    let reply = {
+        let mut tcp = TCP.lock();
+        let Some(conn) = tcp.get_connection_mut(tcp_id) else { return };
+        if !conn.reap_pending {
+            return;
+        }
+        if seq == conn.recv_seq {
+            conn.recv_seq = conn.recv_seq.wrapping_add(len as u32);
+        }
+        (conn.local, conn.remote, conn.send_seq, conn.recv_seq, conn.window)
+    };
+    let (local, remote, send_seq, recv_seq, window) = reply;
+    let nic = tcp_nic_for(tcp_id);
+    let src_ip = resolve_src_ip(remote.ip, local.ip, nic);
+    if src_ip.is_unspecified() {
+        return;
+    }
+    if let Some(dst_mac) = tcp_mac_for(remote.ip, nic) {
+        let _ = send_tcp_segment(
+            dst_mac, src_ip.0, remote.ip.0,
+            local.port, remote.port, send_seq, recv_seq,
+            TCP_FLAG_ACK, window, &[], nic,
+        );
+    }
 }
 
 /// Reap any orphan connections whose FIN/close completed.
