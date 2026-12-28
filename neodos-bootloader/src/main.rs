@@ -517,6 +517,10 @@ fn load_elf(data: &[u8]) -> Result<u64, ()> {
         log::error!("[!] No PT_LOAD segments in ELF");
         return Err(());
     }
+    if let Err(e) = libboot_abi::validate_kernel_load_range(min_vaddr, max_end) {
+        log::error!("[!] Kernel load range rejected: {:?}", e);
+        return Err(());
+    }
 
     // Allocate pages covering the entire kernel range via UEFI boot services.
     // This guarantees the pages are mapped in UEFI page tables and won't fault.

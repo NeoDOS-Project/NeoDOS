@@ -204,6 +204,7 @@ core::arch::global_asm!(
 
     ".code64",
     "ap_lm64_entry:",
+    "cld",
     // Marker 'L' for LM64
     "mov dx, 0x3F8",
     "mov al, 0x4C",

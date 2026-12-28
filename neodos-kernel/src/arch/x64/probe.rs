@@ -35,6 +35,7 @@ pub static PROBE_LAST_ERROR: AtomicU64 = AtomicU64::new(0);
 core::arch::global_asm!(
     ".global nem_probe_read_u8",
     "nem_probe_read_u8:",              // rdi = ptr; returns i64 (>=0 ok, -1 fault)
+    "  cld",
     "  mov [rip + PROBE_SAVED_RSP], rsp",
     "  lea rax, [rip + nem_probe_read_u8_recover]",
     "  mov [rip + PROBE_RECOVER], rax",
@@ -50,6 +51,7 @@ core::arch::global_asm!(
     "  ret",
     ".global nem_probe_exec",
     "nem_probe_exec:",                 // rdi = fn ptr; returns 0 if it returned, -1 on fault
+    "  cld",
     "  mov [rip + PROBE_SAVED_RSP], rsp",
     "  lea rax, [rip + nem_probe_exec_recover]",
     "  mov [rip + PROBE_RECOVER], rax",

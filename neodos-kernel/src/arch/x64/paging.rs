@@ -1338,13 +1338,14 @@ const PTE_HUGE_ADDR_MASK: u64 = vmm::PTE_ADDR_MASK & !PTE_PAT_HUGE;
 /// and 2 MiB pages without touching the PAT MSR.
 #[inline]
 fn uc_huge_flags(raw: u64) -> u64 {
-    (raw | vmm::PTE_PCD) & !vmm::PTE_PWT & !PTE_PAT_HUGE
+    (raw | vmm::PTE_PCD | vmm::PTE_WRITABLE) & !vmm::PTE_PWT & !PTE_PAT_HUGE
 }
 
-/// Normalize a 4 KiB PTE to UC- (PCD=1, PWT=0, PAT=0), preserving A/D.
+/// Normalize a 4 KiB PTE to UC- (PCD=1, PWT=0, PAT=0), preserving A/D and
+/// ensuring the framebuffer is writable.
 #[inline]
 fn uc_4k_flags(raw: u64) -> u64 {
-    (raw | vmm::PTE_PCD) & !vmm::PTE_PWT & !PTE_PAT_4K
+    (raw | vmm::PTE_PCD | vmm::PTE_WRITABLE) & !vmm::PTE_PWT & !PTE_PAT_4K
 }
 
 /// Page flags for high (>4 GiB) framebuffer identity pages: UC-.
@@ -1592,9 +1593,10 @@ pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) -> bool {
                         let va = page_addr + leaf * PAGE_4K;
                         let pte_ptr = (pt + leaf * 8) as *mut u64;
                         let pte = core::ptr::read_volatile(pte_ptr);
+                        // In a 4 KiB PTE bit 7 is PAT, not PS/HUGE; a valid
+                        // PAT=1 leaf is accepted and normalized by uc_4k_flags.
                         if pte & vmm::PTE_PRESENT == 0
                             || pte & vmm::PTE_USER != 0
-                            || pte & vmm::PTE_HUGE != 0
                             || pte & vmm::PTE_ADDR_MASK != va
                         {
                             return false;
@@ -1838,6 +1840,7 @@ fn framebuffer_mapping_verified_plan(plan: &FbMappingPlan) -> bool {
                     || pde & vmm::PTE_PCD == 0
                     || pde & vmm::PTE_PWT != 0
                     || pde & PTE_PAT_HUGE != 0
+                    || pde & vmm::PTE_WRITABLE == 0
                 {
                     return false;
                 }
@@ -1854,11 +1857,11 @@ fn framebuffer_mapping_verified_plan(plan: &FbMappingPlan) -> bool {
                     let pte = unsafe { core::ptr::read_volatile((pt + leaf * 8) as *const u64) };
                     if pte & vmm::PTE_PRESENT == 0
                         || pte & vmm::PTE_USER != 0
-                        || pte & vmm::PTE_HUGE != 0
                         || pte & vmm::PTE_ADDR_MASK != va
                         || pte & vmm::PTE_PCD == 0
                         || pte & vmm::PTE_PWT != 0
                         || pte & PTE_PAT_4K != 0
+                        || pte & vmm::PTE_WRITABLE == 0
                     {
                         return false;
                     }
@@ -1979,6 +1982,7 @@ pub fn safe_read_u64(addr: u64) -> Option<u64> {
 fn identity_table_readable(phys: u64) -> bool {
     phys >= 0x1000
         && phys < 0x1_0000_0000
+        && phys & (PAGE_4K - 1) == 0
         && !vmm::is_private_2mb_page(phys & !(HUGE_PAGE_SIZE - 1))
 }
 
@@ -2038,9 +2042,9 @@ fn active_identity_supervisor_page(root: u64, va: u64) -> bool {
         Some(e) => e,
         None => return false,
     };
+    // Bit 7 is PAT in a 4 KiB PTE, not a huge-page flag.
     pte & vmm::PTE_PRESENT != 0
         && pte & vmm::PTE_USER == 0
-        && pte & vmm::PTE_HUGE == 0
         && (pte & vmm::PTE_ADDR_MASK) == va
 }
 
@@ -2547,12 +2551,13 @@ fn split_private_2mb_page(addr2m: u64) -> Result<(), ()> {
         if addr2m == 0 {
             let huge_base = vmm::entry_addr(pde);
             let huge_flags = pde & !vmm::PTE_ADDR_MASK;
+            let pat_4k = if pde & PTE_PAT_HUGE != 0 { PTE_PAT_4K } else { 0 };
             for i in 0..512u64 {
                 let leaf_phys = huge_base + i * PAGE_4K;
                 // Identity leaves stay supervisor-only; user leaves are installed
                 // explicitly by map_user_page_active with W^X permissions.
                 let leaf_flags = (huge_flags & !(vmm::PTE_HUGE | PTE_USER | PTE_SW_OWNED | PTE_SW_SHARED))
-                    | PTE_PRESENT;
+                    | PTE_PRESENT | pat_4k;
                 unsafe { vmm::write_raw(pt, i as usize, vmm::make_entry(leaf_phys, leaf_flags)); }
             }
         }
@@ -2601,11 +2606,12 @@ fn split_kernel_2mb_page(addr2m: u64) -> Result<(), ()> {
 
     let huge_base = vmm::entry_addr(pde);
     let huge_flags = pde & !vmm::PTE_ADDR_MASK;
+    let pat_4k = if pde & PTE_PAT_HUGE != 0 { PTE_PAT_4K } else { 0 };
     let pt = vmm::alloc_zero_table().ok_or(())?;
     for i in 0..512u64 {
         let leaf_phys = huge_base + i * PAGE_4K;
         let leaf_flags = (huge_flags & !(vmm::PTE_HUGE | PTE_USER | PTE_SW_OWNED | PTE_SW_SHARED))
-            | PTE_PRESENT;
+            | PTE_PRESENT | pat_4k;
         unsafe { vmm::write_raw(pt, i as usize, vmm::make_entry(leaf_phys, leaf_flags)); }
     }
     let new_flags = (pde & !(vmm::PTE_ADDR_MASK | vmm::PTE_HUGE | PTE_USER))

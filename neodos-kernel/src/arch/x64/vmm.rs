@@ -33,7 +33,12 @@ pub const PTE_WRITABLE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;
 pub const PTE_PWT: u64 = 1 << 3;
 pub const PTE_PCD: u64 = 1 << 4;
+/// Bit 7: PS (huge page) in PDE/PD, but PAT index bit in a 4 KiB PTE.
 pub const PTE_HUGE: u64 = 1 << 7;
+/// Explicit alias for bit 7 when used as the 4 KiB PAT index.
+pub const PTE_PAT_4K: u64 = 1 << 7;
+/// PAT index bit in 2 MiB/1 GiB huge PDEs/PDPTEs.
+pub const PTE_PAT_HUGE: u64 = 1 << 12;
 pub const PTE_GLOBAL: u64 = 1 << 8;
 /// Software bit: the leaf physical frame is owned by the address space.
 pub const PTE_SW_OWNED: u64 = 1 << 9;
@@ -286,10 +291,11 @@ pub fn map_user_leaf_in_root(root: u64, virt: u64, phys: u64, flags: u64) -> Res
         // map in a user range.
         let huge_base = entry_addr(pde);
         let huge_flags = pde & !(PTE_HUGE | PTE_ADDR_MASK);
+        let pat_4k = if pde & PTE_PAT_HUGE != 0 { PTE_PAT_4K } else { 0 };
         let pt_new = alloc_zero_table().ok_or(())?;
         for i in 0..512u64 {
             let leaf_phys = huge_base + i * PAGE_4K;
-            let leaf_flags = huge_flags & !(PTE_USER | PTE_SW_OWNED | PTE_SW_SHARED);
+            let leaf_flags = (huge_flags & !(PTE_USER | PTE_SW_OWNED | PTE_SW_SHARED)) | pat_4k;
             unsafe {
                 write_raw(pt_new, i as usize, make_entry(leaf_phys, leaf_flags | PTE_PRESENT));
             }
@@ -340,7 +346,7 @@ pub fn update_leaf_flags_in_root(root: u64, virt: u64, flags: u64) -> bool {
     }
     entry.set_addr(
         PhysAddr::new(entry_addr(raw)),
-        PageTableFlags::from_bits_truncate(flags & (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_GLOBAL | PTE_NX))
+        PageTableFlags::from_bits_truncate(flags & (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_PAT_4K | PTE_GLOBAL | PTE_NX))
             | PageTableFlags::from_bits_truncate(raw & (PTE_SW_OWNED | PTE_SW_SHARED)),
     );
     if root == active_root() {

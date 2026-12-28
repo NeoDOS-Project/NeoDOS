@@ -105,7 +105,11 @@ impl FramebufferInfo {
     /// True when the surface is a supported 32-bpp layout whose complete
     /// stride × height × 4-byte buffer fits inside `size` (#1024).
     pub fn is_valid(&self) -> bool {
-        if self.base_address == 0 || self.width == 0 || self.height == 0 {
+        if self.base_address == 0
+            || self.base_address & 3 != 0
+            || self.width == 0
+            || self.height == 0
+        {
             return false;
         }
         if self.bpp != 32 || (self.format != FB_FORMAT_RGB && self.format != FB_FORMAT_BGR) {
@@ -370,6 +374,7 @@ pub enum FramebufferError {
     SizeOverflow,
     AddressOverflow,
     NullBase,
+    MisalignedBase,
     BufferTooSmall { needed: usize, available: usize },
 }
 
@@ -468,6 +473,9 @@ pub fn validate_gop_buffer(
 ) -> Result<(), FramebufferError> {
     if base_address == 0 {
         return Err(FramebufferError::NullBase);
+    }
+    if base_address & 3 != 0 {
+        return Err(FramebufferError::MisalignedBase);
     }
     let needed_u64 =
         u64::try_from(mode.needed_bytes).map_err(|_| FramebufferError::SizeOverflow)?;
@@ -568,6 +576,15 @@ pub enum MarkerError {
     SegmentOverflow { index: usize },
     SegmentMisaligned { index: usize },
     EntryOutOfBounds,
+    EntryNotExecutable,
+    EntryNotFileBacked,
+    SegmentsOverlap { first: usize, second: usize },
+    SegmentNotIdentity { index: usize },
+    InvalidSegment { index: usize },
+    InvalidSegmentFlags { index: usize, flags: u32 },
+    InvalidElfType { found: u16 },
+    LoadRangeOutOfBounds,
+    TooManyProgramHeaders { found: u16 },
     MissingMarker,
     InvalidMarkerSize { found: usize },
     BadMagic,
@@ -587,6 +604,12 @@ pub const ELF64_EHDR_SIZE: usize = 64;
 pub const ELF64_PHDR_SIZE: usize = 56;
 /// ELF program header type for loadable segments.
 pub const PT_LOAD: u32 = 1;
+/// ELF executable image type (`ET_EXEC`).
+pub const ELF_TYPE_EXEC: u16 = 2;
+/// Kernel load-range bounds enforced before UEFI allocation.
+pub const KERNEL_LOAD_MIN: u64 = 0x10_0000;
+pub const KERNEL_LOAD_MAX: u64 = 0x1_0000_0000;
+const ELF64_MAX_PROGRAM_HEADERS: u16 = 256;
 
 fn read_u16_le(data: &[u8], off: usize) -> Option<u16> {
     let end = off.checked_add(2)?;
@@ -633,6 +656,10 @@ fn parse_elf_header(elf: &[u8]) -> Result<ElfHeaderInfo, MarkerError> {
     let machine = read_u16_le(elf, 18).ok_or(MarkerError::InvalidElf)?;
     if machine != ELF_MACHINE_X86_64 {
         return Err(MarkerError::UnsupportedMachine { found: machine });
+    }
+    let elf_type = read_u16_le(elf, 16).ok_or(MarkerError::InvalidElf)?;
+    if elf_type != ELF_TYPE_EXEC {
+        return Err(MarkerError::InvalidElfType { found: elf_type });
     }
     Ok(ElfHeaderInfo {
         entry: read_u64_le(elf, 24).ok_or(MarkerError::InvalidElf)?,
@@ -685,6 +712,16 @@ fn read_load_segment(
     let memsz = read_u64_le(ph, 40).ok_or(MarkerError::InvalidProgramHeaderTable)?;
     let align = read_u64_le(ph, 48).ok_or(MarkerError::InvalidProgramHeaderTable)?;
 
+    if memsz == 0 {
+        return Err(MarkerError::InvalidSegment { index });
+    }
+    if flags & !0x7 != 0 {
+        return Err(MarkerError::InvalidSegmentFlags { index, flags });
+    }
+    if flags & 0x3 == 0x3 {
+        // No writable+executable kernel segment (W^X).
+        return Err(MarkerError::InvalidSegmentFlags { index, flags });
+    }
     if filesz > memsz {
         return Err(MarkerError::SegmentOutOfBounds { index });
     }
@@ -697,6 +734,9 @@ fn read_load_segment(
     }
     if vaddr.checked_add(memsz).is_none() {
         return Err(MarkerError::SegmentOverflow { index });
+    }
+    if paddr != vaddr {
+        return Err(MarkerError::SegmentNotIdentity { index });
     }
     if align > 1 {
         if !align.is_power_of_two() {
@@ -756,6 +796,9 @@ impl<'a> KernelElf<'a> {
         if table_end > data.len() {
             return Err(MarkerError::InvalidProgramHeaderTable);
         }
+        if header.ph_count > ELF64_MAX_PROGRAM_HEADERS {
+            return Err(MarkerError::TooManyProgramHeaders { found: header.ph_count });
+        }
         let ph_count = header.ph_count as usize;
         let mut entry_in_load = false;
         for index in 0..ph_count {
@@ -764,7 +807,33 @@ impl<'a> KernelElf<'a> {
                     .vaddr
                     .checked_add(segment.memsz)
                     .ok_or(MarkerError::SegmentOverflow { index })?;
+                let file_backed_end = segment
+                    .vaddr
+                    .checked_add(segment.filesz)
+                    .ok_or(MarkerError::SegmentOverflow { index })?;
+                // Reject overlapping PT_LOAD segments (pairwise against all
+                // earlier segments, bounded by the ph_count cap above).
+                for prev_index in 0..index {
+                    if let Some(prev) = read_load_segment(data, ph_offset, ph_size, prev_index)? {
+                        let prev_end = prev
+                            .vaddr
+                            .checked_add(prev.memsz)
+                            .ok_or(MarkerError::SegmentOverflow { index: prev_index })?;
+                        if segment.vaddr < prev_end && prev.vaddr < end {
+                            return Err(MarkerError::SegmentsOverlap {
+                                first: prev_index,
+                                second: index,
+                            });
+                        }
+                    }
+                }
                 if header.entry >= segment.vaddr && header.entry < end {
+                    if segment.flags & 0x1 == 0 {
+                        return Err(MarkerError::EntryNotExecutable);
+                    }
+                    if header.entry >= file_backed_end {
+                        return Err(MarkerError::EntryNotFileBacked);
+                    }
                     entry_in_load = true;
                 }
             }
@@ -796,6 +865,21 @@ impl<'a> KernelElf<'a> {
             count: self.ph_count,
         }
     }
+}
+
+/// Validate the fixed kernel load window before the bootloader allocates UEFI
+/// pages. Rejects zero-size, overflowing/out-of-range and kernel-image outside
+/// the identity map that the kernel establishes during boot.
+pub fn validate_kernel_load_range(min_vaddr: u64, max_end: u64) -> Result<(), MarkerError> {
+    if min_vaddr >= max_end
+        || min_vaddr < KERNEL_LOAD_MIN
+        || max_end > KERNEL_LOAD_MAX
+        || min_vaddr.checked_add(0xFFF).is_none()
+        || max_end.checked_add(0xFFF).is_none()
+    {
+        return Err(MarkerError::LoadRangeOutOfBounds);
+    }
+    Ok(())
 }
 
 /// Iterator over the validated `PT_LOAD` segments of a [`KernelElf`].
@@ -1313,20 +1397,31 @@ mod tests {
     fn framebuffer_validation_rejects_address_overflow() {
         let mode = validate_gop_mode(8, 2, 8, GopPixelFormat::Rgb).unwrap();
         assert_eq!(mode.needed_bytes, 64);
+        // Alignment is validated before arithmetic; use aligned overflow bases.
+        let max_aligned = u64::MAX & !3;
         assert_eq!(
-            validate_gop_buffer(u64::MAX - 63, 64, mode),
+            validate_gop_buffer(max_aligned, 64, mode),
             Err(FramebufferError::AddressOverflow)
         );
         assert_eq!(
-            validate_gop_buffer(u64::MAX - 64, usize::MAX, mode),
+            validate_gop_buffer(max_aligned, usize::MAX, mode),
             Err(FramebufferError::AddressOverflow)
         );
-        assert_eq!(validate_gop_buffer(u64::MAX - 64, 64, mode), Ok(()));
-
-        let mut fb = mode.framebuffer_info(u64::MAX - 63, 64);
+        assert_eq!(
+            validate_gop_buffer(0xffff_ffff_ffff_ff00, 64, mode),
+            Ok(())
+        );
+        // Unaligned base is rejected fail-closed.
+        assert_eq!(
+            validate_gop_buffer(0x1001, 64, mode),
+            Err(FramebufferError::MisalignedBase)
+        );
+        let mut fb = mode.framebuffer_info(max_aligned, 64);
         assert!(!fb.is_valid());
-        fb.base_address = u64::MAX - 64;
+        fb.base_address = 0xffff_ffff_ffff_ff00;
         assert!(fb.is_valid());
+        fb.base_address = 0x1001;
+        assert!(!fb.is_valid());
     }
 
     #[test]
@@ -1708,6 +1803,61 @@ mod tests {
             KernelElf::parse(&elf).err(),
             Some(MarkerError::EntryOutOfBounds)
         );
+    }
+
+    #[test]
+    fn kernel_elf_rejects_non_executable_and_bss_entry() {
+        let valid = build_valid_kernel_elf();
+        let ph = 64usize;
+        // Entry in a non-executable PT_LOAD.
+        let mut elf = valid.clone();
+        elf[ph + 4..ph + 8].copy_from_slice(&4u32.to_le_bytes()); // R only
+        assert_eq!(KernelElf::parse(&elf).err(), Some(MarkerError::EntryNotExecutable));
+        // Entry in BSS (memsz > filesz and entry == vaddr + filesz).
+        let mut elf = valid.clone();
+        elf[ph + 40..ph + 48].copy_from_slice(&64u64.to_le_bytes());
+        elf[24..32].copy_from_slice(&(0x400_0000u64 + 32).to_le_bytes());
+        assert_eq!(KernelElf::parse(&elf).err(), Some(MarkerError::EntryNotFileBacked));
+        // Entry within file-backed executable bytes remains valid.
+        let mut elf = valid.clone();
+        elf[24..32].copy_from_slice(&(0x400_0000u64 + 31).to_le_bytes());
+        assert!(KernelElf::parse(&elf).is_ok());
+    }
+
+    #[test]
+    fn kernel_elf_rejects_overlap_invalid_flags_identity_and_type() {
+        let valid = build_valid_kernel_elf();
+        let ph = 64usize;
+        // Second PT_LOAD overlapping the first.
+        let mut elf = valid.clone();
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let ph2 = ph + 56;
+        let first_ph: [u8; 56] = elf[ph..ph + 56].try_into().unwrap();
+        elf[ph2..ph2 + 56].copy_from_slice(&first_ph);
+        elf[ph2 + 8..ph2 + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[ph2 + 16..ph2 + 24].copy_from_slice(&0x400_0020u64.to_le_bytes());
+        elf[ph2 + 24..ph2 + 32].copy_from_slice(&0x400_0020u64.to_le_bytes());
+        elf[ph2 + 32..ph2 + 40].copy_from_slice(&16u64.to_le_bytes());
+        elf[ph2 + 40..ph2 + 48].copy_from_slice(&16u64.to_le_bytes());
+        elf[ph2 + 48..ph2 + 56].copy_from_slice(&1u64.to_le_bytes());
+        assert!(matches!(KernelElf::parse(&elf), Err(MarkerError::SegmentsOverlap { .. })));
+
+        let mut elf = valid.clone();
+        elf[ph + 24..ph + 32].copy_from_slice(&0x400_1000u64.to_le_bytes());
+        assert!(matches!(KernelElf::parse(&elf), Err(MarkerError::SegmentNotIdentity { index: 0 })));
+        let mut elf = valid.clone();
+        elf[ph + 4..ph + 8].copy_from_slice(&7u32.to_le_bytes()); // W+X
+        assert!(matches!(KernelElf::parse(&elf), Err(MarkerError::InvalidSegmentFlags { index: 0, .. })));
+        let mut elf = valid.clone();
+        elf[ph + 40..ph + 48].copy_from_slice(&0u64.to_le_bytes());
+        assert!(matches!(KernelElf::parse(&elf), Err(MarkerError::InvalidSegment { index: 0 })));
+        let mut elf = valid.clone();
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        assert_eq!(KernelElf::parse(&elf).err(), Some(MarkerError::InvalidElfType { found: 3 }));
+        assert!(validate_kernel_load_range(0x400_0000, 0x440_0000).is_ok());
+        assert_eq!(validate_kernel_load_range(0, 0x40_0000), Err(MarkerError::LoadRangeOutOfBounds));
+        assert_eq!(validate_kernel_load_range(0x400_0000, 0x1_0000_1000), Err(MarkerError::LoadRangeOutOfBounds));
+        assert_eq!(validate_kernel_load_range(0x400_0000, 0x400_0000), Err(MarkerError::LoadRangeOutOfBounds));
     }
 
     #[test]

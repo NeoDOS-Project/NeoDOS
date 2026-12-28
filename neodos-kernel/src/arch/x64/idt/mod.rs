@@ -17,6 +17,17 @@ use crate::exception::{
 };
 
 
+/// Exception/panic-safe CPU id: returns 0 before per-CPU GS is programmed so
+/// an early exception handler never dereferences a null GS base.
+#[inline]
+fn safe_cpu_id() -> u32 {
+    if crate::hal::safe::GsBase::read() == 0 {
+        0
+    } else {
+        unsafe { crate::arch::x64::cpu_local::this_cpu_id() }
+    }
+}
+
 pub mod panic_classification;
 
 mod diag;
@@ -38,6 +49,10 @@ core::arch::global_asm!(
     ".extern syscall_apply_wait_result",
     ".global timer_handler_asm",
     "timer_handler_asm:",
+    // compiler_builtins memmove/memset use std/rep stos assuming DF=0; the
+    // custom asm stub must clear DF before entering Rust (otherwise a timer
+    // interrupting memmove corrupts its own stack -> #UD at low RIP).
+    "cld",
     "push rbp",
     "push r15",
     "push r14",
@@ -96,6 +111,7 @@ core::arch::global_asm!(
     ".extern switch_out_clear",
     ".global syscall_handler_asm",
     "syscall_handler_asm:",
+    "cld",
     "push rbp",
     "push r15",
     "push r14",
@@ -431,7 +447,7 @@ extern "x86-interrupt" fn divide_error_handler(stack_frame: InterruptStackFrame)
     let rsp = stack_frame.stack_pointer.as_u64();
     crate::raw_serial_println!("[FAULT] v=0 DIVIDE rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
         rip, stack_frame.code_segment, rsp,
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
 
     if is_user_exception(&stack_frame) {
         let result = exception_dispatch(
@@ -467,7 +483,7 @@ extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
     crate::trace_event!(TraceEvent::Panic, 1, 0, 0, 0);
     crate::raw_serial_println!("[FAULT] v=2 NMI rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
         rip, stack_frame.code_segment, rsp,
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
     crate::crash::dump_nmi(rip, rsp);
     panic_classified!(PanicClass::UnknownCpuException, "Non-maskable interrupt");
 }
@@ -509,7 +525,7 @@ extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFram
     let rsp = stack_frame.stack_pointer.as_u64();
     crate::raw_serial_println!("[FAULT] v=6 INVALID_OPCODE rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
         rip, stack_frame.code_segment, rsp,
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
     if is_user_exception(&stack_frame) {
         let result = exception_dispatch(EXCEPTION_INVALID_OPCODE, rip, rsp, 0, true, 0, 0);
         match result {
@@ -527,9 +543,11 @@ extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFram
             base, rip, stack_frame.code_segment);
         let mut off: u64 = 0;
         while off < 0x180 {
-            let addr = base + off;
-            let v = unsafe { core::ptr::read_volatile(addr as *const u64) };
-            crate::raw_serial_println!("[#UD_STACK] [0x{:x}] = 0x{:x}", addr, v);
+            let addr = base.checked_add(off).unwrap_or(u64::MAX);
+            match crate::arch::x64::paging::safe_read_u64(addr) {
+                Some(v) => crate::raw_serial_println!("[#UD_STACK] [0x{:x}] = 0x{:x}", addr, v),
+                None => crate::raw_serial_println!("[#UD_STACK] [0x{:x}] = <unmapped>", addr),
+            }
             off += 8;
         }
     }
@@ -556,7 +574,7 @@ extern "x86-interrupt" fn double_fault_handler(stack_frame: InterruptStackFrame,
     crate::raw_serial_println!(
         "[FAULT] v=8 DOUBLE-FAULT err={:#x} rip={:#x} cs={:#x} rsp={:#x} cr2={:#x} cpu={}",
         error_code, rip, stack_frame.code_segment, rsp,
-        crate::hal::read_cr2(), unsafe { crate::arch::x64::cpu_local::this_cpu_id() },
+        crate::hal::read_cr2(), safe_cpu_id(),
     );
     crate::crash::dump_double_fault(rip, rsp, error_code);
     panic_classified!(PanicClass::DoubleFault,
@@ -568,7 +586,7 @@ extern "x86-interrupt" fn invalid_tss_handler(stack_frame: InterruptStackFrame, 
     crate::raw_serial_println!("[FAULT] v=10 INVALID_TSS err=0x{:x} rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
         error_code, stack_frame.instruction_pointer.as_u64(), stack_frame.code_segment,
         stack_frame.stack_pointer.as_u64(),
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
     panic_classified!(PanicClass::InvalidContextSwitch,
         "Invalid TSS: rip={:#x} rsp={:#x} error={:#x}",
         stack_frame.instruction_pointer.as_u64(),
@@ -580,7 +598,7 @@ extern "x86-interrupt" fn segment_not_present_handler(stack_frame: InterruptStac
     crate::raw_serial_println!("[FAULT] v=11 SEGMENT_NOT_PRESENT err=0x{:x} rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
         error_code, stack_frame.instruction_pointer.as_u64(), stack_frame.code_segment,
         stack_frame.stack_pointer.as_u64(),
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
     panic_classified!(PanicClass::MemoryCorruption,
         "Segment not present: rip={:#x} error={:#x}",
         stack_frame.instruction_pointer.as_u64(), error_code);
@@ -590,7 +608,7 @@ extern "x86-interrupt" fn stack_segment_fault_handler(stack_frame: InterruptStac
     crate::raw_serial_println!("[FAULT] v=12 STACK_SEGMENT err=0x{:x} rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
         error_code, stack_frame.instruction_pointer.as_u64(), stack_frame.code_segment,
         stack_frame.stack_pointer.as_u64(),
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
     panic_classified!(PanicClass::StackCorruption,
         "Stack segment fault: rip={:#x} rsp={:#x} error={:#x}",
         stack_frame.instruction_pointer.as_u64(),
@@ -606,7 +624,7 @@ extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_co
     crate::raw_serial_println!(
         "[FAULT] v=13 GPF err={:#x} rip={:#x} cs={:#x} rsp={:#x} rflags={:#x} cr2={:#x} cpu={}",
         error_code, rip, stack_frame.code_segment, rsp, stack_frame.cpu_flags,
-        crate::hal::read_cr2(), unsafe { crate::arch::x64::cpu_local::this_cpu_id() },
+        crate::hal::read_cr2(), safe_cpu_id(),
     );
     crate::scheduler::diag::dump_raw();
     crate::scheduler::diag::sys_dump_raw();
@@ -652,7 +670,8 @@ extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_co
     }
 
     // Fase 3 P2-P6: dump diagnostico FRAME/TD/NETD/FINAL/GDT antes de panic para capturar first invalid
-    crate::raw_serial_println!("[GPF_DIAG] tick={} tid={} rip=0x{:x} rsp=0x{:x} err=0x{:x}", crate::hal::get_ticks(), crate::scheduler::current_tid(), rip, rsp, error_code);
+    let diag_tid = crate::arch::x64::cpu_local::try_per_cpu_tid().unwrap_or(0);
+    crate::raw_serial_println!("[GPF_DIAG] tick={} tid={} rip=0x{:x} rsp=0x{:x} err=0x{:x}", crate::hal::get_ticks(), diag_tid, rip, rsp, error_code);
     frame_dump();
     netd_diag_dump();
     final_iretq_dump();
@@ -740,7 +759,7 @@ extern "x86-interrupt" fn page_fault_handler(
         is_user, is_write, is_not_present, error_code.bits(),
         error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH),
         virt, rip, stack_frame.code_segment, rsp,
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() },
+        safe_cpu_id(),
     );
     crate::trace_event!(TraceEvent::Panic, 4, virt, rip, is_write as u64);
     panic_classified!(class,
@@ -756,7 +775,7 @@ extern "x86-interrupt" fn x87_handler(stack_frame: InterruptStackFrame) {
 extern "x86-interrupt" fn alignment_check_handler(stack_frame: InterruptStackFrame, error_code: u64) {
     crate::raw_serial_println!("[FAULT] v=17 ALIGNMENT err=0x{:x} rip=0x{:x} cpu={}",
         error_code, stack_frame.instruction_pointer.as_u64(),
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
     panic_classified!(PanicClass::MemoryCorruption,
         "Alignment check: rip={:#x} error={:#x}",
         stack_frame.instruction_pointer.as_u64(), error_code);
@@ -767,7 +786,7 @@ extern "x86-interrupt" fn machine_check_handler(stack_frame: InterruptStackFrame
     let rsp = stack_frame.stack_pointer.as_u64();
     crate::raw_serial_println!("[FAULT] v=18 MACHINE_CHECK rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
         rip, stack_frame.code_segment, rsp,
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
     // #999: MCG_STATUS / MCi_STATUS dump before the panic.  Runs on the #MC
     // IST stack, so a corrupt interrupted RSP cannot prevent the report.
     crate::crash::dump_machine_check(rip, rsp);
@@ -938,7 +957,7 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
                 crate::scheduler::stack::save_live_rsp_checked(k, current_rsp, "idt_user");
                 k.yield_requested = false;
                 // The CPU actually executing the thread owns its re-enqueue.
-                k.cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
+                k.cpu = safe_cpu_id();
                 crate::scheduler::diag::ev(
                     crate::scheduler::diag::EV_TIMER_SAVE, k.cpu, k.tid, k.rsp,
                     k.state.to_u8() as u64);
@@ -1008,7 +1027,7 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
                 // non-Ring-3 target from this Ring-3 interrupt: it runs in Ring 0
                 // by design with a dispatch frame, so it may be resumed directly
                 // instead of only via the starvation hand-off.
-                let this_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
+                let this_cpu = safe_cpu_id();
                 let handoff = crate::scheduler::Scheduler::take_kernel_handoff(this_cpu);
                 if crate::scheduler::schedule::accept_non_ring3_dispatch(handoff, next) {
                     if handoff {
@@ -1273,7 +1292,7 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
                 crate::scheduler::stack::save_live_rsp_checked(k, current_rsp, "idt_kernel");
                 k.yield_requested = false;
                 // The CPU actually executing the thread owns its re-enqueue.
-                k.cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
+                k.cpu = safe_cpu_id();
                 crate::scheduler::diag::ev(
                     crate::scheduler::diag::EV_TIMER_SAVE, k.cpu, k.tid, k.rsp,
                     k.state.to_u8() as u64);
@@ -1466,7 +1485,7 @@ extern "x86-interrupt" fn keyboard_handler(_: InterruptStackFrame) {
 
     if let Some(scancode) = scancode {
         // Phase 6: record ownership BEFORE decoder (lock-free, no serial).
-        let cpu = if crate::hal::safe::GsBase::read() == 0 { 0 } else { unsafe { crate::arch::x64::cpu_local::this_cpu_id() } };
+        let cpu = if crate::hal::safe::GsBase::read() == 0 { 0 } else { safe_cpu_id() };
         let apic = if crate::hal::safe::GsBase::read() == 0 { 0 } else { unsafe { crate::arch::x64::cpu_local::this_cpu_apic_id() } };
         let tid = crate::scheduler::current_tid();
         let seq = KBD_IRQ_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
