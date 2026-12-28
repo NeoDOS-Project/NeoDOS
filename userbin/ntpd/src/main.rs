@@ -17,7 +17,8 @@
 //! Known limitations (tracked as Issues):
 //! * the clock is applied with a direct step; there is no slew/drift discipline
 //!   and no smoothing.
-//! * waits use bounded `sys_sleep_ms` chunks so the daemon never busy-spins.
+//! * backoff/interval waits use bounded `sys_sleep_ms` chunks; only the shared
+//!   bounded UDP reply poll (libnet) runs between network queries.
 //! * the RTC has one-second resolution, which bounds offset accuracy.
 
 #![no_std]
@@ -223,6 +224,7 @@ fn wait_seconds(secs: u32) -> bool {
                 for _ in 0..16 {
                     let _ = syscall::sys_yield();
                 }
+                remaining_ms = remaining_ms.saturating_sub(1);
             }
         }
     }

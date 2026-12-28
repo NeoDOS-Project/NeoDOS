@@ -10,7 +10,7 @@
 //! scheduled (see #362/#372).
 //!
 //! v1 scope: process/service identity (the kernel Service Manager launches it
-//! from `Services\Netd`), a bounded yielding main loop, and network-state
+//! from `Services\Netd`), a bounded sleeping main loop, and network-state
 //! monitoring (interface presence + link up/down edges). It never applies NIC
 //! configuration — that is the `netapplier` service (#365).
 //!

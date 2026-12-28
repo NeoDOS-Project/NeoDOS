@@ -118,7 +118,8 @@ Stopped → Starting → Running → Stopping → Stopped
   within the bounded timeout, the Service Manager force-terminates it (see
   `docs/design/service-manager-design.md` §3.10).
 - Backoff and interval waits block in bounded `sys_sleep_ms` slices (100 ms)
-  and re-check shutdown between slices; `ntpd` never busy-spins on a CPU.
+  and re-check shutdown between slices; the daemon does not busy-spin between
+  network attempts (the shared UDP exchange still uses a bounded reply poll).
 
 ### Failure handling
 

@@ -474,8 +474,24 @@ fn run_scenario(
             )),
         }
     }
-    if let Err(wait_err) = child.wait() {
-        cleanup_errors.push(format!("wait/reap failed: {wait_err}"));
+    // Never block indefinitely in wait() after a failed kill: reap through a
+    // bounded try_wait loop and report a still-live child as cleanup failure.
+    let reap_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < reap_deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                cleanup_errors.push("child still alive after kill/cleanup timeout".into());
+                break;
+            }
+            Err(wait_err) => {
+                cleanup_errors.push(format!("wait/reap failed: {wait_err}"));
+                break;
+            }
+        }
     }
 
     let text = String::from_utf8_lossy(&observation.serial).replace('\r', "");
