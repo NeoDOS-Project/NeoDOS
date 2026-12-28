@@ -520,12 +520,14 @@ fn prepare_base_image(opts: &Options, log_dir: &Path) -> Result<(), String> {
 }
 
 /// Regenerate the SYSTEM hive (optionally with a temporary DefaultShell
-/// override) and the disk image from the already-built artifacts.
+/// override) and the disk image from the already-built kernel/userland.
+/// `neodev image` (without `--no-build`) is required so NEM drivers are built
+/// fresh instead of falling back to the stale `data/nem_bin` copies.
 fn run_neodev_image(opts: &Options, default_shell: Option<&str>, log_path: &Path) -> Result<(), String> {
     let out = fs::File::create(log_path).map_err(|e| format!("create image log: {e}"))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&opts.neodev);
-    cmd.args(["image", "--no-build"])
+    cmd.args(["image"])
         .current_dir(&opts.repo)
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err));
@@ -542,10 +544,10 @@ fn run_neodev_image(opts: &Options, default_shell: Option<&str>, log_path: &Path
     }
     let status = cmd
         .status()
-        .map_err(|e| format!("neodev image --no-build failed to start: {e}"))?;
+        .map_err(|e| format!("neodev image failed to start: {e}"))?;
     if !status.success() {
         return Err(format!(
-            "neodev image --no-build failed (see {})",
+            "neodev image failed (see {})",
             log_path.display()
         ));
     }

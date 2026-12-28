@@ -176,9 +176,9 @@ cargo run --release --manifest-path tools/readiness-e2e/Cargo.toml -- \
     --config /tmp/opencode/neodev_qemu_smp2.toml
 ```
 
-It builds the base artifacts once, regenerates only the SYSTEM hive and disk
-image per scenario, keeps logs under `target/readiness-e2e/` and restores the
-production image afterwards.
+It builds the base artifacts once, regenerates the SYSTEM hive, fresh NEM
+drivers and disk image per scenario, keeps logs under `target/readiness-e2e/`
+and restores the production image afterwards.
 
 ## Release validation matrix
 
