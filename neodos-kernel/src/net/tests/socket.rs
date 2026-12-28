@@ -533,6 +533,67 @@ pub fn register() {
         super::super::loopback::loopback_pump();
     });
 
+    test_case!("tcp_orphan_fin_ack_combined_reaps_after_fin", {
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tcp_id = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tcp_id);
+        let local = SocketAddrV4::new(Ipv4Addr::localhost(), 40174);
+        let remote = SocketAddrV4::new(Ipv4Addr::localhost(), 50174);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid).unwrap();
+            s.direction = SocketDirection::Connected;
+            s.local = local;
+            s.remote = remote;
+        }
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::Established;
+            c.local = local;
+            c.remote = remote;
+            c.send_base = 100;
+            c.send_seq = 100;
+            c.recv_seq = 500;
+        }
+        socket_free(sid);
+        let fin_seq = TCP.lock().get_connection(tcp_id).unwrap().send_seq;
+        let seg = crate::net::tcp::build_tcp_segment(
+            remote.ip.0, local.ip.0, remote.port, local.port,
+            500, fin_seq,
+            crate::net::tcp::TCP_FLAG_ACK | crate::net::tcp::TCP_FLAG_FIN,
+            65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(remote.ip, local.ip, &seg);
+        test_eq!(tcp_get_state(tcp_id), None);
+        super::super::loopback::loopback_pump();
+    });
+
+    test_case!("tcp_orphan_fin_before_data_ack_reaps", {
+        let tcp_id = tcp_alloc_connection().unwrap();
+        let local = SocketAddrV4::new(Ipv4Addr::localhost(), 40175);
+        let remote = SocketAddrV4::new(Ipv4Addr::localhost(), 50175);
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::FinWait1;
+            c.local = local;
+            c.remote = remote;
+            c.send_base = 100;
+            c.send_seq = 105;
+            c.recv_seq = 500;
+            c.send_buf.extend(b"hello".iter().copied());
+            c.reap_pending = true;
+        }
+        let seg = crate::net::tcp::build_tcp_segment(
+            remote.ip.0, local.ip.0, remote.port, local.port,
+            500, 100, crate::net::tcp::TCP_FLAG_FIN, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(remote.ip, local.ip, &seg);
+        test_eq!(tcp_get_state(tcp_id), None);
+        super::super::loopback::loopback_pump();
+    });
+
     test_case!("socket_free_defers_abort_under_scheduler_lock", {
         use crate::scheduler::ThreadState;
         let sid = crate::net::socket::socket_alloc(SocketType::Udp).unwrap();

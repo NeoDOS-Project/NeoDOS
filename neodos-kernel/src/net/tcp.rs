@@ -1434,7 +1434,8 @@ pub fn tcp_handle_ack_orphan(
         }
         let _ = apply_ack_state(conn, their_seq, their_ack, window, now);
     }
-    reap_orphans();
+    // Reaping is deferred to the caller after it processes any FIN carried in
+    // the same segment (ACK|FIN must not free the connection before its FIN).
 }
 
 /// Reap any orphan connections whose FIN/close completed.
@@ -1609,13 +1610,19 @@ pub fn tcp_handle_fin(tcp_id: u32, seq: u32, src_ip: Ipv4Addr, dst_ip: Ipv4Addr,
                 // connection: doing so discarded the retransmitted tail (#721).
                 if seq == conn.recv_seq {
                     conn.recv_seq = conn.recv_seq.wrapping_add(1);
-                    conn.state = if conn.state == TcpState::FinWait1
+                    if conn.state == TcpState::FinWait1
                         || conn.state == TcpState::FinWait2
                     {
-                        TcpState::Closed
+                        // Our FIN and the peer FIN crossed: the connection is
+                        // done. Drop unacked local data and align sequence
+                        // state so the closed/orphan slot can be released.
+                        conn.state = TcpState::Closed;
+                        conn.send_buf.clear();
+                        conn.send_base = conn.send_seq;
+                        conn.fin_pending = false;
                     } else {
-                        TcpState::CloseWait
-                    };
+                        conn.state = TcpState::CloseWait;
+                    }
                 }
                 (conn.recv_seq, conn.send_seq, window)
             }

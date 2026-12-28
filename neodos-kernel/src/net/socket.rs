@@ -1217,8 +1217,9 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
                 seq.wrapping_add(payload.len() as u32),
                 src_ip, dst_ip, src_port, dst_port,
             );
-            crate::net::tcp::tcp_reap_orphans();
         }
+        // Reap only after both ACK and FIN of this segment were processed.
+        crate::net::tcp::tcp_reap_orphans();
         return;
     };
     if is_pure_syn {
