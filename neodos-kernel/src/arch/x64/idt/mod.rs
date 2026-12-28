@@ -173,7 +173,7 @@ core::arch::global_asm!(
     "mov rsp, rax",
     "mov edi, 1",
     "call switch_out_clear_at",
-    "jmp 3f",
+    "jmp 2f",
     "1:",
     // Check per-CPU NEED_RESCHED via GS segment (offset 0x015 in KPRCB)
     "xor rax, rax",
@@ -849,13 +849,14 @@ unsafe fn prepare_timer_return(next: *mut crate::scheduler::Kthread) {
 #[no_mangle]
 pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
     // The clock/timer ISR runs at CLOCK_LEVEL (NT x64 level 13), above every
-    // device DIRQL and below IPI/HIGH. The guard restores the interrupted
-    // context's IRQL on every return path.
-    let _irql = unsafe { IrqlGuard::raise(CLOCK_LEVEL) };
-    timer_handler_body(current_rsp)
+    // device DIRQL and below IPI/HIGH. It steps down to DISPATCH before
+    // running DPCs and scheduler work. The guard restores the interrupted
+    // context's IRQL on every non-switch return path.
+    let mut irql = unsafe { IrqlGuard::raise(CLOCK_LEVEL) };
+    timer_handler_body(current_rsp, &mut irql)
 }
 
-fn timer_handler_body(current_rsp: u64) -> u64 {
+fn timer_handler_body(current_rsp: u64, irql: &mut IrqlGuard) -> u64 {
     let old_thread = unsafe { crate::arch::x64::cpu_local::this_cpu_current_thread() };
     crate::invariants::timer_irq_enter();
     crate::invariants::irq_enter_check(32);
@@ -903,6 +904,14 @@ fn timer_handler_body(current_rsp: u64) -> u64 {
             }
         }
     }
+
+    // Clock work is done: lower to DISPATCH and drain this CPU's DPC queue
+    // before any scheduler work or early return. DPCs run with no scheduler
+    // lock held and at true DISPATCH_LEVEL; every online CPU drains its own
+    // queue on every tick (not only BSP). Newly re-enqueued DPCs stay for the
+    // next tick (bounded dispatch_all).
+    unsafe { irql.step_down(crate::hal::x64::irql::DISPATCH_LEVEL); }
+    crate::dpc::dpc_dispatch_pending();
 
     // Phase 13: APs stay out of the scheduler until the BSP enables AP
     // scheduling after the boot test suite. Check BEFORE taking the scheduler
@@ -1050,7 +1059,11 @@ fn timer_handler_body(current_rsp: u64) -> u64 {
                 // instead of only via the starvation hand-off.
                 let this_cpu = safe_cpu_id();
                 let handoff = crate::scheduler::Scheduler::take_kernel_handoff(this_cpu);
-                if crate::scheduler::schedule::accept_non_ring3_dispatch(handoff, next) {
+                let current_terminated = scheduler
+                    .find_kthread(tid)
+                    .is_some_and(|k| k.state == ThreadState::Terminated);
+                let accept_idle = current_terminated && unsafe { (*next).is_idle };
+                if crate::scheduler::schedule::accept_non_ring3_dispatch(handoff, next) || accept_idle {
                     if handoff {
                         crate::serial_println!("[K355] timer handoff -> idle tid={}", next_tid);
                     }
@@ -1065,29 +1078,67 @@ fn timer_handler_body(current_rsp: u64) -> u64 {
                     crate::invariants::timer_irq_exit();
                     crate::invariants::irq_exit_clear();
                     audit_iretq_frame(&scheduler, next_rsp, next, "timer_kernel_dispatch");
-                    { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
+                    { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } }
+                    irql.disarm();
+                    unsafe { crate::arch::x64::cpu_local::this_cpu_set_irql(0); }
+                    return next_rsp;
                 }
                 if (tid == 5 || next_tid == 5) && crate::scheduler::sched_forensic_verbose() {
                     crate::serial_println!("[T5_TM] userpreempt REVERT next={} cs=0x{:x} (non-Ring3) keep cur={}",
                         next_tid, next_cs, tid);
                 }
+                let current_terminated = scheduler
+                    .find_kthread(tid)
+                    .is_some_and(|k| k.state == ThreadState::Terminated);
                 unsafe {
                     (*next).state = ThreadState::Ready;
                     crate::scheduler::Scheduler::enqueue_to_cpu_run_queue(&*next);
                 }
+                // A Terminated thread must never be revived to Running. If the
+                // rejected candidate was this CPU's idle and no Ring3 target is
+                // runnable, dispatch idle instead of returning to the dead frame.
+                if current_terminated && unsafe { (*next).is_idle } {
+                    unsafe {
+                        (*next).state = ThreadState::Running;
+                        (*next).time_slice_remaining = crate::scheduler::IDLE_TIME_SLICE;
+                    }
+                    crate::scheduler::Scheduler::remove_from_run_queue(unsafe { &*next });
+                    let idle_ptr = next;
+                    let idle_pid = unsafe { (*idle_ptr).pid };
+                    unsafe {
+                        crate::arch::x64::cpu_local::sync_per_cpu_current(idle_ptr, idle_pid);
+                        crate::arch::x64::cpu_local::this_cpu_inc_context_switch_count();
+                    }
+                    let kroot = crate::arch::x64::paging::kernel_pml4();
+                    if kroot != 0 {
+                        crate::arch::x64::vmm::install_root(kroot);
+                    }
+                    audit_iretq_frame(&scheduler, next_rsp, idle_ptr, "timer_terminated_idle");
+                    crate::hal::ack_irq(32);
+                    crate::invariants::timer_irq_exit();
+                    crate::invariants::irq_exit_clear();
+                    { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, idle_ptr); } }
+                    irql.disarm();
+                    unsafe { crate::arch::x64::cpu_local::this_cpu_set_irql(0); }
+                    return next_rsp;
+                }
+                if current_terminated {
+                    // No idle available: fail closed instead of resuming a
+                    // Terminated context. The scheduler must always own an idle.
+                    panic!("timer user-preempt: Terminated tid={} with no idle fallback", tid);
+                }
                 if let Some(current) = scheduler.find_kthread_mut(tid) {
                     crate::scheduler::Scheduler::remove_from_run_queue(current);
                     crate::scheduler::diag::run_ev(crate::scheduler::diag::RUN_SITE_IDT_REVERT, current);
-                    current.state = ThreadState::Running;
                     // #476: `schedule_with` repointed `KPRCB.current_thread`
                     // at the rejected `next` before this branch decided to
                     // keep running `current` on its own stack. Restore the
-                    // per-CPU identity to match the context the CPU actually
-                    // resumes. Omitting it desynchronises `KPRCB` from the live
-                    // stack: the next timer tick reads `current_thread = next`
-                    // with `current_rsp` still on `current`'s stack and saves
-                    // that foreign stack into `next.rsp`, so a later dispatch
-                    // of `next` iretq's a frame from the wrong kernel stack.
+                    // per-CPU identity and fresh dispatch accounting (slice,
+                    // starvation counter, boosted priority) to match the
+                    // context the CPU actually resumes.
+                    current.state = ThreadState::Running;
+                    crate::scheduler::Scheduler::account_dispatch(current);
+                    current.yield_requested = false;
                     let cur_ptr = current as *const crate::scheduler::Kthread
                         as *mut crate::scheduler::Kthread;
                     let cur_pid = current.pid;
@@ -1184,7 +1235,10 @@ fn timer_handler_body(current_rsp: u64) -> u64 {
 
             audit_iretq_frame(&scheduler, next_rsp, next, "timer_preempt");
             crate::trace_cswitch!(tid as u64, unsafe { (*next).tid } as u64);
-            { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
+            { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } }
+            irql.disarm();
+            unsafe { crate::arch::x64::cpu_local::this_cpu_set_irql(0); }
+            return next_rsp;
         }
 
         // Thread alive and time slice not expired — just set per-CPU NEED_RESCHED
@@ -1210,7 +1264,9 @@ fn timer_handler_body(current_rsp: u64) -> u64 {
     } else if current_is_idle {
         // ── Idle thread preemption ──────────────────────
         // Preempt idle if any other thread is ready
-        let should_preempt = current_state == Some(ThreadState::Ready);
+        let need_resched_idle = unsafe { crate::arch::x64::cpu_local::this_cpu_need_resched() };
+        let should_preempt = (current_state == Some(ThreadState::Ready) || need_resched_idle)
+            && !crate::scheduler::preempt_disabled();
 
         crate::trace_timer_irq!(if should_preempt { 2u8 } else { 3u8 },
             tid, interrupted_cs, has_non_idle as u8);
@@ -1236,7 +1292,11 @@ fn timer_handler_body(current_rsp: u64) -> u64 {
             unsafe {
                 let nt = &mut *next;
                 let idx = (nt.priority as usize).min(crate::scheduler::PRIORITY_COUNT as usize - 1);
-                nt.time_slice_remaining = crate::scheduler::TIME_SLICES[idx];
+                nt.time_slice_remaining = if nt.is_idle {
+                    crate::scheduler::IDLE_TIME_SLICE
+                } else {
+                    crate::scheduler::TIME_SLICES[idx]
+                };
                 nt.ticks_since_scheduled = 0;
             }
             let next_ks_top = unsafe { (*next).kernel_stack_top };
@@ -1274,7 +1334,10 @@ fn timer_handler_body(current_rsp: u64) -> u64 {
 
             audit_iretq_frame(&scheduler, next_rsp, next, "timer_preempt");
             crate::trace_cswitch!(tid as u64, unsafe { (*next).tid } as u64);
-            { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
+            { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } }
+            irql.disarm();
+            unsafe { crate::arch::x64::cpu_local::this_cpu_set_irql(0); }
+            return next_rsp;
         }
     } else {
         // ── Kernel thread (Ring 0, non-idle) preemption ──
@@ -1299,13 +1362,15 @@ fn timer_handler_body(current_rsp: u64) -> u64 {
         let should_preempt = crate::scheduler::schedule::ring0_publish_is_dispatchable(
             interrupted_cs,
             current_is_kernel_thread,
-        ) && (current_state == Some(ThreadState::Ready) || current_yield)
+        ) && (current_state == Some(ThreadState::Ready)
+            || current_state == Some(ThreadState::Terminated)
+            || current_yield)
             && !crate::scheduler::preempt_disabled();
 
         crate::trace_timer_irq!(if should_preempt { 2u8 } else { 0u8 },
             tid, interrupted_cs, has_non_idle as u8);
 
-        if should_preempt && has_non_idle {
+        if should_preempt && (has_non_idle || current_state == Some(ThreadState::Terminated)) {
             kdebug!(crate::log::LogSubsys::Sched, "[SCHED] PREEMPT kernel tid={} reason=yield_or_expired has_non_idle={}",
                 tid, has_non_idle);
             if let Some(k) = scheduler.current_kthread_mut() {
@@ -1412,7 +1477,10 @@ fn timer_handler_body(current_rsp: u64) -> u64 {
             }
             audit_iretq_frame(&scheduler, next_rsp, next, "timer_preempt");
             crate::trace_cswitch!(tid as u64, unsafe { (*next).tid } as u64);
-            { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
+            { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } }
+            irql.disarm();
+            unsafe { crate::arch::x64::cpu_local::this_cpu_set_irql(0); }
+            return next_rsp;
         }
     }
 
@@ -1464,9 +1532,6 @@ fn timer_handler_body(current_rsp: u64) -> u64 {
             0,
         );
 
-        // A2.5: DPC dispatch — process deferred procedures at DISPATCH_LEVEL
-        // after device IRQ handling. This is the DIRQL→DISPATCH transition point.
-        crate::dpc::dpc_dispatch_pending();
     }
 
     current_rsp

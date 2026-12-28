@@ -47,12 +47,6 @@ unsafe impl Sync for ApcEntry {}
 
 // ── IRP→APC bridge types ──
 
-/// Payload for DPC bridge to irp_complete_with_apc
-struct IrpApcDpcInfo {
-    irp_id: IrpId,
-    tid: u32,
-}
-
 /// Result payload delivered via user APC callback
 struct IrpApcResult {
     irp_id: IrpId,
@@ -256,28 +250,26 @@ pub fn dispatch_one_user_apc() -> bool {
 // ── IRP Completion via APC ──
 
 /// Callback invoked from DPC (DISPATCH_LEVEL) to complete IRP via APC delivery.
+/// The payload is packed into the pointer value (no heap allocation in DIRQL).
 fn irp_complete_apc_dpc_callback(ctx: *mut u8) {
-    let info = unsafe { Box::from_raw(ctx.cast::<IrpApcDpcInfo>()) };
-    irp_complete_with_apc(info.irp_id, info.tid);
+    let packed = ctx as usize as u64;
+    let irp_id = packed as u32;
+    let tid = (packed >> 32) as u32;
+    let _ = irp_complete_with_apc(irp_id, tid);
 }
 
 /// Complete an IRP and deliver the result via user APC to the specified thread.
-/// Called from DPC context at DISPATCH_LEVEL.
-pub fn irp_complete_with_apc(irp_id: IrpId, tid: u32) {
-    // Extract IRP status and callback before freeing
+/// Called from DPC context at DISPATCH_LEVEL. Returns false (leaving the IRP
+/// intact for retry) if the target's user APC queue is full.
+pub fn irp_complete_with_apc(irp_id: IrpId, tid: u32) -> bool {
+    // Snapshot the completion payload without mutating the IRP yet.
     let (status, callback, cb_ctx) = crate::irp::with_pool(|pool| {
         if let Some(irp) = pool.get_mut(irp_id) {
-            irp.status = crate::irp::IrpStatus::Completed;
-            let status = irp.status;
-            let cb = irp.callback.take();
-            let ctx = irp.callback_ctx;
-            (status, cb, ctx)
+            (crate::irp::IrpStatus::Completed, irp.callback, irp.callback_ctx)
         } else {
             (crate::irp::IrpStatus::Error(1), None, core::ptr::null_mut())
         }
     });
-
-    // Allocate result payload for the user APC callback
     let result = Box::new(IrpApcResult {
         irp_id,
         status,
@@ -285,12 +277,22 @@ pub fn irp_complete_with_apc(irp_id: IrpId, tid: u32) {
         callback_ctx: cb_ctx,
     });
     let ctx = Box::into_raw(result).cast::<u8>();
-
-    // Queue user APC to target thread
-    queue_user_apc(tid, irp_apc_user_callback, ctx);
-
-    // Free IRP from pool
+    if !queue_user_apc(tid, irp_apc_user_callback, ctx) {
+        // Queue full: reclaim the payload and do not free the IRP; completion
+        // is not lost silently.
+        let _ = unsafe { Box::from_raw(ctx.cast::<IrpApcResult>()) };
+        return false;
+    }
+    // Mark completed and release the IRP once the APC owns the result payload.
+    let _ = crate::irp::with_pool(|pool| {
+        if let Some(irp) = pool.get_mut(irp_id) {
+            irp.status = crate::irp::IrpStatus::Completed;
+            irp.callback = None;
+            irp.callback_ctx = core::ptr::null_mut();
+        }
+    });
     irp_free(irp_id);
+    true
 }
 
 /// User APC callback for IRP completion.
@@ -307,9 +309,9 @@ fn irp_apc_user_callback(ctx: *mut u8) {
 /// Called from device ISR or completion handler (DIRQL).
 /// The DPC will call irp_complete_with_apc at DISPATCH_LEVEL.
 pub fn irp_queue_apc_dpc_completion(irp_id: IrpId, tid: u32) -> bool {
-    let info = Box::new(IrpApcDpcInfo { irp_id, tid });
-    let ptr = Box::into_raw(info).cast::<u8>();
-    crate::dpc::insert_queue_dpc(irp_complete_apc_dpc_callback, ptr)
+    // Pack (irp_id, tid) into the context pointer: no allocation in DIRQL.
+    let packed = (irp_id as u64) | ((tid as u64) << 32);
+    crate::dpc::insert_queue_dpc(irp_complete_apc_dpc_callback, packed as usize as *mut u8)
 }
 
 // ── Syscall return path dispatch ──
@@ -324,9 +326,15 @@ pub extern "C" fn apc_dispatch_on_syscall_return() {
         // Kernel APCs may have queued work
         crate::scheduler::request_resched();
     }
-    // Dispatch one user APC (I/O completion, events)
-    if has_pending_user_apcs() {
-        dispatch_one_user_apc();
+    // Drain all pending user APCs (bounded by queue capacity) before returning
+    // to Ring 3: NT requires completion callbacks to run before the next user
+    // instruction, not just the first queued item.
+    let mut user_count = 0usize;
+    while has_pending_user_apcs() && user_count < MAX_USER_APC {
+        if !dispatch_one_user_apc() {
+            break;
+        }
+        user_count += 1;
     }
 }
 
@@ -369,21 +377,38 @@ pub fn request_process_shutdown_notification(pid: u32) -> bool {
 /// Returns true if woken by APC, false if woken by other means.
 pub fn block_current_alertable() -> bool {
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    {
+    let blocked = {
         let s = scheduler::current_scheduler();
         let mut lock = s.lock();
         if let Some(k) = lock.current_kthread_mut() {
-            if k.state != scheduler::ThreadState::Terminated {
+            // Close the check-then-block lost-wakeup window: an APC queued
+            // after the caller's earlier check and before this publication
+            // must prevent parking. Under SCHEDULER the queue write and Blocked
+            // transition serialize.
+            if k.state != scheduler::ThreadState::Terminated
+                && k.user_apc_queue.is_empty()
+                && k.kernel_apc_queue.is_empty()
+            {
                 let _ = crate::kwait::prepare_waiter(k, crate::scheduler::WAIT_RESULT_NONE, 0);
                 scheduler::Scheduler::remove_from_run_queue(k);
                 k.state = scheduler::ThreadState::Blocked { waiting_for: APC_WAIT_MAGIC };
                 k.waiting_for = Some(APC_WAIT_MAGIC);
+                true
+            } else {
+                false
             }
+        } else {
+            false
         }
+    };
+    if blocked {
+        crate::scheduler::request_resched();
     }
-    crate::scheduler::request_resched();
     unsafe { crate::hal::irql::lower_irql(old_irql) };
-    true
+    // Return true only if actually woken later? Keep legacy boolean meaning
+    // "there may be work to dispatch" is handled by callers re-checking the
+    // queue; return `blocked`.
+    blocked
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────

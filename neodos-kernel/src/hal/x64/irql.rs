@@ -140,6 +140,7 @@ pub unsafe fn lower_irql(token: u8) {
 /// have many early returns) and scoped kernel critical sections.
 pub struct IrqlGuard {
     token: u8,
+    restore: bool,
 }
 
 impl IrqlGuard {
@@ -151,14 +152,36 @@ impl IrqlGuard {
     /// the same CPU.
     #[inline]
     pub unsafe fn raise(level: u8) -> Self {
-        Self { token: raise_irql(level) }
+        Self { token: raise_irql(level), restore: true }
+    }
+
+    /// Step the active level down while this guard is in scope (e.g. a clock
+    /// ISR lowers from CLOCK to DISPATCH before running DPCs). Both levels
+    /// must be >= DISPATCH so IF stays masked; `Drop` still restores the
+    /// original interrupt-context token.
+    #[inline]
+    pub unsafe fn step_down(&mut self, new_level: u8) {
+        let cur = current_irql();
+        if new_level >= DISPATCH_LEVEL && new_level < cur {
+            cpu_local::this_cpu_set_irql(new_level);
+        }
+    }
+
+    /// Mark that a context switch to another thread has happened: the
+    /// incoming thread's IRQL is not the interrupted thread's token, so the
+    /// guard must not overwrite the per-CPU level on drop.
+    #[inline]
+    pub fn disarm(&mut self) {
+        self.restore = false;
     }
 }
 
 impl Drop for IrqlGuard {
     #[inline]
     fn drop(&mut self) {
-        unsafe { lower_irql(self.token); }
+        if self.restore {
+            unsafe { lower_irql(self.token); }
+        }
     }
 }
 

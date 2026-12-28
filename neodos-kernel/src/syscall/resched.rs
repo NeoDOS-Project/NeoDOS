@@ -173,16 +173,17 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
     // `rsp` is stale; the context that must be resumed later is this syscall
     // frame (15 GPRs + iret frame). Save it before any switch-away.
     if !old_thread.is_null() {
-        let blocked = crate::hal::without_interrupts(|| {
+        crate::hal::without_interrupts(|| {
             let s = scheduler::current_scheduler();
-            let lock = s.lock();
-            lock.find_kthread(lock.current_tid_for_this_cpu())
-                .map(|k| matches!(k.state, ThreadState::Blocked { .. }))
-                .unwrap_or(false)
+            let mut lock = s.lock();
+            let tid = lock.current_tid_for_this_cpu();
+            if let Some(k) = lock.find_kthread_mut(tid) {
+                if matches!(k.state, ThreadState::Blocked { .. }) {
+                    crate::scheduler::stack::save_live_rsp_checked(
+                        k, current_rsp, "resched_early");
+                }
+            }
         });
-        if blocked {
-            unsafe { (*old_thread).rsp = current_rsp; }
-        }
     }
     if cfg!(feature = "validation") && crate::invariants::is_in_timer_irq() {
         kdebug!(LogSubsys::Syscall, "resched called from timer IRQ context!");
@@ -382,6 +383,10 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
                         k.cpu = this_cpu; // re-home: parity with the global scan
                         crate::scheduler::diag::run_ev(crate::scheduler::diag::RUN_SITE_RESCHED_CHOSEN, k);
                         k.state = ThreadState::Running;
+                        // Manual dispatch path: grant a fresh slice, restore
+                        // any aging boost, reset starvation ticks and arm CPU
+                        // accounting exactly like schedule() does.
+                        scheduler::Scheduler::account_dispatch(k);
                         (k.tid, k.pid, k.rsp, k.kernel_stack_top, k.kernel_stack_size)
                     };
                     scheduler.current_tid = chosen_tid;
@@ -394,8 +399,8 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
                     unsafe { crate::arch::x64::gdt::prepare_ring3_return(chosen_ks_top, chosen_tid, chosen_pid); }
                     unsafe {
                         let kptr = &mut **scheduler.kthreads[chosen_idx].as_mut().unwrap() as *mut scheduler::Kthread;
-                        crate::arch::x64::cpu_local::this_cpu_set_current_thread_site(kptr, crate::scheduler::diag::SITE_SET_RESCHED_CHOSEN);
-                        crate::arch::x64::cpu_local::this_cpu_set_current_pid(chosen_pid);
+                        crate::arch::x64::cpu_local::sync_per_cpu_current_site(
+                            kptr, chosen_pid, crate::scheduler::diag::SITE_SET_RESCHED_CHOSEN);
                         crate::arch::x64::cpu_local::this_cpu_inc_context_switch_count();
                     }
                     unsafe {
@@ -415,6 +420,11 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
                         crate::arch::x64::vmm::install_root(chosen_root);
                     }
                     crate::trace_cswitch!(tid as u64, chosen_tid as u64);
+                    unsafe {
+                        let chosen_ptr = &**scheduler.kthreads[chosen_idx].as_ref().unwrap()
+                            as *const scheduler::Kthread as *mut scheduler::Kthread;
+                        crate::arch::x64::fpu::switch_threads(old_thread, chosen_ptr);
+                    }
                     return chosen_rsp;
                 } else {
                     // No Ring3 Ready — switch to *this CPU's* idle thread.
@@ -444,15 +454,16 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
                                 crate::scheduler::diag::run_ev(crate::scheduler::diag::RUN_SITE_RESCHED_IDLE, idle);
                                 idle.state = ThreadState::Running;
                                 idle.time_slice_remaining = scheduler::IDLE_TIME_SLICE;
-                                crate::arch::x64::cpu_local::this_cpu_set_current_thread_site(
-                                    idle_ptr, crate::scheduler::diag::SITE_SET_RESCHED_IDLE_FALLBACK);
-                                crate::arch::x64::cpu_local::this_cpu_set_current_pid((*idle_ptr).pid);
+                                crate::arch::x64::cpu_local::sync_per_cpu_current_site(
+                                    idle_ptr, (*idle_ptr).pid,
+                                    crate::scheduler::diag::SITE_SET_RESCHED_IDLE_FALLBACK);
                                 crate::arch::x64::cpu_local::this_cpu_inc_context_switch_count();
                                 let kroot = crate::arch::x64::paging::kernel_pml4();
                                 if kroot != 0 {
                                     crate::arch::x64::vmm::install_root(kroot);
                                 }
                                 audit_iretq(&scheduler, idle.rsp, idle_ptr, "resched_idle_fallback");
+                                crate::arch::x64::fpu::switch_threads(old_thread, idle_ptr);
                                 return idle.rsp;
                             }
                         }
@@ -533,6 +544,10 @@ pub extern "C" fn syscall_try_resched(current_rsp: u64) -> u64 {
         }
         audit_iretq(&scheduler, next_rsp, next, "resched_next");
         crate::trace_cswitch!(tid as u64, unsafe { (*next).tid } as u64);
+        // A syscall-return switch to another Ring-3 thread must save the
+        // outgoing thread's FPU/SIMD state and restore the incoming thread's
+        // state exactly like timer/exception context switches do.
+        unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); }
         next_rsp
     })
 }
