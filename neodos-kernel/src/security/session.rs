@@ -804,6 +804,9 @@ pub fn register_session_tests() {
         let current_gen = mgr.get(id).unwrap().generation;
         mgr.lock_for_caller(9201, id, current_gen, &new_token, 9).unwrap();
         test_eq!(mgr.get(id).unwrap().state, SessionState::Locked);
+        // Locking revokes token authorization while preserving the same
+        // incarnation for a password re-authenticated unlock.
+        test_false!(mgr.allows_token(&new_token));
         test_eq!(
             mgr.apply_unlock_for_ob(old_ob, id, old_gen, "NeoDOS"),
             Err(SessionError::NotFound)
@@ -814,6 +817,7 @@ pub fn register_session_tests() {
         );
         mgr.apply_unlock_for_ob(9201, id, current_gen, "Administrator").unwrap();
         test_eq!(mgr.get(id).unwrap().state, SessionState::Active);
+        test_true!(mgr.allows_token(&new_token));
         mgr.logoff_for_caller(9201, id, current_gen, &new_token, 9).unwrap();
         test_false!(mgr.allows_token(&new_token));
         test_eq!(
