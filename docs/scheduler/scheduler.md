@@ -93,7 +93,14 @@ waiter, #920). The deadline table is swept from two places:
 
 Expiry marks `Kthread::timed_out` and makes the waiter Ready through the same
 enqueue path as `kwait_wake`; normal readiness clears the flag (a real wake
-supersedes a timeout). Because blocking is published lazily — the handler
+supersedes a timeout). Each wait operation carries a unique monotonic
+`Kthread::wait_generation`; deadlines are keyed by
+`(magic, tid, wait_generation, deadline)` so an expired deadline can never
+terminate a later wait that reuses the same magic/tid. Lock order is
+`SCHEDULER -> WAIT_DEADLINES`; the timer sweep uses `try_lock` for both and
+re-registers an expired entry on contention instead of blocking in IRQ.
+`ThreadJoin`/`ChildExit` completion is published only after the reaper confirms
+`execution_stopped`, never merely after `Terminated` is set. Because blocking is published lazily — the handler
 returns and `syscall_try_resched` switches away — the timeout result is written
 into the saved Ring 3 `RAX` slot by `syscall_apply_wait_result` on the return
 path (syscall, timer and exception dispatch). `sys_ob_wait` stages

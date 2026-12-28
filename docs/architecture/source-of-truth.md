@@ -89,6 +89,15 @@ cannot run to release it, and the CPU is wedged. Concretely:
 > `format!` or allocates. Framebuffer output is best-effort with `try_lock`
 > only and is skipped until the framebuffer mapping was committed; crash dumps
 > are written to the RAM buffer and raw serial regardless of framebuffer state.
+> `Emergency` is terminal: `commit_mapping`, `finish_splash_dismiss` (CAS),
+> `disable` and renderer readiness revalidation never overwrite it or draw after
+> a transition. The panic path never triggers lazy scheduler initialization
+> (`scheduler::is_initialized` / `try_lock_for_panic`), checks explicit
+> crash-area readiness before writing the RAM dump, validates RSP/RBP/CR3/KPRCB
+> and Kthread addresses by walking the active page tables, and every UART status
+> poll is bounded so absent serial hardware cannot hang the kernel.
+> Normal renderer users revalidate `ConsoleReady` + `RENDERER_READY` after
+> acquiring the renderer lock.
 
 **INV-4. NO SCHEDULER INVOCATION FROM RING 0 (KERNEL) EXCEPT EXPLICIT SITES.**
 The scheduler is invoked at exactly these points:
@@ -248,6 +257,14 @@ Terminated ──→ (recycled)          (waitpid or cleanup_terminated_process)
 **Rule 4.1.2**: `Terminated` processes hold no resources except their scheduler slot
 and kernel stack. Those are freed in `cleanup_terminated_process`.
 **Rule 4.1.3**: `Blocked` MUST store `waiting_for: u64` to identify the wake source.
+**Rule 4.1.4 (Termination vs quiescence)**: `ThreadState::Terminated` means execution
+termination was requested, not that the CPU has stopped executing the thread. A
+remote-killed or exiting thread becomes join-complete only after the reaper
+confirms no CPU is running it (`Kthread::execution_stopped == true`), at which
+point ThreadJoin and ChildExit waiters are woken and the Service Manager is
+notified. Thread/Process completion objects are released with `ob_close_object`
+(not `ob_destroy_object`) by the scheduler so an outstanding waiter handle keeps
+the object alive with its native PID/TID until the handle is closed.
 
 ### 4.2 Handle Table
 
@@ -794,6 +811,19 @@ enum WaitReason {
     Alertable,         // Alertable wait (APC dispatch)
 }
 ```
+
+**Synchronization contract (v0.57+)**: Every wait operation receives a unique
+monotonic `Kthread::wait_generation` while the scheduler lock is held. Deadline
+entries carry `(magic, tid, generation, deadline)`; a real wake clears
+`waiting_for`, the generation-matched deadline and any staged timeout result,
+while an expiry only wakes when `(magic, tid, generation)` still matches. Lock
+order is `SCHEDULER -> WAIT_DEADLINES`; deadline sweeps take `WAIT_DEADLINES`
+only to pop an expired entry and release it before taking the scheduler lock.
+The timer-IRQ sweep uses `try_lock` on both locks and re-registers an entry for
+the next tick if the scheduler lock is contended (never blocks in IRQ). Each
+wait has exactly one terminal `Blocked -> Ready` transition: normal wake,
+semaphore/permit wake (`kwait_wake_n`) or timeout expiry. `kwait_wake` and
+`kwait_wake_n` share the same per-waiter wake path.
 
 **Rule 12.1.1**: KWait encodes the reason type as a 32-bit tag in the upper
 32 bits (0x0001–0x000E) and the full instance ID in the lower 32 bits:

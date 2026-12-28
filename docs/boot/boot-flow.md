@@ -130,13 +130,22 @@ the logo or duplicates the renderer. `FramebufferInfo.flags` bit 0
      splash is active, using bounded `sys_ob_wait_timeout` slices (100 ms).
      An inactive splash skips polling entirely, so successful boots are not
      delayed.
-   - If the spawned shell exits before dismissing, NeoInit dismisses once and
-     prints the accurate early-exit message. If the UI is still alive and has
-     not dismissed after a bounded deadline (8 s), NeoInit dismisses as a
-     fallback but keeps supervising the live child until it exits (never kills
-     it); custom/non-dismissing UIs therefore cannot leave the logo stuck.
-   - Spawn failures and short-lived child exits use bounded exponential backoff
-     (`sys_sleep_ms`, 100 ms → 2 s cap) to prevent respawn storms.
+   - If the spawned shell exits before dismissing, NeoInit attempts dismissal
+     and reports success/failure. Query failure is never treated as a
+     successful handoff: unsupported (`ENOSYS`/`EINVAL`), access denied
+     (`EACCES`/`EPERM`) and generic failures are distinguished, and fallback
+     dismissal is retried in bounded slices while the live child is supervised.
+   - If the UI is still alive and has not dismissed after a bounded deadline
+     (8 s), NeoInit attempts fallback dismissal (retrying every 1 s on failure)
+     but keeps supervising the live child until it exits (never kills it and
+     never respawns while it is alive); custom/non-dismissing UIs therefore
+     cannot leave the logo stuck.
+   - Spawn failures, wait failures and short-lived child exits use bounded
+     exponential backoff (`sys_sleep_ms`, 100 ms → 2 s cap) to prevent respawn
+     storms; a wait error terminates/reaps the child before returning.
+   - `tools/gen-hiv` supports `--default-shell` / `NEODOS_DEFAULT_SHELL` for
+     E2E tests with custom initial NXE applications (normal NeoShell,
+     crash/early-exit `cmdtest`, never-dismissing `dhcpd`).
 4. **Panics and critical boot failures** reveal diagnostics safely: the panic
    handler claims a single panic owner, enters `Emergency`, emits essential raw
    lock-free serial diagnostics first, then writes the crash dump/forensic dump
