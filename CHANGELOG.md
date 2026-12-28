@@ -23,6 +23,12 @@
   opcional con límite de 4096 bytes, rechazo seguro de no regulares, lectura
   acotada/asignación fallible y parser host-testeado en `libboot-abi` con
   fallback a defaults; el buffer del logo usa `try_reserve_exact`.
+- **Validación estricta de BootInfo/GOP/ELF.** `libboot-abi` rechaza punteros
+  `BootInfo` nulos/desalineados y cabeceras truncadas con errores propios, lee
+  el discriminante GOP crudo sin `ModeInfo::pixel_format()` (sin panic),
+  comprueba geometría/overflow/buffer del framebuffer y valida ELF64 x86-64
+  (cabecera, PHDR, `PT_LOAD`, entry); bootloader y kernel validan copias, BSS,
+  mapa de memoria y framebuffer antes de usarlos.
 
 ### Kernel
 
