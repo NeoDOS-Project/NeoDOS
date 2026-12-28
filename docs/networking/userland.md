@@ -1228,8 +1228,9 @@ netd    (Ring 3) ── observa NIC / link state (NicInfo) y expone estado
 netpump (Ring 0) ── network_poll_all() + arp_tick + tcp_tick  (RX pump)
 ```
 
-- v1: identidad de proceso/servicio, bucle con `yield` y monitorización de
-  enlace (subida/bajada por NIC). No aplica configuración (eso es `netapplier`).
+- v1: identidad de proceso/servicio, bucle con `sys_sleep_ms` bloqueante (50 ms)
+  y monitorización de enlace (subida/bajada por NIC). No aplica configuración
+  (eso es `netapplier`).
 - Fuera de alcance de v1: DHCP (`dhcpd`), DNS, routing y firewall.
 - Binario `C:\System\Tools\netd.nxe`; servicio `Netd` en el hive por defecto.
 - Identidad y frontera se deciden en #362; implementación en #372.

@@ -117,6 +117,8 @@ Stopped → Starting → Running → Stopping → Stopped
   waits, publishes `State=Stopped`, and exits voluntarily. If it does not exit
   within the bounded timeout, the Service Manager force-terminates it (see
   `docs/design/service-manager-design.md` §3.10).
+- Backoff and interval waits block in bounded `sys_sleep_ms` slices (100 ms)
+  and re-check shutdown between slices; `ntpd` never busy-spins on a CPU.
 
 ### Failure handling
 

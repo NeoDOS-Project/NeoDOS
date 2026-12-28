@@ -43,9 +43,10 @@ unsafe impl GlobalAlloc for SbrkAlloc {
 #[global_allocator]
 static ALLOC: SbrkAlloc = SbrkAlloc;
 
-/// Spin budget between polls (~tens of ms), mirroring `netapplier`. The loop
-/// always yields afterwards, so `netd` never holds a CPU runnable (see #355).
-const POLL_SPIN: u32 = 5_000_000;
+/// Poll interval between NIC link-state samples. A blocking sleep yields the
+/// CPU instead of burning a pause/spin budget, so `netd` never monopolizes a
+/// vCPU (see #355) or starves tests under host contention.
+const POLL_INTERVAL_MS: u64 = 50;
 const MAX_IFACES: u32 = 4;
 
 fn write_str(s: &[u8]) {
@@ -120,10 +121,7 @@ pub extern "C" fn _start() -> ! {
             }
         }
 
-        // Yield so the rest of the system (and the Ring-0 netpump) runs.
-        for _ in 0..POLL_SPIN {
-            core::hint::spin_loop();
-        }
-        syscall::sys_yield();
+        // Block until the next sample; the scheduler runs other work meanwhile.
+        let _ = syscall::sys_sleep_ms(POLL_INTERVAL_MS);
     }
 }
