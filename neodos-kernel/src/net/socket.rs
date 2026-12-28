@@ -27,6 +27,9 @@ pub struct Socket {
     /// Accepted connections only: the listener that owns them (woken on
     /// establishment / reset so `accept` waiters can proceed).
     pub listener_id: Option<u32>,
+    /// Set atomically when destruction begins; hides the socket from new
+    /// operations/dispatch while TCP close runs outside SOCKET_MANAGER.
+    pub destroyed: bool,
 }
 
 pub struct SocketManager {
@@ -84,6 +87,7 @@ impl SocketManager {
             nic_id: None,
             accept_backlog: Vec::new(),
             listener_id: None,
+            destroyed: false,
         };
         for idx in 0..self.sockets.len() {
             if self.sockets[idx].is_none() {
@@ -163,10 +167,15 @@ impl SocketManager {
                 let s = self.sockets[idx].as_mut().unwrap();
                 let was_open = s.direction != SocketDirection::Closed;
                 s.direction = SocketDirection::Closed;
+                s.destroyed = true;
                 let tcp_id = if was_open { s.tcp_conn_id } else { None };
                 let children = core::mem::take(&mut s.accept_backlog);
                 (tcp_id, children, s.listener_id)
             };
+            // Publish destruction immediately: wait-style probes and deferred
+            // overflow reconciliation must see the socket as dead before the
+            // unlocked TCP close/free phase finishes.
+            ACTIVE_SOCKET_IDS[idx].store(0, Ordering::Release);
             if let Some(lid) = listener_id {
                 if let Some(lidx) = self.sockets.iter().position(|s| {
                     s.as_ref().is_some_and(|s| s.id == lid)
@@ -191,11 +200,11 @@ impl SocketManager {
     }
 
     pub fn get_socket(&self, id: u32) -> Option<&Socket> {
-        self.sockets.iter().flatten().find(|s| s.id == id)
+        self.sockets.iter().flatten().find(|s| s.id == id && !s.destroyed)
     }
 
     pub fn get_socket_mut(&mut self, id: u32) -> Option<&mut Socket> {
-        self.sockets.iter_mut().flatten().find(|s| s.id == id)
+        self.sockets.iter_mut().flatten().find(|s| s.id == id && !s.destroyed)
     }
 
     pub fn socket_count(&self) -> usize {
@@ -234,6 +243,14 @@ fn wake_socket_waiters_kind(socket_id: u32, kind: SocketWake) {
         SocketWake::Accept => crate::kwait::WaitReason::SocketAccept { socket_id },
     };
     let magic = reason.encode_magic();
+    // A normal readiness wake must never revive a socket already in its
+    // destruction window: surface it as an abort instead.
+    if !socket_exists_public(socket_id) {
+        crate::scheduler::abort_or_defer_wait(
+            magic, crate::kwait::WAIT_ABORT_RESULT_BAD_HANDLE,
+        );
+        return;
+    }
     // Non-blocking scheduler hand-off: callers may hold SOCKET_MANAGER or
     // already hold SCHEDULER (teardown/on_destroy). If contended the normal
     // wake is queued in the scheduler's deferred ring and drained under lock.
@@ -1121,8 +1138,8 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
         let mut out = None;
         for (i, slot) in mgr.sockets.iter().enumerate() {
             let socket = match slot {
-                Some(s) => s,
-                None => continue,
+                Some(s) if !s.destroyed => s,
+                _ => continue,
             };
             if socket.socket_type != SocketType::Tcp || socket.local.port != dst_port {
                 continue;

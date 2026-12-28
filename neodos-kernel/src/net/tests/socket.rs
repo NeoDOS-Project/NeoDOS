@@ -347,6 +347,49 @@ pub fn register() {
         crate::net::arp::ARP_CACHE.lock().remove(peer_ip);
     });
 
+    test_case!("socket_deferred_abort_overrides_queued_normal_wake", {
+        use crate::scheduler::ThreadState;
+        let sid = socket_alloc(SocketType::Udp).unwrap();
+        let magic = crate::kwait::WaitReason::SocketRead { socket_id: sid }.encode_magic();
+        let saved = crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            let saved_tid = s.current_tid;
+            s.current_tid = crate::scheduler::BOOT_TID;
+            let k = s.kthreads[0].as_mut().unwrap();
+            let saved = (
+                k.state, k.waiting_for, k.wait_generation,
+                k.timed_out.load(core::sync::atomic::Ordering::Relaxed),
+                k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed),
+            );
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            k.state = ThreadState::Blocked { waiting_for: magic };
+            k.waiting_for = Some(magic);
+
+            // While SCHEDULER is held, first queue a normal wake then the
+            // destruction abort for the same magic. The abort must win.
+            crate::scheduler::wake_or_defer_magic(magic);
+            socket_free(sid);
+            s.drain_deferred_wakes();
+            let k = s.kthreads[0].as_ref().unwrap();
+            assert_eq!(k.state, ThreadState::Ready);
+            assert_eq!(k.waiting_for, None);
+            assert!(k.timed_out.load(core::sync::atomic::Ordering::Relaxed));
+            assert_eq!(
+                k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed),
+                crate::kwait::WAIT_ABORT_RESULT_BAD_HANDLE
+            );
+            let k = s.kthreads[0].as_mut().unwrap();
+            k.state = saved.0;
+            k.waiting_for = saved.1;
+            k.wait_generation = saved.2;
+            k.timed_out.store(saved.3, core::sync::atomic::Ordering::Relaxed);
+            k.wait_timeout_result.store(saved.4, core::sync::atomic::Ordering::Relaxed);
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            s.current_tid = saved_tid;
+        });
+        crate::kwait::cancel_deadlines_for_tid(crate::scheduler::BOOT_TID);
+    });
+
     test_case!("socket_free_defers_abort_under_scheduler_lock", {
         use crate::scheduler::ThreadState;
         let sid = crate::net::socket::socket_alloc(SocketType::Udp).unwrap();

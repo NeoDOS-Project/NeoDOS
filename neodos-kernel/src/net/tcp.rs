@@ -1395,18 +1395,23 @@ pub fn tcp_handle_ack(socket_id: usize, their_seq: u32, their_ack: u32, window: 
     }
     {
         let mut mgr = crate::net::socket::SOCKET_MANAGER.lock();
-        if let Some(ref mut sock) = mgr
-            .sockets
-            .get_mut(socket_id)
-            .and_then(|s| s.as_mut())
-        {
+        if let Some(sock) = mgr.get_socket_mut(sid) {
             if became_established {
                 sock.direction = crate::net::types::SocketDirection::Connected;
             }
+        } else {
+            // The socket entered destruction while the ACK was processed;
+            // never resurrect it or wake waiters with synthetic success.
+            return;
         }
     }
     if became_established {
         let mut mgr = crate::net::socket::SOCKET_MANAGER.lock();
+        // Re-check inside the lock: destroy may have started between the two
+        // critical sections.
+        if mgr.get_socket(sid).is_none() {
+            return;
+        }
         mgr.wake_socket_connect_waiters(sid);
         mgr.wake_socket_accept_waiters(sid);
         mgr.wake_socket_readers(sid);
@@ -1418,9 +1423,10 @@ pub fn tcp_handle_ack(socket_id: usize, their_seq: u32, their_ack: u32, window: 
     }
     // A blocked writer can proceed now that the peer acknowledged data.
     if space_freed {
-        crate::net::socket::SOCKET_MANAGER
-            .lock()
-            .wake_socket_writers(sid);
+        let mut mgr = crate::net::socket::SOCKET_MANAGER.lock();
+        if mgr.get_socket(sid).is_some() {
+            mgr.wake_socket_writers(sid);
+        }
     }
     // Completing handshake ACK (no locks held).
     if let Some((local, remote, seq, ack)) = hs_ack {
