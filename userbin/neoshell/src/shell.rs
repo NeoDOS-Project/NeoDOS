@@ -61,6 +61,10 @@ pub struct Shell {
     env_count: usize,
     pid: u32,
     pipeline_seq: u64,
+    /// Children whose stop/close is not yet confirmed. Handles stay open (and
+    /// retried from idle/readline) until wait confirms quiescence and close
+    /// succeeds; never silently orphan a live child.
+    pending_fds: [Option<u8>; 16],
 }
 
 impl Shell {
@@ -71,6 +75,7 @@ impl Shell {
             env: [EnvVar { key: [0;32], key_len:0, val:[0;128], val_len:0 }; MAX_ENV], env_count: 0,
             pid: syscall::sys_getpid(),
             pipeline_seq: 0,
+            pending_fds: [None; 16],
         };
         let default_path = b"\\Programs";
         if let Ok(fd) = syscall::sys_cm_open_key(
@@ -96,6 +101,54 @@ impl Shell {
         }
         s.env_set(b"PATH", default_path);
         s
+    }
+
+    fn track_pending(&mut self, fd: u8) {
+        for slot in self.pending_fds.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(fd);
+                return;
+            }
+        }
+        // Queue full: keep the handle open in the first slot's place? Never
+        // close an unconfirmed child; report via pending count (caller can
+        // retry existing entries as soon as any resolves).
+        write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+        write_err(b"\r\n");
+    }
+
+    fn pending_count(&self) -> usize {
+        self.pending_fds.iter().filter(|s| s.is_some()).count()
+    }
+
+    /// Retry pending stop/close once per slot (bounded slice). Successful
+    /// slots are cleared; failures keep the fd for a later idle retry.
+    fn retry_pending(&mut self) {
+        for slot in self.pending_fds.iter_mut() {
+            let Some(fd) = *slot else { continue; };
+            if syscall::ob_terminate_and_reap(fd, 250).is_ok() {
+                if syscall::sys_close(fd).is_ok() {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending_count() > 0
+    }
+
+    /// Keep servicing pending children until all stop/close are confirmed.
+    /// Used by `/C` and startup-script paths so they never exit while a child
+    /// may still be alive (which would let the kernel close handles for us).
+    pub fn drain_pending(&mut self) {
+        while self.has_pending() {
+            self.retry_pending();
+            if self.has_pending() {
+                let _ = syscall::sys_sleep_ms(50);
+                let _ = syscall::sys_yield();
+            }
+        }
     }
 
     fn env_get(&self, key: &[u8]) -> Option<&[u8]> {
@@ -161,6 +214,9 @@ impl Shell {
             if b < 0 {
                 empty_loops += 1;
                 if empty_loops > max_empty { max_empty = empty_loops; }
+                if empty_loops % 4096 == 0 && self.has_pending() {
+                    self.retry_pending();
+                }
                 // Fase 5: yield to avoid starvation (minimal fix)
                 let _ = syscall::sys_yield();
                 // Fase 4: log only on thresholds to avoid flood
@@ -348,6 +404,12 @@ impl Shell {
         let mut pp = [0usize; MAX_PIPELINE];
         let np = pipeline::parse_pipeline(trimmed, &mut pp);
         if np > 0 {
+            self.retry_pending();
+            if self.has_pending() {
+                write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+                write_err(b"\r\n");
+                return;
+            }
             self.execute_pipeline(trimmed, &pp[..np]); return;
         }
         if trimmed.len() == 2 && trimmed[1] == b':' {
@@ -369,6 +431,16 @@ impl Shell {
         let fds = parsed.fds;
         let mut cu = [0u8; 32];
         let cul = { let n = cmd_slice.len().min(31); cu[..n].copy_from_slice(&cmd_slice[..n]); make_ascii_uppercase(&mut cu[..n]); n };
+        let is_builtin = matches!(&cu[..cul], b"CWD" | b"SET" | b"LOCALE" | b"LANG" | b"EXIT" | b"ECHO" | b"CALL" | b"VTDIAG");
+        if !is_builtin {
+            self.retry_pending();
+            if self.has_pending() {
+                fds.close_all();
+                write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+                write_err(b"\r\n");
+                return;
+            }
+        }
         match &cu[..cul] {
             b"CWD" => { fds.close_all(); self.cmd_cwd(); }
             b"SET" => { fds.close_all(); self.cmd_set(trimmed); }
@@ -435,7 +507,8 @@ impl Shell {
                                 // NeoShell and that would make Ctrl+C kill the shell.
                                 let _ = syscall::sys_ob_set_info(fd, syscall::ob_set_info_class::SET_FOREGROUND, &[]);
                                 let wait_res = syscall::sys_ob_wait(fd);
-                                let mut wait_ok = wait_res.is_ok();
+                                let wait_ok = wait_res.is_ok();
+                                let mut close_now = wait_ok;
                                 if !wait_ok {
                                     write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
                                     write_err(b"\r\n");
@@ -443,10 +516,10 @@ impl Shell {
                                     // wait failure: terminate and confirm stop
                                     // before closing the handle.
                                     match syscall::ob_terminate_and_reap(fd, 5_000) {
-                                        Ok(()) => {}
+                                        Ok(()) => { close_now = true; }
                                         Err(_) => {
-                                            write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
-                                            write_err(b"\r\n");
+                                            self.track_pending(fd);
+                                            close_now = false;
                                         }
                                     }
                                 } else if iscd {
@@ -471,7 +544,8 @@ impl Shell {
                                         if !committed { write_err(tr_id!(IDS_CD_NOT_FOUND).as_bytes()); write_err(b"\r\n"); }
                                     }
                                 }
-                                if syscall::sys_close(fd).is_err() {
+                                if close_now && syscall::sys_close(fd).is_err() {
+                                    self.track_pending(fd);
                                     write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
                                     write_err(b"\r\n");
                                 }
@@ -658,7 +732,10 @@ impl Shell {
             // Partial pipeline: terminate and reap already-created (still
             // suspended) children so nothing is left orphaned or blocked.
             let wait_failed = terminate_children(&mut cf, spawned);
-            if wait_failed {
+            for i in 0..spawned {
+                if cf[i] != 0xFF { self.track_pending(cf[i]); }
+            }
+            if wait_failed || self.has_pending() {
                 write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
                 write_err(b"\r\n");
             }
@@ -688,7 +765,10 @@ impl Shell {
             write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
             write_err(b"\r\n");
             let wait_failed = terminate_children(&mut cf, spawned);
-            if wait_failed {
+            for i in 0..spawned {
+                if cf[i] != 0xFF { self.track_pending(cf[i]); }
+            }
+            if wait_failed || self.has_pending() {
                 write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
                 write_err(b"\r\n");
             }
@@ -717,7 +797,12 @@ impl Shell {
                 cf[i] = 0xFF;
             }
         }
-        if wait_failed {
+        for i in 0..spawned {
+            if cf[i] != 0xFF {
+                self.track_pending(cf[i]);
+            }
+        }
+        if wait_failed || self.has_pending() {
             write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
             write_err(b"\r\n");
         }
@@ -747,7 +832,15 @@ impl Shell {
         }
     }
 
-    fn cmd_exit(&self) -> ! { syscall::sys_exit(0) }
+    fn cmd_exit(&mut self) {
+        self.retry_pending();
+        if self.has_pending() {
+            write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+            write_err(b"\r\n");
+            return;
+        }
+        syscall::sys_exit(0)
+    }
 
     /// `LOCALE` built-in — inspect and change the system locale at runtime.
     ///
@@ -889,6 +982,9 @@ impl Shell {
         }
 
         loop {
+            if self.has_pending() {
+                self.retry_pending();
+            }
             if my_session >= 2 {
                 let path = core::str::from_utf8(&session_path[..session_path_len]).unwrap_or("");
                 let alive = match syscall::sys_ob_open(path, syscall::ob_access::READ) {
@@ -902,6 +998,13 @@ impl Shell {
                     Err(_) => false,
                 };
                 if !alive {
+                    self.retry_pending();
+                    if self.has_pending() {
+                        write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+                        write_err(b"\r\n");
+                        let _ = syscall::sys_sleep_ms(100);
+                        continue;
+                    }
                     write_str(b"\r\nSesion finalizada.\r\n");
                     syscall::sys_exit(0);
                 }

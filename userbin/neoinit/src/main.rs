@@ -89,16 +89,55 @@ fn child_attrs(as_user: bool) -> u64 {
 /// Propagates create and wait failures (never ignores them).
 fn spawn_and_wait(path: &str, as_user: bool) -> Result<(), i64> {
     let fd = syscall::sys_ob_create(path, 1, None, child_attrs(as_user))?;
-    let wait_res = syscall::sys_ob_wait_timeout(fd, 0);
-    let mut result = wait_res;
-    if result.is_err() {
-        // A probe wait failure must not leave a live orphan: stop/reap it
-        // within a bounded window before closing the handle.
-        let _ = syscall::ob_terminate_and_reap(fd, 2_000);
+    let result = syscall::sys_ob_wait_timeout(fd, 0);
+    let mut stopped = result.is_ok();
+    if !stopped {
+        // A probe wait failure must not leave a live orphan: retry bounded
+        // stop/reap with backoff. Never close the handle while stop is
+        // unconfirmed.
+        let mut wait_only = false;
+        let mut attempts = 0u32;
+        loop {
+            let step = if wait_only {
+                match syscall::sys_ob_wait_timeout(fd, 500) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e == syscall::ETIMEDOUT => {
+                        Err(syscall::TerminateReapError::Timeout)
+                    }
+                    Err(e) => Err(syscall::TerminateReapError::Wait(e)),
+                }
+            } else {
+                syscall::ob_terminate_and_reap(fd, 500)
+            };
+            match step {
+                Ok(()) => { stopped = true; break; }
+                Err(syscall::TerminateReapError::Timeout) |
+                Err(syscall::TerminateReapError::Terminate(_)) => {
+                    // Terminate accepted or permanently rejected: keep
+                    // polling the child until it actually exits.
+                    wait_only = true;
+                }
+                Err(syscall::TerminateReapError::Wait(_)) => {
+                    wait_only = false;
+                }
+            }
+            attempts += 1;
+            if attempts >= 8 {
+                // Still alive/unconfirmed: return the error WITHOUT closing
+                // the handle so the child is never silently orphaned.
+                return result;
+            }
+            let backoff = 50u64.saturating_mul(1u64 << attempts.min(5)).min(1_500);
+            if syscall::sys_sleep_ms(backoff).is_err() {
+                for _ in 0..1024 { syscall::sys_yield(); }
+            }
+        }
     }
-    if let Err(e) = syscall::sys_close(fd) {
-        if result.is_ok() {
-            result = Err(e);
+    if stopped {
+        if let Err(e) = syscall::sys_close(fd) {
+            if result.is_ok() {
+                return Err(e);
+            }
         }
     }
     result
@@ -318,7 +357,12 @@ fn spawn_and_supervise_shell(path: &str, as_user: bool) -> Result<ShellRun, Shel
             let elapsed_ms = syscall::ob_uptime_ms()
                 .unwrap_or(started)
                 .saturating_sub(started);
-            let _ = syscall::sys_close(fd);
+            if let Err(ce) = syscall::sys_close(fd) {
+                write_str(b"[neoinit] shell close FAILED after stop: errno ");
+                write_errno(ce);
+                write_str(b"\r\n");
+                return Err(ShellError::StopPending { fd, original: ce });
+            }
             Ok(ShellRun { outcome, elapsed_ms })
         }
         Err(e) => {
@@ -332,6 +376,7 @@ fn spawn_and_supervise_shell(path: &str, as_user: bool) -> Result<ShellRun, Shel
                         write_str(b"[neoinit] shell close FAILED after stop: errno ");
                         write_errno(ce);
                         write_str(b"\r\n");
+                        return Err(ShellError::StopPending { fd, original: e });
                     }
                     Err(ShellError::Wait(e))
                 }
@@ -690,34 +735,65 @@ pub extern "C" fn _start() -> ! {
                 write_str(b"[neoinit] shell wait FAILED: errno ");
                 write_errno(original);
                 write_str(b"; stop unconfirmed, holding respawn\r\n");
+                let mut pending_backoff = backoff.max(50);
+                let mut wait_only = false;
+                let mut attempts = 0u32;
                 loop {
-                    match syscall::ob_terminate_and_reap(fd, 2_000) {
+                    let step = if wait_only {
+                        match syscall::sys_ob_wait_timeout(fd, 2_000) {
+                            Ok(()) => Ok(()),
+                            Err(e) if e == syscall::ETIMEDOUT => {
+                                Err(syscall::TerminateReapError::Timeout)
+                            }
+                            Err(e) => Err(syscall::TerminateReapError::Wait(e)),
+                        }
+                    } else {
+                        syscall::ob_terminate_and_reap(fd, 2_000)
+                    };
+                    match step {
                         Ok(()) => {
                             if let Err(ce) = syscall::sys_close(fd) {
-                                write_str(b"[neoinit] shell close FAILED after stop: errno ");
-                                write_errno(ce);
-                                write_str(b"\r\n");
+                                if attempts % 10 == 0 {
+                                    write_str(b"[neoinit] shell close FAILED after stop: errno ");
+                                    write_errno(ce);
+                                    write_str(b"\r\n");
+                                }
+                                attempts += 1;
+                            } else {
+                                write_str(b"[neoinit] shell stop confirmed; respawn allowed\r\n");
+                                break;
                             }
-                            write_str(b"[neoinit] shell stop confirmed; respawn allowed\r\n");
-                            break;
                         }
                         Err(syscall::TerminateReapError::Timeout) => {
-                            write_str(b"[neoinit] shell stop still unconfirmed (timeout)\r\n");
+                            wait_only = true;
+                            if attempts == 0 || attempts % 10 == 0 {
+                                write_str(b"[neoinit] shell stop still unconfirmed (timeout)\r\n");
+                            }
+                            attempts += 1;
                         }
                         Err(syscall::TerminateReapError::Terminate(te)) => {
-                            write_str(b"[neoinit] shell terminate FAILED: errno ");
-                            write_errno(te);
-                            write_str(b"\r\n");
+                            wait_only = true;
+                            if attempts == 0 || attempts % 10 == 0 {
+                                write_str(b"[neoinit] shell terminate FAILED: errno ");
+                                write_errno(te);
+                                write_str(b"\r\n");
+                            }
+                            attempts += 1;
                         }
                         Err(syscall::TerminateReapError::Wait(we)) => {
-                            write_str(b"[neoinit] shell reap wait FAILED: errno ");
-                            write_errno(we);
-                            write_str(b"\r\n");
+                            wait_only = false;
+                            if attempts == 0 || attempts % 10 == 0 {
+                                write_str(b"[neoinit] shell reap wait FAILED: errno ");
+                                write_errno(we);
+                                write_str(b"\r\n");
+                            }
+                            attempts += 1;
                         }
                     }
-                    if syscall::sys_sleep_ms(backoff).is_err() {
+                    if syscall::sys_sleep_ms(pending_backoff).is_err() {
                         for _ in 0..1024 { syscall::sys_yield(); }
                     }
+                    pending_backoff = (pending_backoff * 2).min(BACKOFF_MAX_MS);
                 }
                 backoff = (backoff * 2).min(BACKOFF_MAX_MS);
             }

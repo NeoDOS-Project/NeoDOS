@@ -833,6 +833,11 @@ pub enum TerminateReapError {
 /// ProcessTerminate is tolerated only when the wait confirms the object is
 /// already signaled.
 pub fn ob_terminate_and_reap(fd: u8, timeout_ms: u64) -> Result<(), TerminateReapError> {
+    // A bounded wait is mandatory: timeout_ms == 0 means "indefinite" in the
+    // wait syscall and would block cleanup forever.
+    if timeout_ms == 0 {
+        return Err(TerminateReapError::Wait(crate::syscall::EINVAL));
+    }
     let term = sys_ob_set_info(fd, ObSetInfoClass::ProcessTerminate, &[]);
     match sys_ob_wait_timeout(fd, timeout_ms) {
         Ok(()) => Ok(()),
