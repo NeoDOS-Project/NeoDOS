@@ -1038,9 +1038,27 @@ fn run_pack_probe() -> u32 {
     }
 
 
-    // Install both catalogs into the real Globalization tree, then read back.
+    // Install both catalogs into an isolated writable temp tree, then read
+    // back. Using the real Globalization tree made the probe depend on the
+    // optional locale-pack layout and mutated system locale state; C:\Temp is
+    // always present and reset per fresh test image.
+    const PACK_BASE: &str = "C:\\Temp\\packprobe";
+    let _ = syscall::sys_ob_create(
+        &alloc::format!("\\Global\\FileSystem\\{}", PACK_BASE),
+        syscall::ob_type::DIRECTORY,
+        None,
+        0,
+    );
+    let locale_dir = alloc::format!("{}\\{}", PACK_BASE, "es-ES");
+    let _ = syscall::sys_ob_create(
+        &alloc::format!("\\Global\\FileSystem\\{}", locale_dir),
+        syscall::ob_type::DIRECTORY,
+        None,
+        0,
+    );
     for (entry, (_, data)) in manifest.files.iter().zip(files.iter()) {
-        let path = alloc::format!("C:\\NeoDOS\\System\\Globalization\\{}", entry.path);
+        let leaf = entry.path.rsplit('/').next().unwrap_or(entry.path);
+        let path = alloc::format!("{}\\{}", locale_dir, leaf);
         let fd = match pack_write_file(&path, data) {
             Ok(fd) => fd,
             Err(_) => {

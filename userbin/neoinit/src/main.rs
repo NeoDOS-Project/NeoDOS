@@ -90,8 +90,18 @@ fn child_attrs(as_user: bool) -> u64 {
 fn spawn_and_wait(path: &str, as_user: bool) -> Result<(), i64> {
     let fd = syscall::sys_ob_create(path, 1, None, child_attrs(as_user))?;
     let wait_res = syscall::sys_ob_wait_timeout(fd, 0);
-    let _ = syscall::sys_close(fd);
-    wait_res
+    let mut result = wait_res;
+    if result.is_err() {
+        // A probe wait failure must not leave a live orphan: stop/reap it
+        // within a bounded window before closing the handle.
+        let _ = syscall::ob_terminate_and_reap(fd, 2_000);
+    }
+    if let Err(e) = syscall::sys_close(fd) {
+        if result.is_ok() {
+            result = Err(e);
+        }
+    }
+    result
 }
 
 // Explicit interactive-UI readiness contract (#1146):
@@ -112,7 +122,11 @@ const SHELL_SPLASH_RETRY_MS: u64 = 1_000;
 
 enum ShellError {
     Spawn(i64),
+    /// Child was terminated and confirmed stopped; safe to back off/respawn.
     Wait(i64),
+    /// Child could not be confirmed stopped; handle stays open and the main
+    /// loop must not respawn until stop is confirmed.
+    StopPending { fd: u8, original: i64 },
 }
 
 enum ShellOutcome {
@@ -195,7 +209,14 @@ fn supervise_query_failure(fd: u8, query_err: i64) -> Result<ShellOutcome, i64> 
                 waited = waited.saturating_add(slice);
             }
             Err(e) => {
-                let _ = libneodos::console::try_dismiss_boot_splash();
+                match libneodos::console::try_dismiss_boot_splash() {
+                    Ok(()) => write_str(b"[neoinit] wait failure fallback dismiss ok\r\n"),
+                    Err(de) => {
+                        write_str(b"[neoinit] wait failure fallback dismiss FAILED: errno ");
+                        write_errno(de);
+                        write_str(b"\r\n");
+                    }
+                }
                 return Err(e);
             }
         }
@@ -272,10 +293,16 @@ fn supervise_shell(fd: u8) -> Result<ShellOutcome, i64> {
                 waited = waited.saturating_add(slice);
             }
             Err(e) => {
-                // Wait itself failed; attempt to reveal the console for the
-                // diagnostics and return the wait error so the supervisor can
-                // terminate/reap the child before respawning.
-                let _ = libneodos::console::try_dismiss_boot_splash();
+                // Wait itself failed; attempt to reveal the console and report
+                // the dismiss result accurately before returning the wait error.
+                match libneodos::console::try_dismiss_boot_splash() {
+                    Ok(()) => write_str(b"[neoinit] wait failure fallback dismiss ok\r\n"),
+                    Err(de) => {
+                        write_str(b"[neoinit] wait failure fallback dismiss FAILED: errno ");
+                        write_errno(de);
+                        write_str(b"\r\n");
+                    }
+                }
                 return Err(e);
             }
         }
@@ -296,15 +323,20 @@ fn spawn_and_supervise_shell(path: &str, as_user: bool) -> Result<ShellRun, Shel
         }
         Err(e) => {
             // Do not respawn while a previous instance may still be alive:
-            // terminate and reap it (bounded) before closing the handle.
-            let _ = syscall::sys_ob_set_info(
-                fd,
-                syscall::ObSetInfoClass::ProcessTerminate,
-                &[],
-            );
-            let _ = syscall::sys_ob_wait_timeout(fd, 2_000);
-            let _ = syscall::sys_close(fd);
-            Err(ShellError::Wait(e))
+            // terminate and wait for confirmed quiescence (bounded). Close the
+            // handle only after confirmed stop; otherwise return StopPending
+            // so the main loop keeps waiting instead of respawning over it.
+            match syscall::ob_terminate_and_reap(fd, 2_000) {
+                Ok(()) => {
+                    if let Err(ce) = syscall::sys_close(fd) {
+                        write_str(b"[neoinit] shell close FAILED after stop: errno ");
+                        write_errno(ce);
+                        write_str(b"\r\n");
+                    }
+                    Err(ShellError::Wait(e))
+                }
+                Err(_) => Err(ShellError::StopPending { fd, original: e }),
+            }
         }
     }
 }
@@ -651,6 +683,41 @@ pub extern "C" fn _start() -> ! {
                 write_str(b"\r\n");
                 if syscall::sys_sleep_ms(backoff).is_err() {
                     for _ in 0..1024 { syscall::sys_yield(); }
+                }
+                backoff = (backoff * 2).min(BACKOFF_MAX_MS);
+            }
+            Err(ShellError::StopPending { fd, original }) => {
+                write_str(b"[neoinit] shell wait FAILED: errno ");
+                write_errno(original);
+                write_str(b"; stop unconfirmed, holding respawn\r\n");
+                loop {
+                    match syscall::ob_terminate_and_reap(fd, 2_000) {
+                        Ok(()) => {
+                            if let Err(ce) = syscall::sys_close(fd) {
+                                write_str(b"[neoinit] shell close FAILED after stop: errno ");
+                                write_errno(ce);
+                                write_str(b"\r\n");
+                            }
+                            write_str(b"[neoinit] shell stop confirmed; respawn allowed\r\n");
+                            break;
+                        }
+                        Err(syscall::TerminateReapError::Timeout) => {
+                            write_str(b"[neoinit] shell stop still unconfirmed (timeout)\r\n");
+                        }
+                        Err(syscall::TerminateReapError::Terminate(te)) => {
+                            write_str(b"[neoinit] shell terminate FAILED: errno ");
+                            write_errno(te);
+                            write_str(b"\r\n");
+                        }
+                        Err(syscall::TerminateReapError::Wait(we)) => {
+                            write_str(b"[neoinit] shell reap wait FAILED: errno ");
+                            write_errno(we);
+                            write_str(b"\r\n");
+                        }
+                    }
+                    if syscall::sys_sleep_ms(backoff).is_err() {
+                        for _ in 0..1024 { syscall::sys_yield(); }
+                    }
                 }
                 backoff = (backoff * 2).min(BACKOFF_MAX_MS);
             }

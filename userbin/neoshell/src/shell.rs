@@ -435,9 +435,20 @@ impl Shell {
                                 // NeoShell and that would make Ctrl+C kill the shell.
                                 let _ = syscall::sys_ob_set_info(fd, syscall::ob_set_info_class::SET_FOREGROUND, &[]);
                                 let wait_res = syscall::sys_ob_wait(fd);
-                                if wait_res.is_err() {
+                                let mut wait_ok = wait_res.is_ok();
+                                if !wait_ok {
                                     write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
                                     write_err(b"\r\n");
+                                    // Never leave a live child orphaned after a
+                                    // wait failure: terminate and confirm stop
+                                    // before closing the handle.
+                                    match syscall::ob_terminate_and_reap(fd, 5_000) {
+                                        Ok(()) => {}
+                                        Err(_) => {
+                                            write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+                                            write_err(b"\r\n");
+                                        }
+                                    }
                                 } else if iscd {
                                     let mut rb = [0u8; 256];
                                     unsafe { core::ptr::copy_nonoverlapping(ARGS_ADDR as *const u8, rb.as_mut_ptr(), 256); }
@@ -460,7 +471,10 @@ impl Shell {
                                         if !committed { write_err(tr_id!(IDS_CD_NOT_FOUND).as_bytes()); write_err(b"\r\n"); }
                                     }
                                 }
-                                let _ = syscall::sys_close(fd);
+                                if syscall::sys_close(fd).is_err() {
+                                    write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+                                    write_err(b"\r\n");
+                                }
                                 ok = true;
                             }
                             Err(_) => {
@@ -689,9 +703,19 @@ impl Shell {
             if fd == 0xFF { continue; }
             if syscall::sys_ob_wait(fd).is_err() {
                 wait_failed = true;
+                // A failed wait does not prove the child stopped: terminate
+                // and confirm within a bound before closing/forgetting it.
+                if syscall::ob_terminate_and_reap(fd, 5_000).is_err() {
+                    // Keep the handle pending (not 0xFF) so the failure is
+                    // visible and the child is not silently orphaned.
+                    continue;
+                }
             }
-            let _ = syscall::sys_close(fd);
-            cf[i] = 0xFF;
+            if syscall::sys_close(fd).is_err() {
+                wait_failed = true;
+            } else {
+                cf[i] = 0xFF;
+            }
         }
         if wait_failed {
             write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
@@ -931,24 +955,28 @@ fn make_pipe_name<'a>(out: &'a mut [u8; 32], pid: u32, seq: u64, idx: u64) -> &'
 
 /// Terminate and reap created pipeline children after a setup failure.
 fn terminate_children(cf: &mut [u8; MAX_PIPELINE + 1], spawned: usize) -> bool {
-    let mut wait_failed = false;
+    let mut failed = false;
     for i in 0..spawned {
         let fd = cf[i];
         if fd == 0xFF { continue; }
-        // Ignore failure here: the child may already have exited; the wait
-        // below is the authoritative reap and reports any real failure.
-        let _ = syscall::sys_ob_set_info(
-            fd,
-            syscall::ob_set_info_class::PROCESS_TERMINATE,
-            &[],
-        );
-        if syscall::sys_ob_wait_timeout(fd, 5000).is_err() {
-            wait_failed = true;
+        match syscall::ob_terminate_and_reap(fd, 5_000) {
+            Ok(()) => {
+                if syscall::sys_close(fd).is_err() {
+                    failed = true;
+                } else {
+                    cf[i] = 0xFF;
+                }
+            }
+            Err(_) => {
+                // Timeout/terminate/wait error is not success; keep the handle
+                // pending instead of pretending the child was accounted for.
+                failed = true;
+            }
         }
-        let _ = syscall::sys_close(fd);
-        cf[i] = 0xFF;
     }
-    wait_failed
+    // Return true when cleanup failed so callers report it (old contract used
+    // inverted `wait_failed`; maintain that meaning: true = error).
+    failed
 }
 
 fn after_first_token(s: &[u8]) -> &[u8] {

@@ -326,14 +326,39 @@ pub extern "C" fn _start() -> ! {
     // Keep the login session alive until the child (shell or command) exits,
     // then always close/log off cleanly and propagate wait/session errors.
     let wait_res = syscall::sys_ob_wait(child);
-    let _ = syscall::sys_close(child);
-    let logoff_res = syscall::ob_session_logoff(session_fd);
-    let close_res = syscall::sys_close(session_fd);
     if wait_res.is_err() {
+        // A failed wait does not confirm the child stopped; terminate and reap
+        // it before considering session logoff.
+        if syscall::ob_terminate_and_reap(child, 5_000).is_err() {
+            write_str(tr_id!(IDS_ERR_WAIT_FAILED).as_bytes());
+            // Do not log off while the child stop is unconfirmed.
+            syscall::sys_exit(1);
+        }
+    }
+    let child_close = syscall::sys_close(child);
+    // Never log off a session while any process belonging to it remains.
+    let mut drained = false;
+    for _ in 0..50 {
+        match syscall::ob_query_session_info(session_fd) {
+            Ok(info) if info.process_count == 0 => {
+                drained = true;
+                break;
+            }
+            Ok(_) => {
+                if syscall::sys_sleep_ms(100).is_err() {
+                    syscall::sys_yield();
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !drained {
         write_str(tr_id!(IDS_ERR_WAIT_FAILED).as_bytes());
         syscall::sys_exit(1);
     }
-    if logoff_res.is_err() || close_res.is_err() {
+    let logoff_res = syscall::ob_session_logoff(session_fd);
+    let close_res = syscall::sys_close(session_fd);
+    if wait_res.is_err() || child_close.is_err() || logoff_res.is_err() || close_res.is_err() {
         syscall::sys_exit(1);
     }
     syscall::sys_exit(0)

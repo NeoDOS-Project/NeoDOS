@@ -155,6 +155,14 @@ const SCENARIOS: &[Scenario] = &[
         verbose: false,
     },
     Scenario {
+        name: "no_gop_live",
+        default_shell: r"C:\System\Tools\dhcpd.nxe",
+        marker: "[dhcpd] NeoDOS DHCP Service",
+        observe_after: Duration::from_secs(4),
+        gop: false,
+        verbose: false,
+    },
+    Scenario {
         name: "verbose",
         default_shell: r"C:\Programs\cmdtest.nxe",
         marker: "shell exited (no graphical splash)",
@@ -453,6 +461,26 @@ fn run_scenario(
                     && !text.contains("splash query"),
             ));
         }
+        "no_gop_live" => {
+            checks.push((
+                "no graphical splash",
+                !text.contains("[+] Boot splash:"),
+            ));
+            checks.push((
+                "live child spawned once without splash",
+                count(
+                    &text,
+                    r"handler_ob_create Process: path='\Global\FileSystem\C:\System\Tools\dhcpd.nxe'",
+                ) == 1,
+            ));
+            checks.push((
+                "live no-GOP UI not killed or respawned",
+                text.contains("[dhcpd] NeoDOS DHCP Service")
+                    && !text.contains("shell readiness timeout")
+                    && !text.contains("shell exited")
+                    && !text.contains("shell FAILED"),
+            ));
+        }
         "verbose" => {
             checks.push((
                 "boot.cfg verbose parsed",
@@ -564,7 +592,12 @@ fn wait_for_marker(
     let started = Instant::now();
     let mut seen_at: Option<Instant> = None;
     loop {
-        let _ = child.try_wait();
+        if let Ok(Some(_status)) = child.try_wait() {
+            // VM died before the marker: fail fast instead of waiting the
+            // full boot timeout; the marker check below reports the failure.
+            thread::sleep(Duration::from_millis(200));
+            return fs::read(serial_path).unwrap_or_default();
+        }
         let data = fs::read(serial_path).unwrap_or_default();
         if seen_at.is_none() && contains_bytes(&data, marker) {
             seen_at = Some(Instant::now());

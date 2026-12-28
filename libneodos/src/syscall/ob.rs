@@ -816,6 +816,34 @@ pub fn sys_ob_wait(fd: u8) -> Result<(), i64> {
     if r < 0 { Err(r) } else { Ok(()) }
 }
 
+/// Result of [`ob_terminate_and_reap`]. A timeout is never conflated with a
+/// confirmed stop; callers must keep the handle open and retry until success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminateReapError {
+    /// ProcessTerminate failed (e.g. access denied or unsupported).
+    Terminate(i64),
+    /// Terminate succeeded but the bounded wait timed out; child may run.
+    Timeout,
+    /// The wait itself failed with an unexpected syscall error.
+    Wait(i64),
+}
+
+/// Request termination and wait (bounded) for confirmed stop. Does not close
+/// the handle; callers close it only after `Ok(())`. Exit status/NoEnt from
+/// ProcessTerminate is tolerated only when the wait confirms the object is
+/// already signaled.
+pub fn ob_terminate_and_reap(fd: u8, timeout_ms: u64) -> Result<(), TerminateReapError> {
+    let term = sys_ob_set_info(fd, ObSetInfoClass::ProcessTerminate, &[]);
+    match sys_ob_wait_timeout(fd, timeout_ms) {
+        Ok(()) => Ok(()),
+        Err(e) if e == crate::syscall::ETIMEDOUT => match term {
+            Ok(()) => Err(TerminateReapError::Timeout),
+            Err(te) => Err(TerminateReapError::Terminate(te)),
+        },
+        Err(e) => Err(TerminateReapError::Wait(e)),
+    }
+}
+
 /// sys_ob_wait with a finite timeout (milliseconds; 0 = indefinite).
 /// On expiry the call returns `Err(ETIMEDOUT)` (`-17`); a `Ok(())` means the
 /// object was actually ready.
