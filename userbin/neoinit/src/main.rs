@@ -133,6 +133,8 @@ enum ShellOutcome {
     QueryDenied(i64),
     /// Any other open/query failure.
     QueryFailed(i64),
+    /// Splash query failed, then NeoInit's bounded fallback dismissal succeeded.
+    QueryFailureFallbackDismissed(i64),
 }
 
 struct ShellRun {
@@ -174,7 +176,10 @@ fn supervise_query_failure(fd: u8, query_err: i64) -> Result<ShellOutcome, i64> 
             match libneodos::console::try_dismiss_boot_splash() {
                 Ok(()) => {
                     write_str(b"[neoinit] splash query unavailable; fallback dismiss ok\r\n");
-                    return wait_after_readiness(fd, ShellOutcome::FallbackDismissed);
+                    return wait_after_readiness(
+                        fd,
+                        ShellOutcome::QueryFailureFallbackDismissed(query_err),
+                    );
                 }
                 Err(_) => {
                     next_retry = waited.saturating_add(SHELL_SPLASH_RETRY_MS);
@@ -569,6 +574,12 @@ pub extern "C" fn _start() -> ! {
                     ShellOutcome::FallbackDismissed => {
                         write_str(b"[neoinit] shell exited after timeout fallback dismiss\r\n");
                     }
+                    ShellOutcome::QueryFailureFallbackDismissed(e) => {
+                        session_failure = true;
+                        write_str(b"[neoinit] shell exited after query failure fallback dismiss: errno ");
+                        write_errno(e);
+                        write_str(b"\r\n");
+                    }
                     ShellOutcome::FallbackDismissFailed(e) => {
                         session_failure = true;
                         write_str(b"[neoinit] shell exited; fallback dismiss FAILED: errno ");
@@ -606,10 +617,15 @@ pub extern "C" fn _start() -> ! {
             Err(ShellError::Spawn(e)) => {
                 // No interactive UI will appear; reveal the console so the
                 // failure diagnostics are visible instead of a stuck splash.
-                if let Err(de) = libneodos::console::try_dismiss_boot_splash() {
-                    write_str(b"[neoinit] spawn failure fallback dismiss FAILED: errno ");
-                    write_errno(de);
-                    write_str(b"\r\n");
+                match libneodos::console::try_dismiss_boot_splash() {
+                    Ok(()) => {
+                        write_str(b"[neoinit] spawn failure fallback dismiss ok\r\n");
+                    }
+                    Err(de) => {
+                        write_str(b"[neoinit] spawn failure fallback dismiss FAILED: errno ");
+                        write_errno(de);
+                        write_str(b"\r\n");
+                    }
                 }
                 write_str(b"[neoinit] spawn FAILED: errno ");
                 write_errno(e);
@@ -620,10 +636,15 @@ pub extern "C" fn _start() -> ! {
                 backoff = (backoff * 2).min(BACKOFF_MAX_MS);
             }
             Err(ShellError::Wait(e)) => {
-                if let Err(de) = libneodos::console::try_dismiss_boot_splash() {
-                    write_str(b"[neoinit] wait failure fallback dismiss FAILED: errno ");
-                    write_errno(de);
-                    write_str(b"\r\n");
+                match libneodos::console::try_dismiss_boot_splash() {
+                    Ok(()) => {
+                        write_str(b"[neoinit] wait failure fallback dismiss ok\r\n");
+                    }
+                    Err(de) => {
+                        write_str(b"[neoinit] wait failure fallback dismiss FAILED: errno ");
+                        write_errno(de);
+                        write_str(b"\r\n");
+                    }
                 }
                 write_str(b"[neoinit] shell wait FAILED: errno ");
                 write_errno(e);
