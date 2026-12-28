@@ -136,7 +136,7 @@ pub fn init_teb_paging() {
 
 /// Clear the TEB exception chain for the current thread.
 ///
-/// Called with `None` by sys_set_exception_handler (RAX=29). Non-zero handler
+/// Called with `None` by sys_set_exception_handler (RAX=4). Non-zero handler
 /// registration is rejected until callbacks can be entered at CPL3 (#984), so
 /// the kernel never invokes user code from Ring 0. Returns 0 on clear, -1 if
 /// rejected or if the TEB is not initialized.
@@ -301,7 +301,7 @@ pub fn register_exception_tests() {
 
 // ── NXL AbiTable entry for sys_set_exception_handler ──
 // The user-mode library calls through the NXL export table.
-// The kernel's syscall handler (RAX=29) invokes set_thread_exception_handler.
+// The kernel's syscall handler (RAX=4) invokes set_thread_exception_handler.
 
 /// Initialize the TEB contents at `addr` (mapped by arch/paging).
 pub fn init_teb_at(addr: u64) {

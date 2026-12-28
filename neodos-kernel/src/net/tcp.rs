@@ -605,6 +605,7 @@ pub fn tcp_close(id: u32) {
         None,
         FinNow(SocketAddrV4, SocketAddrV4, u32, u32, u16, TcpState),
         FinLater,
+        RstNow(SocketAddrV4, SocketAddrV4, u32, u32),
     }
     let op = {
         let mut tcp = TCP.lock();
@@ -633,6 +634,13 @@ pub fn tcp_close(id: u32) {
                         CloseOp::FinLater
                     }
                 }
+                TcpState::SynReceived => {
+                    conn.state = TcpState::Closed;
+                    conn.fin_pending = false;
+                    CloseOp::RstNow(
+                        conn.local, conn.remote, conn.send_seq, conn.recv_seq,
+                    )
+                }
                 _ => {
                     conn.state = TcpState::Closed;
                     conn.fin_pending = false;
@@ -642,8 +650,14 @@ pub fn tcp_close(id: u32) {
             None => CloseOp::None,
         }
     };
-    if let CloseOp::FinNow(local, remote, seq, ack, window, _next) = op {
-        send_fin_segment(local, remote, seq, ack, window, tcp_nic_for(id));
+    match op {
+        CloseOp::FinNow(local, remote, seq, ack, window, _next) => {
+            send_fin_segment(local, remote, seq, ack, window, tcp_nic_for(id));
+        }
+        CloseOp::RstNow(local, remote, seq, ack) => {
+            tcp_send_reset(local, remote, seq, ack, tcp_nic_for(id));
+        }
+        CloseOp::FinLater | CloseOp::None => {}
     }
 }
 
@@ -661,6 +675,30 @@ fn send_fin_segment(local: SocketAddrV4, remote: SocketAddrV4, seq: u32, ack: u3
         dst_mac, src_ip.0, remote.ip.0,
         local.port, remote.port, seq, ack,
         TCP_FLAG_FIN | TCP_FLAG_ACK, window, &[], nic,
+    )
+}
+
+/// Transmit an RST for a half-open connection being torn down before/around
+/// its SYN-ACK, so the peer does not keep retransmitting to a dead listener.
+pub fn tcp_send_reset(
+    local: SocketAddrV4,
+    remote: SocketAddrV4,
+    seq: u32,
+    ack: u32,
+    nic: Option<u32>,
+) -> bool {
+    let src_ip = resolve_src_ip(remote.ip, local.ip, nic);
+    if src_ip.is_unspecified() {
+        return false;
+    }
+    let dst_mac = match tcp_mac_for(remote.ip, nic) {
+        Some(m) => m,
+        None => return false,
+    };
+    send_tcp_segment(
+        dst_mac, src_ip.0, remote.ip.0,
+        local.port, remote.port, seq, ack,
+        TCP_FLAG_RST | TCP_FLAG_ACK, 0, &[], nic,
     )
 }
 
@@ -1009,11 +1047,18 @@ fn retransmit_oldest(
             None => return,
         }
     };
-    // A FIN was transmitted iff we left Established/CloseWait for a closing
-    // state; it occupies [next - 1, next).
-    let fin_here = state != TcpState::Established
-        && state != TcpState::SynSent
-        && base.wrapping_add(n as u32) == next;
+    // A FIN was transmitted iff we left a pre-FIN state; it occupies
+    // [next - 1, next). CloseWait has not sent our FIN yet (only the peer's),
+    // so retransmitting its data must never add FIN.
+    let fin_here = !matches!(
+        state,
+        TcpState::Established
+            | TcpState::CloseWait
+            | TcpState::SynSent
+            | TcpState::SynReceived
+            | TcpState::Listen
+            | TcpState::Closed
+    ) && base.wrapping_add(n as u32) == next;
     let mut flags = TCP_FLAG_ACK;
     if !payload.is_empty() {
         flags |= TCP_FLAG_PSH;

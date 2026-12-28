@@ -670,6 +670,16 @@ pub fn socket_accept_incoming(
     let _ = crate::net::tcp::send_synack_segment(
         local, remote, SRV_ISS, their_seq.wrapping_add(1), nic,
     );
+    // The listener/child may have been destroyed while SYN-ACK was on the
+    // wire. Reset the peer if the child is gone so the half-open connection
+    // does not linger until timeout.
+    if SOCKET_MANAGER.lock().get_socket(new_id).is_none() {
+        crate::net::tcp::tcp_send_reset(
+            local, remote, SRV_ISS.wrapping_add(1),
+            their_seq.wrapping_add(1), nic,
+        );
+        return false;
+    }
     SOCKET_MANAGER.lock().wake_socket_accept_waiters(listener_id);
     true
 }

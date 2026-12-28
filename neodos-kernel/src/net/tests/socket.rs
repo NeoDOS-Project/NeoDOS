@@ -289,6 +289,64 @@ pub fn register() {
         );
     });
 
+    test_case!("tcp_closewait_retransmit_does_not_add_fin", {
+        use alloc::sync::Arc;
+        let our_mac = MacAddr::new([0x02, 0, 0, 0, 0x71, 1]);
+        let peer_mac = MacAddr::new([0x02, 0, 0, 0, 0x71, 2]);
+        let our_ip = Ipv4Addr::new([10, 0, 71, 1]);
+        let peer_ip = Ipv4Addr::new([10, 0, 71, 2]);
+        let sent = Arc::new(spin::Mutex::new(alloc::vec::Vec::new()));
+        let nic_id = crate::net::nic::nic_register(alloc::boxed::Box::new(CaptureNic {
+            mac: our_mac, ip: our_ip, sent: sent.clone(),
+        })).expect("register capture nic");
+        crate::net::nic::nic_set_ip(nic_id, our_ip);
+        crate::net::arp::arp_insert(peer_ip, peer_mac);
+
+        let sock = SOCKET_MANAGER.lock().alloc_socket(SocketType::Tcp).unwrap();
+        let tcp_id = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sock, tcp_id);
+        let local = SocketAddrV4::new(our_ip, 40171);
+        let remote = SocketAddrV4::new(peer_ip, 50171);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sock).unwrap();
+            s.direction = SocketDirection::Connected;
+            s.local = local;
+            s.remote = remote;
+            s.nic_id = Some(nic_id);
+        }
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::CloseWait;
+            c.local = local;
+            c.remote = remote;
+            c.send_base = 100;
+            c.send_seq = 103;
+            c.send_buf.extend(b"xyz".iter().copied());
+            c.last_tx_tsc = 0;
+            c.retries = 0;
+        }
+        tcp_tick();
+        let frames = sent.lock();
+        let mut retransmits = 0;
+        for f in frames.iter() {
+            let off = crate::net::ethernet::ETH_HDR_LEN
+                + crate::net::ipv4::IPV4_HDR_MIN_LEN;
+            if f.len() < off + crate::net::tcp::TCP_HDR_MIN_LEN { continue; }
+            let t = unsafe { &*(f.as_ptr().add(off) as *const crate::net::tcp::TcpHeader) };
+            if t.dst_port() != 50171 { continue; }
+            retransmits += 1;
+            test_true!(!t.is_fin());
+        }
+        test_true!(retransmits > 0);
+        drop(frames);
+        tcp_free_connection(tcp_id);
+        SOCKET_MANAGER.lock().free_socket(sock);
+        crate::net::nic::nic_unregister(nic_id);
+        crate::net::arp::ARP_CACHE.lock().remove(peer_ip);
+    });
+
     test_case!("socket_free_defers_abort_under_scheduler_lock", {
         use crate::scheduler::ThreadState;
         let sid = crate::net::socket::socket_alloc(SocketType::Udp).unwrap();
