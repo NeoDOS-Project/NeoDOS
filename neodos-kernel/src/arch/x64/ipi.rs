@@ -112,49 +112,56 @@ static TLB_SHOOTDOWN: [TlbShootdownPayload; MAX_TLB_SLOTS] =
 // ── Call Function state ──────────────────────────────────────────────────
 
 // Each cross-CPU call owns an independent slot and monotonically increasing
-// generation. Concurrent callers therefore never overwrite each other's
-// payload, and ACKs/IPIs from an older generation can never satisfy or execute
-// a newer request. A slot is reused only when idle, or after cancellation has
-// observed zero in-flight callbacks.
+// generation. All slot state (payload, claim, in-flight and ACK bookkeeping)
+// is protected by a per-slot IRQ-safe mutex, so a timeout cannot observe a
+// handler as "not in flight" between claim and callback entry, and slot reuse
+// cannot race with a late IPI from an older generation.
 
 const CALL_SLOT_IDLE: u8 = 0;
 const CALL_SLOT_ACTIVE: u8 = 1;
 const CALL_SLOT_CANCELLED: u8 = 2;
+const CALL_SLOT_PUBLISHING: u8 = 3;
 const MAX_CALL_SLOTS: usize = MAX_CPUS * 4;
 
 type CallFunctionCb = unsafe extern "C" fn(u64);
 
+struct CallSlotData {
+    state: u8,
+    generation: u64,
+    func: u64,
+    arg: u64,
+    target_mask: u64,
+    /// Handlers that have claimed this generation and not yet returned from
+    /// the callback (or its cancellation check).
+    in_flight: u32,
+    executed_gen: [u64; MAX_CPUS],
+    ack_gen: [u64; MAX_CPUS],
+}
+
+impl CallSlotData {
+    const fn new() -> Self {
+        Self {
+            state: CALL_SLOT_IDLE,
+            generation: 0,
+            func: 0,
+            arg: 0,
+            target_mask: 0,
+            in_flight: 0,
+            executed_gen: [0; MAX_CPUS],
+            ack_gen: [0; MAX_CPUS],
+        }
+    }
+}
+
 #[repr(C)]
 pub struct CallFunctionSlot {
-    /// CALL_SLOT_IDLE / ACTIVE / CANCELLED.
-    state: AtomicU8,
-    /// Monotonic generation. Incremented only while allocating the slot.
-    generation: AtomicU64,
-    /// Function pointer to execute on remote CPUs (immutable while ACTIVE).
-    func: AtomicU64,
-    /// Opaque argument passed to the function (immutable while ACTIVE).
-    arg: AtomicU64,
-    /// Bitmask of CPUs that must ACK this generation (immutable while ACTIVE).
-    target_mask: AtomicU64,
-    /// Callbacks currently inside `func(arg)` (or about to re-check state).
-    in_flight: AtomicU32,
-    /// Highest generation executed (claimed) by each CPU for this slot.
-    executed_gen: [AtomicU64; MAX_CPUS],
-    /// Highest generation acknowledged by each CPU for this slot.
-    ack_gen: [AtomicU64; MAX_CPUS],
+    inner: crate::hal::x64::irql::IfMutex<CallSlotData>,
 }
 
 impl CallFunctionSlot {
     const fn new() -> Self {
         Self {
-            state: AtomicU8::new(CALL_SLOT_IDLE),
-            generation: AtomicU64::new(0),
-            func: AtomicU64::new(0),
-            arg: AtomicU64::new(0),
-            target_mask: AtomicU64::new(0),
-            in_flight: AtomicU32::new(0),
-            executed_gen: [const { AtomicU64::new(0) }; MAX_CPUS],
-            ack_gen: [const { AtomicU64::new(0) }; MAX_CPUS],
+            inner: crate::hal::x64::irql::IfMutex::new(CallSlotData::new()),
         }
     }
 }
@@ -234,7 +241,7 @@ pub unsafe fn send_ipi(dest_apic_id: u32, vector: u8) {
 /// Send an IPI to all CPUs (including self).
 pub unsafe fn send_ipi_all(vector: u8) {
     lapic_write_icr(
-        (3u64 << 18) // shorthand: all including self
+        (2u64 << 18) // shorthand: all including self (01=self, 10=all, 11=all-excl-self)
         | (vector as u64)
         | ICR_DEST_FIXED as u64
         | ICR_TRIGGER_EDGE as u64
@@ -465,60 +472,41 @@ pub fn tlb_active_slot_count() -> usize {
 
 // ── Call Function ─────────────────────────────────────────────────────────
 
-fn try_reclaim_call_slot(slot: &CallFunctionSlot) -> bool {
-    if slot.state.load(Ordering::Acquire) != CALL_SLOT_CANCELLED {
-        return false;
-    }
-    if slot.in_flight.load(Ordering::SeqCst) != 0 {
-        return false;
-    }
-    // A cancelled generation never invokes its callback; future late IPIs
-    // observe the new generation (monotonic) and can only execute a newer,
-    // fully published request.
-    slot.state
-        .compare_exchange(
-            CALL_SLOT_CANCELLED,
-            CALL_SLOT_IDLE,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_ok()
+/// Slots in these states may be inspected/claimed by an inbound IPI handler.
+/// PUBLISHING/IDLE are not serviceable: a late IPI must not observe a new
+/// allocation before its generation and payload are published.
+#[inline]
+fn call_slot_serviceable(state: u8) -> bool {
+    state == CALL_SLOT_ACTIVE || state == CALL_SLOT_CANCELLED
 }
 
-fn allocate_call_slot() -> Option<(usize, &'static CallFunctionSlot, u64)> {
-    for (idx, slot) in CALL_SLOTS.iter().enumerate() {
-        let _ = try_reclaim_call_slot(slot);
-        if slot
-            .state
-            .compare_exchange(
-                CALL_SLOT_IDLE,
-                CALL_SLOT_ACTIVE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            continue;
+fn call_all_targets_acked(data: &CallSlotData, generation: u64, target_mask: u64) -> bool {
+    let mut remaining = target_mask & cpu_local::online_mask();
+    while remaining != 0 {
+        let cpu = remaining.trailing_zeros() as usize;
+        remaining &= remaining - 1;
+        if cpu >= MAX_CPUS || data.ack_gen[cpu] < generation {
+            return false;
         }
-        let prev = slot.generation.fetch_add(1, Ordering::AcqRel);
-        let generation = prev.wrapping_add(1);
-        if prev == u64::MAX || generation == 0 {
-            slot.state.store(CALL_SLOT_IDLE, Ordering::Release);
-            return None;
-        }
-        slot.in_flight.store(0, Ordering::SeqCst);
-        return Some((idx, slot, generation));
     }
-    None
+    true
+}
+
+fn call_acked_mask(data: &CallSlotData, generation: u64) -> u64 {
+    let mut mask = 0u64;
+    for cpu in 0..MAX_CPUS {
+        if data.ack_gen[cpu] >= generation {
+            mask |= 1u64 << cpu;
+        }
+    }
+    mask
 }
 
 /// Execute a function on all specified CPUs synchronously.
-///
 /// Returns `Ok(())` once every target CPU executed (or acknowledged
-/// cancellation of) the request, and `Err(())` on timeout. On timeout the
-/// request is retracted: pending targets observe CANCELLED and never invoke
-/// the stale payload, and any callback already started is allowed to finish
-/// before returning.
+/// cancellation of) the request, and `Err(())` on timeout. A timed-out request
+/// is retracted: pending targets observe CANCELLED and never invoke the stale
+/// payload, and any callback already in flight completes before returning.
 pub fn call_function_all(func: CallFunctionCb, arg: u64, target_mask: u64) -> Result<(), ()> {
     let token = call_function_async_start(func, arg, target_mask)?;
     call_function_async_wait(token)
@@ -540,41 +528,40 @@ pub fn call_function_async_start(
             target_mask: 0,
         });
     }
-    let (slot_idx, slot, generation) = allocate_call_slot().ok_or(())?;
-    slot.func.store(func as usize as u64, Ordering::Relaxed);
-    slot.arg.store(arg, Ordering::Relaxed);
-    slot.target_mask.store(effective_mask, Ordering::Relaxed);
-    // Pairs with the Acquire state load in the handler: payload fields must
-    // be visible before any CPU observes ACTIVE for this generation.
-    slot.state.store(CALL_SLOT_ACTIVE, Ordering::SeqCst);
-    unsafe { send_ipi_mask(effective_mask, IPI_CALL_FUNCTION); }
-    Ok(CallFunctionToken {
-        slot: slot_idx,
-        generation,
-        target_mask: effective_mask,
-    })
-}
-
-fn call_all_targets_acked(slot: &CallFunctionSlot, generation: u64, target_mask: u64) -> bool {
-    let mut remaining = target_mask & cpu_local::online_mask();
-    while remaining != 0 {
-        let cpu = remaining.trailing_zeros() as usize;
-        remaining &= remaining - 1;
-        if cpu >= MAX_CPUS || slot.ack_gen[cpu].load(Ordering::Acquire) < generation {
-            return false;
-        }
+    for (idx, slot) in CALL_SLOTS.iter().enumerate() {
+        let generation = {
+            let mut data = slot.inner.lock();
+            match data.state {
+                CALL_SLOT_CANCELLED if data.in_flight == 0 => {
+                    data.state = CALL_SLOT_IDLE;
+                }
+                _ => {}
+            }
+            if data.state != CALL_SLOT_IDLE {
+                continue;
+            }
+            let next = data.generation.wrapping_add(1);
+            if next == 0 {
+                continue;
+            }
+            data.generation = next;
+            data.func = func as usize as u64;
+            data.arg = arg;
+            data.target_mask = effective_mask;
+            data.in_flight = 0;
+            data.executed_gen = [0; MAX_CPUS];
+            data.ack_gen = [0; MAX_CPUS];
+            data.state = CALL_SLOT_ACTIVE;
+            next
+        };
+        unsafe { send_ipi_mask(effective_mask, IPI_CALL_FUNCTION); }
+        return Ok(CallFunctionToken {
+            slot: idx,
+            generation,
+            target_mask: effective_mask,
+        });
     }
-    true
-}
-
-fn call_acked_mask(slot: &CallFunctionSlot, generation: u64) -> u64 {
-    let mut mask = 0u64;
-    for cpu in 0..MAX_CPUS {
-        if slot.ack_gen[cpu].load(Ordering::Acquire) >= generation {
-            mask |= 1u64 << cpu;
-        }
-    }
-    mask
+    Err(())
 }
 
 /// One CPU's handling of call-function slots, called from the IPI handler.
@@ -587,62 +574,39 @@ fn service_inbound_call_functions() {
     }
     let my_bit = 1u64 << my_cpu;
     for slot in CALL_SLOTS.iter() {
-        for _ in 0..4 {
-            let state = slot.state.load(Ordering::Acquire);
-            if state != CALL_SLOT_ACTIVE && state != CALL_SLOT_CANCELLED {
-                break;
-            }
-            let generation = slot.generation.load(Ordering::Acquire);
-            if generation == 0 {
-                break;
-            }
-            let mask = slot.target_mask.load(Ordering::Acquire);
-            if mask & my_bit == 0 {
-                break;
-            }
-            if slot.ack_gen[my_cpu].load(Ordering::Acquire) >= generation {
-                break;
-            }
-            if state == CALL_SLOT_CANCELLED {
-                slot.ack_gen[my_cpu].fetch_max(generation, Ordering::AcqRel);
-                break;
-            }
-            // Claim execution exactly once for this generation and CPU.
-            let prev = slot.executed_gen[my_cpu].load(Ordering::Acquire);
-            if prev >= generation {
-                slot.ack_gen[my_cpu].fetch_max(generation, Ordering::AcqRel);
-                break;
-            }
-            if slot.executed_gen[my_cpu]
-                .compare_exchange(prev, generation, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                continue;
-            }
-            slot.in_flight.fetch_add(1, Ordering::SeqCst);
-            // Dekker ordering with the timeout path: either this check sees
-            // CANCELLED and skips the callback, or the sender's in_flight
-            // check sees this increment and waits for the callback to finish.
-            if slot.state.load(Ordering::SeqCst) != CALL_SLOT_ACTIVE
-                || slot.generation.load(Ordering::Acquire) != generation
-            {
-                slot.in_flight.fetch_sub(1, Ordering::SeqCst);
-                if slot.state.load(Ordering::Acquire) == CALL_SLOT_CANCELLED
-                    && slot.generation.load(Ordering::Acquire) == generation
+        let work = {
+            let mut data = slot.inner.lock();
+            if !call_slot_serviceable(data.state) {
+                None
+            } else {
+                let generation = data.generation;
+                if generation == 0
+                    || data.target_mask & my_bit == 0
+                    || data.ack_gen[my_cpu] >= generation
+                    || data.executed_gen[my_cpu] >= generation
                 {
-                    slot.ack_gen[my_cpu].fetch_max(generation, Ordering::AcqRel);
+                    None
+                } else if data.state == CALL_SLOT_CANCELLED {
+                    data.ack_gen[my_cpu] = generation;
+                    None
+                } else {
+                    data.executed_gen[my_cpu] = generation;
+                    data.in_flight = data.in_flight.saturating_add(1);
+                    Some((generation, data.func, data.arg))
                 }
-                break;
             }
-            let func_addr = slot.func.load(Ordering::Relaxed);
-            let arg = slot.arg.load(Ordering::Relaxed);
-            if func_addr != 0 {
-                let func: CallFunctionCb = unsafe { core::mem::transmute(func_addr) };
-                unsafe { func(arg); }
+        };
+        let Some((generation, func_addr, arg)) = work else { continue; };
+        if func_addr != 0 {
+            let func: CallFunctionCb = unsafe { core::mem::transmute(func_addr) };
+            unsafe { func(arg); }
+        }
+        let mut data = slot.inner.lock();
+        if data.generation == generation {
+            data.in_flight = data.in_flight.saturating_sub(1);
+            if data.ack_gen[my_cpu] < generation {
+                data.ack_gen[my_cpu] = generation;
             }
-            slot.in_flight.fetch_sub(1, Ordering::SeqCst);
-            slot.ack_gen[my_cpu].fetch_max(generation, Ordering::AcqRel);
-            break;
         }
     }
 }
@@ -666,50 +630,68 @@ pub fn call_function_async_wait_timeout(
         return Err(());
     }
     let slot = &CALL_SLOTS[token.slot];
-    if slot.generation.load(Ordering::Acquire) != token.generation
-        || slot.state.load(Ordering::Acquire) != CALL_SLOT_ACTIVE
     {
-        return Err(());
+        let data = slot.inner.lock();
+        if data.state != CALL_SLOT_ACTIVE || data.generation != token.generation {
+            return Err(());
+        }
     }
     let start_tsc = unsafe { crate::hal::raw::raw_read_tsc() };
     let result = loop {
         // Preserve caller IF/IRQL: only inbound TLB shootdowns are serviced
         // inline so callbacks that shoot down while the caller has IF=0 cannot
-        // deadlock. Call-function IPIs remain pending while IF=0, preserving
-        // the original IRQL/context contract (no callback runs inline here).
+        // deadlock. Call-function IPIs remain pending while IF=0.
         service_inbound_tlb_shootdowns();
-        if call_all_targets_acked(slot, token.generation, token.target_mask) {
-            let _ = slot.state.compare_exchange(
-                CALL_SLOT_ACTIVE,
-                CALL_SLOT_IDLE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            break Ok(());
-        }
-        if slot.state.load(Ordering::SeqCst) != CALL_SLOT_ACTIVE
-            || slot.generation.load(Ordering::Acquire) != token.generation
         {
-            break Err(());
+            let mut data = slot.inner.lock();
+            if data.generation != token.generation || data.state == CALL_SLOT_IDLE {
+                break Err(());
+            }
+            if data.state == CALL_SLOT_ACTIVE
+                && call_all_targets_acked(&data, token.generation, token.target_mask)
+            {
+                data.state = CALL_SLOT_IDLE;
+                break Ok(());
+            }
+            if data.state != CALL_SLOT_ACTIVE {
+                break Err(());
+            }
         }
         unsafe { crate::hal::raw::raw_pause(); }
         if unsafe { crate::hal::raw::raw_read_tsc() }.wrapping_sub(start_tsc) >= timeout_cycles {
-            // Retract: publish CANCELLED before inspecting in_flight, then
-            // wait out any callback that already passed its state re-check.
-            let _ = slot.state.compare_exchange(
-                CALL_SLOT_ACTIVE,
-                CALL_SLOT_CANCELLED,
-                Ordering::SeqCst,
-                Ordering::Acquire,
-            );
-            let pending = token.target_mask
-                & cpu_local::online_mask()
-                & !call_acked_mask(slot, token.generation);
+            let (pending, waiting) = {
+                let mut data = slot.inner.lock();
+                if data.generation != token.generation || data.state != CALL_SLOT_ACTIVE {
+                    break Err(());
+                }
+                let acked = call_acked_mask(&data, token.generation);
+                let pending = token.target_mask & cpu_local::online_mask() & !acked;
+                data.state = CALL_SLOT_CANCELLED;
+                (pending, data.in_flight)
+            };
             if pending != 0 {
                 unsafe { send_ipi_mask(pending, IPI_CALL_FUNCTION); }
             }
-            while slot.in_flight.load(Ordering::SeqCst) != 0 {
+            let _ = waiting;
+            // Drain any callback already in flight before returning; state is
+            // CANCELLED so no new handler can enter the payload.
+            loop {
                 service_inbound_tlb_shootdowns();
+                let done = {
+                    let mut data = slot.inner.lock();
+                    if data.generation != token.generation {
+                        true
+                    } else if data.in_flight == 0 {
+                        data.state = CALL_SLOT_IDLE;
+                        data.target_mask = 0;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if done {
+                    break;
+                }
                 unsafe { crate::hal::raw::raw_pause(); }
             }
             break Err(());
@@ -755,6 +737,15 @@ pub fn register_ipi_tests() {
     crate::testing::register("ipi_call_function_struct", || {
         // Verify call function payload layout
         crate::test_true!(core::mem::size_of::<CallFunctionPayload>() > 0);
+        Ok(())
+    });
+    crate::testing::register("ipi_call_function_publishing_not_serviceable", || {
+        // A slot being published is not visible to an inbound (possibly late)
+        // IPI: only ACTIVE and CANCELLED may be claimed/acknowledged.
+        crate::test_true!(!call_slot_serviceable(CALL_SLOT_IDLE));
+        crate::test_true!(!call_slot_serviceable(CALL_SLOT_PUBLISHING));
+        crate::test_true!(call_slot_serviceable(CALL_SLOT_ACTIVE));
+        crate::test_true!(call_slot_serviceable(CALL_SLOT_CANCELLED));
         Ok(())
     });
 
