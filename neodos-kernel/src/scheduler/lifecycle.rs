@@ -1567,7 +1567,7 @@ impl Scheduler {
                     }
                     if let Some(apic) = crate::arch::x64::cpu_local::apic_id(cpu as usize) {
                         unsafe {
-                            crate::arch::x64::ipi::send_ipi(
+                            let _ = crate::arch::x64::ipi::send_ipi(
                                 apic,
                                 crate::arch::x64::ipi::IPI_RESCHEDULE,
                             );

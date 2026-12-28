@@ -132,7 +132,7 @@ impl Scheduler {
                     let apic_id = core::ptr::read_volatile(
                         (kprcb_addr + 4) as *const u32 // apic_id at offset 0x004
                     );
-                    crate::arch::x64::ipi::send_ipi(
+                    let _ = crate::arch::x64::ipi::send_ipi(
                         apic_id,
                         crate::arch::x64::ipi::IPI_RESCHEDULE,
                     );
@@ -173,7 +173,7 @@ impl Scheduler {
         {
             if let Some(apic) = crate::arch::x64::cpu_local::apic_id(k.cpu as usize) {
                 unsafe {
-                    crate::arch::x64::ipi::send_ipi(
+                    let _ = crate::arch::x64::ipi::send_ipi(
                         apic,
                         crate::arch::x64::ipi::IPI_RESCHEDULE,
                     );
