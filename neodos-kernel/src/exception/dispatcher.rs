@@ -134,22 +134,22 @@ pub fn init_teb_paging() {
 /// (#984). Until proper Ring-3 delivery exists, user exceptions terminate the
 /// faulting process and the kernel never dereferences the TEB handler chain.
 
-/// Set the exception handler for the current thread's TEB.
+/// Clear the TEB exception chain for the current thread.
 ///
-/// Called by sys_set_exception_handler (RAX=29).
-/// handler_fn: the callback invoked when an exception occurs.
-/// Returns 0 on success, -1 if TEB is not initialized.
+/// Called with `None` by sys_set_exception_handler (RAX=29). Non-zero handler
+/// registration is rejected until callbacks can be entered at CPL3 (#984), so
+/// the kernel never invokes user code from Ring 0. Returns 0 on clear, -1 if
+/// rejected or if the TEB is not initialized.
 pub fn set_thread_exception_handler(
     handler_fn: Option<extern "C" fn(u32, u64, u64) -> u32>,
 ) -> i64 {
-    let teb_base = current_teb_base();
-    if teb_base == 0 {
+    // #984: check the rejected path before the TEB state so the fail-closed
+    // decision does not depend on which thread calls it.
+    if handler_fn.is_some() {
         return -1;
     }
-    // #984: user callbacks cannot be invoked safely from Ring 0. Reject
-    // registration until the handler can be entered at CPL3; clearing remains
-    // available so userland can reset the TEB field.
-    if handler_fn.is_some() {
+    let teb_base = current_teb_base();
+    if teb_base == 0 {
         return -1;
     }
     let teb = teb_base as *mut Teb;
