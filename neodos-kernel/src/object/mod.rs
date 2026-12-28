@@ -45,7 +45,7 @@ fn socket_public_alive(socket_id: u32) -> bool {
 }
 
 pub fn wait_target_abort_result(magic: u64) -> Option<u64> {
-    use crate::kwait::{WaitReason, WAIT_ABORT_RESULT_NOT_FOUND};
+    use crate::kwait::{WaitReason, WAIT_ABORT_RESULT_BAD_HANDLE, WAIT_ABORT_RESULT_NOT_FOUND};
     match WaitReason::decode_magic(magic)? {
         WaitReason::PipeRead { pipe_id } => {
             crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, false)
@@ -74,7 +74,7 @@ pub fn wait_target_abort_result(magic: u64) -> Option<u64> {
             if socket_public_alive(socket_id) {
                 None
             } else {
-                Some(crate::scheduler::WAIT_RESULT_NONE)
+                Some(WAIT_ABORT_RESULT_BAD_HANDLE)
             }
         }
         _ => None,

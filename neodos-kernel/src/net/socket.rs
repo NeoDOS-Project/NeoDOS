@@ -138,6 +138,26 @@ impl SocketManager {
         }
     }
 
+    /// Collect TCP connection ids owned by `id` (and accepted children) that
+    /// still need a TCP close before the sockets are freed. Must be called
+    /// without holding SOCKET_MANAGER across `tcp_close`, which may transmit.
+    pub fn collect_tcp_close_ids(&self, id: u32, out: &mut alloc::vec::Vec<u32>) {
+        let Some(s) = self.get_socket(id) else { return; };
+        if s.direction != SocketDirection::Closed {
+            if let Some(tcp_id) = s.tcp_conn_id {
+                if !out.contains(&tcp_id) {
+                    out.push(tcp_id);
+                }
+            }
+        }
+        if !s.accept_backlog.is_empty() {
+            let children = s.accept_backlog.clone();
+            for child in children {
+                self.collect_tcp_close_ids(child, out);
+            }
+        }
+    }
+
     pub fn get_socket(&self, id: u32) -> Option<&Socket> {
         self.sockets.iter().flatten().find(|s| s.id == id)
     }
@@ -202,8 +222,9 @@ pub fn wake_socket_all(socket_id: u32) {
 pub static SOCKET_MANAGER: PreemptMutex<SocketManager> = PreemptMutex::new(SocketManager::new());
 
 /// Object Manager destructor for `ObType::Socket`. Final reference release
-/// (generic handle close, ObClose, or process teardown) releases the native
-/// socket and wakes pending waiters; explicit SocketClose remains idempotent.
+/// (generic handle close, ObClose, or process teardown) closes any open TCP
+/// connection, releases the native socket and aborts pending waiters; explicit
+/// SocketClose remains idempotent.
 pub struct SocketObOps;
 
 impl crate::object::ObOperations for SocketObOps {
@@ -218,18 +239,46 @@ pub fn socket_alloc(socket_type: SocketType) -> Option<u32> {
     SOCKET_MANAGER.lock().alloc_socket(socket_type)
 }
 
+/// Abort blocked waits for a destroyed socket with a staged error result
+/// (never synthesize success). Uses the deferred ring when SCHEDULER is held.
+fn abort_socket_all(socket_id: u32, result: u64) {
+    for kind in [SocketWake::Read, SocketWake::Write, SocketWake::Connect, SocketWake::Accept] {
+        let reason = match kind {
+            SocketWake::Read => crate::kwait::WaitReason::SocketRead { socket_id },
+            SocketWake::Write => crate::kwait::WaitReason::SocketWrite { socket_id },
+            SocketWake::Connect => crate::kwait::WaitReason::SocketConnect { socket_id },
+            SocketWake::Accept => crate::kwait::WaitReason::SocketAccept { socket_id },
+        };
+        crate::scheduler::abort_or_defer_wait(
+            reason.encode_magic(),
+            result,
+        );
+    }
+}
+
 pub fn socket_free(id: u32) {
+    // Close open TCP connections before removal so FIN/state transitions run
+    // without holding SOCKET_MANAGER (tcp_close may transmit and re-enter it).
+    let close_ids = {
+        let mgr = SOCKET_MANAGER.lock();
+        let mut ids = alloc::vec::Vec::new();
+        mgr.collect_tcp_close_ids(id, &mut ids);
+        ids
+    };
+    for tcp_id in close_ids {
+        crate::net::tcp::tcp_close(tcp_id);
+    }
     let freed = {
         let mut mgr = SOCKET_MANAGER.lock();
         let mut freed = alloc::vec::Vec::new();
         mgr.free_socket_collect(id, &mut freed);
         freed
     };
-    // Wake waiters for the freed socket and any accepted children after
+    // Abort waiters for the destroyed socket and any accepted children after
     // releasing SOCKET_MANAGER, so a race with probe->block self-wake or a
-    // failure exits instead of parking forever.
+    // failure exits instead of parking forever with synthetic success.
     for sid in freed {
-        wake_socket_all(sid);
+        abort_socket_all(sid, crate::kwait::WAIT_ABORT_RESULT_BAD_HANDLE);
     }
 }
 

@@ -203,7 +203,24 @@ pub fn register() {
         test_true!(SOCKET_MANAGER.lock().get_socket(sid).is_none());
     });
 
-    test_case!("socket_free_defers_normal_wake_under_scheduler_lock", {
+    test_case!("socket_ob_destroy_closes_tcp_connection", {
+        let (sid, tcp_id) = tcp_socket_established();
+        let name = alloc::format!("SOCKTCP{}", sid);
+        let ob_id = crate::object::ob_create_object(
+            crate::object::ObType::Socket, &name, sid as u64, 0,
+            Some(&crate::net::socket::SOCKET_OPS),
+        ).unwrap();
+        crate::object::ob_close_object(ob_id).unwrap();
+        test_true!(!crate::net::socket::socket_exists_public(sid));
+        test_true!(SOCKET_MANAGER.lock().get_socket(sid).is_none());
+        // The connection must leave Established via FIN and be marked for
+        // orphan reaping instead of leaking forever.
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::FinWait1));
+        test_true!(TCP.lock().get_connection(tcp_id).unwrap().reap_pending);
+        tcp_free_connection(tcp_id);
+    });
+
+    test_case!("socket_free_defers_abort_under_scheduler_lock", {
         use crate::scheduler::ThreadState;
         let sid = crate::net::socket::socket_alloc(SocketType::Udp).unwrap();
         let magic = crate::kwait::WaitReason::SocketRead { socket_id: sid }.encode_magic();
@@ -235,7 +252,11 @@ pub fn register() {
             let k = s.kthreads[0].as_ref().unwrap();
             assert_eq!(k.state, ThreadState::Ready);
             assert_eq!(k.waiting_for, None);
-            assert!(!k.timed_out.load(core::sync::atomic::Ordering::Relaxed));
+            assert!(k.timed_out.load(core::sync::atomic::Ordering::Relaxed));
+            assert_eq!(
+                k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed),
+                crate::kwait::WAIT_ABORT_RESULT_BAD_HANDLE
+            );
             // Restore the test harness thread.
             let k = s.kthreads[0].as_mut().unwrap();
             k.state = saved.0.0;
@@ -303,7 +324,7 @@ pub fn register() {
         socket_free(sid);
     });
 
-    test_case!("socket_overflow_reconciles_destroyed_waiter_normal_wake", {
+    test_case!("socket_overflow_aborts_destroyed_waiter", {
         use crate::scheduler::ThreadState;
         crate::object::register_socket_liveness_hook(
             crate::net::socket::socket_exists_public);
@@ -340,7 +361,11 @@ pub fn register() {
             let k = s.kthreads[0].as_ref().unwrap();
             assert_eq!(k.state, ThreadState::Ready);
             assert_eq!(k.waiting_for, None);
-            assert!(!k.timed_out.load(core::sync::atomic::Ordering::Relaxed));
+            assert!(k.timed_out.load(core::sync::atomic::Ordering::Relaxed));
+            assert_eq!(
+                k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed),
+                crate::kwait::WAIT_ABORT_RESULT_BAD_HANDLE
+            );
             let k = s.kthreads[0].as_mut().unwrap();
             k.state = saved.0.0;
             k.waiting_for = saved.0.1;
