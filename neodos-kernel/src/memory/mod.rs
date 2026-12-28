@@ -259,7 +259,17 @@ const DRIVER_ISO_WINDOW: (u64, u64) = (
 
 #[inline]
 fn overlaps_window(start: u64, size: u64) -> bool {
-    start < USER_WINDOW.1 && start + size > USER_WINDOW.0
+    let end = start.saturating_add(size);
+    let hits = |w: (u64, u64)| start < w.1 && w.0 < end;
+    hits(USER_WINDOW)
+        || hits(PROCESS_HEAP_WINDOW)
+        || hits(MMAP_WINDOW)
+        || hits(NXL_WINDOW)
+        || hits(DRIVER_ISO_WINDOW)
+        || hits((
+            crate::memory::allocator::HEAP_START,
+            crate::memory::allocator::HEAP_START + crate::memory::allocator::HEAP_SIZE,
+        ))
 }
 
 /// Place the bitmap in writable memory, preferring the highest clean segment
@@ -926,6 +936,25 @@ pub fn register_stress_tests() {
         let block = alloc_frames(2).expect("alloc_frames failed");
         test_true!(block + 4 * PAGE_SIZE <= base || block >= limit);
         free_frames(block, 2);
+    });
+
+    // Regression: the dynamic buddy bitmap itself must not be placed inside
+    // a fixed alias window (notably DRIVER_ISO): the isolation layer later
+    // remaps those virtual addresses to driver frames, which would overwrite
+    // the live bitmap. A candidate segment wholly inside the window has no
+    // safe placement and must return 0 rather than alias the bitmap.
+    test_case!("memory_bitmap_placement_avoids_virtual_alias_windows", {
+        for window in [
+            USER_WINDOW,
+            PROCESS_HEAP_WINDOW,
+            MMAP_WINDOW,
+            NXL_WINDOW,
+            DRIVER_ISO_WINDOW,
+        ] {
+            let mut seg = [(window.0, window.1)];
+            let phys = place_bitmap(&mut seg, 1, 1, (0, 0));
+            test_eq!(phys, 0);
+        }
     });
 
     // Regression for #939: the mmap window is identity-mapped with

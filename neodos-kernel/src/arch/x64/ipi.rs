@@ -392,7 +392,12 @@ fn drain_tlb_in_flight(slot: &TlbShootdownPayload, generation: u64) -> bool {
         service_inbound_tlb_shootdowns();
         {
             let mut inner = slot.inner.lock();
-            if inner.generation == generation && inner.in_flight == 0 {
+            if inner.generation != generation {
+                // The slot was already drained and reused by another shootdown;
+                // never touch the new generation's state.
+                return true;
+            }
+            if inner.in_flight == 0 {
                 inner.state = TLB_SLOT_IDLE;
                 inner.target_mask = 0;
                 return true;
