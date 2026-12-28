@@ -45,6 +45,7 @@ core::arch::global_asm!(
     "  ret",
     ".global nem_probe_read_u8_recover",
     "nem_probe_read_u8_recover:",
+    "  cld",
     "  mov rsp, [rip + PROBE_SAVED_RSP]",
     "  mov byte ptr [rip + PROBE_ACTIVE], 0",
     "  mov rax, -1",
@@ -56,12 +57,18 @@ core::arch::global_asm!(
     "  lea rax, [rip + nem_probe_exec_recover]",
     "  mov [rip + PROBE_RECOVER], rax",
     "  mov byte ptr [rip + PROBE_ACTIVE], 1",
+    // Align the stack for the indirect call: at probe entry rsp%16==8, so a
+    // plain call would enter the target with rsp%16==0 (SysV violation).
+    "  sub rsp, 8",
     "  call rdi",                      // may fault on the instruction fetch (SMEP/NX)
+    "  add rsp, 8",
+    "  cld",
     "  mov byte ptr [rip + PROBE_ACTIVE], 0",
     "  xor eax, eax",
     "  ret",
     ".global nem_probe_exec_recover",
     "nem_probe_exec_recover:",
+    "  cld",
     "  mov rsp, [rip + PROBE_SAVED_RSP]",
     "  mov byte ptr [rip + PROBE_ACTIVE], 0",
     "  mov rax, -1",

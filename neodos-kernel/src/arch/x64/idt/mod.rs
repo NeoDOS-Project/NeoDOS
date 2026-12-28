@@ -70,12 +70,13 @@ core::arch::global_asm!(
     "push rax",
     "mov rdi, rsp",
     "call timer_handler_inner",
-    // Fase 3: trace iretq frame on old stack (stack-based, no r12 dependency)
-    "push rax",
+    // Fase 3: trace iretq frame on old stack (r12 is already saved above and
+    // doubles as scratch; keep RSP 16-byte aligned before the call).
+    "mov r12, rax",
     "mov rdi, rax",
     "add rdi, 120",
     "call timer_trace_iretq_frame",
-    "pop rax",
+    "mov rax, r12",
     "mov rsp, rax",
     // #476: the old stack is physically abandoned here.
     "mov edi, 3",
@@ -158,9 +159,7 @@ core::arch::global_asm!(
     "jmp exit_to_kernel",
     // Non-last thread exit: check if thread was terminated
     "4:",
-    "push rsp",
     "call is_thread_terminated",
-    "add rsp, 8",
     "test rax, rax",
     "jz 1f",
     // Thread terminated but not last → reschedule (switch to next thread)
@@ -412,6 +411,7 @@ fn exception_do_resched() -> ! {
     unsafe {
         crate::arch::x64::fpu::switch_threads(old_thread, next);
         core::arch::asm!(
+            "cld",
             "mov rsp, {0}",
             // #476: old stack abandoned; clear its switch-out marker.
             "call {clr}",

@@ -517,6 +517,7 @@ unsafe fn ap_enter_idle(idle: *mut crate::scheduler::Kthread) -> ! {
     crate::arch::x64::cpu_local::this_cpu_set_idle(true);
     crate::arch::x64::gdt::prepare_ring3_return(ks_top, tid, pid);
     core::arch::asm!(
+        "cld",
         "mov rsp, {0}",
         "call {clr}",
         "pop rax",

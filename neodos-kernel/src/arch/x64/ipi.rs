@@ -259,20 +259,16 @@ pub fn tlb_shootdown(start: u64, end: u64, target_mask: u64) -> Result<(), ()> {
     unsafe { send_ipi_mask(effective_mask, IPI_TLB_SHOOTDOWN); }
 
     // Wait for per-CPU ACKs of this exact generation with timeout.
-    // The wait runs with interrupts enabled even when the caller entered the
-    // kernel through a syscall with IF=0: otherwise two CPUs executing
-    // shootdowns concurrently would each hold their incoming
-    // IPI_TLB_SHOOTDOWN pending until timeout (#943 C2).  The caller's IF state
-    // is restored before returning.
-    let rflags = unsafe { crate::hal::raw::raw_read_rflags() };
-    let restore_cli = rflags & 0x200 == 0;
-    if restore_cli {
-        unsafe { crate::hal::raw::raw_sti(); }
-    }
+    // Never force IF=1 here: callers may hold non-IRQ-safe locks such as the
+    // scheduler or USER_MEMORY_LOCK, and enabling the timer could deadlock
+    // (timer handler takes SCHEDULER). Instead, service pending inbound
+    // shootdowns locally while spinning so concurrent shootdowns with IF=0
+    // acknowledge each other without re-enabling interrupts.
     let mut attempts = 0u32;
     const MAX_ATTEMPTS: u32 = 20_000_000;
     let mut result = Err(());
     loop {
+        service_inbound_tlb_shootdowns();
         let mut remaining = effective_mask;
         let mut all_acked = true;
         while remaining != 0 {
@@ -307,9 +303,6 @@ pub fn tlb_shootdown(start: u64, end: u64, target_mask: u64) -> Result<(), ()> {
         }
     }
     slot.target_mask.store(0, Ordering::Release);
-    if restore_cli {
-        unsafe { crate::hal::raw::raw_cli(); }
-    }
     result
 }
 
@@ -321,6 +314,13 @@ pub fn tlb_shootdown(start: u64, end: u64, target_mask: u64) -> Result<(), ()> {
 /// even when both senders have interrupts disabled while waiting for ACKs.
 #[no_mangle]
 pub extern "C" fn ipi_tlb_shootdown_handler_impl() {
+    service_inbound_tlb_shootdowns();
+}
+
+/// Process every active shootdown slot addressed to the current CPU. Used
+/// both from the IPI handler and inline while a sender with IF=0 waits for
+/// ACKs, so shootdowns never require temporarily enabling interrupts.
+fn service_inbound_tlb_shootdowns() {
     let my_cpu = unsafe { cpu_local::this_cpu_id() } as usize;
     if my_cpu >= MAX_CPUS {
         return;
@@ -428,11 +428,10 @@ pub fn call_function_async_wait(expected_acks: u8) -> Result<(), ()> {
     // Generous deadline: the remote callback may do serialized registry work
     // and diagnostic serial output on slow/emulated CPUs.
     const TIMEOUT_CYCLES: u64 = 30_000_000_000;
-    let rflags = unsafe { crate::hal::raw::raw_read_rflags() };
-    let restore_cli = rflags & 0x200 == 0;
-    if restore_cli {
-        unsafe { crate::hal::raw::raw_sti(); }
-    }
+    // Never forcibly enable interrupts: preserve the caller's IF/IRQL state
+    // (callers may hold SCHEDULER/USER_MEMORY_LOCK). If IF is disabled, an
+    // inbound CALL_FUNCTION IPI remains pending and this bounded wait times out
+    // with Err instead of creating an IRQ/lock inversion.
     let result = loop {
         let acked = CALL_FUNCTION.ack_count.load(Ordering::SeqCst);
         if acked >= expected_acks {
@@ -443,9 +442,6 @@ pub fn call_function_async_wait(expected_acks: u8) -> Result<(), ()> {
             break Err(());
         }
     };
-    if restore_cli {
-        unsafe { crate::hal::raw::raw_cli(); }
-    }
     result
 }
 
@@ -510,6 +506,22 @@ pub fn register_ipi_tests() {
         unsafe extern "C" fn noop(_arg: u64) {}
         let result = call_function_all(noop, 0, 0);
         crate::test_true!(result.is_ok());
+        Ok(())
+    });
+
+    crate::testing::register("ipi_tlb_shootdown_preserves_caller_if", || {
+        let before = unsafe { crate::hal::raw::raw_read_rflags() } & 0x200;
+        let r = crate::hal::without_interrupts(|| tlb_shootdown(0x1000, 0x2000, 0));
+        crate::test_true!(r.is_ok());
+        let after_cli = unsafe { crate::hal::raw::raw_read_rflags() } & 0x200;
+        crate::test_true!(after_cli == 0);
+        let _ = before;
+        // With interrupts enabled the helper must also leave IF enabled.
+        x86_64::instructions::interrupts::enable();
+        let r = tlb_shootdown(0x1000, 0x2000, 0);
+        crate::test_true!(r.is_ok());
+        let after = unsafe { crate::hal::raw::raw_read_rflags() } & 0x200;
+        crate::test_true!(after != 0);
         Ok(())
     });
 
