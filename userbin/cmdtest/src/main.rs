@@ -43,6 +43,17 @@ fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
 }
 
+/// Emit a marker as one atomic write starting on its own line, so partial
+/// output from another concurrent process (e.g. netd) cannot prefix it.
+fn write_marker(s: &[u8]) {
+    let mut buf = [0u8; 256];
+    let n = s.len().min(250);
+    buf[..2].copy_from_slice(b"\r\n");
+    buf[2..2 + n].copy_from_slice(&s[..n]);
+    buf[2 + n..4 + n].copy_from_slice(b"\r\n");
+    write_str(&buf[..4 + n]);
+}
+
 fn cmd_result(name: &[u8], ok: bool) {
     write_str(tr_id!(IDS_HEADER).as_bytes());
     write_str(name);
@@ -99,20 +110,20 @@ fn run_nem_auth_probe() -> u32 {
     write_str(b"[NEMAUTH] start\r\n");
     match syscall::sys_ob_create(NEM_PROBE_PATH, syscall::ob_type::DRIVER, None, 0) {
         Err(e) if e == EPERM => {
-            write_str(b"[NEMAUTH] PASS non-admin denied with EPERM\r\n");
+            write_marker(b"[NEMAUTH] PASS non-admin denied with EPERM");
             0
         }
         Err(e) if e == syscall::EIO || e == syscall::ENOENT => {
-            write_str(b"[NEMAUTH] PASS admin authorized (loader reached)\r\n");
+            write_marker(b"[NEMAUTH] PASS admin authorized (loader reached)");
             0
         }
         Err(_) => {
-            write_str(b"[NEMAUTH] FAIL unexpected error\r\n");
+            write_marker(b"[NEMAUTH] FAIL unexpected error");
             1
         }
         Ok(fd) => {
             let _ = syscall::sys_close(fd);
-            write_str(b"[NEMAUTH] FAIL driver was loaded\r\n");
+            write_marker(b"[NEMAUTH] FAIL driver was loaded");
             1
         }
     }
@@ -843,7 +854,7 @@ fn try_bad_nem(name: &str, bad_reloc: bool) -> bool {
 
     let _ = syscall::ob_file_delete(fd);
     if ok {
-        write_str(b"[NEMLOAD] PASS rejected\r\n");
+        write_marker(b"[NEMLOAD] PASS rejected");
     } else {
         write_str(b"[NEMLOAD] FAIL unexpected result\r\n");
     }
@@ -862,7 +873,7 @@ fn run_nem_loader_probe() -> u32 {
         failed += 1;
     }
     if failed == 0 {
-        write_str(b"[NEMLOAD] PASS both malformed images rejected\r\n");
+        write_marker(b"[NEMLOAD] PASS both malformed images rejected");
     }
     failed
 }
@@ -1137,7 +1148,7 @@ fn run_pack_probe() -> u32 {
         return 1;
     }
 
-    write_str(b"[PACK] PASS manifest/signature/install/corrupt/traversal\r\n");
+    write_marker(b"[PACK] PASS manifest/signature/install/corrupt/traversal");
     0
 }
 
@@ -1785,7 +1796,7 @@ fn run_async_probe() -> u32 {
     }
 
     let _ = syscall::ob_file_delete(fd);
-    write_str(b"[AIO] PASS async write/read/completion\r\n");
+    write_marker(b"[AIO] PASS async write/read/completion");
     0
 }
 
@@ -1841,7 +1852,7 @@ fn run_storage_probe() -> u32 {
     }
 
     let _ = syscall::sys_close(fd);
-    write_str(b"[STORAGE] PASS disks/partitions/volumes/mounts\r\n");
+    write_marker(b"[STORAGE] PASS disks/partitions/volumes/mounts");
     0
 }
 
@@ -2518,7 +2529,7 @@ fn run_wait_test_probe() -> u32 {
     }
 
     if failed == 0 {
-        write_str(b"[WAITTEST] PASS\r\n");
+        write_marker(b"[WAITTEST] PASS");
         0
     } else {
         write_str(b"[WAITTEST] FAIL\r\n");
@@ -2738,14 +2749,11 @@ pub extern "C" fn _start() -> ! {
     if ok { passed += 1 } else { failed += 1 }
     cmd_result(b"PING", ok);
 
-    write_str(tr_id!(IDS_HEADER).as_bytes());
     if failed == 0 {
-        write_str(tr_id!(IDS_ALL_PASSED).as_bytes());
+        write_marker(tr_id!(IDS_ALL_PASSED).as_bytes());
     } else {
-        write_str(tr_id!(IDS_SOME_FAILED).as_bytes());
+        write_marker(tr_id!(IDS_SOME_FAILED).as_bytes());
     }
-    write_str(b"\r\n");
-    write_str(tr_id!(IDS_COMPLETE).as_bytes());
-    write_str(b"\r\n");
+    write_marker(tr_id!(IDS_COMPLETE).as_bytes());
     syscall::sys_exit(if failed == 0 { 0 } else { 1 })
 }

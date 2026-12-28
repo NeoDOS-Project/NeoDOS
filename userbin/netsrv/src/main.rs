@@ -75,6 +75,14 @@ fn wait_write_ok(fd: u8, ms: u64) -> bool {
 }
 
 fn write_str(s: &[u8]) { let _ = syscall::sys_write(1, s); }
+fn write_marker(s: &[u8]) {
+    let mut buf = [0u8; 256];
+    let n = s.len().min(250);
+    buf[..2].copy_from_slice(b"\r\n");
+    buf[2..2 + n].copy_from_slice(&s[..n]);
+    buf[2 + n..4 + n].copy_from_slice(b"\r\n");
+    write_str(&buf[..4 + n]);
+}
 fn write_dec(mut v: u32) {
     let mut b = [0u8; 10]; let mut i = b.len();
     if v == 0 { write_str(b"0"); return; }
@@ -250,6 +258,6 @@ pub extern "C" fn _start() -> ! {
             None => run_selftest(),
         }
     };
-    if ok { write_str(tr_id!(IDS_PASS).as_bytes()); write_str(b"\r\n"); syscall::sys_exit(0) }
-    else { write_str(tr_id!(IDS_FAIL).as_bytes()); write_str(b"\r\n"); syscall::sys_exit(1) }
+    if ok { write_marker(tr_id!(IDS_PASS).as_bytes()); syscall::sys_exit(0) }
+    else { write_marker(tr_id!(IDS_FAIL).as_bytes()); syscall::sys_exit(1) }
 }

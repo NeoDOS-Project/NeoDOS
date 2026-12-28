@@ -51,7 +51,7 @@ version = "0.1.0"
 
 [[package]]
 name = "neoshell"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libneodos",
  "libneoutil",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "shtest"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "libneodos",
  "neoshell",

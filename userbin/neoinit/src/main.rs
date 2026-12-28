@@ -39,9 +39,11 @@ fn read_reg_str(key_fd: u8, name: &str, buf: &mut [u8]) -> Option<usize> {
         return None;
     }
     let data_len = u32::from_le_bytes([reg_buf[4], reg_buf[5], reg_buf[6], reg_buf[7]]) as usize;
-    let copy_len = data_len.min(buf.len());
+    let raw_len = data_len.min(reg_buf.len() - 8).min(buf.len());
+    let data = &reg_buf[8..8 + raw_len];
+    let copy_len = data.iter().position(|&b| b == 0).unwrap_or(raw_len);
     if copy_len > 0 {
-        buf[..copy_len].copy_from_slice(&reg_buf[8..8 + copy_len]);
+        buf[..copy_len].copy_from_slice(&data[..copy_len]);
     }
     Some(copy_len)
 }
@@ -62,19 +64,19 @@ fn read_reg_dword(key_fd: u8, name: &str) -> Option<u32> {
 /// Write `(errno N)` in decimal for diagnostics.
 fn write_errno(e: i64) {
     let mut eb = [0u8; 10];
-    let mut i = 9usize;
+    let mut i = 10usize;
     let mut v = (-e) as usize;
     if v == 0 {
+        i = 9;
         eb[i] = b'0';
     } else {
         while v > 0 {
+            i -= 1;
             eb[i] = b'0' + (v % 10) as u8;
             v /= 10;
-            if i == 0 { break; }
-            i -= 1;
         }
     }
-    write_str(&eb[i..=9]);
+    write_str(&eb[i..]);
 }
 
 fn child_attrs(as_user: bool) -> u64 {
@@ -83,6 +85,55 @@ fn child_attrs(as_user: bool) -> u64 {
         attrs |= 1u64 << 32;
     }
     attrs
+}
+
+/// Append a decimal value to `buf` at `pos`.
+fn push_dec(buf: &mut [u8], pos: &mut usize, mut v: u64) {
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        while v > 0 {
+            tmp[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+    }
+    for i in (0..n).rev() {
+        if *pos < buf.len() {
+            buf[*pos] = tmp[i];
+            *pos += 1;
+        }
+    }
+}
+
+/// Emit `<prefix><decimal>\r\n` as one atomic console write.
+fn write_dec_line(prefix: &[u8], value: u64) {
+    let mut buf = [0u8; 160];
+    let mut n = prefix.len().min(buf.len() - 24);
+    buf[..n].copy_from_slice(&prefix[..n]);
+    push_dec(&mut buf, &mut n, value);
+    buf[n] = b'\r';
+    buf[n + 1] = b'\n';
+    write_str(&buf[..n + 2]);
+}
+
+fn emit_readiness_outcome(outcome: &ShellOutcome) {
+    let line: &[u8] = match outcome {
+        ShellOutcome::Handoff => b"[neoinit] readiness outcome=handoff fallback=no child_dismissed=yes\r\n",
+        ShellOutcome::NoGraphicalSplash => b"[neoinit] readiness outcome=no_graphical_splash\r\n",
+        ShellOutcome::EarlyExit { dismiss_err: None } => b"[neoinit] readiness outcome=early_exit fallback=ok\r\n",
+        ShellOutcome::EarlyExit { dismiss_err: Some(_) } => b"[neoinit] readiness outcome=early_exit fallback=FAILED\r\n",
+        ShellOutcome::FallbackDismissed => b"[neoinit] readiness outcome=timeout_fallback\r\n",
+        ShellOutcome::FallbackDismissFailed(_) => b"[neoinit] readiness outcome=timeout_fallback_failed\r\n",
+        ShellOutcome::QueryUnsupported(_) => b"[neoinit] readiness outcome=query_unsupported\r\n",
+        ShellOutcome::QueryDenied(_) => b"[neoinit] readiness outcome=query_denied\r\n",
+        ShellOutcome::QueryFailed(_) => b"[neoinit] readiness outcome=query_failed\r\n",
+        ShellOutcome::QueryFailureFallbackDismissed(_) => b"[neoinit] readiness outcome=query_failure_fallback_dismissed\r\n",
+    };
+    write_str(line);
 }
 
 /// Spawn a boot-test probe and wait indefinitely for it to finish.
@@ -198,9 +249,24 @@ struct ShellRun {
 /// Wait indefinitely for the child after readiness supervision has ended (or
 /// was unavailable). Never returns while the child is alive.
 fn wait_after_readiness(fd: u8, outcome: ShellOutcome) -> Result<ShellOutcome, i64> {
-    match syscall::sys_ob_wait_timeout(fd, 0) {
-        Ok(()) => Ok(outcome),
-        Err(e) => Err(e),
+    emit_readiness_outcome(&outcome);
+    // Bounded slices with periodic child_alive heartbeats while the
+    // supervised app remains alive (lets readiness E2E verify liveness across
+    // its observation window without blocking mute forever).
+    let mut elapsed: u64 = 0;
+    let mut next_hb: u64 = 0;
+    loop {
+        if elapsed >= next_hb {
+            write_dec_line(b"[neoinit] supervise child_alive=1 elapsed_ms=", elapsed);
+            next_hb = if elapsed < 30_000 { elapsed + 1_000 } else { elapsed + 30_000 };
+        }
+        match syscall::sys_ob_wait_timeout(fd, 250) {
+            Ok(()) => return Ok(outcome),
+            Err(e) if e == syscall::ETIMEDOUT => {
+                elapsed = elapsed.saturating_add(250);
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -326,7 +392,9 @@ fn supervise_shell(fd: u8) -> Result<ShellOutcome, i64> {
                     Ok(()) => None,
                     Err(e) => Some(e),
                 };
-                return Ok(ShellOutcome::EarlyExit { dismiss_err });
+                let outcome = ShellOutcome::EarlyExit { dismiss_err };
+                emit_readiness_outcome(&outcome);
+                return Ok(outcome);
             }
             Err(e) if e == syscall::ETIMEDOUT => {
                 waited = waited.saturating_add(slice);
@@ -348,7 +416,29 @@ fn supervise_shell(fd: u8) -> Result<ShellOutcome, i64> {
     }
 }
 
+static SPAWN_SESSION_SEQ: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
 fn spawn_and_supervise_shell(path: &str, as_user: bool) -> Result<ShellRun, ShellError> {
+    let session = SPAWN_SESSION_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    {
+        let mut buf = [0u8; 768];
+        let prefix = b"[neoinit] spawn session=";
+        let mut n = prefix.len();
+        buf[..n].copy_from_slice(prefix);
+        push_dec(&mut buf, &mut n, session as u64);
+        let mid = b" path=";
+        let mid_n = mid.len().min(buf.len() - n - 2);
+        buf[n..n + mid_n].copy_from_slice(&mid[..mid_n]);
+        n += mid_n;
+        let pb = path.as_bytes();
+        let pn = pb.len().min(buf.len() - n - 2);
+        buf[n..n + pn].copy_from_slice(&pb[..pn]);
+        n += pn;
+        buf[n] = b'\r';
+        buf[n + 1] = b'\n';
+        write_str(&buf[..n + 2]);
+    }
     let fd = syscall::sys_ob_create(path, 1, None, child_attrs(as_user))
         .map_err(ShellError::Spawn)?;
     let started = syscall::ob_uptime_ms().unwrap_or(0);

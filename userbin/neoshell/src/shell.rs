@@ -28,6 +28,18 @@ use crate::redir;
 
 const LINE_BUF_SIZE: usize = 256;
 const ARGS_ADDR: u64 = 0x41F000;
+/// Maximum children one pipeline can create (`MAX_PIPELINE` pipes + 1 stage).
+/// The pending cleanup queue reserves exactly this capacity and external
+/// commands/pipelines are gated while any prior pending child exists.
+const MAX_CHILDREN: usize = MAX_PIPELINE + 1;
+const MAX_PENDING: usize = MAX_CHILDREN;
+
+#[derive(Clone, Copy)]
+struct PendingSlot {
+    fd: Option<u8>,
+    stop_confirmed: bool,
+}
+const EMPTY_PENDING: PendingSlot = PendingSlot { fd: None, stop_confirmed: false };
 
 // ── Public utilities (used by completion.rs) ─────
 
@@ -64,7 +76,7 @@ pub struct Shell {
     /// Children whose stop/close is not yet confirmed. Handles stay open (and
     /// retried from idle/readline) until wait confirms quiescence and close
     /// succeeds; never silently orphan a live child.
-    pending_fds: [Option<u8>; 16],
+    pending_fds: [PendingSlot; MAX_PENDING],
 }
 
 impl Shell {
@@ -75,7 +87,7 @@ impl Shell {
             env: [EnvVar { key: [0;32], key_len:0, val:[0;128], val_len:0 }; MAX_ENV], env_count: 0,
             pid: syscall::sys_getpid(),
             pipeline_seq: 0,
-            pending_fds: [None; 16],
+            pending_fds: [EMPTY_PENDING; MAX_PENDING],
         };
         let default_path = b"\\Programs";
         if let Ok(fd) = syscall::sys_cm_open_key(
@@ -103,33 +115,61 @@ impl Shell {
         s
     }
 
+    fn free_pending_slots(&self) -> usize {
+        self.pending_fds.iter().filter(|s| s.fd.is_none()).count()
+    }
+
+    /// Reserve cleanup capacity before creating/activating children. The
+    /// caller refuses to start a new external command/pipeline unless the
+    /// queue can hold every child it may create.
+    fn reserve_pending_capacity(&self, needed: usize) -> bool {
+        self.free_pending_slots() >= needed
+    }
+
+    /// Transfer ownership of an unconfirmed child handle into the persistent
+    /// queue. Capacity is reserved before creation; if it is ever exhausted
+    /// anyway, block and retry existing entries rather than dropping or closing
+    /// the live handle.
     fn track_pending(&mut self, fd: u8) {
-        for slot in self.pending_fds.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(fd);
-                return;
+        loop {
+            for slot in self.pending_fds.iter_mut() {
+                if slot.fd.is_none() {
+                    slot.fd = Some(fd);
+                    slot.stop_confirmed = false;
+                    return;
+                }
             }
+            // Defensive backpressure: never lose ownership. Retry existing
+            // slots until one frees; report periodically.
+            self.retry_pending();
+            if self.reserve_pending_capacity(1) { continue; }
+            write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+            write_err(b"\r\n");
+            let _ = syscall::sys_sleep_ms(20);
+            let _ = syscall::sys_yield();
         }
-        // Queue full: keep the handle open in the first slot's place? Never
-        // close an unconfirmed child; report via pending count (caller can
-        // retry existing entries as soon as any resolves).
-        write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
-        write_err(b"\r\n");
     }
 
     fn pending_count(&self) -> usize {
-        self.pending_fds.iter().filter(|s| s.is_some()).count()
+        self.pending_fds.iter().filter(|s| s.fd.is_some()).count()
     }
 
-    /// Retry pending stop/close once per slot (bounded slice). Successful
-    /// slots are cleared; failures keep the fd for a later idle retry.
+    /// Retry pending stop/close once per slot. A slot distinguishes confirmed
+    /// execution stop (wait returned Ok) from close-pending so a dead child
+    /// with a failed close is not repeatedly terminated. Failures keep the
+    /// handle and slot until both wait and close are confirmed.
     fn retry_pending(&mut self) {
         for slot in self.pending_fds.iter_mut() {
-            let Some(fd) = *slot else { continue; };
-            if syscall::ob_terminate_and_reap(fd, 250).is_ok() {
-                if syscall::sys_close(fd).is_ok() {
-                    *slot = None;
+            let Some(fd) = slot.fd else { continue; };
+            if !slot.stop_confirmed {
+                if syscall::ob_terminate_and_reap(fd, 250).is_ok() {
+                    slot.stop_confirmed = true;
+                } else {
+                    continue;
                 }
+            }
+            if slot.stop_confirmed && syscall::sys_close(fd).is_ok() {
+                *slot = EMPTY_PENDING;
             }
         }
     }
@@ -434,7 +474,7 @@ impl Shell {
         let is_builtin = matches!(&cu[..cul], b"CWD" | b"SET" | b"LOCALE" | b"LANG" | b"EXIT" | b"ECHO" | b"CALL" | b"VTDIAG");
         if !is_builtin {
             self.retry_pending();
-            if self.has_pending() {
+            if self.has_pending() || !self.reserve_pending_capacity(1) {
                 fds.close_all();
                 write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
                 write_err(b"\r\n");
@@ -571,6 +611,11 @@ impl Shell {
 
     fn execute_pipeline(&mut self, line: &[u8], pp: &[usize]) {
         let nc = pp.len() + 1;
+        if !self.reserve_pending_capacity(nc) {
+            write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+            write_err(b"\r\n");
+            return;
+        }
         let mut rf = [0xFFu8; MAX_PIPELINE];
         let mut wf = [0xFFu8; MAX_PIPELINE];
         let mut cf = [0xFFu8; MAX_PIPELINE + 1];
@@ -939,7 +984,14 @@ impl Shell {
 
     pub fn run(&mut self) -> ! {
         // The interactive UI is ready: replace the boot splash with the console.
-        libneodos::console::dismiss_boot_splash();
+        match libneodos::console::try_dismiss_boot_splash() {
+            Ok(()) => write_str(b"[neoshell] ready dismiss=ok\r\n"),
+            Err(e) => {
+                write_str(b"[neoshell] ready dismiss=FAILED errno ");
+                write_u64((-e) as u64);
+                write_str(b"\r\n");
+            }
+        }
         let mut vb = [0u8; 128];
         let ver = if let Ok(fd) = syscall::sys_ob_open("\\Global\\Info\\Version", syscall::ob_access::READ) {
             let b = if let Ok(n) = syscall::sys_ob_query_info(fd, syscall::ObInfoClass::Version, &mut vb) {
