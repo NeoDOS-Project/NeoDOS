@@ -281,6 +281,34 @@ fn overlaps_window(start: u64, size: u64) -> bool {
 /// (away from low memory and the user window). Returns 0 if no candidate is
 /// usable, in which case the caller retries with the legacy bitmap size.
 /// `avoid` is a live range (the boot stack) the bitmap must never overlap.
+/// Subtract `[rs, re)` from `segments[..*count]`, splitting or dropping
+/// overlapping runs. Used for firmware-reserved and virtual-alias windows so
+/// neither the bitmap nor the buddy allocator can use those frames.
+fn subtract_clean_range(segments: &mut [(u64, u64)], count: &mut usize, rs: u64, re: u64) {
+    // Output into a scratch array: splitting one segment into two would
+    // otherwise overwrite not-yet-read entries in the in-place buffer.
+    let mut out = [(0u64, 0u64); 64];
+    let mut n = 0usize;
+    for k in 0..*count {
+        let (s, e) = segments[k];
+        if e <= rs || s >= re {
+            out[n] = (s, e);
+            n += 1;
+        } else {
+            if s < rs {
+                out[n] = (s, rs);
+                n += 1;
+            }
+            if e > re {
+                out[n] = (re, e);
+                n += 1;
+            }
+        }
+    }
+    segments[..n].copy_from_slice(&out[..n]);
+    *count = n;
+}
+
 fn place_bitmap(segments: &mut [(u64, u64)], count: usize, pages: usize, avoid: (u64, u64)) -> u64 {
     let bytes = pages as u64 * PAGE_SIZE;
     if bytes == 0 { return 0; }
@@ -464,24 +492,23 @@ pub fn init(boot_info: &crate::BootInfo) {
         }
     }
     for &(rs, re) in reserved {
-        let mut n = 0usize;
-        for k in 0..clean_count {
-            let (s, e) = clean_segments[k];
-            if e <= rs || s >= re {
-                clean_segments[n] = (s, e);
-                n += 1;
-            } else {
-                if s < rs {
-                    clean_segments[n] = (s, rs);
-                    n += 1;
-                }
-                if e > re {
-                    clean_segments[n] = (re, e);
-                    n += 1;
-                }
-            }
-        }
-        clean_count = n;
+        subtract_clean_range(&mut clean_segments, &mut clean_count, rs, re);
+    }
+    // Fixed virtual windows/heap/crash-dump ranges are owned by other
+    // subsystems (or remapped) and must not host the bitmap or buddy frames.
+    for &(rs, re) in &[
+        USER_WINDOW,
+        (
+            crate::memory::allocator::HEAP_START,
+            crate::memory::allocator::HEAP_START + crate::memory::allocator::HEAP_SIZE,
+        ),
+        PROCESS_HEAP_WINDOW,
+        MMAP_WINDOW,
+        NXL_WINDOW,
+        DRIVER_ISO_WINDOW,
+        CRASH_DUMP_WINDOW,
+    ] {
+        subtract_clean_range(&mut clean_segments, &mut clean_count, rs, re);
     }
 
     // ── Allocate dynamic bitmap for buddy allocator ──
@@ -961,6 +988,15 @@ pub fn register_stress_tests() {
             let phys = place_bitmap(&mut seg, 1, 1, (0, 0));
             test_eq!(phys, 0);
         }
+    });
+
+    test_case!("memory_bitmap_clean_segments_split_around_windows", {
+        let mut seg = [(USER_WINDOW.0, CRASH_DUMP_WINDOW.1), (0, 0), (0, 0)];
+        let mut count = 1usize;
+        subtract_clean_range(&mut seg, &mut count, USER_WINDOW.0, USER_WINDOW.1);
+        subtract_clean_range(&mut seg, &mut count, CRASH_DUMP_WINDOW.0, CRASH_DUMP_WINDOW.1);
+        test_eq!(count, 1);
+        test_eq!(seg[0], (USER_WINDOW.1, CRASH_DUMP_WINDOW.0));
     });
 
     // Regression for #939: the mmap window is identity-mapped with
