@@ -11,7 +11,7 @@
 //! | 0xF1   | IPI_TLB_SHOOTDOWN   | Invalidate TLB entries           |
 //! | 0xF2   | IPI_CALL_FUNCTION   | Execute function on remote CPU   |
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU8, AtomicU64, Ordering};
 
 use crate::arch::x64::cpu_local;
 use crate::arch::x64::msr;
@@ -53,66 +53,132 @@ pub const IPI_CALL_FUNCTION: u8 = 0xF2;
 
 // ── TLB Shootdown state ─────────────────────────────────────────────────
 
-/// Per-sender TLB shootdown payload.  Each CPU owns one slot, so concurrent
-/// shootdowns from different CPUs never overwrite each other's range or ACK
-/// state.  The receiver processes every active slot that targets it.
-#[repr(C)]
+// A pool of independent shootdown slots (not one per sender CPU): a CPU can
+// issue a nested shootdown while an outer one is still waiting with IF=0 (for
+// example from a call-function callback or an inline shootdown service), and
+// no slot's payload may be overwritten while any target CPU is flushing it.
+const TLB_SLOT_IDLE: u8 = 0;
+const TLB_SLOT_ACTIVE: u8 = 1;
+const TLB_SLOT_CANCELLED: u8 = 2;
+const MAX_TLB_SLOTS: usize = MAX_CPUS * 4;
+
+struct TlbSlotData {
+    state: u8,
+    generation: u64,
+    start: u64,
+    end: u64,
+    target_mask: u64,
+    /// Handlers currently reading/flushing this slot's range.
+    in_flight: u32,
+    /// Highest generation claimed by each CPU (prevents duplicate flushes).
+    executed_gen: [u64; MAX_CPUS],
+    /// Highest generation flushed/acknowledged by each CPU.
+    ack_gen: [u64; MAX_CPUS],
+}
+
+impl TlbSlotData {
+    const fn new() -> Self {
+        Self {
+            state: TLB_SLOT_IDLE,
+            generation: 0,
+            start: 0,
+            end: 0,
+            target_mask: 0,
+            in_flight: 0,
+            executed_gen: [0; MAX_CPUS],
+            ack_gen: [0; MAX_CPUS],
+        }
+    }
+}
+
+/// Per-slot lock serializes payload publication/cancellation/ACK bookkeeping
+/// and disables local interrupts while held so a same-CPU IPI handler can
+/// never observe a half-updated slot. Callbacks/flushes run outside the lock.
 pub struct TlbShootdownPayload {
-    /// Start address (inclusive, page-aligned).
-    pub start: AtomicU64,
-    /// End address (exclusive, page-aligned).
-    pub end: AtomicU64,
-    /// Bitmask of CPUs that must ACK (0 = slot inactive).
-    pub target_mask: AtomicU64,
-    /// Seqlock generation: odd while the sender updates start/end, even when
-    /// the range is stable.  A receiver only acknowledges the even generation
-    /// whose range it loaded and flushed.
-    pub seq: AtomicU64,
-    /// Highest acknowledged generation per target CPU (monotonic).
-    pub ack_seq: [AtomicU64; MAX_CPUS],
+    inner: crate::hal::x64::irql::IfMutex<TlbSlotData>,
 }
 
 impl TlbShootdownPayload {
     const fn new() -> Self {
         Self {
-            start: AtomicU64::new(0),
-            end: AtomicU64::new(0),
-            target_mask: AtomicU64::new(0),
-            seq: AtomicU64::new(0),
-            ack_seq: [const { AtomicU64::new(0) }; MAX_CPUS],
+            inner: crate::hal::x64::irql::IfMutex::new(TlbSlotData::new()),
         }
     }
 }
 
-static TLB_SHOOTDOWN: [TlbShootdownPayload; MAX_CPUS] =
-    [const { TlbShootdownPayload::new() }; MAX_CPUS];
+static TLB_SHOOTDOWN: [TlbShootdownPayload; MAX_TLB_SLOTS] =
+    [const { TlbShootdownPayload::new() }; MAX_TLB_SLOTS];
 
 // ── Call Function state ──────────────────────────────────────────────────
 
+// Each cross-CPU call owns an independent slot and monotonically increasing
+// generation. Concurrent callers therefore never overwrite each other's
+// payload, and ACKs/IPIs from an older generation can never satisfy or execute
+// a newer request. A slot is reused only when idle, or after cancellation has
+// observed zero in-flight callbacks.
+
+const CALL_SLOT_IDLE: u8 = 0;
+const CALL_SLOT_ACTIVE: u8 = 1;
+const CALL_SLOT_CANCELLED: u8 = 2;
+const MAX_CALL_SLOTS: usize = MAX_CPUS * 4;
+
 type CallFunctionCb = unsafe extern "C" fn(u64);
 
-/// Shared call-function payload.
 #[repr(C)]
-pub struct CallFunctionPayload {
-    /// Function pointer to execute on remote CPUs.
-    pub func: AtomicU64,
-    /// Opaque argument passed to the function.
-    pub arg: u64,
-    /// Bitmask of CPUs that must ACK.
-    pub target_mask: u64,
-    /// Number of CPUs that have ACKed.
-    pub ack_count: AtomicU8,
-    /// Set to 1 when all ACKs received.
-    pub done: AtomicBool,
+pub struct CallFunctionSlot {
+    /// CALL_SLOT_IDLE / ACTIVE / CANCELLED.
+    state: AtomicU8,
+    /// Monotonic generation. Incremented only while allocating the slot.
+    generation: AtomicU64,
+    /// Function pointer to execute on remote CPUs (immutable while ACTIVE).
+    func: AtomicU64,
+    /// Opaque argument passed to the function (immutable while ACTIVE).
+    arg: AtomicU64,
+    /// Bitmask of CPUs that must ACK this generation (immutable while ACTIVE).
+    target_mask: AtomicU64,
+    /// Callbacks currently inside `func(arg)` (or about to re-check state).
+    in_flight: AtomicU32,
+    /// Highest generation executed (claimed) by each CPU for this slot.
+    executed_gen: [AtomicU64; MAX_CPUS],
+    /// Highest generation acknowledged by each CPU for this slot.
+    ack_gen: [AtomicU64; MAX_CPUS],
 }
 
-static CALL_FUNCTION: CallFunctionPayload = CallFunctionPayload {
-    func: AtomicU64::new(0),
-    arg: 0,
-    target_mask: 0,
-    ack_count: AtomicU8::new(0),
-    done: AtomicBool::new(false),
-};
+impl CallFunctionSlot {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(CALL_SLOT_IDLE),
+            generation: AtomicU64::new(0),
+            func: AtomicU64::new(0),
+            arg: AtomicU64::new(0),
+            target_mask: AtomicU64::new(0),
+            in_flight: AtomicU32::new(0),
+            executed_gen: [const { AtomicU64::new(0) }; MAX_CPUS],
+            ack_gen: [const { AtomicU64::new(0) }; MAX_CPUS],
+        }
+    }
+}
+
+/// Kept for layout/size tests.
+pub type CallFunctionPayload = CallFunctionSlot;
+
+static CALL_SLOTS: [CallFunctionSlot; MAX_CALL_SLOTS] =
+    [const { CallFunctionSlot::new() }; MAX_CALL_SLOTS];
+
+/// Identifies one call-function request: slot + generation + targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallFunctionToken {
+    slot: usize,
+    generation: u64,
+    target_mask: u64,
+}
+
+impl CallFunctionToken {
+    /// Number of remote CPUs that must ACK this request.
+    pub fn expected_acks(&self) -> u32 {
+        self.target_mask.count_ones()
+    }
+}
 
 // ── LAPIC ICR access ────────────────────────────────────────────────────
 
@@ -209,15 +275,47 @@ pub unsafe fn send_ipi_mask(mask: u64, vector: u8) {
 
 // ── TLB Shootdown ────────────────────────────────────────────────────────
 
+/// Allocate and publish a shootdown slot under its lock. Returns the slot
+/// index once state/payload are visible to handlers.
+fn start_tlb_slot(start: u64, end: u64, target_mask: u64) -> Option<usize> {
+    for (idx, slot) in TLB_SHOOTDOWN.iter().enumerate() {
+        let mut inner = slot.inner.lock();
+        if inner.state != TLB_SLOT_IDLE {
+            continue;
+        }
+        let next = inner.generation.wrapping_add(1);
+        if next == 0 {
+            continue;
+        }
+        inner.generation = next;
+        inner.start = start;
+        inner.end = end;
+        inner.target_mask = target_mask;
+        inner.in_flight = 0;
+        inner.state = TLB_SLOT_ACTIVE;
+        return Some(idx);
+    }
+    None
+}
+
+fn tlb_all_acked(inner: &TlbSlotData, generation: u64) -> bool {
+    let mut remaining = inner.target_mask & cpu_local::online_mask();
+    while remaining != 0 {
+        let cpu = remaining.trailing_zeros() as usize;
+        remaining &= remaining - 1;
+        if cpu >= MAX_CPUS || inner.ack_gen[cpu] < generation {
+            return false;
+        }
+    }
+    true
+}
+
 /// Perform a synchronous TLB shootdown for a virtual address range.
 ///
-/// Sends `IPI_TLB_SHOOTDOWN` to all CPUs that might have the page cached.
-/// Blocks until all target CPUs acknowledge the invalidation.
-///
-/// # Arguments
-/// * `start` — Start address (inclusive, page-aligned)
-/// * `end` — End address (exclusive, page-aligned)
-/// * `target_mask` — Bitmask of CPUs to invalidate (excluding self is automatic)
+/// Sends `IPI_TLB_SHOOTDOWN` to all CPUs that might have the page cached and
+/// blocks until all target CPUs acknowledge the invalidation. Never forces
+/// interrupts on; callers with IF=0 service inbound shootdowns inline while
+/// waiting so symmetric/nested shootdowns cannot deadlock.
 ///
 /// # Returns
 /// `Ok(())` if all CPUs acknowledged, `Err(())` on timeout.
@@ -227,99 +325,100 @@ pub fn tlb_shootdown(start: u64, end: u64, target_mask: u64) -> Result<(), ()> {
         return Err(());
     }
 
-    // Local invalidation always runs: a caller may ask for a shootdown on a
-    // single-CPU system or after excluding itself.
-    for page in (start..end).step_by(4096) {
-        crate::hal::flush_tlb(page);
+    // Local invalidation always runs before any remote request.
+    if start < end {
+        for page in (start..end).step_by(4096) {
+            crate::hal::flush_tlb(page);
+        }
     }
 
-    // Build target mask from the online bitmap, excluding self.  Offline or
-    // never-initialized logical IDs must never wait for an ACK that cannot
-    // arrive.
     let effective_mask = target_mask & cpu_local::online_mask() & !(1u64 << my_cpu);
     if effective_mask == 0 || start >= end {
-        return Ok(()); // Local invalidation already ran above
+        return Ok(());
     }
 
-    let slot = &TLB_SHOOTDOWN[my_cpu];
-    // Seqlock update: odd generation while start/end are in flux, then an even
-    // generation published before target_mask/IPI.  Late ACKs from an older
-    // generation carry their old sequence and can never satisfy this one.
-    let writing = slot.seq.load(Ordering::Relaxed).wrapping_add(1) | 1;
-    slot.target_mask.store(0, Ordering::Release);
-    slot.seq.store(writing, Ordering::Release);
-    slot.start.store(start, Ordering::Relaxed);
-    slot.end.store(end, Ordering::Relaxed);
-    let seq = writing.wrapping_add(1) & !1;
-    slot.seq.store(seq, Ordering::Release);
-    slot.target_mask.store(effective_mask, Ordering::Release);
-    core::sync::atomic::compiler_fence(Ordering::SeqCst);
-
-    // Send IPI to all target CPUs
+    let Some(slot_idx) = start_tlb_slot(start, end, effective_mask) else {
+        kwarn!(crate::log::LogSubsys::Memory,
+            "TLB shootdown slot table exhausted start=0x{:x} end=0x{:x}", start, end);
+        return Err(());
+    };
+    let slot = &TLB_SHOOTDOWN[slot_idx];
+    let generation = slot.inner.lock().generation;
     unsafe { send_ipi_mask(effective_mask, IPI_TLB_SHOOTDOWN); }
 
-    // Wait for per-CPU ACKs of this exact generation with timeout.
-    // Never force IF=1 here: callers may hold non-IRQ-safe locks such as the
-    // scheduler or USER_MEMORY_LOCK, and enabling the timer could deadlock
-    // (timer handler takes SCHEDULER). Instead, service pending inbound
-    // shootdowns locally while spinning so concurrent shootdowns with IF=0
-    // acknowledge each other without re-enabling interrupts.
+    // Wait for per-CPU ACKs of this exact generation with timeout. Service
+    // inbound shootdowns inline while waiting; no lock is held here.
     let mut attempts = 0u32;
     const MAX_ATTEMPTS: u32 = 20_000_000;
-    let mut result = Err(());
     loop {
         service_inbound_tlb_shootdowns();
-        let mut remaining = effective_mask;
-        let mut all_acked = true;
-        while remaining != 0 {
-            let cpu = remaining.trailing_zeros() as usize;
-            remaining &= remaining - 1;
-            if cpu >= MAX_CPUS || slot.ack_seq[cpu].load(Ordering::Acquire) < seq {
-                all_acked = false;
-                break;
+        {
+            let mut inner = slot.inner.lock();
+            if inner.generation != generation || inner.state != TLB_SLOT_ACTIVE {
+                return Err(());
             }
-        }
-        if all_acked {
-            result = Ok(());
-            break;
+            if tlb_all_acked(&inner, generation) {
+                inner.state = TLB_SLOT_IDLE;
+                inner.target_mask = 0;
+                return Ok(());
+            }
         }
         unsafe { crate::hal::raw::raw_pause(); }
         attempts += 1;
         if attempts >= MAX_ATTEMPTS {
-            // Do not silently pretend the range was invalidated.  The slot is
-            // deactivated so a later request can use it; the caller must defer
-            // frame reclamation until a future successful shootdown.
-            let mut acked = 0u64;
-            for cpu in 0..MAX_CPUS {
-                if slot.ack_seq[cpu].load(Ordering::Acquire) >= seq {
-                    acked |= 1u64 << cpu;
+            let (pending, acked_mask, waiting) = {
+                let mut inner = slot.inner.lock();
+                let mut acked = 0u64;
+                for cpu in 0..MAX_CPUS {
+                    if inner.ack_gen[cpu] >= generation {
+                        acked |= 1u64 << cpu;
+                    }
+                }
+                let pending = inner.target_mask & cpu_local::online_mask() & !acked;
+                if inner.state == TLB_SLOT_ACTIVE && inner.generation == generation {
+                    inner.state = TLB_SLOT_CANCELLED;
+                }
+                (pending, acked & inner.target_mask, inner.in_flight)
+            };
+            if pending != 0 {
+                unsafe { send_ipi_mask(pending, IPI_TLB_SHOOTDOWN); }
+            }
+            // Wait for any handler already flushing this slot before reuse.
+            // Flush work is bounded, so this cannot wedge on a healthy CPU.
+            loop {
+                service_inbound_tlb_shootdowns();
+                {
+                    let inner = slot.inner.lock();
+                    if inner.in_flight == 0 {
+                        break;
+                    }
+                }
+                unsafe { crate::hal::raw::raw_pause(); }
+            }
+            {
+                let mut inner = slot.inner.lock();
+                if inner.generation == generation && inner.in_flight == 0 {
+                    inner.state = TLB_SLOT_IDLE;
+                    inner.target_mask = 0;
                 }
             }
             kwarn!(crate::log::LogSubsys::Memory,
-                "TLB shootdown timeout seq={} start=0x{:x} end=0x{:x} targets=0x{:x} acked=0x{:x}",
-                seq, start, end, effective_mask, acked);
-            result = Err(());
-            break;
+                "TLB shootdown timeout gen={} start=0x{:x} end=0x{:x} targets=0x{:x} acked=0x{:x} in_flight={}",
+                generation, start, end, effective_mask, acked_mask, waiting);
+            return Err(());
         }
     }
-    slot.target_mask.store(0, Ordering::Release);
-    result
 }
 
 /// Handle IPI_TLB_SHOOTDOWN on the receiving CPU.
-///
-/// Called from the IDT handler for vector 0xF1.  Processes every active sender
-/// slot addressed to this CPU, invalidates its range and sets this CPU's ACK
-/// bit.  No global lock is needed, so two concurrent shootdowns cannot deadlock
-/// even when both senders have interrupts disabled while waiting for ACKs.
 #[no_mangle]
 pub extern "C" fn ipi_tlb_shootdown_handler_impl() {
     service_inbound_tlb_shootdowns();
 }
 
-/// Process every active shootdown slot addressed to the current CPU. Used
-/// both from the IPI handler and inline while a sender with IF=0 waits for
-/// ACKs, so shootdowns never require temporarily enabling interrupts.
+/// Process every active shootdown slot addressed to the current CPU. Claiming
+/// (setting `executed_gen` + `in_flight`) is atomic under the slot lock; the
+/// range flush runs outside the lock, then ACK is published under the lock.
 fn service_inbound_tlb_shootdowns() {
     let my_cpu = unsafe { cpu_local::this_cpu_id() } as usize;
     if my_cpu >= MAX_CPUS {
@@ -328,121 +427,291 @@ fn service_inbound_tlb_shootdowns() {
     let my_bit = 1u64 << my_cpu;
 
     for slot in TLB_SHOOTDOWN.iter() {
-        // Retry a few times if the sender is updating the seqlock or advances
-        // to a newer generation while we flush; the pending IPI for the newer
-        // generation is delivered after this handler returns if we run out.
-        for _ in 0..4 {
-            let targets = slot.target_mask.load(Ordering::Acquire);
-            if targets & my_bit == 0 {
-                break;
+        let claimed = {
+            let mut inner = slot.inner.lock();
+            if inner.state != TLB_SLOT_ACTIVE
+                || inner.target_mask & my_bit == 0
+                || inner.executed_gen[my_cpu] >= inner.generation
+            {
+                None
+            } else {
+                let gen = inner.generation;
+                inner.executed_gen[my_cpu] = gen;
+                inner.in_flight = inner.in_flight.saturating_add(1);
+                Some((gen, inner.start, inner.end))
             }
-            let seq = slot.seq.load(Ordering::Acquire);
-            if seq == 0 || seq & 1 != 0 {
-                continue;
+        };
+        let Some((gen, start, end)) = claimed else { continue; };
+        if start < end {
+            for page in (start..end).step_by(4096) {
+                crate::hal::flush_tlb(page);
             }
-            if slot.ack_seq[my_cpu].load(Ordering::Acquire) >= seq {
-                break;
-            }
-            let start = slot.start.load(Ordering::Acquire);
-            let end = slot.end.load(Ordering::Acquire);
-            if slot.seq.load(Ordering::Acquire) != seq {
-                continue;
-            }
-            if start < end {
-                for page in (start..end).step_by(4096) {
-                    crate::hal::flush_tlb(page);
-                }
-            }
-            // ACK only the generation whose range was read and flushed.  A
-            // late ACK for an older generation never satisfies a newer seq.
-            slot.ack_seq[my_cpu].fetch_max(seq, Ordering::SeqCst);
-            if slot.seq.load(Ordering::Acquire) == seq {
-                break;
-            }
+        }
+        let mut inner = slot.inner.lock();
+        inner.in_flight = inner.in_flight.saturating_sub(1);
+        if inner.generation == gen && inner.ack_gen[my_cpu] < gen {
+            inner.ack_gen[my_cpu] = gen;
         }
     }
 }
 
+/// Test/diagnostic helper: number of shootdown slots not currently idle.
+pub fn tlb_active_slot_count() -> usize {
+    TLB_SHOOTDOWN
+        .iter()
+        .filter(|s| s.inner.lock().state != TLB_SLOT_IDLE)
+        .count()
+}
+
 // ── Call Function ─────────────────────────────────────────────────────────
+
+fn try_reclaim_call_slot(slot: &CallFunctionSlot) -> bool {
+    if slot.state.load(Ordering::Acquire) != CALL_SLOT_CANCELLED {
+        return false;
+    }
+    if slot.in_flight.load(Ordering::SeqCst) != 0 {
+        return false;
+    }
+    // A cancelled generation never invokes its callback; future late IPIs
+    // observe the new generation (monotonic) and can only execute a newer,
+    // fully published request.
+    slot.state
+        .compare_exchange(
+            CALL_SLOT_CANCELLED,
+            CALL_SLOT_IDLE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+}
+
+fn allocate_call_slot() -> Option<(usize, &'static CallFunctionSlot, u64)> {
+    for (idx, slot) in CALL_SLOTS.iter().enumerate() {
+        let _ = try_reclaim_call_slot(slot);
+        if slot
+            .state
+            .compare_exchange(
+                CALL_SLOT_IDLE,
+                CALL_SLOT_ACTIVE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            continue;
+        }
+        let prev = slot.generation.fetch_add(1, Ordering::AcqRel);
+        let generation = prev.wrapping_add(1);
+        if prev == u64::MAX || generation == 0 {
+            slot.state.store(CALL_SLOT_IDLE, Ordering::Release);
+            return None;
+        }
+        slot.in_flight.store(0, Ordering::SeqCst);
+        return Some((idx, slot, generation));
+    }
+    None
+}
 
 /// Execute a function on all specified CPUs synchronously.
 ///
-/// # Arguments
-/// * `func` — Function to execute (must be safe to call on any CPU)
-/// * `arg` — Opaque argument
-/// * `target_mask` — Bitmask of CPUs (excluding self is automatic)
-///
-/// # Returns
-/// `Ok(())` if all CPUs acknowledged, `Err(())` on timeout.
+/// Returns `Ok(())` once every target CPU executed (or acknowledged
+/// cancellation of) the request, and `Err(())` on timeout. On timeout the
+/// request is retracted: pending targets observe CANCELLED and never invoke
+/// the stale payload, and any callback already started is allowed to finish
+/// before returning.
 pub fn call_function_all(func: CallFunctionCb, arg: u64, target_mask: u64) -> Result<(), ()> {
-    let expected = call_function_async_start(func, arg, target_mask)?;
-    call_function_async_wait(expected)
+    let token = call_function_async_start(func, arg, target_mask)?;
+    call_function_async_wait(token)
 }
 
 /// Publish a call-function request and send the IPI without waiting for ACKs.
-/// Returns the expected ACK count (0 when only the caller was targeted).
-/// Only one call-function request may be outstanding at a time.
 #[doc(hidden)]
 pub fn call_function_async_start(
     func: CallFunctionCb,
     arg: u64,
     target_mask: u64,
-) -> Result<u8, ()> {
+) -> Result<CallFunctionToken, ()> {
     let my_cpu = unsafe { cpu_local::this_cpu_id() } as usize;
-
     let effective_mask = target_mask & cpu_local::online_mask() & !(1u64 << my_cpu);
     if effective_mask == 0 {
-        return Ok(0);
+        return Ok(CallFunctionToken {
+            slot: usize::MAX,
+            generation: 0,
+            target_mask: 0,
+        });
     }
+    let (slot_idx, slot, generation) = allocate_call_slot().ok_or(())?;
+    slot.func.store(func as usize as u64, Ordering::Relaxed);
+    slot.arg.store(arg, Ordering::Relaxed);
+    slot.target_mask.store(effective_mask, Ordering::Relaxed);
+    // Pairs with the Acquire state load in the handler: payload fields must
+    // be visible before any CPU observes ACTIVE for this generation.
+    slot.state.store(CALL_SLOT_ACTIVE, Ordering::SeqCst);
+    unsafe { send_ipi_mask(effective_mask, IPI_CALL_FUNCTION); }
+    Ok(CallFunctionToken {
+        slot: slot_idx,
+        generation,
+        target_mask: effective_mask,
+    })
+}
 
-    // Write payload
-    {
-        let payload = &CALL_FUNCTION as *const CallFunctionPayload as *mut CallFunctionPayload;
-        unsafe {
-            (*payload).func.store(func as usize as u64, Ordering::SeqCst);
-            (*payload).arg = arg;
-            (*payload).target_mask = effective_mask;
-            (*payload).ack_count.store(0, Ordering::SeqCst);
-            (*payload).done.store(false, Ordering::SeqCst);
-            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+fn call_all_targets_acked(slot: &CallFunctionSlot, generation: u64, target_mask: u64) -> bool {
+    let mut remaining = target_mask & cpu_local::online_mask();
+    while remaining != 0 {
+        let cpu = remaining.trailing_zeros() as usize;
+        remaining &= remaining - 1;
+        if cpu >= MAX_CPUS || slot.ack_gen[cpu].load(Ordering::Acquire) < generation {
+            return false;
         }
     }
+    true
+}
 
-    let expected_acks = effective_mask.count_ones() as u8;
+fn call_acked_mask(slot: &CallFunctionSlot, generation: u64) -> u64 {
+    let mut mask = 0u64;
+    for cpu in 0..MAX_CPUS {
+        if slot.ack_gen[cpu].load(Ordering::Acquire) >= generation {
+            mask |= 1u64 << cpu;
+        }
+    }
+    mask
+}
 
-    // Send IPI
-    unsafe { send_ipi_mask(effective_mask, IPI_CALL_FUNCTION); }
-    Ok(expected_acks)
+/// One CPU's handling of call-function slots, called from the IPI handler.
+/// Each CPU invokes a given `(slot, generation)` callback at most once, and
+/// never invokes a cancelled generation.
+fn service_inbound_call_functions() {
+    let my_cpu = unsafe { cpu_local::this_cpu_id() } as usize;
+    if my_cpu >= MAX_CPUS {
+        return;
+    }
+    let my_bit = 1u64 << my_cpu;
+    for slot in CALL_SLOTS.iter() {
+        for _ in 0..4 {
+            let state = slot.state.load(Ordering::Acquire);
+            if state != CALL_SLOT_ACTIVE && state != CALL_SLOT_CANCELLED {
+                break;
+            }
+            let generation = slot.generation.load(Ordering::Acquire);
+            if generation == 0 {
+                break;
+            }
+            let mask = slot.target_mask.load(Ordering::Acquire);
+            if mask & my_bit == 0 {
+                break;
+            }
+            if slot.ack_gen[my_cpu].load(Ordering::Acquire) >= generation {
+                break;
+            }
+            if state == CALL_SLOT_CANCELLED {
+                slot.ack_gen[my_cpu].fetch_max(generation, Ordering::AcqRel);
+                break;
+            }
+            // Claim execution exactly once for this generation and CPU.
+            let prev = slot.executed_gen[my_cpu].load(Ordering::Acquire);
+            if prev >= generation {
+                slot.ack_gen[my_cpu].fetch_max(generation, Ordering::AcqRel);
+                break;
+            }
+            if slot.executed_gen[my_cpu]
+                .compare_exchange(prev, generation, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            slot.in_flight.fetch_add(1, Ordering::SeqCst);
+            // Dekker ordering with the timeout path: either this check sees
+            // CANCELLED and skips the callback, or the sender's in_flight
+            // check sees this increment and waits for the callback to finish.
+            if slot.state.load(Ordering::SeqCst) != CALL_SLOT_ACTIVE
+                || slot.generation.load(Ordering::Acquire) != generation
+            {
+                slot.in_flight.fetch_sub(1, Ordering::SeqCst);
+                if slot.state.load(Ordering::Acquire) == CALL_SLOT_CANCELLED
+                    && slot.generation.load(Ordering::Acquire) == generation
+                {
+                    slot.ack_gen[my_cpu].fetch_max(generation, Ordering::AcqRel);
+                }
+                break;
+            }
+            let func_addr = slot.func.load(Ordering::Relaxed);
+            let arg = slot.arg.load(Ordering::Relaxed);
+            if func_addr != 0 {
+                let func: CallFunctionCb = unsafe { core::mem::transmute(func_addr) };
+                unsafe { func(arg); }
+            }
+            slot.in_flight.fetch_sub(1, Ordering::SeqCst);
+            slot.ack_gen[my_cpu].fetch_max(generation, Ordering::AcqRel);
+            break;
+        }
+    }
 }
 
 /// Wait for the ACKs of a previously started call-function request.
 #[doc(hidden)]
-pub fn call_function_async_wait(expected_acks: u8) -> Result<(), ()> {
-    if expected_acks == 0 {
+pub fn call_function_async_wait(token: CallFunctionToken) -> Result<(), ()> {
+    call_function_async_wait_timeout(token, 30_000_000_000)
+}
+
+/// Wait with an explicit TSC budget (used by tests to exercise retraction).
+#[doc(hidden)]
+pub fn call_function_async_wait_timeout(
+    token: CallFunctionToken,
+    timeout_cycles: u64,
+) -> Result<(), ()> {
+    if token.target_mask == 0 {
         return Ok(());
     }
-    // Wait for ACKs with a TSC-based deadline: the remote callback may perform
-    // real work (e.g. registry authorization stress), so a fixed short spin
-    // budget is not a valid timeout.
+    if token.slot >= MAX_CALL_SLOTS {
+        return Err(());
+    }
+    let slot = &CALL_SLOTS[token.slot];
+    if slot.generation.load(Ordering::Acquire) != token.generation
+        || slot.state.load(Ordering::Acquire) != CALL_SLOT_ACTIVE
+    {
+        return Err(());
+    }
     let start_tsc = unsafe { crate::hal::raw::raw_read_tsc() };
-    // Generous deadline: the remote callback may do serialized registry work
-    // and diagnostic serial output on slow/emulated CPUs.
-    const TIMEOUT_CYCLES: u64 = 30_000_000_000;
-    // Never forcibly enable interrupts: preserve the caller's IF/IRQL state
-    // (callers may hold SCHEDULER/USER_MEMORY_LOCK). If IF is disabled, an
-    // inbound CALL_FUNCTION IPI remains pending and this bounded wait times out
-    // with Err instead of creating an IRQ/lock inversion.
     let result = loop {
-        // A remote callback may itself perform a TLB shootdown that targets
-        // this CPU while the caller is waiting with IF=0. Service inbound
-        // shootdowns inline so such callbacks cannot deadlock.
+        // Preserve caller IF/IRQL: only inbound TLB shootdowns are serviced
+        // inline so callbacks that shoot down while the caller has IF=0 cannot
+        // deadlock. Call-function IPIs remain pending while IF=0, preserving
+        // the original IRQL/context contract (no callback runs inline here).
         service_inbound_tlb_shootdowns();
-        let acked = CALL_FUNCTION.ack_count.load(Ordering::SeqCst);
-        if acked >= expected_acks {
+        if call_all_targets_acked(slot, token.generation, token.target_mask) {
+            let _ = slot.state.compare_exchange(
+                CALL_SLOT_ACTIVE,
+                CALL_SLOT_IDLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
             break Ok(());
         }
+        if slot.state.load(Ordering::SeqCst) != CALL_SLOT_ACTIVE
+            || slot.generation.load(Ordering::Acquire) != token.generation
+        {
+            break Err(());
+        }
         unsafe { crate::hal::raw::raw_pause(); }
-        if unsafe { crate::hal::raw::raw_read_tsc() }.wrapping_sub(start_tsc) >= TIMEOUT_CYCLES {
+        if unsafe { crate::hal::raw::raw_read_tsc() }.wrapping_sub(start_tsc) >= timeout_cycles {
+            // Retract: publish CANCELLED before inspecting in_flight, then
+            // wait out any callback that already passed its state re-check.
+            let _ = slot.state.compare_exchange(
+                CALL_SLOT_ACTIVE,
+                CALL_SLOT_CANCELLED,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            );
+            let pending = token.target_mask
+                & cpu_local::online_mask()
+                & !call_acked_mask(slot, token.generation);
+            if pending != 0 {
+                unsafe { send_ipi_mask(pending, IPI_CALL_FUNCTION); }
+            }
+            while slot.in_flight.load(Ordering::SeqCst) != 0 {
+                service_inbound_tlb_shootdowns();
+                unsafe { crate::hal::raw::raw_pause(); }
+            }
             break Err(());
         }
     };
@@ -454,16 +723,7 @@ pub fn call_function_async_wait(expected_acks: u8) -> Result<(), ()> {
 /// Called from the IDT handler for vector 0xF2.
 #[no_mangle]
 pub extern "C" fn ipi_call_function_handler_impl() {
-    let func_addr = CALL_FUNCTION.func.load(Ordering::SeqCst);
-    let arg = CALL_FUNCTION.arg;
-
-    if func_addr != 0 {
-        let func: CallFunctionCb = unsafe { core::mem::transmute(func_addr) };
-        unsafe { func(arg); }
-    }
-
-    // Signal ACK
-    CALL_FUNCTION.ack_count.fetch_add(1, Ordering::SeqCst);
+    service_inbound_call_functions();
 }
 
 // ── Init ─────────────────────────────────────────────────────────────────
@@ -666,23 +926,9 @@ pub fn register_ipi_tests() {
             crate::test_eq!(TLB_STRESS_DONE.load(Ordering::Acquire), 1);
             crate::test_eq!(TLB_STRESS_RESULT.load(Ordering::Acquire), 1);
 
-            // Both sender slots must carry every target ACK for their latest
-            // generation and be deactivated afterwards.
-            for (sender, slot) in [
-                (0usize, &TLB_SHOOTDOWN[0]),
-                (remote_cpu, &TLB_SHOOTDOWN[remote_cpu]),
-            ] {
-                crate::test_eq!(slot.target_mask.load(Ordering::Acquire), 0);
-                let seq = slot.seq.load(Ordering::Acquire);
-                crate::test_true!(seq != 0 && (seq & 1) == 0);
-                let targets = mask & !(1u64 << sender);
-                let mut rem = targets;
-                while rem != 0 {
-                    let cpu = rem.trailing_zeros() as usize;
-                    rem &= rem - 1;
-                    crate::test_true!(slot.ack_seq[cpu].load(Ordering::Acquire) >= seq);
-                }
-            }
+            // All shootdown slots must be released once both concurrent
+            // shootdowns completed.
+            crate::test_eq!(tlb_active_slot_count(), 0);
 
             // CPU1 must now see the new physical pages through both VAs.
             let expected = call_function_async_start(tlb_stress_read_worker, 0, remote_mask)

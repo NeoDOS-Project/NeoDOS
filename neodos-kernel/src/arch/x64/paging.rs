@@ -82,8 +82,9 @@ pub fn map_kernel_page(phys: u64, virt: u64, flags: u64) -> i32 {
                     if let Some(pte) = vmm::walk_pte_in_root(kroot, virt) {
                         let ptr = pte as *const _ as *mut u64;
                         let cur = unsafe { core::ptr::read_volatile(ptr) };
-                        if cur == new_raw {
-                            unsafe { core::ptr::write_volatile(ptr, old); }
+                        if vmm::leaf_entry_matches(cur, new_raw) {
+                            let restored = vmm::leaf_entry_restore(old, cur);
+                            unsafe { core::ptr::write_volatile(ptr, restored); }
                             true
                         } else {
                             false
@@ -141,7 +142,8 @@ pub fn unmap_kernel_page(virt: u64) -> i32 {
                     let ptr = pte as *const _ as *mut u64;
                     let cur = unsafe { core::ptr::read_volatile(ptr) };
                     if cur & PTE_PRESENT == 0 {
-                        unsafe { core::ptr::write_volatile(ptr, old); }
+                        let restored = vmm::leaf_entry_restore(old, cur);
+                        unsafe { core::ptr::write_volatile(ptr, restored); }
                         true
                     } else {
                         false
@@ -338,7 +340,7 @@ pub fn destroy_address_space(root: u64) -> bool {
                         continue;
                     }
                     if leaf & PTE_SW_OWNED != 0 && leaf & PTE_SW_SHARED == 0 {
-                        vmm::free_table(vmm::entry_addr(leaf));
+                        crate::hal::free_page(vmm::entry_addr(leaf) as *mut u8);
                     }
                 }
                 vmm::free_table(pt);
@@ -397,7 +399,7 @@ pub fn release_owned_pages_in_root(root: u64, start: u64, end: u64) -> u32 {
     for (page, phys) in cleared {
         crate::hal::flush_tlb(page);
         if ok {
-            vmm::free_table(phys);
+            crate::hal::free_page(phys as *mut u8);
         } else {
             defer_free_frame(page, page + PAGE_4K, phys);
         }
@@ -414,7 +416,7 @@ pub fn map_fresh_user_page_in_root(root: u64, virt: u64, flags: u64) -> Option<u
     let phys = phys as u64;
     unsafe { core::ptr::write_bytes(phys as *mut u8, 0, PAGE_4K as usize); }
     if map_user_page_in_root(root, phys, virt, flags, true, false).is_err() {
-        vmm::free_table(phys);
+        crate::hal::free_page(phys as *mut u8);
         return None;
     }
     Some(phys)
@@ -510,7 +512,7 @@ pub fn setup_teb_in_root(root: u64, pid: u32, tid: u32) -> bool {
     let nx = if crate::arch::x64::features::nx_enabled() { 1u64 << 63 } else { 0 };
     // PRESENT | WRITABLE | USER_ACCESSIBLE | NX
     if map_user_page_in_root(root, phys, TEB_VADDR, 0x6 | nx, true, false).is_err() {
-        vmm::free_table(phys);
+        crate::hal::free_page(phys as *mut u8);
         return false;
     }
     true
@@ -557,10 +559,19 @@ struct PendingFree {
     start: u64,
     end: u64,
     phys: u64,
+    /// True for an owned page-table frame (must be unmarked before free),
+    /// false for a leaf data frame.
+    is_table: bool,
 }
 
 static PENDING_FREES: crate::hal::x64::irql::IfMutex<alloc::vec::Vec<PendingFree>> =
     crate::hal::x64::irql::IfMutex::new(alloc::vec::Vec::new());
+static PENDING_FREE_DROPS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+pub fn pending_free_drop_count() -> u64 {
+    PENDING_FREE_DROPS.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 /// Serializes check-then-map for demand-paged user pages so two CPUs faulting
 /// on the same page cannot allocate two frames and overwrite one PTE (#943 C4).
@@ -572,8 +583,25 @@ pub fn pending_free_count() -> usize {
     PENDING_FREES.lock().len()
 }
 
+fn defer_free_entry(start: u64, end: u64, phys: u64, is_table: bool) {
+    let mut guard = PENDING_FREES.lock();
+    if guard.try_reserve(1).is_ok() {
+        guard.push(PendingFree { start, end, phys, is_table });
+    } else {
+        // Allocation failure: leaking the quarantined frame is safer than
+        // returning it to the buddy allocator while a stale TLB may exist.
+        PENDING_FREE_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        kwarn!(crate::log::LogSubsys::Memory,
+            "pending-free table full; frame 0x{:x} kept quarantined until reboot", phys);
+    }
+}
+
 fn defer_free_frame(start: u64, end: u64, phys: u64) {
-    PENDING_FREES.lock().push(PendingFree { start, end, phys });
+    defer_free_entry(start, end, phys, false);
+}
+
+fn defer_free_table(start: u64, end: u64, phys: u64) {
+    defer_free_entry(start, end, phys, true);
 }
 
 /// Retry quarantined shootdowns.  Called before allocating new shootdown work;
@@ -597,15 +625,34 @@ fn retry_pending_frees() {
         // are no remote targets; never skip the call on `mask == 0` (#943 P0).
         let ok = crate::arch::x64::ipi::tlb_shootdown(p.start, p.end, mask).is_ok();
         if ok {
-            unmark_page_table_frame(p.phys);
-            crate::hal::free_page(p.phys as *mut u8);
+            if p.is_table {
+                vmm::free_table(p.phys);
+            } else {
+                crate::hal::free_page(p.phys as *mut u8);
+            }
         } else {
-            keep.push(p);
+            if keep.try_reserve(1).is_ok() {
+                keep.push(p);
+            } else {
+                PENDING_FREE_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
     if !keep.is_empty() {
         let mut guard = PENDING_FREES.lock();
-        guard.extend(keep);
+        let extra = guard.len().saturating_add(keep.len()).saturating_sub(guard.capacity());
+        if guard.try_reserve(extra).is_ok() {
+            guard.extend(keep);
+        } else {
+            // Keep whatever fits without panicking; leak the rest fail-closed.
+            for p in keep {
+                if guard.try_reserve(1).is_ok() {
+                    guard.push(p);
+                } else {
+                    PENDING_FREE_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
     }
 }
 
@@ -1885,19 +1932,21 @@ pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) -> bool {
                 match edit {
                     FbEdit::Leaf { ptr, old, new, pde2m } => {
                         let cur = core::ptr::read_volatile(*ptr);
-                        if cur == *new {
-                            core::ptr::write_volatile(*ptr, *old);
+                        if vmm::leaf_entry_matches(cur, *new) {
+                            let restored = vmm::leaf_entry_restore(*old, cur);
+                            core::ptr::write_volatile(*ptr, restored);
                             if let Some((addr2m, _)) = pde2m {
-                                vmm::propagate_kernel_pde(*addr2m, *old);
+                                vmm::propagate_kernel_pde(*addr2m, restored);
                             }
                         }
                     }
                     FbEdit::Pdpt { idx, old, new } => {
                         let ptr = &mut PDPT.0[*idx] as *mut PageTableEntry as *mut u64;
                         let cur = core::ptr::read_volatile(ptr);
-                        if cur == *new {
-                            core::ptr::write_volatile(ptr, *old);
-                            vmm::propagate_kernel_pdpt(*idx, *old);
+                        if vmm::table_entry_matches(cur, *new) {
+                            let restored = vmm::table_entry_restore(*old, cur);
+                            core::ptr::write_volatile(ptr, restored);
+                            vmm::propagate_kernel_pdpt(*idx, restored);
                         }
                     }
                 }
@@ -1929,19 +1978,21 @@ pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) -> bool {
             match edit {
                 FbEdit::Leaf { ptr, old, new, pde2m } => {
                     let cur = core::ptr::read_volatile(*ptr);
-                    if cur == *new {
-                        core::ptr::write_volatile(*ptr, *old);
+                    if vmm::leaf_entry_matches(cur, *new) {
+                        let restored = vmm::leaf_entry_restore(*old, cur);
+                        core::ptr::write_volatile(*ptr, restored);
                         if let Some((addr2m, _)) = pde2m {
-                            vmm::propagate_kernel_pde(*addr2m, *old);
+                            vmm::propagate_kernel_pde(*addr2m, restored);
                         }
                     }
                 }
                 FbEdit::Pdpt { idx, old, new } => {
                     let ptr = &mut PDPT.0[*idx] as *mut PageTableEntry as *mut u64;
                     let cur = core::ptr::read_volatile(ptr);
-                    if cur == *new {
-                        core::ptr::write_volatile(ptr, *old);
-                        vmm::propagate_kernel_pdpt(*idx, *old);
+                    if vmm::table_entry_matches(cur, *new) {
+                        let restored = vmm::table_entry_restore(*old, cur);
+                        core::ptr::write_volatile(ptr, restored);
+                        vmm::propagate_kernel_pdpt(*idx, restored);
                     }
                 }
             }
@@ -2332,10 +2383,10 @@ pub fn mark_page_table_frame(phys: u64) -> bool {
     true
 }
 
-pub fn unmark_page_table_frame(phys: u64) {
-    if let Some((word, bit)) = pt_frame_index(phys) {
-        PAGE_TABLE_FRAMES[word].fetch_and(!(1u64 << bit), core::sync::atomic::Ordering::Release);
-    }
+pub fn unmark_page_table_frame(phys: u64) -> bool {
+    let Some((word, bit)) = pt_frame_index(phys) else { return false; };
+    let old = PAGE_TABLE_FRAMES[word].fetch_and(!(1u64 << bit), core::sync::atomic::Ordering::AcqRel);
+    old & (1u64 << bit) != 0
 }
 
 pub fn is_page_table_frame(phys: u64) -> bool {
@@ -2892,9 +2943,10 @@ fn split_kernel_2mb_page(addr2m: u64) -> Result<(), ()> {
             let rolled_back = {
                 let _ptl = vmm::PAGE_TABLE_LOCK.lock();
                 let cur = unsafe { vmm::read_raw(pd, pd_idx) };
-                if cur == new_pde {
-                    unsafe { vmm::write_raw(pd, pd_idx, pde); }
-                    vmm::propagate_kernel_pde(addr2m, pde);
+                if vmm::table_entry_matches(cur, new_pde) {
+                    let restored = vmm::table_entry_restore(pde, cur);
+                    unsafe { vmm::write_raw(pd, pd_idx, restored); }
+                    vmm::propagate_kernel_pde(addr2m, restored);
                     true
                 } else {
                     false
@@ -2913,7 +2965,7 @@ fn split_kernel_2mb_page(addr2m: u64) -> Result<(), ()> {
                     // A CPU may still hold a paging-structure reference to the
                     // restored-then-removed PT. Quarantine it until a later
                     // full shootdown succeeds; never return it to buddy now.
-                    defer_free_frame(addr2m, addr2m + HUGE_PAGE_SIZE, pt);
+                    defer_free_table(addr2m, addr2m + HUGE_PAGE_SIZE, pt);
                 }
                 kwarn!(crate::log::LogSubsys::Memory,
                     "split_kernel_2mb_page shootdown timeout @ 0x{:x}; rolled back (pt_quarantined={})",
@@ -2921,7 +2973,7 @@ fn split_kernel_2mb_page(addr2m: u64) -> Result<(), ()> {
             } else {
                 // Concurrent modification won the race: leave the current
                 // entry untouched and quarantine our orphaned PT frame.
-                defer_free_frame(addr2m, addr2m + HUGE_PAGE_SIZE, pt);
+                defer_free_table(addr2m, addr2m + HUGE_PAGE_SIZE, pt);
                 kwarn!(crate::log::LogSubsys::Memory,
                     "split_kernel_2mb_page rollback conflict @ 0x{:x}; PT quarantined", addr2m);
             }
@@ -3197,8 +3249,10 @@ pub fn map_mmio_4k(virt: u64, phys: u64, size: u64, flags: PageTableFlags) -> bo
             if let Some(pte) = crate::hal::walk_ptes_4k(v) {
                 let ptr = pte as *const _ as *mut u64;
                 let cur = unsafe { core::ptr::read_volatile(ptr) };
-                if cur == ((phys + (i as u64) * PAGE_4K) & !(PAGE_4K - 1) | flag_bits) {
-                    unsafe { core::ptr::write_volatile(ptr, old_raw[i]); }
+                let expected = ((phys + (i as u64) * PAGE_4K) & vmm::PTE_ADDR_MASK) | flag_bits;
+                if vmm::leaf_entry_matches(cur, expected) {
+                    let restored = vmm::leaf_entry_restore(old_raw[i], cur);
+                    unsafe { core::ptr::write_volatile(ptr, restored); }
                 }
             }
         }
@@ -3217,12 +3271,13 @@ pub fn map_mmio_4k(virt: u64, phys: u64, size: u64, flags: PageTableFlags) -> bo
             let _ptl = vmm::PAGE_TABLE_LOCK.lock();
             for i in 0..pages as usize {
                 let v = virt + (i as u64) * PAGE_4K;
-                let expected = ((phys + (i as u64) * PAGE_4K) & !(PAGE_4K - 1)) | flag_bits;
+                let expected = ((phys + (i as u64) * PAGE_4K) & vmm::PTE_ADDR_MASK) | flag_bits;
                 if let Some(pte) = crate::hal::walk_ptes_4k(v) {
                     let ptr = pte as *const _ as *mut u64;
                     let cur = unsafe { core::ptr::read_volatile(ptr) };
-                    if cur == expected {
-                        unsafe { core::ptr::write_volatile(ptr, old_raw[i]); }
+                    if vmm::leaf_entry_matches(cur, expected) {
+                        let restored = vmm::leaf_entry_restore(old_raw[i], cur);
+                        unsafe { core::ptr::write_volatile(ptr, restored); }
                     }
                 }
             }
@@ -3488,14 +3543,14 @@ pub fn register_paging_tests() {
             while SPLIT_TEST_READY.load(Ordering::Acquire) == 0 {
                 unsafe { crate::hal::raw::raw_pause(); }
             }
-            e
+            Some(e)
         } else {
-            0
+            None
         };
         SPLIT_TEST_GO.store(1, Ordering::Release);
         let bsp_ok = split_2mb_page(addr).is_ok();
-        if has_remote {
-            crate::arch::x64::ipi::call_function_async_wait(expected)
+        if let Some(token) = expected {
+            crate::arch::x64::ipi::call_function_async_wait(token)
                 .map_err(|_| "ipi wait")?;
             test_eq!(SPLIT_TEST_DONE.load(Ordering::Acquire), 1);
             test_eq!(SPLIT_TEST_RESULT.load(Ordering::Acquire), 1);

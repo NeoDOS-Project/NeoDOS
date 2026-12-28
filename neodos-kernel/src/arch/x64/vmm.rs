@@ -40,6 +40,11 @@ pub const PTE_PAT_4K: u64 = 1 << 7;
 /// PAT index bit in 2 MiB/1 GiB huge PDEs/PDPTEs.
 pub const PTE_PAT_HUGE: u64 = 1 << 12;
 pub const PTE_GLOBAL: u64 = 1 << 8;
+/// Hardware-set Accessed/Dirty bits. Non-leaf entries only have Accessed;
+/// leaf PTEs (4 KiB and huge) have both Accessed and Dirty.
+pub const PTE_ACCESSED: u64 = 1 << 5;
+pub const PTE_DIRTY: u64 = 1 << 6;
+pub const PTE_LEAF_HW_BITS: u64 = PTE_ACCESSED | PTE_DIRTY;
 /// Software bit: the leaf physical frame is owned by the address space.
 pub const PTE_SW_OWNED: u64 = 1 << 9;
 /// Software bit: the leaf physical frame is an immutable shared page.
@@ -83,6 +88,41 @@ pub const fn entry_addr_2m(entry: u64) -> u64 {
 #[inline]
 pub const fn entry_addr_1g(entry: u64) -> u64 {
     entry & PTE_HUGE_1G_ADDR_MASK
+}
+
+/// True when a non-leaf table entry still denotes the expected publication.
+/// Hardware may set Accessed (but never Dirty) on a paging-structure entry.
+#[inline]
+pub fn table_entry_matches(current: u64, expected: u64) -> bool {
+    (current & !PTE_ACCESSED) == (expected & !PTE_ACCESSED)
+}
+
+/// True when a leaf PTE (4 KiB or huge) still denotes the expected mapping.
+/// Hardware may set Accessed and Dirty at any time after installation.
+#[inline]
+pub fn leaf_entry_matches(current: u64, expected: u64) -> bool {
+    (current & !PTE_LEAF_HW_BITS) == (expected & !PTE_LEAF_HW_BITS)
+}
+
+/// Compose a non-leaf rollback value while preserving the hardware-owned
+/// Accessed bit from the current entry.
+#[inline]
+pub fn table_entry_restore(old: u64, current: u64) -> u64 {
+    if old & PTE_PRESENT == 0 {
+        return old & !PTE_ACCESSED;
+    }
+    (old & !PTE_ACCESSED) | (current & PTE_ACCESSED)
+}
+
+/// Compose a leaf rollback value while preserving hardware-owned A/D bits.
+/// A non-present rollback target never inherits A/D bits (which would leave
+/// stray non-zero bits in an absent entry).
+#[inline]
+pub fn leaf_entry_restore(old: u64, current: u64) -> u64 {
+    if old & PTE_PRESENT == 0 {
+        return old & !PTE_LEAF_HW_BITS;
+    }
+    (old & !PTE_LEAF_HW_BITS) | (current & PTE_LEAF_HW_BITS)
 }
 
 /// Build a raw entry from a physical address and flags.
@@ -247,9 +287,15 @@ pub fn alloc_zero_table() -> Option<u64> {
     Some(phys)
 }
 
-/// Return a table frame to the buddy allocator.
+/// Return a table frame to the buddy allocator after verifying that it is a
+/// currently owned page-table frame. Unmarked/double-freed frames are leaked
+/// fail-closed instead of corrupting the buddy allocator.
 pub fn free_table(phys: u64) {
-    crate::arch::x64::paging::unmark_page_table_frame(phys);
+    if !crate::arch::x64::paging::unmark_page_table_frame(phys) {
+        crate::raw_serial_println!(
+            "[VMM] refusing to free unowned page-table frame 0x{:x}", phys);
+        return;
+    }
     crate::hal::free_page(phys as *mut u8);
 }
 
