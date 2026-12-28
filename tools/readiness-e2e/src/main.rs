@@ -362,7 +362,12 @@ fn run(opts: &Options) -> Result<bool, String> {
         }
     }
 
-    let _ = fs::remove_dir_all(&work_dir);
+    if let Err(e) = fs::remove_dir_all(&work_dir) {
+        if work_dir.exists() {
+            println!("[FAIL] cleanup temporary work dir {}: {e}", work_dir.display());
+            failed += 1;
+        }
+    }
     Ok(failed == 0)
 }
 
@@ -457,8 +462,21 @@ fn run_scenario(
         scenario,
         opts.boot_timeout,
     );
-    let _ = child.kill();
-    let _ = child.wait();
+    let mut cleanup_errors: Vec<String> = Vec::new();
+    if let Err(kill_err) = child.kill() {
+        // kill() may race with already-exited child; only treat as cleanup
+        // failure when the process is still alive/unreaped.
+        match child.try_wait() {
+            Ok(Some(_)) => {}
+            Ok(None) => cleanup_errors.push(format!("kill failed: {kill_err}")),
+            Err(wait_err) => cleanup_errors.push(format!(
+                "kill failed: {kill_err}; state check failed: {wait_err}"
+            )),
+        }
+    }
+    if let Err(wait_err) = child.wait() {
+        cleanup_errors.push(format!("wait/reap failed: {wait_err}"));
+    }
 
     let text = String::from_utf8_lossy(&observation.serial).replace('\r', "");
     fs::write(
@@ -475,9 +493,20 @@ fn run_scenario(
         observation.status == ObservationStatus::Success,
     ));
     checks.push((
+        "VM stayed alive through observation window",
+        observation.vm_exit.is_none() && observation.status != ObservationStatus::PrematureExit,
+    ));
+    checks.push((
         "trigger marker observed",
         observation.trigger_seen,
     ));
+    checks.push((
+        "VM cleanup succeeded without ignored kill/wait errors",
+        cleanup_errors.is_empty(),
+    ));
+    if !cleanup_errors.is_empty() {
+        println!("  cleanup errors: {}", cleanup_errors.join("; "));
+    }
     checks.push((
         "all affirmative evidence observed",
         observation.evidence_seen,
@@ -673,8 +702,13 @@ fn run_scenario(
         _ => {}
     }
     checks.push((
-        "no kernel panic",
-        !text.contains("KERNEL PANIC") && !text.contains("PANIC:"),
+        "no kernel panic/fault markers",
+        !text.contains("KERNEL PANIC")
+            && !text.contains("PANIC:")
+            && !text.contains("[PANIC]")
+            && !text.contains("DOUBLE FAULT")
+            && !text.contains("GPF:")
+            && !text.contains("panic!"),
     ));
 
     let mut all_ok = true;
@@ -780,22 +814,8 @@ fn observe_serial(
         {
             evidence_at = Some(now);
         }
-        if let Some(ev_at) = evidence_at {
-            if now.duration_since(ev_at) >= observe_window {
-                let (samples, max_ms) = liveness_stats(&stable_serial);
-                return Observation {
-                    status: ObservationStatus::Success,
-                    trigger_seen: true,
-                    evidence_seen: true,
-                    marker_at_ms,
-                    observe_ms: now.duration_since(ev_at).as_millis(),
-                    liveness_samples: samples,
-                    liveness_max_ms: max_ms,
-                    vm_exit,
-                    serial: stable_serial,
-                };
-            }
-        }
+        // Check VM liveness before declaring success on the observation
+        // window: an exit/crash racing with the final poll must fail closed.
         match child.try_wait() {
             Ok(Some(status)) => {
                 vm_exit = Some(format!("{status}"));
@@ -825,6 +845,22 @@ fn observe_serial(
                     evidence_seen: evidence_at.is_some(),
                     marker_at_ms,
                     observe_ms: 0,
+                    liveness_samples: samples,
+                    liveness_max_ms: max_ms,
+                    vm_exit,
+                    serial: stable_serial,
+                };
+            }
+        }
+        if let Some(ev_at) = evidence_at {
+            if now.duration_since(ev_at) >= observe_window {
+                let (samples, max_ms) = liveness_stats(&stable_serial);
+                return Observation {
+                    status: ObservationStatus::Success,
+                    trigger_seen: true,
+                    evidence_seen: true,
+                    marker_at_ms,
+                    observe_ms: now.duration_since(ev_at).as_millis(),
                     liveness_samples: samples,
                     liveness_max_ms: max_ms,
                     vm_exit,
