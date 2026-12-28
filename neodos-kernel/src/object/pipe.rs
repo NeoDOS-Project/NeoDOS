@@ -200,6 +200,9 @@ impl PipeManager {
         if !write_wait && inner.read_closed {
             return Some(crate::kwait::WAIT_ABORT_RESULT_BAD_HANDLE);
         }
+        if write_wait && inner.write_closed {
+            return Some(crate::kwait::WAIT_ABORT_RESULT_BAD_HANDLE);
+        }
         None
     }
 
@@ -338,6 +341,14 @@ impl PipeManager {
             })
             .unwrap_or(false);
         self.maybe_free_pipe(pipe_id);
+        if closed {
+            // A blocked writer whose write side disappeared must be aborted
+            // with an error, not left parked forever on a full pipe.
+            if let Some(result) = self.wait_abort_result(pipe_id, true) {
+                let magic = crate::kwait::WaitReason::PipeWrite { pipe_id }.encode_magic();
+                crate::scheduler::abort_or_defer_wait(magic, result);
+            }
+        }
         closed
     }
 
@@ -1007,6 +1018,21 @@ pub fn register_tests() {
         crate::kwait::cancel_deadlines_for_tid(crate::scheduler::BOOT_TID);
     });
 
+
+    test_case!("pipe_write_close_reports_write_abort", {
+        let pid = PIPE_MANAGER.alloc().unwrap();
+        PIPE_MANAGER.inc_read_ref(pid);
+        PIPE_MANAGER.inc_write_ref(pid);
+        PIPE_MANAGER.inc_write_ref(pid);
+        PIPE_MANAGER.dec_write_ref(pid);
+        test_eq!(PIPE_MANAGER.wait_abort_result(pid, true), None);
+        PIPE_MANAGER.dec_write_ref(pid);
+        test_eq!(
+            PIPE_MANAGER.wait_abort_result(pid, true),
+            Some(crate::kwait::WAIT_ABORT_RESULT_BAD_HANDLE)
+        );
+        PIPE_MANAGER.dec_read_ref(pid);
+    });
 
     test_case!("pipe_destroy_before_block_self_aborts_waits", {
         use crate::scheduler::ThreadState;
