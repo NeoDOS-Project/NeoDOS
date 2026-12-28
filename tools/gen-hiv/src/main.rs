@@ -158,7 +158,13 @@ struct HiveResult {
     key_values: BTreeMap<u32, Vec<u32>>,
 }
 
-fn build_default_system_hive(enable_tests: bool, enable_network_test: bool, enable_durability: bool, enable_neodisk_test: bool) -> HiveResult {
+fn build_default_system_hive(
+    enable_tests: bool,
+    enable_network_test: bool,
+    enable_durability: bool,
+    enable_neodisk_test: bool,
+    default_shell: Option<&str>,
+) -> HiveResult {
     let mut b = HiveBuilder::new();
 
     const _ROOT: u32 = 0;
@@ -255,7 +261,11 @@ fn build_default_system_hive(enable_tests: bool, enable_network_test: bool, enab
     let svc_start: u32 = if enable_durability { 4 } else { 2 };
 
     // NeoInit values chain: EnableNetworkTest → EnableTests → AutoStartServices → EnableVT → DefaultShell
-    b.add_value(_V_SHELL, "DefaultShell", REG_SZ, b"C:\\Programs\\neoshell.nxe\0", NULL_CELL, _NEO);
+    let shell_path = default_shell.unwrap_or("C:\\Programs\\neoshell.nxe");
+    let mut shell_value = Vec::with_capacity(shell_path.len() + 1);
+    shell_value.extend_from_slice(shell_path.as_bytes());
+    shell_value.push(0);
+    b.add_value(_V_SHELL, "DefaultShell", REG_SZ, &shell_value, NULL_CELL, _NEO);
     b.add_value(_V_VT, "EnableVT", REG_DWORD, &1u32.to_le_bytes(), _V_SHELL, _NEO);
     b.add_value(_V_AUTO, "AutoStartServices", REG_SZ, b"", _V_VT, _NEO);
     b.add_value(_V_TESTS, "EnableTests", REG_DWORD, &tests_val.to_le_bytes(), _V_AUTO, _NEO);
@@ -450,6 +460,7 @@ fn print_usage() {
     eprintln!("Options:");
     eprintln!("  --enable-tests         Set EnableTests=1 (boot-time tests)");
     eprintln!("  --enable-network-test  Set EnableNetworkTest=1");
+    eprintln!("  --default-shell <path> Override DefaultShell (also NEODOS_DEFAULT_SHELL env)");
     eprintln!("  --software             Build the SOFTWARE hive instead of SYSTEM");
     eprintln!("  --user                 Build the USER hive (per-SID preferences)");
     eprintln!("Default output: data/{{system,software,user}}.hiv");
@@ -464,6 +475,7 @@ fn main() {
     let mut enable_durability = false;
     let mut enable_neodisk_test = false;
     let mut enable_network_test = false;
+    let mut default_shell: Option<String> = env::var("NEODOS_DEFAULT_SHELL").ok();
     let mut i = 1;
 
     while i < args.len() {
@@ -473,6 +485,14 @@ fn main() {
             "--enable-durability" => { enable_tests = true; enable_durability = true; }
             "--enable-neodisk-test" => { enable_tests = true; enable_neodisk_test = true; }
             "--enable-network-test" => enable_network_test = true,
+            "--default-shell" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--default-shell requires a path");
+                    process::exit(1);
+                }
+                default_shell = Some(args[i].clone());
+            }
             "--software" => software = true,
             "--user" => user = true,
             _ => {
@@ -506,7 +526,13 @@ fn main() {
     } else if software {
         build_default_software_hive()
     } else {
-        build_default_system_hive(enable_tests, enable_network_test, enable_durability, enable_neodisk_test)
+        build_default_system_hive(
+            enable_tests,
+            enable_network_test,
+            enable_durability,
+            enable_neodisk_test,
+            default_shell.as_deref(),
+        )
     };
     fs::write(&output, &result.data).unwrap_or_else(|e| {
         eprintln!("Error writing {}: {}", output.display(), e);
@@ -599,7 +625,7 @@ mod tests {
     /// must no longer expose the old `Netcfg` service (netcfg is CLI-only).
     #[test]
     fn default_hive_has_netapplier_service_and_no_netcfg() {
-        let r = build_default_system_hive(false, false);
+        let r = build_default_system_hive(false, false, false, false, None);
         let svc = "SYSTEM\\CurrentControlSet\\Services";
 
         let applier = format!("{}\\NetApplier", svc);
@@ -621,7 +647,7 @@ mod tests {
     /// but remains manually startable.
     #[test]
     fn default_hive_has_netd_service() {
-        let r = build_default_system_hive(false, false);
+        let r = build_default_system_hive(false, false, false, false, None);
         let svc = "SYSTEM\\CurrentControlSet\\Services";
         let netd = format!("{}\\Netd", svc);
 
