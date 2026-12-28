@@ -9,6 +9,98 @@ pub(super) fn handles(obj_type: crate::object::ObType) -> bool {
         || obj_type == crate::object::ObType::Thread
 }
 
+
+const CHILD_ARGS_ADDR: u64 = 0x41F000;
+const CHILD_ARGS_LEN: usize = 256;
+
+/// Copy the parent's argv page atomically before creating any process state.
+/// Returns `Err(())` (mapped to EFAULT) if the page is not valid user memory
+/// or the bounded lock-friendly retry still cannot copy it. A failed copy must
+/// never produce a child with zeroed args.
+fn read_child_args() -> Result<[u8; CHILD_ARGS_LEN], ()> {
+    let mut args_buf = [0u8; CHILD_ARGS_LEN];
+    if CHILD_ARGS_ADDR < crate::arch::x64::paging::USER_BASE
+        || CHILD_ARGS_ADDR.saturating_add(CHILD_ARGS_LEN as u64)
+            > crate::arch::x64::paging::USER_LIMIT
+    {
+        return Err(());
+    }
+    // copy_from_user can report EFAULT under heavy SMP lock contention even
+    // though the parent page is valid; retry briefly, then fail the syscall
+    // instead of silently spawning with empty args.
+    for _ in 0..32 {
+        if copy_from_user(&mut args_buf, CHILD_ARGS_ADDR).is_ok() {
+            return Ok(args_buf);
+        }
+        core::hint::spin_loop();
+    }
+    Err(())
+}
+
+/// Resolve and duplicate the parent's three standard-stream handles for the
+/// child. Explicit descriptor numbers (anything other than `0xFF`) must be
+/// open and point at a live object; `0xFF` inherits the parent's 0/1/2 entry
+/// (including a closed entry). Each duplicated entry owns its own pipe/Ob
+/// references; on later failure the caller must close it.
+fn duplicate_child_stdio(
+    stdin_fd: u8,
+    stdout_fd: u8,
+    stderr_fd: u8,
+) -> Result<[crate::handle::HandleEntry; 3], SyscallError> {
+    let mut out = [
+        crate::handle::HandleEntry::closed(),
+        crate::handle::HandleEntry::closed(),
+        crate::handle::HandleEntry::closed(),
+    ];
+    let result = crate::hal::without_interrupts(|| -> Result<(), SyscallError> {
+        let s = scheduler::current_scheduler();
+        let lock = s.lock();
+        let ep = lock.current_eprocess().ok_or(SyscallError::Io)?;
+        let mut slots = 0usize;
+        for (requested, inherit_fd) in [(stdin_fd, 0u8), (stdout_fd, 1u8), (stderr_fd, 2u8)] {
+            let fd = if requested != 0xFF { requested } else { inherit_fd };
+            let entry = ep.handle_table.get(fd);
+            if requested != 0xFF && (!entry.is_open() || !entry.is_open_and_valid()) {
+                // Close any entries duplicated before this failure outside the
+                // scheduler lock (see below).
+                break;
+            }
+            out[slots] = copy_handle_entry_for_child(&entry);
+            slots += 1;
+        }
+        if slots < 3 {
+            return Err(SyscallError::BadF);
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        close_stdio_entries(&mut out);
+    }
+    result.map(|()| out)
+}
+
+fn close_stdio_entries(entries: &mut [crate::handle::HandleEntry; 3]) {
+    for entry in entries.iter_mut() {
+        if entry.is_open() {
+            entry.close();
+        }
+    }
+}
+
+/// Tear down a child created by ObCreate that never became visible or ran.
+/// Suspended children own no user-visible handles yet (or only the private
+/// stdio copied during creation); `kill_pid` frees the EPROCESS, its address
+/// space, kernel stack, process Ob objects and any attached handles.
+fn abort_suspended_child(pid: u32) {
+    crate::hal::without_interrupts(|| {
+        let s = scheduler::current_scheduler();
+        let mut lock = s.lock();
+        if lock.find_eprocess(pid).is_some() && lock.kill_pid(pid) {
+            lock.wake_waiters(pid);
+        }
+    });
+}
+
 /// Dispatch the `process` object kinds.
 pub(super) fn dispatch(
     obj_type: crate::object::ObType,
@@ -96,6 +188,24 @@ pub(super) fn dispatch(
                 None
             };
 
+            // Validate/copy argv and duplicate the inherited streams *before*
+            // creating the process. Any invalid argument or closed explicit
+            // descriptor fails cleanly with no child (and no leaked refs).
+            let args_buf = match read_child_args() {
+                Ok(a) => a,
+                Err(()) => {
+                    crate::serial_println!(
+                        "[OB] args copy_from_user failed path={} (EFault)",
+                        path_str
+                    );
+                    return err_to_u64(SyscallError::Fault);
+                }
+            };
+            let mut child_stdio = match duplicate_child_stdio(stdin_fd, stdout_fd, stderr_fd) {
+                Ok(e) => e,
+                Err(e) => return err_to_u64(e),
+            };
+
             let (cwd_drive, cwd_path, parent_pid) = crate::hal::without_interrupts(|| {
                 let s = scheduler::current_scheduler().lock();
                 let pid = s.current_pid();
@@ -113,114 +223,68 @@ pub(super) fn dispatch(
                 &path_str, cwd_drive, &cwd_path, parent_pid, &path_str,
             ) {
                 Ok(c) => c,
-                Err(crate::usermode::CreateProcessError::NotFound) => return err_to_u64(SyscallError::NoEnt),
-                Err(crate::usermode::CreateProcessError::InvalidElf) => return err_to_u64(SyscallError::Inval),
-                Err(crate::usermode::CreateProcessError::SignatureRejected) => return err_to_u64(SyscallError::Perm),
-                Err(crate::usermode::CreateProcessError::NoMemory) => return err_to_u64(SyscallError::NoMem),
+                Err(err) => {
+                    close_stdio_entries(&mut child_stdio);
+                    return match err {
+                        crate::usermode::CreateProcessError::NotFound => err_to_u64(SyscallError::NoEnt),
+                        crate::usermode::CreateProcessError::InvalidElf => err_to_u64(SyscallError::Inval),
+                        crate::usermode::CreateProcessError::SignatureRejected => err_to_u64(SyscallError::Perm),
+                        crate::usermode::CreateProcessError::NoMemory => err_to_u64(SyscallError::NoMem),
+                    };
+                }
             };
             let child_pid = created.pid;
             crate::serial_println!("[OB] Process spawned: child_pid={} entry=0x{:x}", child_pid, created.entry);
 
-            // The initial thread stays `Suspended` until ObWait hands it off, so
-            // replacing the inherited token here is race-free and keeps
-            // `infra::usermode` free of the SAM/token policy.
-            if let Some(token) = user_token {
-                crate::hal::without_interrupts(|| {
-                    let s = scheduler::current_scheduler();
-                    let mut lock = s.lock();
-                    if let Some(ep) = lock.find_eprocess_mut(child_pid) {
-                        crate::serial_println!(
-                            "[SEC] pid={} spawned as {} (admin={})",
-                            child_pid,
-                            token.sid,
-                            token.is_admin_token()
-                        );
-                        ep.token = token;
-                    }
-                });
-            }
-
-            // ── Fix 1.2: per-process args storage ──
-            // Atomically copy args from the shared 0x41F000 buffer into the child's
-            // Eprocess.args. This eliminates the data-race where concurrent pipeline
-            // spawns overwrite the shared buffer before the child has read it.
-            // The legacy buffer is still written for backward-compat, but the child
-            // now receives its args via the kernel-stored copy (ProcessArgs query).
-            {
-                const ARGS_ADDR: u64 = 0x41F000;
-                let mut args_buf = [0u8; 256];
-                let mut copy_ok = false;
-                if ARGS_ADDR >= crate::arch::x64::paging::USER_BASE
-                    && ARGS_ADDR.saturating_add(256) <= crate::arch::x64::paging::USER_LIMIT
-                {
-                    // copy_from_user uses a bounded spin on SCHEDULER and can
-                    // report EFAULT under heavy SMP contention even though the
-                    // parent page is valid. Retry briefly instead of silently
-                    // spawning the child with zeroed argv.
-                    for _ in 0..32 {
-                        if copy_from_user(&mut args_buf, ARGS_ADDR).is_ok() {
-                            copy_ok = true;
-                            break;
-                        }
-                        core::hint::spin_loop();
-                    }
-                }
-                if !copy_ok {
+            // The initial thread is `Suspended` until activation (ObWait or
+            // ObSetInfo ProcessActivate), so installing token/args/handles here
+            // is race-free.
+            let state_ok = crate::hal::without_interrupts(|| {
+                let s = scheduler::current_scheduler();
+                let mut lock = s.lock();
+                let Some(ep) = lock.find_eprocess_mut(child_pid) else {
+                    return false;
+                };
+                if let Some(token) = user_token {
                     crate::serial_println!(
-                        "[OB] WARN args copy_from_user failed for child_pid={} path={}",
-                        child_pid, path_str
+                        "[SEC] pid={} spawned as {} (admin={})",
+                        child_pid,
+                        token.sid,
+                        token.is_admin_token()
                     );
+                    ep.token = token;
                 }
-                if copy_ok {
-                    crate::hal::without_interrupts(|| {
-                        let s = scheduler::current_scheduler();
-                        let mut lock = s.lock();
-                        if let Some(ep) = lock.find_eprocess_mut(child_pid) {
-                            ep.args.copy_from_slice(&args_buf);
-                        }
-                    });
-                }
+                ep.args.copy_from_slice(&args_buf);
+                true
+            });
+            if !state_ok {
+                close_stdio_entries(&mut child_stdio);
+                abort_suspended_child(child_pid);
+                return err_to_u64(SyscallError::Io);
             }
 
-            // Attach the child's standard streams. 0xFF means "inherit the
-            // parent's corresponding stream" (including redirected files or
-            // capture pipes), not "reset to the console sentinel"; otherwise a
-            // pipeline/redirection child would escape the shell's stdout.
-            {
-                let (parent_stdin_entry, parent_stdout_entry, parent_stderr_entry) = crate::hal::without_interrupts(|| {
-                    let s = scheduler::current_scheduler();
-                    let lock = s.lock();
-                    let get_parent_entry = |fd: u8| -> Option<crate::handle::HandleEntry> {
-                        lock.current_eprocess().map(|ep| ep.handle_table.get(fd))
-                    };
-                    let sin = if stdin_fd != 0xFF { get_parent_entry(stdin_fd) } else { get_parent_entry(0) };
-                    let sout = if stdout_fd != 0xFF { get_parent_entry(stdout_fd) } else { get_parent_entry(1) };
-                    let serr = if stderr_fd != 0xFF { get_parent_entry(stderr_fd) } else { get_parent_entry(2) };
-                    (sin, sout, serr)
-                });
-                crate::hal::without_interrupts(|| {
-                    let s = scheduler::current_scheduler();
-                    let mut lock = s.lock();
-                    if let Some(ep) = lock.find_eprocess_mut(child_pid) {
-                        if let Some(ref entry) = parent_stdin_entry {
-                            let child_entry = copy_handle_entry_for_child(entry);
-                            ep.handle_table.set(0, child_entry);
-                        }
-                        if let Some(ref entry) = parent_stdout_entry {
-                            let child_entry = copy_handle_entry_for_child(entry);
-                            ep.handle_table.set(1, child_entry);
-                        }
-                        if let Some(ref entry) = parent_stderr_entry {
-                            let child_entry = copy_handle_entry_for_child(entry);
-                            ep.handle_table.set(2, child_entry);
-                        }
-                    }
-                });
+            let stdio_attached = crate::hal::without_interrupts(|| {
+                let s = scheduler::current_scheduler();
+                let mut lock = s.lock();
+                if let Some(ep) = lock.find_eprocess_mut(child_pid) {
+                    ep.handle_table.set(0, child_stdio[0]);
+                    ep.handle_table.set(1, child_stdio[1]);
+                    ep.handle_table.set(2, child_stdio[2]);
+                    true
+                } else {
+                    false
+                }
+            });
+            if !stdio_attached {
+                close_stdio_entries(&mut child_stdio);
+                abort_suspended_child(child_pid);
+                return err_to_u64(SyscallError::Io);
             }
 
             let ob_id = crate::hal::without_interrupts(|| {
-                let s = scheduler::current_scheduler().lock();
-                if let Some(ep) = s.find_eprocess(child_pid) {
+                let s = scheduler::current_scheduler();
+                let lock = s.lock();
+                if let Some(ep) = lock.find_eprocess(child_pid) {
                     ep.ob_id
                 } else {
                     None
@@ -228,7 +292,10 @@ pub(super) fn dispatch(
             });
             let actual_ob_id = match ob_id {
                 Some(id) => id,
-                None => return err_to_u64(SyscallError::Io),
+                None => {
+                    abort_suspended_child(child_pid);
+                    return err_to_u64(SyscallError::Io);
+                }
             };
             {
                 let obj = crate::object::ob_lookup(actual_ob_id);
@@ -236,6 +303,7 @@ pub(super) fn dispatch(
             }
 
             if crate::object::ob_open_object(actual_ob_id, 0).is_err() {
+                abort_suspended_child(child_pid);
                 return err_to_u64(SyscallError::Io);
             }
 
@@ -255,7 +323,10 @@ pub(super) fn dispatch(
                     fd as u64
                 },
                 None => {
+                    // Drop the handle reference taken above, then reap the
+                    // suspended child and its inherited handles/objects.
                     let _ = crate::object::ob_close_object(actual_ob_id);
+                    abort_suspended_child(child_pid);
                     err_to_u64(SyscallError::NoMem)
                 }
             }

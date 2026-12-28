@@ -468,7 +468,7 @@ The struct layout is unchanged.
 
 ### ob_set_info (RAX=43)
 
-Supports 45 set classes:
+Supported set classes:
 
 | Class | Name | Description |
 | ------- | ------ | ------------- |
@@ -520,6 +520,9 @@ Supports 45 set classes:
 | 50 | DateTime | Set the system (RTC) clock from a `SysDateTime` (7 bytes) — `\Global\Info\DateTime` only, admin only |
 | 51 | SetForegroundProcess | Mark the target Process as the caller VT's foreground process (Ctrl+C target) — used by NeoShell |
 | 71 | DismissBootSplash | Dismiss the boot splash and reveal the interactive console (empty payload; target `\Global\Info\VtInfo`; requires `ACCESS_WRITE` on the handle plus a current DACL grant — SYSTEM/Administrators full, interactive sessions write, Users read-only). Idempotent and safe under concurrent calls. — NeoShell/NeoLogon/NeoUI |
+| 72 | ProcessActivate | Publish a freshly created suspended process's initial thread Ready (`Suspended -> Ready`) so pipeline stages can start concurrently after setup. Empty payload; target a Process object; idempotent (already active/finished is a no-op success). — NeoShell |
+
+Process creation (`sys_ob_create(PROCESS)`): the child is created `Suspended` and its streams (inherited `0xFF` or explicit open fds), token and argv are installed atomically before the handle is returned. Invalid argv user memory returns `EFAULT` before any process is created; explicit closed stream fds return `EBADF`; failures after process creation terminate/reap the suspended child and release inherited references so no orphan or leaked pipe/object reference remains. Activation happens via `ObWait` or `ObSetInfo(ProcessActivate=72)`.
 
 ### ob_enum (RAX=44)
 

@@ -18,6 +18,7 @@ impl Stdout {
             let end = (total + MAX_IO_BYTES).min(buf.len());
             let ret = (export::get_table().stdout_write)(buf[total..end].as_ptr(), end - total);
             if ret < 0 {
+                if ret == crate::syscall::EAGAIN { continue; }
                 return if total > 0 { Ok(total) } else { Err(ret) };
             }
             let n = ret as usize;
@@ -42,6 +43,7 @@ impl Stdin {
             let want = end - total;
             let ret = (export::get_table().stdin_read)(buf[total..end].as_mut_ptr(), want);
             if ret < 0 {
+                if ret == crate::syscall::EAGAIN { continue; }
                 return if total > 0 { Ok(total) } else { Err(ret) };
             }
             let n = ret as usize;
@@ -59,6 +61,7 @@ impl Stderr {
             let end = (total + MAX_IO_BYTES).min(buf.len());
             let ret = (export::get_table().stderr_write)(buf[total..end].as_ptr(), end - total);
             if ret < 0 {
+                if ret == crate::syscall::EAGAIN { continue; }
                 return if total > 0 { Ok(total) } else { Err(ret) };
             }
             let n = ret as usize;
@@ -114,7 +117,7 @@ pub fn _print(args: fmt::Arguments) {
     let mut buf = StackBuf::<PRINT_BUF_SIZE> { buf: [0u8; PRINT_BUF_SIZE], pos: 0 };
     let _ = buf.write_fmt(args);
     let ptr = &buf.buf[..buf.pos];
-    (export::get_table().sys_write)(1, ptr.as_ptr(), ptr.len());
+    let _ = crate::syscall::sys_write(1, ptr);
 }
 
 pub fn _eprint(args: fmt::Arguments) {
@@ -122,5 +125,5 @@ pub fn _eprint(args: fmt::Arguments) {
     let mut buf = StackBuf::<PRINT_BUF_SIZE> { buf: [0u8; PRINT_BUF_SIZE], pos: 0 };
     let _ = buf.write_fmt(args);
     let ptr = &buf.buf[..buf.pos];
-    (export::get_table().sys_write)(2, ptr.as_ptr(), ptr.len());
+    let _ = crate::syscall::sys_write(2, ptr);
 }

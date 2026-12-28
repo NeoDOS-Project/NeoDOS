@@ -27,8 +27,13 @@ pub(super) fn dispatch(
                 Ok(id) => id,
                 Err(e) => return err_to_u64(ob_err_to_syscall(e)),
             };
-            let obj = crate::object::ob_lookup(ob_id).unwrap();
-            let pipe_id = obj.native_id as u8;
+            let pipe_id = match crate::object::ob_lookup(ob_id) {
+                Some(obj) => obj.native_id as u8,
+                None => {
+                    let _ = crate::object::ob_close_object(ob_id);
+                    return err_to_u64(SyscallError::BadF);
+                }
+            };
             let read_entry = crate::handle::HandleEntry {
                 object_id: ob_id,
                 offset: 0,
@@ -59,13 +64,32 @@ pub(super) fn dispatch(
                 let _ = crate::object::ob_close_object(ob_id);
                 return err_to_u64(SyscallError::NoMem);
             }
-            crate::object::ob_reference(ob_id).ok();
-            crate::object::ob_reference(ob_id).ok();
+            // Transfer the creation reference to one Ob reference per handle.
+            if crate::object::ob_reference(ob_id).is_err()
+                || crate::object::ob_reference(ob_id).is_err()
+            {
+                for fd in [rfd as u8, wfd as u8] {
+                    let mut entry = crate::syscall::take_current_handle_if_object(fd, ob_id);
+                    if entry.is_open() {
+                        entry.close();
+                    }
+                }
+                let _ = crate::object::ob_close_object(ob_id);
+                return err_to_u64(SyscallError::NoMem);
+            }
             let _ = crate::object::ob_close_object(ob_id);
             let mut out = [0u8; 16];
             out[..8].copy_from_slice(&rfd.to_ne_bytes());
             out[8..].copy_from_slice(&wfd.to_ne_bytes());
             if copy_to_user(fds_out, &out).is_err() {
+                // Roll back both published handles/refs; the caller must not be
+                // left with undisclosed fds when the output copy faults.
+                for fd in [rfd as u8, wfd as u8] {
+                    let mut entry = crate::syscall::take_current_handle_if_object(fd, ob_id);
+                    if entry.is_open() {
+                        entry.close();
+                    }
+                }
                 return err_to_u64(SyscallError::Fault);
             }
             rfd

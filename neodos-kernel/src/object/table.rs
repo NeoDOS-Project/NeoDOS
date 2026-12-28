@@ -409,7 +409,25 @@ pub fn ob_create_object_path(
         _ => attrs as u64,
     };
 
-    let id = ob_create_object(obj_type, leaf, native_id, attrs, ops)?;
+    // Path-created pipes always get the pipe destroy callback so closing the
+    // final handle releases the slot even when the caller passed no ops.
+    let ops = match (obj_type, ops) {
+        (ObType::Pipe, None) => Some(&crate::object::pipe::PIPE_OPS as &'static dyn ObOperations),
+        (_, ops) => ops,
+    };
+
+    let id = match ob_create_object(obj_type, leaf, native_id, attrs, ops) {
+        Ok(id) => id,
+        Err(e) => {
+            if obj_type == ObType::Pipe {
+                crate::object::pipe::PIPE_MANAGER.free_pipe(native_id as u8);
+            }
+            return Err(e);
+        }
+    };
+    if obj_type == ObType::Pipe {
+        crate::object::pipe::PIPE_MANAGER.bind_object(native_id as u8, id);
+    }
 
     // Insert into namespace (create parent directories as needed)
     let _ = crate::object::namespace::ob_create_directory_tree(&normalized);

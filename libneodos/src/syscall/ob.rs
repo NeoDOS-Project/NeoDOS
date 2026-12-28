@@ -242,6 +242,9 @@ pub enum ObSetInfoClass {
     /// Dismiss the bootloader splash and reveal the interactive console.
     /// Empty payload; target `\Global\Info\VtInfo`.
     DismissBootSplash = 71,
+    /// Publish a suspended process's initial thread Ready so pipeline stages
+    /// run concurrently. Empty payload; target a Process object; idempotent.
+    ProcessActivate = 72,
 }
 
 /// Backward-compatible constants for `ObSetInfoClass`.
@@ -258,6 +261,7 @@ pub mod ob_set_info_class {
     pub const SET_CWD: ObSetInfoClass = ObSetInfoClass::SetCwd;
     pub const SET_FOREGROUND: ObSetInfoClass = ObSetInfoClass::SetForegroundProcess;
     pub const DISMISS_BOOT_SPLASH: ObSetInfoClass = ObSetInfoClass::DismissBootSplash;
+    pub const PROCESS_ACTIVATE: ObSetInfoClass = ObSetInfoClass::ProcessActivate;
     pub const SET_VOLUME_LABEL: ObSetInfoClass = ObSetInfoClass::SetVolumeLabel;
     pub const TIMER_START: ObSetInfoClass = ObSetInfoClass::TimerStart;
     pub const TIMER_CANCEL: ObSetInfoClass = ObSetInfoClass::TimerCancel;
@@ -820,6 +824,15 @@ pub fn sys_ob_wait_timeout(fd: u8, timeout_ms: u64) -> Result<(), i64> {
     let fd_ptr = handles.as_ptr() as u64;
     let r = unsafe { ob_syscall_4!(45, 1u64, fd_ptr, 0u64, timeout_ms) };
     if r < 0 { Err(r) } else { Ok(()) }
+}
+
+/// Publish a suspended process's initial thread (`Suspended -> Ready`).
+/// `ObCreate(Process)` returns with the child suspended until `ObWait` or this
+/// explicit activation, so a parent can set up all pipeline stages/handles and
+/// then start every stage concurrently. Idempotent; a no-op for an already
+/// running or finished process.
+pub fn ob_activate_process(fd: u8) -> Result<(), i64> {
+    sys_ob_set_info(fd, ObSetInfoClass::ProcessActivate, &[])
 }
 
 /// sys_ob_wait with **write intent** (`wait_type = 2`, milliseconds; 0 =

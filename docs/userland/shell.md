@@ -63,23 +63,28 @@ The `|` operator chains commands. Up to 16 commands in a single pipeline.
 
 Pipeline flow:
 
-1. For each `|`, neoshell calls `sys_ob_create("\Pipe\pN", PIPE)` which allocates a pipe and returns `[read_fd, write_fd]` via the `fds_out` parameter.
-2. Left command spawned via `sys_ob_create(PROCESS)` with `stdout_fd` redirected to pipe write end (`attrs` encodes stdin/stdout/stderr as `si | so<<8 | se<<16`, `0xFF` = inherit).
-3. Right command spawned with `stdin_fd` redirected to pipe read end.
-4. Shell waits for all processes in the pipeline via `sys_ob_wait` and closes
-   every child process handle, reporting wait failures instead of ignoring
-   them (#1138).
+1. For each `|`, neoshell calls `sys_ob_create("\Pipe\p<pid>_<seq>_<i>", PIPE)` which
+   allocates a pipe and returns `[read_fd, write_fd]` via the `fds_out`
+   parameter. The PID + per-shell sequence + stage index prefix prevents
+   collisions between concurrent shells/pipelines in the `\Pipe` namespace.
+2. Each stage is spawned via `sys_ob_create(PROCESS)` with stdin/stdout
+   redirected to the adjacent pipe ends (`attrs` encodes stdin/stdout/stderr as
+   `si | so<<8 | se<<16`, `0xFF` = inherit). Children stay `Suspended` until
+   setup completes, so args, streams and handles are fully installed first.
+3. After every stage is created (and the parent closes its remaining pipe
+   ends), the shell calls `sys_ob_set_info(fd, ProcessActivate=72, &[])` on
+   every child. This publishes all initial threads `Ready` so stages run
+   concurrently; waiting sequentially on still-suspended stages would deadlock
+   as soon as an earlier stage filled a pipe (>4 KiB) before the reader was
+   activated.
+4. The shell waits for all processes via `sys_ob_wait` and closes every child
+   process handle, reporting wait failures instead of ignoring them (#1138).
 
-Handle management: `rf`/`wf` arrays are initialized to `0xFF` (invalid). If pipe creation fails, previously created pipes are closed before returning. After each spawn the used pipe ends are closed and marked `0xFF` to avoid double-close; before waiting, all remaining parent pipe ends are closed so readers receive EOF and a partial spawn error cannot deadlock the pipeline. All already-spawned children are still waited and closed even if a later stage fails to spawn.
-The pipeline parser's returned pipe count is passed as the active slice; the
-shell creates only the pipes the line actually needs and uses `\Pipe\pN`
-paths. Child processes inherit the shell's current stdin/stdout/stderr handles
-when `attrs` uses `0xFF`, so pipeline stages and redirects stay attached to the
-shell's stdout even when it is captured by a parent process.
+Handle management: `rf`/`wf` arrays are initialized to `0xFF` (invalid). If pipe creation fails, previously created pipes are closed before returning. After each spawn the used pipe ends are closed and marked `0xFF` to avoid double-close; before activation/waiting, all remaining parent pipe ends are closed so readers receive EOF. On a partial spawn error (`sys_ob_create` failure, missing command, parse error, builtin or activation error), previously spawned suspended children are terminated (`ProcessTerminate`), reaped with a bounded wait, and their handles closed; pipe names/slots are released, so no orphan survives and wait errors are reported. The pipeline parser's returned pipe count is passed as the active slice; the shell creates only the pipes the line actually needs. Child processes inherit the shell's current stdin/stdout/stderr handles when `attrs` uses `0xFF`, so pipeline stages and redirects stay attached to the shell's stdout even when it is captured by a parent process.
 
 External commands are waited to actual completion before the shell executes the next command. `CD` mirrors the canonical path published by `cd.nxe` into the shell's own working directory only after `sys_ob_wait` reports success; a wait failure is reported and never commits the directory.
 
-Argument passing: arguments are no longer passed solely via the shared `0x41F000` buffer. The shell still writes to `0x41F000` for backward compatibility, but the kernel copies the buffer atomically into `Eprocess.args` at `sys_ob_create(PROCESS)` time; children retrieve their args via `sys_ob_query_info(fd, ProcessArgs=39)` (`libneodos::args::read_args()`), eliminating the data race when pipeline stages are spawned concurrently.
+Argument passing: arguments are no longer passed solely via the shared `0x41F000` buffer. The shell still writes to `0x41F000` for backward compatibility, but the kernel copies and validates the buffer before creating the child and stores it in `Eprocess.args` at `sys_ob_create(PROCESS)` time (an invalid buffer returns `EFAULT` instead of spawning with empty args). Children retrieve their args via `sys_ob_query_info(fd, ProcessArgs=39)` (`libneodos::args::read_args()`), isolating concurrent pipelines.
 
 Built-in commands (CWD, SET, EXIT, CALL) are not pipeable and produce an error if used in a pipeline.
 

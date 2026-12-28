@@ -48,10 +48,19 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
         }
         crate::object::ObType::Pipe => {
             let pipe_id = obj.native_id as u8;
-            if let Some(true) = crate::object::pipe::pipe_peek_read_ready(pipe_id) {
-                return 0;
+            if wait_type == 2 {
+                // Write-intent wait: ready when space is free or the reader
+                // closed (the subsequent write reports EPIPE).
+                if let Some(true) = crate::object::pipe::pipe_peek_write_ready(pipe_id) {
+                    return 0;
+                }
+                crate::kwait::WaitReason::PipeWrite { pipe_id: pipe_id as u16 }
+            } else {
+                if let Some(true) = crate::object::pipe::pipe_peek_read_ready(pipe_id) {
+                    return 0;
+                }
+                crate::kwait::WaitReason::PipeRead { pipe_id: pipe_id as u16 }
             }
-            crate::kwait::WaitReason::PipeRead { pipe_id: pipe_id as u16 }
         }
         crate::object::ObType::Event => {
             let event_type = obj.native_id as u32;
@@ -196,6 +205,22 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
         deadline,
         timeout_result,
     );
+    // Pipe waits are check-then-block: a concurrent read/write/close between
+    // the readiness peek above and publishing Blocked could otherwise lose
+    // its wakeup. Re-check after blocking and self-wake when ready.
+    match reason {
+        crate::kwait::WaitReason::PipeRead { pipe_id } => {
+            if matches!(crate::object::pipe::pipe_peek_read_ready(pipe_id as u8), Some(true)) {
+                crate::kwait::kwait_wake(&reason);
+            }
+        }
+        crate::kwait::WaitReason::PipeWrite { pipe_id } => {
+            if matches!(crate::object::pipe::pipe_peek_write_ready(pipe_id as u8), Some(true)) {
+                crate::kwait::kwait_wake(&reason);
+            }
+        }
+        _ => {}
+    }
     0
 }
 

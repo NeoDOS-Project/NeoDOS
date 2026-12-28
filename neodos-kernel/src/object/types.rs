@@ -343,6 +343,11 @@ pub enum ObSetInfoClass {
     /// Empty payload; target `\Global\Info\VtInfo`. Used by NeoShell,
     /// NeoLogon and future NeoUI once the interactive UI is ready.
     DismissBootSplash = 71,
+    /// Publish a freshly created `Suspended` process's initial thread Ready
+    /// (`Suspended -> Ready`). Empty payload; target a Process object. Used by
+    /// NeoShell to start all pipeline stages concurrently after setup; also
+    /// idempotent (already-active/terminated processes are a no-op success).
+    ProcessActivate = 72,
 }
 
 // ═══════════════════════════════════════════════════════════════════════

@@ -169,12 +169,12 @@ pub(super) fn dispatch(
             }
             let pipe_id = entry.native_id().unwrap_or(0) as u8;
             let capacity = crate::object::pipe::PIPE_BUF_SIZE;
-            let read_refs = crate::object::pipe::pipe_peek_read_ready(pipe_id)
-                .map(|_| 1u32).unwrap_or(0);
+            let (read_refs, write_refs) =
+                crate::object::pipe::pipe_refcounts(pipe_id).unwrap_or((0, 0));
             let info = ObPipeInfo {
                 capacity: capacity as u32,
-                read_refs,
-                write_refs: 0,
+                read_refs: read_refs as u32,
+                write_refs: write_refs as u32,
             };
             let sz = core::mem::size_of::<ObPipeInfo>();
             if buf_size < sz { return err_to_u64(SyscallError::Inval); }

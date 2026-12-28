@@ -7,6 +7,7 @@ pub(super) fn handles(info_class: u32) -> bool {
     info_class == ObSetInfoClass::ProcessPriority as u32
         || info_class == ObSetInfoClass::ThreadPriority as u32
         || info_class == ObSetInfoClass::ProcessTerminate as u32
+        || info_class == ObSetInfoClass::ProcessActivate as u32
         || info_class == ObSetInfoClass::SetForegroundProcess as u32
         || info_class == ObSetInfoClass::SetProcessVt as u32
         || info_class == ObSetInfoClass::DismissBootSplash as u32
@@ -118,6 +119,33 @@ pub(super) fn dispatch(
                     }
                 }
             });
+            0
+        }
+        _ if info_class == ObSetInfoClass::ProcessActivate as u32 => {
+            if entry.object_id == 0 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let obj = match crate::object::ob_lookup(entry.object_id) {
+                Some(o) => o,
+                None => return err_to_u64(SyscallError::BadF),
+            };
+            if obj.obj_type != crate::object::ObType::Process {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let pid = obj.native_id as u32;
+            if pid == 0 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let activated = crate::hal::without_interrupts(|| {
+                let s = crate::scheduler::current_scheduler();
+                let mut lock = s.lock();
+                lock.activate_suspended_process(pid)
+            });
+            if activated {
+                crate::syscall::set_need_resched();
+            }
+            // Idempotent: a process already Ready/Running/terminated (or an
+            // exited process whose Ob handle still exists) is a no-op success.
             0
         }
         _ if info_class == ObSetInfoClass::ProcessTerminate as u32 => {
@@ -306,5 +334,34 @@ pub(super) fn register_tests() {
         let _ = crate::object::ob_destroy_object(id);
         let _ = crate::object::ob_destroy_object(bad_target);
         let _ = crate::object::ob_destroy_object(bad_type);
+    });
+
+    test_case!("ob_set_process_activate_validation", {
+        use crate::object::types::ObSetInfoClass;
+        // Missing handle / wrong object type fail; a Process handle for a pid
+        // with no live EPROCESS is an idempotent no-op success.
+        let closed = crate::handle::HandleEntry::closed();
+        test_eq!(dispatch(ObSetInfoClass::ProcessActivate as u32, 0, closed, 0, 0), err_to_u64(SyscallError::Inval));
+
+        let ev = crate::object::ob_create_object(
+            crate::object::ObType::Event, "act_ev", 1, 0, None,
+        ).unwrap();
+        let ev_entry = crate::handle::HandleEntry::ob_object(ev, 0);
+        test_eq!(dispatch(ObSetInfoClass::ProcessActivate as u32, 0, ev_entry, 0, 0), err_to_u64(SyscallError::Inval));
+        let _ = crate::object::ob_destroy_object(ev);
+
+        let proc_obj = crate::object::ob_create_object(
+            crate::object::ObType::Process, "act_proc", 0xFFFF_FE98, 0, None,
+        ).unwrap();
+        let proc_entry = crate::handle::HandleEntry::ob_object(proc_obj, 0);
+        test_eq!(dispatch(ObSetInfoClass::ProcessActivate as u32, 0, proc_entry, 0, 0), 0);
+        let _ = crate::object::ob_destroy_object(proc_obj);
+
+        let pid0 = crate::object::ob_create_object(
+            crate::object::ObType::Process, "act_proc0", 0, 0, None,
+        ).unwrap();
+        let pid0_entry = crate::handle::HandleEntry::ob_object(pid0, 0);
+        test_eq!(dispatch(ObSetInfoClass::ProcessActivate as u32, 0, pid0_entry, 0, 0), err_to_u64(SyscallError::Inval));
+        let _ = crate::object::ob_destroy_object(pid0);
     });
 }

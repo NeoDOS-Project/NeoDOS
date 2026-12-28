@@ -1,17 +1,42 @@
 //! Process, memory, descriptor and scheduling syscall wrappers.
 
 use crate::export;
-use super::{ret, ret_unit, EINVAL};
+use super::{ret, ret_unit, EAGAIN, EINVAL};
 use super::{sys_ob_open, sys_ob_query_info, ObInfoClass, ob_access};
 
 pub fn sys_exit(code: u32) -> ! {
     (export::get_table().sys_exit)(code)
 }
 
+/// Write the whole buffer, looping over the kernel's 4 KiB copy limit and
+/// short/partial writes. A pipe write that blocks on a full buffer returns
+/// `EAGAIN` after waking; retry until space is available or the reader closes
+/// (`EPIPE`). Returns the bytes accepted so far if an error happens mid-way.
 pub fn sys_write(fd: u8, buf: &[u8]) -> Result<usize, i64> {
-    let ptr = buf.as_ptr();
-    let len = buf.len();
-    ret((export::get_table().sys_write)(fd, ptr, len)).map(|v| v as usize)
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let mut total = 0usize;
+    while total < buf.len() {
+        let end = (total + 4096).min(buf.len());
+        let ret = (export::get_table().sys_write)(
+            fd,
+            buf[total..end].as_ptr(),
+            end - total,
+        );
+        if ret < 0 {
+            if ret == EAGAIN {
+                continue;
+            }
+            return if total > 0 { Ok(total) } else { Err(ret) };
+        }
+        let n = ret as usize;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
 }
 
 pub fn sys_yield() {
@@ -33,10 +58,21 @@ pub fn sys_getpid() -> u32 {
     }
 }
 
+/// Read up to `buf.len()` bytes. The kernel reports `EAGAIN` after parking a
+/// blocking stdin/pipe read; retry the syscall until data or EOF arrives.
 pub fn sys_read(fd: u8, buf: &mut [u8]) -> Result<usize, i64> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
     let ptr = buf.as_mut_ptr();
     let len = buf.len();
-    ret((export::get_table().sys_read)(fd, ptr, len)).map(|v| v as usize)
+    loop {
+        let r = ret((export::get_table().sys_read)(fd, ptr, len)).map(|v| v as usize);
+        match r {
+            Err(EAGAIN) => continue,
+            other => return other,
+        }
+    }
 }
 
 fn path_to_null_terminated(path: &str) -> Result<[u8; 256], i64> {

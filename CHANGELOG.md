@@ -26,6 +26,19 @@
 
 ### Kernel
 
+- **Pipeline concurrency and pipe semantics**: new additive
+  `ObSetInfoClass::ProcessActivate = 72` publishes a suspended child's initial
+  thread `Ready`, letting NeoShell activate all pipeline stages after setup so
+  >4 KiB payloads cannot deadlock against still-suspended readers. `sys_write`
+  now distinguishes a full pipe (`PipeWriteError::Full` -> `WaitReason::PipeWrite`
+  backpressure + `EAGAIN`) from a closed reader (`EPIPE`), wakes writers when a
+  reader frees space or closes, validates read buffers before consuming data,
+  fixes exact 4096-byte capacity, binds pipe slots to their owning object to
+  avoid late-destroy slot resets, and rolls back failed `ob_create(Pipe)`
+  output copies. `ObCreate(Process)` validates/copies argv before creation
+  (`EFAULT` on failure), validates inherited streams (`EBADF`), and tears down
+  suspended children/references on setup failure. `ObPipeInfo` reports real
+  refcounts.
 - **Framebuffer mapping lifecycle (#1141).** `configure_framebuffer` valida y
   planifica rangos bajos y >4 GiB antes de escribir tablas, rechaza ventanas de
   proceso/overflow, aplica UC- supervisor-only, propaga PDE/PDPT a raíces de
@@ -69,6 +82,17 @@
 
 ### Userland
 
+- **NeoShell pipeline activation/cleanup and unique pipes**: pipeline stages
+  are created with collision-free `\Pipe\p<pid>_<seq>_<idx>` names, all
+  activated via `ProcessActivate` before waiting, and partially spawned
+  pipelines terminate/reap created children and close pipe ends on any setup
+  failure. `libneodos` loops writes over partial/backpressure and retries
+  `EAGAIN` reads, exposes `ob_activate_process`, and adds `ProcessActivate`
+  to `ObSetInfoClass`. `cmdtest` (`WAITTEST`) now measures its own wait
+  durations with timeout bounds, handles splash active/inactive/unknown
+  honestly, and covers binary payloads <4 KiB/>4 KiB/64 KiB/1 MiB through
+  3-stage pipelines, slow consumers, early consumer exit (`EPIPE`), failed
+  child creation cleanup, and concurrent pipelines.
 - **Syscall register hardening (#1138)**: `libneodos` and `libneodos-nxl`
   wrappers explicitly write/zero all syscall argument registers (unused
   `RBX/RCX/RDX/R8/R9` and staging registers) before `int 0x80`; `sys_ob_wait`

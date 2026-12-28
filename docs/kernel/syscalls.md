@@ -210,9 +210,14 @@ Writes a buffer to a file descriptor (stdout, stderr, pipe writer, Filesystem ha
 - **Args**: `RBX`=fd, `RCX`=buf, `RDX`=len.
 - **Returns**: Bytes written, or error code.
 - **Contract**: at most 4096 bytes per call (4 KiB kernel bounce buffer).
-  A larger `len` is a **partial write** of 4096 bytes; `libneodos`
-  (`File::write`, `Stdout`/`Stderr`) loops until the buffer is consumed.
-  `len == 0` is valid with `buf == 0`.
+  A larger `len` is a **partial write** of 4096 bytes; `libneodos::syscall::sys_write`
+  loops short/partial writes and `EAGAIN` retries until the buffer is
+  consumed (`File::write`, `Stdout`/`Stderr` likewise). `len == 0` is valid
+  with `buf == 0`.
+- **Pipe backpressure vs disconnect**: a full pipe parks the writer on
+  `WaitReason::PipeWrite` and returns `-EAGAIN` (retry after a reader frees
+  space); writing after the last reader closes returns `-EPIPE`. Writers are
+  never left blocked when the read side is closed.
 
 #### 21 — `sys_read`
 
@@ -221,7 +226,11 @@ Reads data from a file descriptor (stdin, pipe reader). Blocks if pipe empty.
 - **Args**: `RBX`=fd, `RCX`=buf, `RDX`=count.
 - **Returns**: Bytes read, or error.
 - **Contract**: at most 4096 bytes per call; larger `count` returns up to 4096
-  (partial read) and `libneodos` loops. `count == 0` is valid with `buf == 0`.
+  (partial read) and callers loop until `Ok(0)` EOF. `count == 0` is valid
+  with `buf == 0`. A blocked stdin/pipe read returns `-EAGAIN` after parking;
+  `libneodos::syscall::sys_read` retries `EAGAIN` transparently. The output
+  buffer is validated writable before consuming pipe/stdin bytes. `Ok(0)` is
+  returned only for EOF (last pipe writer closed and buffer drained).
 
 #### 22 — `sys_dup2`
 
@@ -248,9 +257,12 @@ Poll fds for ready I/O.
 
 When nothing is ready and `timeout_ms > 0` the thread blocks with a finite
 deadline instead of returning immediately. A single-fd poll uses the object's
-own wait reason (PipeRead, Keyboard, SocketRead/Connect/Accept/Write) so
-readiness wakes it early; a multi-fd poll uses `WaitReason::Sleep` and can only
-be woken by the timer. Either way the call returns `0` and the caller must
+own wait reason (PipeRead/PipeWrite, Keyboard, SocketRead/Connect/Accept/Write)
+so readiness wakes it early; a multi-fd poll uses `WaitReason::Sleep` and can
+only be woken by the timer. Pipe read ends report `POLLIN` when data or EOF is
+available and `POLLHUP` after the last writer closes; pipe write ends report
+`POLLOUT` only when writable (reader open and buffer space), or `POLLERR` when
+the read side is closed. Either way the call returns `0` and the caller must
 re-evaluate readiness (the kernel does not rewrite `revents` after blocking).
 
 #### 25 — `sys_loadlib`
@@ -303,6 +315,12 @@ Create an Ob object. Types: 1=Process, 2=Driver, 4=Pipe, 11=Directory,
 - Kernel-created (NOT user-creatable): `PowerManager(21)`, `KeyboardDevice(22)`.
 - **Args**: `RBX`=path_ptr, `RCX`=type, `RDX`=fds_out, `R8`=attrs.
 - **Returns**: fd, or error code.
+- **Process**: children start `Suspended` with argv copied from `0x41F000`
+  before creation (`EFAULT` if invalid, never an empty-arg child), inherited
+  streams duplicated with their own refs, token installed, and are activated
+  by `ObWait` or `ObSetInfo(ProcessActivate=72)`. Setup failure cleans up the
+  suspended child and references. **Pipe**: output pointer is validated and roll
+  back removes both fds/refs if the copy faults.
 
 #### 42 — `sys_ob_query_info`
 
@@ -340,10 +358,12 @@ Wait on one or more Ob objects to become signaled.
 - **Args**: `RBX`=count, `RCX`=handles, `RDX`=type, `R8`=timeout (ms; 0 =
   indefinite).
 - **Type**: `0` = any, `1` = all (reserved; `count` must be 1 today), `2` =
-  **writable wait** for sockets (blocks until the TCP send buffer has space).
-  `type = 2` has no meaning for other objects and behaves like `0`.
-- **Supported**: Process (ChildExit), Pipe, Event, Timer, Thread, Semaphore,
-  Socket (Connect/Accept/Read, and Write with type 2).
+  **writable wait** for sockets/pipes (blocks until the TCP send buffer has
+  space or the pipe has space / reader closed). `type = 2` has no meaning for
+  other objects and behaves like `0`.
+- **Supported**: Process (ChildExit), Pipe (Read, and Write with type 2: free
+  space or reader closed), Event, Timer, Thread, Semaphore, Socket
+  (Connect/Accept/Read, and Write with type 2).
 - **Returns**: `0` when the object is signaled, `-ETIMEDOUT` (`-17`) when a
   finite timeout expires first, or another error code. `0` is never a timeout:
   callers that use a finite wait check for `ETIMEDOUT`.

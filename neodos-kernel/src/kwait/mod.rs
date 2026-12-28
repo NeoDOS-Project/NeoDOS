@@ -45,6 +45,7 @@ const TAG_SOCKET_ACCEPT: u32  = 0x000B;
 const TAG_KEYBOARD: u32       = 0x000C;
 const TAG_SOCKET_WRITE: u32   = 0x000D;
 const TAG_SLEEP: u32          = 0x000E;
+const TAG_PIPE_WRITE: u32      = 0x000F;
 
 #[inline(always)]
 fn make_magic(tag: u32, id: u32) -> u64 {
@@ -94,6 +95,9 @@ pub enum WaitReason {
     /// `id` keeps concurrent sleepers on distinct magic values (the deadline
     /// registry is keyed by magic, so a shared value would expire all of them).
     Sleep { id: u32 },
+    /// Waiting for space in a full pipe, or for the reader to close it so the
+    /// writer can report `EPIPE` instead of blocking forever.
+    PipeWrite { pipe_id: u16 },
 }
 
 impl WaitReason {
@@ -115,6 +119,7 @@ impl WaitReason {
             WaitReason::SocketWrite { socket_id }   => make_magic(TAG_SOCKET_WRITE, socket_id),
             WaitReason::Keyboard { vt }             => make_magic(TAG_KEYBOARD, vt),
             WaitReason::Sleep { id }                => make_magic(TAG_SLEEP, id),
+            WaitReason::PipeWrite { pipe_id }       => make_magic(TAG_PIPE_WRITE, pipe_id as u32),
         }
     }
 
@@ -136,6 +141,7 @@ impl WaitReason {
             TAG_SOCKET_WRITE   => WaitReason::SocketWrite { socket_id: id },
             TAG_KEYBOARD       => WaitReason::Keyboard { vt: id },
             TAG_SLEEP          => WaitReason::Sleep { id },
+            TAG_PIPE_WRITE     => WaitReason::PipeWrite { pipe_id: id as u16 },
             _ => return None,
         })
     }
@@ -516,6 +522,17 @@ pub fn register_kwait_tests() {
         let m = r.encode_magic();
         let d = WaitReason::decode_magic(m).unwrap();
         test_eq!(d, r);
+    });
+
+    test_case!("kwait_magic_pipe_write", {
+        let r = WaitReason::PipeWrite { pipe_id: 7 };
+        let m = r.encode_magic();
+        let d = WaitReason::decode_magic(m).unwrap();
+        test_eq!(d, r);
+        // Must be distinct from the read side so a reader wake cannot steal a
+        // writer wait (and vice versa).
+        let rd = WaitReason::PipeRead { pipe_id: 7 };
+        test_ne!(m, rd.encode_magic());
     });
 
     test_case!("kwait_magic_semaphore", {

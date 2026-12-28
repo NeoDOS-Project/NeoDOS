@@ -59,6 +59,8 @@ pub struct Shell {
     pending_len: usize,
     env: [EnvVar; MAX_ENV],
     env_count: usize,
+    pid: u32,
+    pipeline_seq: u64,
 }
 
 impl Shell {
@@ -67,6 +69,8 @@ impl Shell {
             line: [0; LINE_BUF_SIZE], pos: 0,
             pending: [0; LINE_BUF_SIZE], pending_len: 0,
             env: [EnvVar { key: [0;32], key_len:0, val:[0;128], val_len:0 }; MAX_ENV], env_count: 0,
+            pid: syscall::sys_getpid(),
+            pipeline_seq: 0,
         };
         let default_path = b"\\Programs";
         if let Ok(fd) = syscall::sys_cm_open_key(
@@ -459,7 +463,12 @@ impl Shell {
                                 let _ = syscall::sys_close(fd);
                                 ok = true;
                             }
-                            Err(_) => {}
+                            Err(_) => {
+                                fds.close_all();
+                                write_err(b"\r\n");
+                                write_err(tr_id!(IDS_BAD_COMMAND).as_bytes());
+                                write_err(b"\r\n");
+                            }
                         }
                         break;
                     }
@@ -478,38 +487,19 @@ impl Shell {
         let mut wf = [0xFFu8; MAX_PIPELINE];
         let mut cf = [0xFFu8; MAX_PIPELINE + 1];
         let mut spawned = 0usize;
+        self.pipeline_seq = self.pipeline_seq.wrapping_add(1);
+        let seq = self.pipeline_seq;
+        let pid = self.pid;
 
-        // Create all pipe pairs up front.
+        // Create all pipe pairs up front with names unique to this shell
+        // process and pipeline (concurrent shells/pipelines must not collide
+        // in the \Pipe namespace).
         let mut pipe_err = false;
         for i in 0..pp.len() {
             let mut fds = [0u64; 2];
-            let mut pn = [0u8; 16];
-            pn[..7].copy_from_slice(b"\\Pipe\\p");
-            let mut pos = 7usize;
-            let mut v = i as u64;
-            if v == 0 {
-                pn[pos] = b'0';
-                pos += 1;
-            } else {
-                let mut d = [0u8; 4];
-                let mut nd = 0usize;
-                while v > 0 && nd < 4 {
-                    d[nd] = b'0' + (v % 10) as u8;
-                    v /= 10;
-                    nd += 1;
-                }
-                if pos + nd >= 15 {
-                    pipe_err = true;
-                    break;
-                }
-                for di in (0..nd).rev() {
-                    pn[pos] = d[di];
-                    pos += 1;
-                }
-            }
-            pn[pos] = 0;
-            let ps = unsafe { core::str::from_utf8_unchecked(&pn[..pos]) };
-            if syscall::sys_ob_create(ps, 4, Some(&mut fds), 0).is_err() {
+            let mut name_buf = [0u8; 32];
+            let name = make_pipe_name(&mut name_buf, pid, seq, i as u64);
+            if syscall::sys_ob_create(name, 4, Some(&mut fds), 0).is_err() {
                 pipe_err = true;
                 break;
             }
@@ -643,15 +633,56 @@ impl Shell {
             }
         }
 
-        // Close every remaining parent pipe end before waiting so readers see
-        // EOF even on a partial spawn error.
+        // Close every remaining parent pipe end before activation/waiting so
+        // readers see EOF and writers see EPIPE even on a partial spawn error.
         for j in 0..pp.len() {
             if rf[j] != 0xFF { let _ = syscall::sys_close(rf[j]); rf[j] = 0xFF; }
             if wf[j] != 0xFF { let _ = syscall::sys_close(wf[j]); wf[j] = 0xFF; }
         }
 
-        // Wait for ALL spawned children (even after a mid-pipeline error) and
-        // close every child handle. A wait failure is reported, not ignored.
+        if err {
+            // Partial pipeline: terminate and reap already-created (still
+            // suspended) children so nothing is left orphaned or blocked.
+            let wait_failed = terminate_children(&mut cf, spawned);
+            if wait_failed {
+                write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+                write_err(b"\r\n");
+            }
+            return;
+        }
+
+        // Every stage is fully set up (args, streams, handles). Publish all
+        // initial threads Ready before waiting so writers and readers run
+        // concurrently: waiting sequentially would deadlock any stage that
+        // fills its pipe while later stages are still Suspended.
+        let mut activate_failed = false;
+        for i in 0..spawned {
+            let fd = cf[i];
+            if fd == 0xFF { continue; }
+            if syscall::sys_ob_set_info(
+                fd,
+                syscall::ob_set_info_class::PROCESS_ACTIVATE,
+                &[],
+            )
+            .is_err()
+            {
+                activate_failed = true;
+                break;
+            }
+        }
+        if activate_failed {
+            write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+            write_err(b"\r\n");
+            let wait_failed = terminate_children(&mut cf, spawned);
+            if wait_failed {
+                write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+                write_err(b"\r\n");
+            }
+            return;
+        }
+
+        // Wait for ALL spawned children and close every child handle. A wait
+        // failure is reported, not ignored.
         let mut wait_failed = false;
         for i in 0..spawned {
             let fd = cf[i];
@@ -666,7 +697,6 @@ impl Shell {
             write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
             write_err(b"\r\n");
         }
-        let _ = err;
     }
 
     fn cmd_cwd(&self) {
@@ -868,6 +898,58 @@ impl Shell {
 }
 
 // ── Internal utilities ──────────────────────────
+
+/// Build a collision-free pipe name `\Pipe\p<pid>_<seq>_<idx>`.
+fn make_pipe_name<'a>(out: &'a mut [u8; 32], pid: u32, seq: u64, idx: u64) -> &'a str {
+    const PREFIX: &[u8] = b"\\Pipe\\p";
+    let mut pos = 0usize;
+    for &b in PREFIX {
+        if pos < out.len() - 1 { out[pos] = b; pos += 1; }
+    }
+    let push_dec = |mut v: u64, out: &mut [u8; 32], pos: &mut usize, sep: u8| {
+        if sep != 0 && *pos < out.len() - 1 { out[*pos] = sep; *pos += 1; }
+        let mut digits = [0u8; 20];
+        let mut nd = 0usize;
+        loop {
+            digits[nd] = b'0' + (v % 10) as u8;
+            nd += 1;
+            v /= 10;
+            if v == 0 { break; }
+        }
+        while nd > 0 && *pos < out.len() - 1 {
+            nd -= 1;
+            out[*pos] = digits[nd];
+            *pos += 1;
+        }
+    };
+    push_dec(pid as u64, out, &mut pos, 0);
+    push_dec(seq, out, &mut pos, b'_');
+    push_dec(idx, out, &mut pos, b'_');
+    out[pos] = 0;
+    unsafe { core::str::from_utf8_unchecked(&out[..pos]) }
+}
+
+/// Terminate and reap created pipeline children after a setup failure.
+fn terminate_children(cf: &mut [u8; MAX_PIPELINE + 1], spawned: usize) -> bool {
+    let mut wait_failed = false;
+    for i in 0..spawned {
+        let fd = cf[i];
+        if fd == 0xFF { continue; }
+        // Ignore failure here: the child may already have exited; the wait
+        // below is the authoritative reap and reports any real failure.
+        let _ = syscall::sys_ob_set_info(
+            fd,
+            syscall::ob_set_info_class::PROCESS_TERMINATE,
+            &[],
+        );
+        if syscall::sys_ob_wait_timeout(fd, 5000).is_err() {
+            wait_failed = true;
+        }
+        let _ = syscall::sys_close(fd);
+        cf[i] = 0xFF;
+    }
+    wait_failed
+}
 
 fn after_first_token(s: &[u8]) -> &[u8] {
     let t = trim_ascii(s);

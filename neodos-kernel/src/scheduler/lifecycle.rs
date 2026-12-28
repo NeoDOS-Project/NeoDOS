@@ -421,7 +421,10 @@ pub fn quarantine_push_for_test() -> u64 {
 /// them (guards on `user_slot.take()`, `heap_base != 0`, empty mmap, closed
 /// handles). Used by `recycle_terminated` and `kill_pid` so resources are freed
 /// exactly once regardless of which path reclaims the process.
-fn free_eprocess_resources(eproc: &mut Eprocess, pipe_wakes: &mut Vec<u8>) -> bool {
+fn free_eprocess_resources(
+    eproc: &mut Eprocess,
+    pipe_wakes: &mut Vec<crate::object::pipe::PipeWake>,
+) -> bool {
     // Address-space teardown is centralized in the paging layer.  A private
     // root owns all user frames/TEB/stack/heap/mmap and page-table pages, so it
     // must be destroyed as a unit after the current CPU leaves it and only
@@ -476,11 +479,14 @@ fn free_eprocess_resources(eproc: &mut Eprocess, pipe_wakes: &mut Vec<u8>) -> bo
     for i in 0..eproc.handle_table.len() {
         let h = eproc.handle_table[i];
         if h.is_pipe_read() {
-            crate::object::pipe::PIPE_MANAGER.dec_read_ref(h.native_id().unwrap_or(0) as u8);
+            let pipe_id = h.native_id().unwrap_or(0) as u8;
+            if crate::object::pipe::PIPE_MANAGER.dec_read_ref_deferred(pipe_id) {
+                pipe_wakes.push(crate::object::pipe::PipeWake { pipe_id, writers: true });
+            }
         } else if h.is_pipe_write() {
             let pipe_id = h.native_id().unwrap_or(0) as u8;
             if crate::object::pipe::PIPE_MANAGER.dec_write_ref_deferred(pipe_id) {
-                pipe_wakes.push(pipe_id);
+                pipe_wakes.push(crate::object::pipe::PipeWake { pipe_id, writers: false });
             }
         }
         // Drop the handle's Ob reference for every object type, including
@@ -886,6 +892,21 @@ impl Scheduler {
 
     // ── Kill / Recycle ──
 
+    /// Wake pipe readers/writers whose end closed during teardown. The
+    /// scheduler lock is already held by the caller, so this uses the
+    /// scheduler-local wake helper instead of KWait's public locking wrappers.
+    fn wake_pipe_waits(&mut self, wakes: &[crate::object::pipe::PipeWake]) {
+        for wake in wakes {
+            let reason = if wake.writers {
+                crate::kwait::WaitReason::PipeWrite { pipe_id: wake.pipe_id as u16 }
+            } else {
+                crate::kwait::WaitReason::PipeRead { pipe_id: wake.pipe_id as u16 }
+            };
+            self.wake_blocked_on_magic(reason.encode_magic());
+            crate::scheduler::request_resched();
+        }
+    }
+
     /// Wake all threads blocked in `ObWait(Thread)`.  Used when kill terminates
     /// threads so ThreadJoin waiters cannot remain blocked forever (#945 D945-2).
     fn wake_thread_join_waiters(&mut self, tids: &[u32]) {
@@ -953,16 +974,12 @@ impl Scheduler {
                 }
                 deferred_kill = true;
             } else {
-                let mut pipe_wakes = Vec::new();
+                let mut pipe_wakes: Vec<crate::object::pipe::PipeWake> = Vec::new();
                 let freed = match self.eprocesses[ep_idx].as_mut() {
                     Some(eproc) => free_eprocess_resources(eproc, &mut pipe_wakes),
                     None => true,
                 };
-                for pipe_id in pipe_wakes {
-                    let magic = crate::kwait::WaitReason::PipeRead { pipe_id: pipe_id as u16 }.encode_magic();
-                    self.wake_blocked_on_magic(magic);
-                    crate::scheduler::request_resched();
-                }
+                self.wake_pipe_waits(&pipe_wakes);
                 if freed {
                     self.eprocesses[ep_idx] = None;
                 } else {
@@ -1114,16 +1131,12 @@ impl Scheduler {
             // already be done by terminate_current).  If a CPU still uses the
             // root, keep the whole EPROCESS/threads so the zombie queue retries
             // instead of leaking frames/handles or dropping the obligation.
-            let mut pipe_wakes = Vec::new();
+            let mut pipe_wakes: Vec<crate::object::pipe::PipeWake> = Vec::new();
             let freed = match self.eprocesses[ep_idx].as_mut() {
                 Some(ep) => free_eprocess_resources(ep, &mut pipe_wakes),
                 None => true,
             };
-            for pipe_id in pipe_wakes {
-                let magic = crate::kwait::WaitReason::PipeRead { pipe_id: pipe_id as u16 }.encode_magic();
-                self.wake_blocked_on_magic(magic);
-                crate::scheduler::request_resched();
-            }
+            self.wake_pipe_waits(&pipe_wakes);
             if !freed {
                 return false;
             }
@@ -1218,7 +1231,7 @@ impl Scheduler {
         // CPU. Defer reclamation to a later schedule() on another stack.
         self.reap_pending.push(tid);
         let mut do_reap: Option<u32> = None;
-        let mut pipe_wakes: Vec<u8> = Vec::new();
+        let mut pipe_wakes: Vec<crate::object::pipe::PipeWake> = Vec::new();
         if let Some(ep) = self.find_eprocess_mut(pid) {
             ep.thread_count = ep.thread_count.saturating_sub(1);
             ep.exit_code = exit_code;
@@ -1233,11 +1246,11 @@ impl Scheduler {
                 do_reap = Some(pid);
             }
         }
-        for pipe_id in pipe_wakes {
-            let magic = crate::kwait::WaitReason::PipeRead { pipe_id: pipe_id as u16 }.encode_magic();
-            self.wake_blocked_on_magic(magic);
-            crate::scheduler::request_resched();
-        }
+        // Pipe readers/writers were already woken by the teardown path. Thread
+        // joiners are NOT woken here: execution_stopped is still false while
+        // this CPU runs the termination path; the reaper publishes completion
+        // after quiescence.
+        self.wake_pipe_waits(&pipe_wakes);
         // Check waitpid global
         if let Some(ep) = self.find_eprocess(pid) {
             if ep.thread_count == 0 && pid == crate::usermode::current_wait_pid() {
