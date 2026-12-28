@@ -73,11 +73,14 @@ from the product release version (`KERNEL_VERSION_CODE`/`RELEASE_VERSION_CODE`).
 - The bootloader validates the kernel ELF `.neodos.boot` marker
   (`validate_kernel_elf_marker`) before loading/jumping and rejects old or
   incompatible kernels (`Status::ABORTED` + serial error).
-- The kernel entrypoint `rust_start(*const BootInfo)` reads only the 16-byte
+- The kernel entrypoint `rust_start(*const BootInfo)` rejects null and misaligned
+  pointers before forming any typed reference, reads only the 16-byte
   `BootHeader` from the raw pointer, validates magic, `BOOT_ABI_VERSION` and
   `BOOTINFO_STRUCT_SIZE`, and only then forms `&BootInfo`. On mismatch it sets a
-  distinct LED pattern (magic/null `0b001`, ABI version `0b010`, size `0b011`),
-  prints a raw serial diagnostic and halts.
+  distinct LED pattern (magic/null `0b001`, ABI version `0b010`, size `0b011`,
+  misaligned pointer `0b100`; the byte-slice validator also maps
+  `TruncatedHeader` to `0b101`), prints a raw
+  serial diagnostic and halts.
 - A release-version mismatch is a warning only (`kwarn!`), logged after serial
   init.
 
@@ -86,12 +89,20 @@ from the product release version (`KERNEL_VERSION_CODE`/`RELEASE_VERSION_CODE`).
 1. **UEFI init** — `uefi::helpers::init()`, logging.
 2. **GOP init** — open `GraphicsOutput` via shared `GetProtocol`; if
    `get_handle_for_protocol` fails or the first handle is unusable, enumerate
-   via `find_handles`. Validate format/dims/stride/overflow (`libboot-abi`)
-   before calling `frame_buffer()` (never on `BltOnly`), then base non-null and
-   capacity; no-GOP falls back to `NO_GOP_FALLBACK`.
+   via `find_handles`. Classify the raw GOP pixel-format discriminant via
+   `libboot_abi::gop_pixel_format_from_raw` (do **not** call
+   `ModeInfo::pixel_format()`, which panics on invalid firmware values in uefi
+   0.37; the raw field is read through the `repr(transparent)` `ModeInfo` view
+   with compile-time size/align assertions). Validate format/dims/stride/
+   overflow/address arithmetic (`libboot-abi`) before calling `frame_buffer()`
+   (never on `BltOnly`), then base non-null and capacity; no-GOP falls back to
+   `NO_GOP_FALLBACK`.
 3. **Load kernel ELF** — read `\EFI\NeoDOS\kernel.elf` (regular file, bounded
-   fallible read), validate `.neodos.boot` marker, parse `PT_LOAD`, allocate
-   pages, copy segments, zero BSS.
+   fallible read), validate `.neodos.boot` marker, parse `PT_LOAD` via
+   `libboot_abi::KernelElf` (ELF64 little-endian x86-64 `e_machine=0x3e`,
+   phdr table bounds, segment file/address bounds and alignment, entry inside
+   `PT_LOAD`), allocate pages with checked arithmetic (verify the returned base
+   matches the required address), copy segments, zero full `memsz` including BSS.
 4. **Load FS image** — read `\EFI\NeoDOS\neodos.fs` (regular file), allocate + copy.
 5. **Locate ACPI RSDP** — scan UEFI config tables (ACPI 2.0, fallback 1.0).
 6. **Boot config + splash** — `boot.cfg` optional, max 4096 bytes, defaults on
@@ -207,6 +218,14 @@ after tests complete.
 - Reading `BootInfo` fields before validating the header, or conflating release
   version with boot ABI version.
 - Calling `gop.frame_buffer()` before checking `PixelFormat` (BltOnly panics).
+- Calling `ModeInfo::pixel_format()` on raw firmware data: an invalid
+  discriminant panics in uefi 0.37. Read the raw u32 and use
+  `gop_pixel_format_from_raw`.
+- Forming `&BootInfo` from a misaligned raw pointer: align-check before the
+  typed reference; reject with `MisalignedPointer` (`0b100`).
+- Trusting ELF headers without checking class/data, `e_machine = 0x3e`, phdr
+  table bounds, `p_offset + p_filesz`, `p_vaddr + p_memsz`, alignment and
+  entry-in-`PT_LOAD` bounds.
 - Adding heap allocation before the heap phase, or namespace ops before Phase 2.76.
 - Enabling interrupts before Phase 3 (STI).
 - Editing GPT geometry without updating the image builder / `gpt.rs`.

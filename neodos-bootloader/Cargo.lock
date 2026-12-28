@@ -37,6 +37,7 @@ dependencies = [
  "libboot-abi",
  "log",
  "uefi",
+ "uefi-raw",
 ]
 
 [[package]]

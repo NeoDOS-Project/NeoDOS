@@ -9,13 +9,14 @@ use uefi::prelude::*;
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::media::file::{File, FileAttribute, FileMode, FileType};
 use uefi::proto::media::fs::SimpleFileSystem;
-use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
+use uefi::proto::console::gop::{GraphicsOutput, ModeInfo};
+use uefi_raw::protocol::console::GraphicsOutputModeInformation;
 use uefi::boot::{MemoryType, AllocateType, ScopedProtocol};
 use uefi::mem::memory_map::MemoryMap;
 
 use libboot_abi::{
-    BootConfig, BootHeader, BootInfo, FramebufferInfo, GopPixelFormat, BOOT_ABI_VERSION,
-    BOOT_CFG_MAX_SIZE, BOOTINFO_STRUCT_SIZE, FB_FLAG_SPLASH_ACTIVE, NO_GOP_FALLBACK,
+    BootConfig, BootHeader, BootInfo, FramebufferInfo, BOOT_ABI_VERSION, BOOT_CFG_MAX_SIZE,
+    BOOTINFO_STRUCT_SIZE, FB_FLAG_SPLASH_ACTIVE, NO_GOP_FALLBACK,
 };
 
 /// Project release code (`0x00MMmmPP`), informational only (mirrors
@@ -193,22 +194,42 @@ fn efi_main() -> Status {
     }
 }
 
+/// View a `ModeInfo` as the raw vendor `GraphicsOutputModeInformation`.
+///
+/// `uefi` 0.37 defines `ModeInfo` as `#[repr(transparent)]` over
+/// `uefi_raw::protocol::console::GraphicsOutputModeInformation` (`uefi-raw`
+/// 0.14, the version required by `uefi` 0.37). We need the raw `u32`
+/// pixel-format field because `ModeInfo::pixel_format()` panics
+/// (`invalid pixel format`) on an out-of-range firmware discriminant; the
+/// compile-time size/align assertions guard the transparent cast.
+fn raw_mode_info(mode: &ModeInfo) -> &GraphicsOutputModeInformation {
+    const _: () = assert!(
+        core::mem::size_of::<ModeInfo>() == core::mem::size_of::<GraphicsOutputModeInformation>()
+    );
+    const _: () = assert!(
+        core::mem::align_of::<ModeInfo>()
+            == core::mem::align_of::<GraphicsOutputModeInformation>()
+    );
+    // SAFETY: ModeInfo is a repr(transparent) wrapper around
+    // GraphicsOutputModeInformation in the pinned uefi 0.37 / uefi-raw 0.14 pair.
+    unsafe { &*(mode as *const ModeInfo).cast::<GraphicsOutputModeInformation>() }
+}
+
 /// Helper: read framebuffer info from an opened GOP protocol.
 ///
 /// The pixel format, dimensions, stride and size arithmetic are validated by
 /// `libboot-abi` *before* `gop.frame_buffer()` is called: that method panics on
-/// `BltOnly` modes in uefi 0.37. Only RGB/BGR modes with a non-null base and a
-/// buffer large enough for `stride * height * 4` are accepted (#1024, #1140).
+/// `BltOnly` modes in uefi 0.37. The raw pixel-format discriminant is
+/// classified without `ModeInfo::pixel_format()` so an invalid firmware value
+/// is rejected as unsupported instead of panicking. Only RGB/BGR modes with a
+/// non-null base and a buffer large enough for `stride * height * 4` are
+/// accepted (#1024, #1140).
 fn extract_fb_from_gop(gop: &mut GraphicsOutput) -> Option<FramebufferInfo> {
     let mode = gop.current_mode_info();
     let (width, height) = mode.resolution();
     let stride = mode.stride();
-    let pixel_format = match mode.pixel_format() {
-        PixelFormat::Rgb => GopPixelFormat::Rgb,
-        PixelFormat::Bgr => GopPixelFormat::Bgr,
-        PixelFormat::Bitmask => GopPixelFormat::Bitmask,
-        PixelFormat::BltOnly => GopPixelFormat::BltOnly,
-    };
+    let raw = raw_mode_info(&mode);
+    let pixel_format = libboot_abi::gop_pixel_format_from_raw(raw.pixel_format.0);
     let validated = match libboot_abi::validate_gop_mode(width, height, stride, pixel_format) {
         Ok(v) => v,
         Err(e) => {
@@ -469,41 +490,26 @@ fn load_esp_file_limited(
 }
 
 fn load_elf(data: &[u8]) -> Result<u64, ()> {
-    if data.len() < 64 {
-        log::error!("[!] ELF too short: {} bytes", data.len());
-        return Err(());
-    }
-    if &data[0..4] != b"\x7fELF" {
-        log::error!("[!] Bad ELF magic: {:02X} {:02X} {:02X} {:02X}",
-            data[0], data[1], data[2], data[3]);
-        return Err(());
-    }
-
-    let entry_point = u64::from_le_bytes(data[24..32].try_into().unwrap());
-    let ph_offset = u64::from_le_bytes(data[32..40].try_into().unwrap());
-    let ph_count = u16::from_le_bytes(data[56..58].try_into().unwrap());
-    let ph_size = u16::from_le_bytes(data[54..56].try_into().unwrap());
-
-    log::info!("[+] ELF entry=0x{:x} PH offset=0x{:x} count={} size={}",
-        entry_point, ph_offset, ph_count, ph_size);
-
-    // First pass: find required address range for all LOAD segments
-    let mut min_vaddr = u64::MAX;
-    let mut max_end = 0u64;
-    for i in 0..ph_count {
-        let offset = ph_offset as usize + i as usize * ph_size as usize;
-        if offset + ph_size as usize > data.len() {
-            log::error!("[!] PH {} extends past file (offset 0x{:x}, size {})", i, offset, ph_size);
+    let elf = match libboot_abi::KernelElf::parse(data) {
+        Ok(elf) => elf,
+        Err(e) => {
+            log::error!("[!] Invalid kernel ELF: {:?}", e);
             return Err(());
         }
-        let ph = &data[offset..offset + ph_size as usize];
-        let p_type = u32::from_le_bytes(ph[0..4].try_into().unwrap());
-        if p_type == 1 {
-            let p_vaddr = u64::from_le_bytes(ph[16..24].try_into().unwrap());
-            let p_memsz = u64::from_le_bytes(ph[40..48].try_into().unwrap());
-            let end = p_vaddr.checked_add(p_memsz).ok_or(())?;
-            if p_vaddr < min_vaddr { min_vaddr = p_vaddr; }
-            if end > max_end { max_end = end; }
+    };
+    let entry_point = elf.entry();
+    log::info!("[+] ELF entry=0x{:x}", entry_point);
+
+    // First pass: find required address range for all LOAD segments.
+    let mut min_vaddr = u64::MAX;
+    let mut max_end = 0u64;
+    for segment in elf.pt_load_segments() {
+        let end = segment.vaddr.checked_add(segment.memsz).ok_or(())?;
+        if segment.vaddr < min_vaddr {
+            min_vaddr = segment.vaddr;
+        }
+        if end > max_end {
+            max_end = end;
         }
     }
 
@@ -514,60 +520,93 @@ fn load_elf(data: &[u8]) -> Result<u64, ()> {
 
     // Allocate pages covering the entire kernel range via UEFI boot services.
     // This guarantees the pages are mapped in UEFI page tables and won't fault.
-    let alloc_base = min_vaddr & !0xFFF;      // page-align down
-    let alloc_end  = (max_end + 0xFFF) & !0xFFF;  // page-align up
-    let page_count = ((alloc_end - alloc_base) >> 12) as usize;
+    let alloc_base = min_vaddr & !0xFFF;
+    let alloc_end = max_end.checked_add(0xFFF).ok_or(())? & !0xFFF;
+    let range_bytes = alloc_end.checked_sub(alloc_base).ok_or(())?;
+    let page_count = usize::try_from(range_bytes >> 12).map_err(|_| ())?;
+    if page_count == 0 {
+        log::error!("[!] Kernel ELF has an empty load range");
+        return Err(());
+    }
 
-    log::info!("[+] Allocating {} pages @ 0x{:x} (range 0x{:x}-0x{:x})",
-        page_count, alloc_base, alloc_base, alloc_end);
+    log::info!(
+        "[+] Allocating {} pages @ 0x{:x} (range 0x{:x}-0x{:x})",
+        page_count,
+        alloc_base,
+        alloc_base,
+        alloc_end
+    );
 
-    match uefi::boot::allocate_pages(
+    let allocated = match uefi::boot::allocate_pages(
         AllocateType::Address(alloc_base),
         MemoryType::LOADER_DATA,
         page_count,
     ) {
-        Ok(addr) => log::info!("[✓] Allocated at 0x{:x}", addr.as_ptr() as u64),
+        Ok(addr) => addr,
         Err(e) => {
             log::error!("[!] Failed to allocate pages at 0x{:x}: {:?}", alloc_base, e.status());
             log::error!("[!] Falling back to AnyPages...");
-            let addr = uefi::boot::allocate_pages(
+            uefi::boot::allocate_pages(
                 AllocateType::AnyPages,
                 MemoryType::LOADER_DATA,
                 page_count,
-            ).map_err(|e2| {
+            )
+            .map_err(|e2| {
                 log::error!("[!] AnyPages also failed: {:?}", e2.status());
-            })?;
-            let addr_u64 = addr.as_ptr() as u64;
-            log::warn!("[!] Kernel loaded at 0x{:x} instead of 0x{:x} (will likely crash!)", addr_u64, alloc_base);
+            })?
         }
+    };
+    let allocated_base = allocated.as_ptr() as u64;
+    if allocated_base != alloc_base {
+        // The kernel is linked at fixed virtual/physical addresses; loading it
+        // anywhere else would make the segment copy below write unmapped memory.
+        log::error!(
+            "[!] Kernel allocated at 0x{:x}, expected 0x{:x}; refusing to copy segments",
+            allocated_base,
+            alloc_base
+        );
+        return Err(());
     }
+    log::info!("[✓] Allocated at 0x{:x}", allocated_base);
 
-    // Second pass: copy segment data
-    for i in 0..ph_count {
-        let offset = ph_offset as usize + i as usize * ph_size as usize;
-        let ph = &data[offset..offset + ph_size as usize];
-
-        let p_type = u32::from_le_bytes(ph[0..4].try_into().unwrap());
-        let p_flags = u32::from_le_bytes(ph[4..8].try_into().unwrap());
-        if p_type == 1 { // PT_LOAD
-            let p_offset = u64::from_le_bytes(ph[8..16].try_into().unwrap());
-            let p_vaddr  = u64::from_le_bytes(ph[16..24].try_into().unwrap());
-            let p_paddr  = u64::from_le_bytes(ph[24..32].try_into().unwrap());
-            let p_filesz = u64::from_le_bytes(ph[32..40].try_into().unwrap());
-            let p_memsz  = u64::from_le_bytes(ph[40..48].try_into().unwrap());
-
-            log::info!("[+]  PH[{}] LOAD vaddr=0x{:x} paddr=0x{:x} filesz={} memsz={} flags=0x{:x}",
-                i, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags);
-
-            if p_filesz > 0 {
-                unsafe {
-                    core::ptr::write_bytes(p_vaddr as *mut u8, 0, p_memsz as usize);
-                    core::ptr::copy_nonoverlapping(
-                        data.as_ptr().add(p_offset as usize),
-                        p_vaddr as *mut u8,
-                        p_filesz as usize,
-                    );
-                }
+    // Second pass: zero each segment's full memory image (including BSS) and
+    // copy its file-backed bytes. All bounds were validated by KernelElf::parse;
+    // re-check conversions/ranges defensively and stay inside the allocation.
+    for segment in elf.pt_load_segments() {
+        log::info!(
+            "[+]  LOAD vaddr=0x{:x} paddr=0x{:x} offset=0x{:x} filesz={} memsz={} flags=0x{:x}",
+            segment.vaddr,
+            segment.paddr,
+            segment.offset,
+            segment.filesz,
+            segment.memsz,
+            segment.flags
+        );
+        if segment.memsz == 0 {
+            continue;
+        }
+        let vaddr = usize::try_from(segment.vaddr).map_err(|_| ())?;
+        let memsz = usize::try_from(segment.memsz).map_err(|_| ())?;
+        let filesz = usize::try_from(segment.filesz).map_err(|_| ())?;
+        let offset = usize::try_from(segment.offset).map_err(|_| ())?;
+        let end = segment.vaddr.checked_add(segment.memsz).ok_or(())?;
+        if segment.vaddr < alloc_base || end > alloc_end {
+            log::error!("[!] Segment outside allocated kernel range");
+            return Err(());
+        }
+        let file_end = offset.checked_add(filesz).ok_or(())?;
+        if filesz > memsz || file_end > data.len() {
+            log::error!("[!] Segment file bounds invalid");
+            return Err(());
+        }
+        unsafe {
+            core::ptr::write_bytes(vaddr as *mut u8, 0, memsz);
+            if filesz > 0 {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(offset),
+                    vaddr as *mut u8,
+                    filesz,
+                );
             }
         }
     }

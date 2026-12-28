@@ -111,6 +111,12 @@ impl FramebufferInfo {
         if self.bpp != 32 || (self.format != FB_FORMAT_RGB && self.format != FB_FORMAT_BGR) {
             return false;
         }
+        let Some(size_u64) = u64::try_from(self.size).ok() else {
+            return false;
+        };
+        if self.base_address.checked_add(size_u64).is_none() {
+            return false;
+        }
         if self.stride < self.width {
             return false;
         }
@@ -203,6 +209,8 @@ const _: () = {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootAbiError {
     NullPointer,
+    MisalignedPointer { address: usize, align: usize },
+    TruncatedHeader { found: usize, expected: usize },
     BadMagic { found: u32 },
     UnsupportedAbiVersion { found: u32, expected: u32 },
     UnexpectedStructSize { found: u32, expected: u32 },
@@ -216,6 +224,8 @@ impl BootAbiError {
             BootAbiError::BadMagic { .. } => 0b001,
             BootAbiError::UnsupportedAbiVersion { .. } => 0b010,
             BootAbiError::UnexpectedStructSize { .. } => 0b011,
+            BootAbiError::MisalignedPointer { .. } => 0b100,
+            BootAbiError::TruncatedHeader { .. } => 0b101,
         }
     }
 }
@@ -242,6 +252,31 @@ pub const fn validate_boot_header(header: &BootHeader) -> Result<(), BootAbiErro
     Ok(())
 }
 
+/// Validate a raw header byte slice without forming any typed reference.
+///
+/// Rejects truncated buffers instead of reading past the slice. Useful for
+/// host tests and defensive callers that already have a length-bounded view.
+pub fn validate_boot_header_bytes(bytes: &[u8]) -> Result<BootHeader, BootAbiError> {
+    let raw = bytes
+        .get(..BOOT_HEADER_SIZE as usize)
+        .ok_or(BootAbiError::TruncatedHeader {
+            found: bytes.len(),
+            expected: BOOT_HEADER_SIZE as usize,
+        })?;
+    let truncated = || BootAbiError::TruncatedHeader {
+        found: bytes.len(),
+        expected: BOOT_HEADER_SIZE as usize,
+    };
+    let header = BootHeader {
+        magic: read_u32_le(raw, 0).ok_or_else(truncated)?,
+        abi_version: read_u32_le(raw, 4).ok_or_else(truncated)?,
+        struct_size: read_u32_le(raw, 8).ok_or_else(truncated)?,
+        release_version: read_u32_le(raw, 12).ok_or_else(truncated)?,
+    };
+    validate_boot_header(&header)?;
+    Ok(header)
+}
+
 /// Read only the 16-byte stable header from `ptr`, after a null check.
 ///
 /// No reference is formed and no field past the header is read. The caller is
@@ -260,17 +295,30 @@ pub unsafe fn read_boot_header(ptr: *const BootInfo) -> Result<BootHeader, BootA
 }
 
 /// Validate a raw `BootInfo` pointer without forming a reference until the
-/// header has been checked.
+/// header has been checked and the pointer alignment verified.
 ///
 /// The returned reference is only created after magic, ABI version and
-/// `struct_size` all match the current ABI.
+/// `struct_size` all match the current ABI and `ptr` is aligned for
+/// [`BootInfo`]. A misaligned pointer is rejected before any dereference.
 ///
 /// # Safety
 ///
-/// `ptr` must either be null or point to a readable `BootInfo` for the
-/// current ABI. When the header is valid, the caller guarantees the full
-/// [`BOOTINFO_STRUCT_SIZE`] bytes are readable.
+/// `ptr` must either be null or point to readable memory of at least
+/// [`BOOT_HEADER_SIZE`] bytes. When the header is valid, the caller guarantees
+/// the full [`BOOTINFO_STRUCT_SIZE`] bytes are readable. The pointer does not
+/// need to be aligned to be rejected safely; a misaligned pointer never forms
+/// a typed reference.
 pub unsafe fn validate_boot_ptr<'a>(ptr: *const BootInfo) -> Result<&'a BootInfo, BootAbiError> {
+    if ptr.is_null() {
+        return Err(BootAbiError::NullPointer);
+    }
+    let align = align_of::<BootInfo>();
+    if (ptr as usize) % align != 0 {
+        return Err(BootAbiError::MisalignedPointer {
+            address: ptr as usize,
+            align,
+        });
+    }
     let header = read_boot_header(ptr)?;
     validate_boot_header(&header)?;
     Ok(&*ptr)
@@ -279,6 +327,12 @@ pub unsafe fn validate_boot_ptr<'a>(ptr: *const BootInfo) -> Result<&'a BootInfo
 // ---------------------------------------------------------------------------
 // GOP framebuffer validation (bootloader)
 // ---------------------------------------------------------------------------
+
+/// Raw UEFI GOP `PixelFormat` discriminants (`PIXEL_*`).
+pub const GOP_PIXEL_FORMAT_RGB: u32 = 0;
+pub const GOP_PIXEL_FORMAT_BGR: u32 = 1;
+pub const GOP_PIXEL_FORMAT_BITMASK: u32 = 2;
+pub const GOP_PIXEL_FORMAT_BLT_ONLY: u32 = 3;
 
 /// Bootloader-side classification of the UEFI GOP pixel format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,6 +344,23 @@ pub enum GopPixelFormat {
     Unsupported,
 }
 
+/// Safely classify the raw 32-bit GOP pixel-format field.
+///
+/// `uefi` 0.37's `ModeInfo::pixel_format()` is a Rust enum conversion that
+/// panics (`invalid pixel format`) when firmware supplies an out-of-range
+/// discriminant. The bootloader reads the raw u32 from the GOP mode structure
+/// and classifies it here instead, so corrupt/unknown firmware data becomes
+/// [`GopPixelFormat::Unsupported`] and is rejected without panicking.
+pub fn gop_pixel_format_from_raw(raw: u32) -> GopPixelFormat {
+    match raw {
+        GOP_PIXEL_FORMAT_RGB => GopPixelFormat::Rgb,
+        GOP_PIXEL_FORMAT_BGR => GopPixelFormat::Bgr,
+        GOP_PIXEL_FORMAT_BITMASK => GopPixelFormat::Bitmask,
+        GOP_PIXEL_FORMAT_BLT_ONLY => GopPixelFormat::BltOnly,
+        _ => GopPixelFormat::Unsupported,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FramebufferError {
     UnsupportedFormat,
@@ -297,6 +368,7 @@ pub enum FramebufferError {
     ZeroDimension,
     StrideTooSmall,
     SizeOverflow,
+    AddressOverflow,
     NullBase,
     BufferTooSmall { needed: usize, available: usize },
 }
@@ -360,6 +432,15 @@ pub fn validate_gop_mode(
     if stride < width {
         return Err(FramebufferError::StrideTooSmall);
     }
+    // Check both the visible pixels and the full stride row count so neither
+    // width * height * 4 nor stride * height * 4 can overflow.
+    if width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .is_none()
+    {
+        return Err(FramebufferError::SizeOverflow);
+    }
     let needed_bytes = match stride
         .checked_mul(height)
         .and_then(|pixels| pixels.checked_mul(4))
@@ -377,6 +458,9 @@ pub fn validate_gop_mode(
 }
 
 /// Validate the frame buffer base/size for a previously validated mode.
+///
+/// Rejects a null base, a buffer smaller than the validated mode and any
+/// address arithmetic overflow (`base + needed_bytes` or `base + capacity`).
 pub fn validate_gop_buffer(
     base_address: u64,
     capacity: usize,
@@ -385,11 +469,20 @@ pub fn validate_gop_buffer(
     if base_address == 0 {
         return Err(FramebufferError::NullBase);
     }
+    let needed_u64 =
+        u64::try_from(mode.needed_bytes).map_err(|_| FramebufferError::SizeOverflow)?;
+    if base_address.checked_add(needed_u64).is_none() {
+        return Err(FramebufferError::AddressOverflow);
+    }
     if capacity < mode.needed_bytes {
         return Err(FramebufferError::BufferTooSmall {
             needed: mode.needed_bytes,
             available: capacity,
         });
+    }
+    let capacity_u64 = u64::try_from(capacity).map_err(|_| FramebufferError::SizeOverflow)?;
+    if base_address.checked_add(capacity_u64).is_none() {
+        return Err(FramebufferError::AddressOverflow);
     }
     Ok(())
 }
@@ -466,12 +559,34 @@ const _: () = {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkerError {
     InvalidElf,
+    UnsupportedClass { found: u8 },
+    UnsupportedData { found: u8 },
+    UnsupportedMachine { found: u16 },
+    InvalidProgramHeaderTable,
+    InvalidProgramHeaderSize { found: u16 },
+    SegmentOutOfBounds { index: usize },
+    SegmentOverflow { index: usize },
+    SegmentMisaligned { index: usize },
+    EntryOutOfBounds,
     MissingMarker,
     InvalidMarkerSize { found: usize },
     BadMagic,
     UnsupportedAbiVersion { found: u32, expected: u32 },
     UnexpectedStructSize { found: u32, expected: u32 },
 }
+
+/// ELF header constants used to validate the kernel image architecture and
+/// program headers before loading it.
+pub const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
+pub const ELF_CLASS_64: u8 = 2;
+pub const ELF_DATA_LSB: u8 = 1;
+pub const ELF_MACHINE_X86_64: u16 = 0x3e;
+/// `size_of::<Elf64_Ehdr>()`.
+pub const ELF64_EHDR_SIZE: usize = 64;
+/// `size_of::<Elf64_Phdr>()`.
+pub const ELF64_PHDR_SIZE: usize = 56;
+/// ELF program header type for loadable segments.
+pub const PT_LOAD: u32 = 1;
 
 fn read_u16_le(data: &[u8], off: usize) -> Option<u16> {
     let end = off.checked_add(2)?;
@@ -489,6 +604,225 @@ fn read_u64_le(data: &[u8], off: usize) -> Option<u64> {
     let end = off.checked_add(8)?;
     let bytes: [u8; 8] = data.get(off..end)?.try_into().ok()?;
     Some(u64::from_le_bytes(bytes))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ElfHeaderInfo {
+    entry: u64,
+    ph_offset: u64,
+    ph_entry_size: u16,
+    ph_count: u16,
+    sh_offset: u64,
+    sh_entry_size: u16,
+    sh_count: u16,
+    sh_str_index: u16,
+}
+
+fn parse_elf_header(elf: &[u8]) -> Result<ElfHeaderInfo, MarkerError> {
+    if elf.len() < ELF64_EHDR_SIZE || elf.get(0..4) != Some(&ELF_MAGIC[..]) {
+        return Err(MarkerError::InvalidElf);
+    }
+    let class = *elf.get(4).ok_or(MarkerError::InvalidElf)?;
+    if class != ELF_CLASS_64 {
+        return Err(MarkerError::UnsupportedClass { found: class });
+    }
+    let data = *elf.get(5).ok_or(MarkerError::InvalidElf)?;
+    if data != ELF_DATA_LSB {
+        return Err(MarkerError::UnsupportedData { found: data });
+    }
+    let machine = read_u16_le(elf, 18).ok_or(MarkerError::InvalidElf)?;
+    if machine != ELF_MACHINE_X86_64 {
+        return Err(MarkerError::UnsupportedMachine { found: machine });
+    }
+    Ok(ElfHeaderInfo {
+        entry: read_u64_le(elf, 24).ok_or(MarkerError::InvalidElf)?,
+        ph_offset: read_u64_le(elf, 32).ok_or(MarkerError::InvalidElf)?,
+        sh_offset: read_u64_le(elf, 40).ok_or(MarkerError::InvalidElf)?,
+        ph_entry_size: read_u16_le(elf, 54).ok_or(MarkerError::InvalidElf)?,
+        ph_count: read_u16_le(elf, 56).ok_or(MarkerError::InvalidElf)?,
+        sh_entry_size: read_u16_le(elf, 58).ok_or(MarkerError::InvalidElf)?,
+        sh_count: read_u16_le(elf, 60).ok_or(MarkerError::InvalidElf)?,
+        sh_str_index: read_u16_le(elf, 62).ok_or(MarkerError::InvalidElf)?,
+    })
+}
+
+/// One validated `PT_LOAD` segment of a [`KernelElf`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElfLoadSegment {
+    pub vaddr: u64,
+    pub paddr: u64,
+    pub memsz: u64,
+    pub offset: u64,
+    pub filesz: u64,
+    pub flags: u32,
+}
+
+fn read_load_segment(
+    data: &[u8],
+    ph_offset: usize,
+    ph_size: usize,
+    index: usize,
+) -> Result<Option<ElfLoadSegment>, MarkerError> {
+    let header_off = index
+        .checked_mul(ph_size)
+        .and_then(|off| ph_offset.checked_add(off))
+        .ok_or(MarkerError::InvalidProgramHeaderTable)?;
+    let header_end = header_off
+        .checked_add(ELF64_PHDR_SIZE)
+        .ok_or(MarkerError::InvalidProgramHeaderTable)?;
+    let ph = data
+        .get(header_off..header_end)
+        .ok_or(MarkerError::InvalidProgramHeaderTable)?;
+    let p_type = read_u32_le(ph, 0).ok_or(MarkerError::InvalidProgramHeaderTable)?;
+    if p_type != PT_LOAD {
+        return Ok(None);
+    }
+    let flags = read_u32_le(ph, 4).ok_or(MarkerError::InvalidProgramHeaderTable)?;
+    let offset = read_u64_le(ph, 8).ok_or(MarkerError::InvalidProgramHeaderTable)?;
+    let vaddr = read_u64_le(ph, 16).ok_or(MarkerError::InvalidProgramHeaderTable)?;
+    let paddr = read_u64_le(ph, 24).ok_or(MarkerError::InvalidProgramHeaderTable)?;
+    let filesz = read_u64_le(ph, 32).ok_or(MarkerError::InvalidProgramHeaderTable)?;
+    let memsz = read_u64_le(ph, 40).ok_or(MarkerError::InvalidProgramHeaderTable)?;
+    let align = read_u64_le(ph, 48).ok_or(MarkerError::InvalidProgramHeaderTable)?;
+
+    if filesz > memsz {
+        return Err(MarkerError::SegmentOutOfBounds { index });
+    }
+    let file_end = offset
+        .checked_add(filesz)
+        .ok_or(MarkerError::SegmentOverflow { index })?;
+    let data_len = u64::try_from(data.len()).map_err(|_| MarkerError::InvalidElf)?;
+    if file_end > data_len {
+        return Err(MarkerError::SegmentOutOfBounds { index });
+    }
+    if vaddr.checked_add(memsz).is_none() {
+        return Err(MarkerError::SegmentOverflow { index });
+    }
+    if align > 1 {
+        if !align.is_power_of_two() {
+            return Err(MarkerError::SegmentMisaligned { index });
+        }
+        if vaddr % align != offset % align {
+            return Err(MarkerError::SegmentMisaligned { index });
+        }
+    }
+    Ok(Some(ElfLoadSegment {
+        vaddr,
+        paddr,
+        memsz,
+        offset,
+        filesz,
+        flags,
+    }))
+}
+
+/// Validated ELF64 x86_64 kernel image view.
+///
+/// Construction verifies the ELF magic, 64-bit little-endian encoding,
+/// `e_machine == EM_X86_64`, program header table bounds/entry size, every
+/// `PT_LOAD` segment (`filesz <= memsz`, file bounds, address overflow and
+/// alignment congruence) and that the entry point lies within a `PT_LOAD`
+/// segment.
+#[derive(Clone, Copy, Debug)]
+pub struct KernelElf<'a> {
+    data: &'a [u8],
+    entry: u64,
+    ph_offset: usize,
+    ph_size: usize,
+    ph_count: usize,
+}
+
+impl<'a> KernelElf<'a> {
+    /// Parse and validate a kernel ELF64 x86_64 image.
+    pub fn parse(data: &'a [u8]) -> Result<Self, MarkerError> {
+        let header = parse_elf_header(data)?;
+        if header.ph_count == 0 {
+            return Err(MarkerError::InvalidProgramHeaderTable);
+        }
+        let ph_size = header.ph_entry_size as usize;
+        if ph_size < ELF64_PHDR_SIZE {
+            return Err(MarkerError::InvalidProgramHeaderSize {
+                found: header.ph_entry_size,
+            });
+        }
+        let ph_offset = usize::try_from(header.ph_offset)
+            .map_err(|_| MarkerError::InvalidProgramHeaderTable)?;
+        let table_size = (header.ph_count as usize)
+            .checked_mul(ph_size)
+            .ok_or(MarkerError::InvalidProgramHeaderTable)?;
+        let table_end = ph_offset
+            .checked_add(table_size)
+            .ok_or(MarkerError::InvalidProgramHeaderTable)?;
+        if table_end > data.len() {
+            return Err(MarkerError::InvalidProgramHeaderTable);
+        }
+        let ph_count = header.ph_count as usize;
+        let mut entry_in_load = false;
+        for index in 0..ph_count {
+            if let Some(segment) = read_load_segment(data, ph_offset, ph_size, index)? {
+                let end = segment
+                    .vaddr
+                    .checked_add(segment.memsz)
+                    .ok_or(MarkerError::SegmentOverflow { index })?;
+                if header.entry >= segment.vaddr && header.entry < end {
+                    entry_in_load = true;
+                }
+            }
+        }
+        if !entry_in_load {
+            return Err(MarkerError::EntryOutOfBounds);
+        }
+        Ok(Self {
+            data,
+            entry: header.entry,
+            ph_offset,
+            ph_size,
+            ph_count,
+        })
+    }
+
+    /// Validated ELF entry point.
+    pub const fn entry(&self) -> u64 {
+        self.entry
+    }
+
+    /// Iterate over the validated `PT_LOAD` segments.
+    pub fn pt_load_segments(&self) -> KernelElfSegments<'a> {
+        KernelElfSegments {
+            data: self.data,
+            ph_offset: self.ph_offset,
+            ph_size: self.ph_size,
+            next_index: 0,
+            count: self.ph_count,
+        }
+    }
+}
+
+/// Iterator over the validated `PT_LOAD` segments of a [`KernelElf`].
+#[derive(Clone, Copy, Debug)]
+pub struct KernelElfSegments<'a> {
+    data: &'a [u8],
+    ph_offset: usize,
+    ph_size: usize,
+    next_index: usize,
+    count: usize,
+}
+
+impl Iterator for KernelElfSegments<'_> {
+    type Item = ElfLoadSegment;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.next_index < self.count {
+            let index = self.next_index;
+            self.next_index += 1;
+            if let Ok(Some(segment)) =
+                read_load_segment(self.data, self.ph_offset, self.ph_size, index)
+            {
+                return Some(segment);
+            }
+        }
+        None
+    }
 }
 
 fn section_bytes<'a>(
@@ -510,22 +844,36 @@ fn section_bytes<'a>(
 
 /// Parse the ELF64 section header table and validate the `.neodos.boot`
 /// section marker required from every kernel image.
+///
+/// Also validates the ELF64 class/data/x86_64 machine before touching the
+/// section table, rejecting wrong-architecture or truncated images.
 pub fn validate_kernel_elf_marker(elf: &[u8]) -> Result<BootAbiMarker, MarkerError> {
-    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
+    let header = parse_elf_header(elf)?;
+    let shoff = header.sh_offset;
+    let shentsize = header.sh_entry_size as usize;
+    let shnum = header.sh_count as usize;
+    let shstrndx = header.sh_str_index as usize;
+    if shentsize < 64 || shnum == 0 || shstrndx == 0 || shstrndx >= shnum {
         return Err(MarkerError::InvalidElf);
     }
-    let shoff = read_u64_le(elf, 40).ok_or(MarkerError::InvalidElf)?;
-    let shentsize = read_u16_le(elf, 58).ok_or(MarkerError::InvalidElf)? as usize;
-    let shnum = read_u16_le(elf, 60).ok_or(MarkerError::InvalidElf)? as usize;
-    let shstrndx = read_u16_le(elf, 62).ok_or(MarkerError::InvalidElf)? as usize;
-    if shentsize < 64 || shnum == 0 || shstrndx >= shnum {
+    let shoff_usize = usize::try_from(shoff).map_err(|_| MarkerError::InvalidElf)?;
+    let table_size = shnum
+        .checked_mul(shentsize)
+        .ok_or(MarkerError::InvalidElf)?;
+    let table_end = shoff_usize
+        .checked_add(table_size)
+        .ok_or(MarkerError::InvalidElf)?;
+    if table_end > elf.len() {
         return Err(MarkerError::InvalidElf);
     }
     let strtab = section_bytes(elf, shoff, shentsize, shstrndx).ok_or(MarkerError::InvalidElf)?;
     for index in 0..shnum {
-        let header_off = usize::try_from(shoff)
-            .ok()
-            .and_then(|base| base.checked_add(index.checked_mul(shentsize)?))
+        let header_off = shoff_usize
+            .checked_add(
+                index
+                    .checked_mul(shentsize)
+                    .ok_or(MarkerError::InvalidElf)?,
+            )
             .ok_or(MarkerError::InvalidElf)?;
         let header_end = header_off.checked_add(64).ok_or(MarkerError::InvalidElf)?;
         let header = elf
@@ -807,6 +1155,61 @@ mod tests {
     }
 
     #[test]
+    fn boot_ptr_rejects_misaligned_pointer_with_distinct_error() {
+        #[repr(align(16))]
+        struct AlignedBuffer([u8; 256]);
+        let info = valid_boot_info();
+        let mut buffer = AlignedBuffer([0u8; 256]);
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                &info as *const BootInfo as *const u8,
+                buffer.0.as_mut_ptr().add(4),
+                size_of::<BootInfo>(),
+            );
+            let misaligned = buffer.0.as_ptr().add(4) as *const BootInfo;
+            assert!(!misaligned.is_aligned());
+            let err = validate_boot_ptr(misaligned).unwrap_err();
+            assert!(matches!(err, BootAbiError::MisalignedPointer { .. }));
+            assert_eq!(err.led_pattern(), 0b100);
+            assert_ne!(err.led_pattern(), BootAbiError::NullPointer.led_pattern());
+            assert_ne!(
+                err.led_pattern(),
+                BootAbiError::BadMagic { found: 0 }.led_pattern()
+            );
+        }
+    }
+
+    #[test]
+    fn boot_header_bytes_rejects_truncated_and_incompatible() {
+        assert!(matches!(
+            validate_boot_header_bytes(&[]),
+            Err(BootAbiError::TruncatedHeader {
+                found: 0,
+                expected: 16
+            })
+        ));
+        let valid = BootHeader::current(0x3900);
+        let mut bytes = [0u8; 16];
+        bytes[0..4].copy_from_slice(&valid.magic.to_le_bytes());
+        bytes[4..8].copy_from_slice(&valid.abi_version.to_le_bytes());
+        bytes[8..12].copy_from_slice(&valid.struct_size.to_le_bytes());
+        bytes[12..16].copy_from_slice(&valid.release_version.to_le_bytes());
+        for len in 0..16 {
+            assert!(matches!(
+                validate_boot_header_bytes(&bytes[..len]),
+                Err(BootAbiError::TruncatedHeader { .. })
+            ));
+        }
+        assert_eq!(validate_boot_header_bytes(&bytes), Ok(valid));
+        // Truncated/incompatible struct_size in a full header.
+        bytes[8..12].copy_from_slice(&104u32.to_le_bytes());
+        assert!(matches!(
+            validate_boot_header_bytes(&bytes),
+            Err(BootAbiError::UnexpectedStructSize { found: 104, .. })
+        ));
+    }
+
+    #[test]
     fn framebuffer_validation_accepts_rgb_and_bgr() {
         for (fmt, code) in [
             (GopPixelFormat::Rgb, FB_FORMAT_RGB),
@@ -840,6 +1243,22 @@ mod tests {
     }
 
     #[test]
+    fn raw_gop_pixel_format_classification_never_panics() {
+        assert_eq!(gop_pixel_format_from_raw(0), GopPixelFormat::Rgb);
+        assert_eq!(gop_pixel_format_from_raw(1), GopPixelFormat::Bgr);
+        assert_eq!(gop_pixel_format_from_raw(2), GopPixelFormat::Bitmask);
+        assert_eq!(gop_pixel_format_from_raw(3), GopPixelFormat::BltOnly);
+        for raw in [4u32, 5, 0xDEAD_BEEF, u32::MAX] {
+            let fmt = gop_pixel_format_from_raw(raw);
+            assert_eq!(fmt, GopPixelFormat::Unsupported);
+            assert_eq!(
+                validate_gop_mode(800, 600, 800, fmt),
+                Err(FramebufferError::UnsupportedFormat)
+            );
+        }
+    }
+
+    #[test]
     fn framebuffer_validation_rejects_bad_geometry_and_overflow() {
         assert_eq!(
             validate_gop_mode(0, 600, 800, GopPixelFormat::Rgb),
@@ -861,6 +1280,16 @@ mod tests {
             validate_gop_mode(1 << 32, 1 << 32, 1 << 32, GopPixelFormat::Rgb),
             Err(FramebufferError::SizeOverflow)
         );
+        // Stride * height fits but stride * height * 4 overflows.
+        assert_eq!(
+            validate_gop_mode(4, 1 << 62, 4, GopPixelFormat::Rgb),
+            Err(FramebufferError::SizeOverflow)
+        );
+        // Width * height matches stride; either way overflow is rejected.
+        assert_eq!(
+            validate_gop_mode(usize::MAX / 4 + 1, 1, usize::MAX, GopPixelFormat::Rgb),
+            Err(FramebufferError::SizeOverflow)
+        );
     }
 
     #[test]
@@ -878,6 +1307,26 @@ mod tests {
             })
         );
         assert_eq!(validate_gop_buffer(0x1000, 64, mode), Ok(()));
+    }
+
+    #[test]
+    fn framebuffer_validation_rejects_address_overflow() {
+        let mode = validate_gop_mode(8, 2, 8, GopPixelFormat::Rgb).unwrap();
+        assert_eq!(mode.needed_bytes, 64);
+        assert_eq!(
+            validate_gop_buffer(u64::MAX - 63, 64, mode),
+            Err(FramebufferError::AddressOverflow)
+        );
+        assert_eq!(
+            validate_gop_buffer(u64::MAX - 64, usize::MAX, mode),
+            Err(FramebufferError::AddressOverflow)
+        );
+        assert_eq!(validate_gop_buffer(u64::MAX - 64, 64, mode), Ok(()));
+
+        let mut fb = mode.framebuffer_info(u64::MAX - 63, 64);
+        assert!(!fb.is_valid());
+        fb.base_address = u64::MAX - 64;
+        assert!(fb.is_valid());
     }
 
     #[test]
@@ -923,9 +1372,14 @@ mod tests {
         fb.size = usize::MAX;
         fb.format = 2;
         assert!(!fb.is_valid());
+        fb.size = 64;
         fb.format = FB_FORMAT_RGB;
         assert!(fb.is_valid());
         fb.stride = usize::MAX;
+        assert!(!fb.is_valid());
+        // Base + size overflow invalidates the framebuffer even if geometry fits.
+        fb.stride = fb.width;
+        fb.base_address = u64::MAX - 2;
         assert!(!fb.is_valid());
     }
 
@@ -945,10 +1399,15 @@ mod tests {
         let data_off = (strtab_off + shstrtab.len() + 15) & !15;
         let total = data_off + section_data.len();
         let mut elf = std::vec![0u8; total];
-        elf[0..4].copy_from_slice(b"\x7fELF");
-        elf[4] = 2; // ELFCLASS64
-        elf[5] = 1; // ELFDATA2LSB
+        elf[0..4].copy_from_slice(&ELF_MAGIC);
+        elf[4] = ELF_CLASS_64;
+        elf[5] = ELF_DATA_LSB;
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&ELF_MACHINE_X86_64.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
         elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
         elf[58..60].copy_from_slice(&(shentsize as u16).to_le_bytes());
         elf[60..62].copy_from_slice(&(shnum as u16).to_le_bytes());
         elf[62..64].copy_from_slice(&1u16.to_le_bytes());
@@ -1019,6 +1478,235 @@ mod tests {
         assert_eq!(
             validate_kernel_elf_marker(&[0u8; 64]),
             Err(MarkerError::InvalidElf)
+        );
+    }
+
+    #[test]
+    fn elf_marker_validation_rejects_wrong_arch_and_bad_section_tables() {
+        let valid = build_elf_with_section(".neodos.boot", &marker_bytes(KERNEL_BOOT_MARKER));
+        let mut elf = valid.clone();
+        elf[18..20].copy_from_slice(&0x28u16.to_le_bytes()); // EM_ARM
+        assert_eq!(
+            validate_kernel_elf_marker(&elf),
+            Err(MarkerError::UnsupportedMachine { found: 0x28 })
+        );
+        let mut elf = valid.clone();
+        elf[4] = 1; // ELFCLASS32
+        assert_eq!(
+            validate_kernel_elf_marker(&elf),
+            Err(MarkerError::UnsupportedClass { found: 1 })
+        );
+        let mut elf = valid.clone();
+        elf[5] = 2; // ELFDATA2MSB
+        assert_eq!(
+            validate_kernel_elf_marker(&elf),
+            Err(MarkerError::UnsupportedData { found: 2 })
+        );
+        for len in [0usize, 4, 15, 63] {
+            assert_eq!(
+                validate_kernel_elf_marker(&valid[..len]),
+                Err(MarkerError::InvalidElf)
+            );
+        }
+        // Section header table pointer/size overflow or out-of-bounds.
+        let mut elf = valid.clone();
+        elf[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            validate_kernel_elf_marker(&elf),
+            Err(MarkerError::InvalidElf)
+        );
+        let mut elf = valid.clone();
+        elf[58..60].copy_from_slice(&0u16.to_le_bytes()); // shentsize < 64
+        assert_eq!(
+            validate_kernel_elf_marker(&elf),
+            Err(MarkerError::InvalidElf)
+        );
+        let mut elf = valid.clone();
+        elf[60..62].copy_from_slice(&u16::MAX.to_le_bytes()); // huge shnum
+        assert_eq!(
+            validate_kernel_elf_marker(&elf),
+            Err(MarkerError::InvalidElf)
+        );
+        let mut elf = valid.clone();
+        elf[62..64].copy_from_slice(&0u16.to_le_bytes()); // shstrndx = SHN_UNDEF
+        assert_eq!(
+            validate_kernel_elf_marker(&elf),
+            Err(MarkerError::InvalidElf)
+        );
+        let mut elf = valid;
+        elf[62..64].copy_from_slice(&3u16.to_le_bytes()); // >= shnum
+        assert_eq!(
+            validate_kernel_elf_marker(&elf),
+            Err(MarkerError::InvalidElf)
+        );
+    }
+
+    fn build_valid_kernel_elf() -> std::vec::Vec<u8> {
+        // ELF64 little-endian x86_64 with one PT_LOAD at 0x4000000.
+        let phoff = 64usize;
+        let phentsize = 56usize;
+        let phnum = 1usize;
+        let data_off = 0x1000usize;
+        let filesz = 32usize;
+        let memsz = 64usize;
+        let mut elf = std::vec![0u8; data_off + filesz];
+        elf[0..4].copy_from_slice(&ELF_MAGIC);
+        elf[4] = ELF_CLASS_64;
+        elf[5] = ELF_DATA_LSB;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&ELF_MACHINE_X86_64.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x400_0000u64.to_le_bytes()); // entry
+        elf[32..40].copy_from_slice(&(phoff as u64).to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&(phentsize as u16).to_le_bytes());
+        elf[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+        let ph = phoff;
+        elf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        elf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // R+X
+        elf[ph + 8..ph + 16].copy_from_slice(&(data_off as u64).to_le_bytes());
+        elf[ph + 16..ph + 24].copy_from_slice(&0x400_0000u64.to_le_bytes());
+        elf[ph + 24..ph + 32].copy_from_slice(&0x400_0000u64.to_le_bytes());
+        elf[ph + 32..ph + 40].copy_from_slice(&(filesz as u64).to_le_bytes());
+        elf[ph + 40..ph + 48].copy_from_slice(&(memsz as u64).to_le_bytes());
+        elf[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf
+    }
+
+    #[test]
+    fn kernel_elf_parser_accepts_valid_image() {
+        let elf = build_valid_kernel_elf();
+        let parsed = KernelElf::parse(&elf).unwrap();
+        assert_eq!(parsed.entry(), 0x400_0000);
+        let segments: std::vec::Vec<_> = parsed.pt_load_segments().collect();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].vaddr, 0x400_0000);
+        assert_eq!(segments[0].memsz, 64);
+        assert_eq!(segments[0].filesz, 32);
+        assert_eq!(segments[0].offset, 0x1000);
+        assert_eq!(segments[0].flags, 5);
+    }
+
+    #[test]
+    fn kernel_elf_parser_rejects_malformed_headers_and_wrong_arch() {
+        let valid = build_valid_kernel_elf();
+        for len in [0usize, 4, 63] {
+            assert_eq!(
+                KernelElf::parse(&valid[..len]).err(),
+                Some(MarkerError::InvalidElf)
+            );
+        }
+        let mut elf = valid.clone();
+        elf[0] = 0;
+        assert_eq!(KernelElf::parse(&elf).err(), Some(MarkerError::InvalidElf));
+        let mut elf = valid.clone();
+        elf[4] = 1;
+        assert_eq!(
+            KernelElf::parse(&elf).err(),
+            Some(MarkerError::UnsupportedClass { found: 1 })
+        );
+        let mut elf = valid.clone();
+        elf[5] = 2;
+        assert_eq!(
+            KernelElf::parse(&elf).err(),
+            Some(MarkerError::UnsupportedData { found: 2 })
+        );
+        let mut elf = valid.clone();
+        elf[18..20].copy_from_slice(&0x3eu16.swap_bytes().to_le_bytes());
+        assert_eq!(
+            KernelElf::parse(&elf).err(),
+            Some(MarkerError::UnsupportedMachine { found: 0x3e00 })
+        );
+        // Truncated program header table.
+        let mut elf = valid.clone();
+        elf[54..56].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            KernelElf::parse(&elf).err(),
+            Some(MarkerError::InvalidProgramHeaderSize { found: 0 })
+        );
+        let mut elf = valid.clone();
+        elf[56..58].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            KernelElf::parse(&elf).err(),
+            Some(MarkerError::InvalidProgramHeaderTable)
+        );
+        let mut elf = valid.clone();
+        elf[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            KernelElf::parse(&elf).err(),
+            Some(MarkerError::InvalidProgramHeaderTable)
+        );
+        let mut elf = valid.clone();
+        elf[56..58].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(
+            KernelElf::parse(&elf).err(),
+            Some(MarkerError::InvalidProgramHeaderTable)
+        );
+    }
+
+    #[test]
+    fn kernel_elf_parser_rejects_out_of_bounds_segments_and_entry() {
+        let valid = build_valid_kernel_elf();
+        let ph = 64usize;
+        // p_offset + p_filesz past EOF.
+        let mut elf = valid.clone();
+        elf[ph + 8..ph + 16].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert!(matches!(
+            KernelElf::parse(&elf),
+            Err(MarkerError::SegmentOutOfBounds { index: 0 })
+        ));
+        // p_offset + p_filesz overflow.
+        let mut elf = valid.clone();
+        elf[ph + 8..ph + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        elf[ph + 32..ph + 40].copy_from_slice(&1u64.to_le_bytes());
+        assert!(matches!(
+            KernelElf::parse(&elf),
+            Err(MarkerError::SegmentOverflow { index: 0 })
+        ));
+        // p_filesz > p_memsz.
+        let mut elf = valid.clone();
+        elf[ph + 32..ph + 40].copy_from_slice(&65u64.to_le_bytes());
+        assert!(matches!(
+            KernelElf::parse(&elf),
+            Err(MarkerError::SegmentOutOfBounds { index: 0 })
+        ));
+        // p_vaddr + p_memsz overflow.
+        let mut elf = valid.clone();
+        elf[ph + 16..ph + 24].copy_from_slice(&u64::MAX.to_le_bytes());
+        elf[ph + 32..ph + 40].copy_from_slice(&1u64.to_le_bytes());
+        elf[ph + 40..ph + 48].copy_from_slice(&2u64.to_le_bytes());
+        assert!(matches!(
+            KernelElf::parse(&elf),
+            Err(MarkerError::SegmentOverflow { index: 0 })
+        ));
+        // Non power-of-two alignment.
+        let mut elf = valid.clone();
+        elf[ph + 48..ph + 56].copy_from_slice(&3u64.to_le_bytes());
+        assert!(matches!(
+            KernelElf::parse(&elf),
+            Err(MarkerError::SegmentMisaligned { index: 0 })
+        ));
+        // vaddr/offset congruence mismatch.
+        let mut elf = valid.clone();
+        elf[ph + 8..ph + 16].copy_from_slice(&0x101u64.to_le_bytes());
+        assert!(matches!(
+            KernelElf::parse(&elf),
+            Err(MarkerError::SegmentMisaligned { index: 0 })
+        ));
+        // Entry outside PT_LOAD.
+        let mut elf = valid.clone();
+        elf[24..32].copy_from_slice(&0x400_1000u64.to_le_bytes());
+        assert_eq!(
+            KernelElf::parse(&elf).err(),
+            Some(MarkerError::EntryOutOfBounds)
+        );
+        // Entry exactly at segment end is out of bounds.
+        let mut elf = valid.clone();
+        elf[24..32].copy_from_slice(&(0x400_0000u64 + 64).to_le_bytes());
+        assert_eq!(
+            KernelElf::parse(&elf).err(),
+            Some(MarkerError::EntryOutOfBounds)
         );
     }
 

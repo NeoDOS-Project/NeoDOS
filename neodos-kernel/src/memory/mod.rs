@@ -296,11 +296,23 @@ pub fn init(boot_info: &crate::BootInfo) {
     let mut free_regions: [Option<(u64, u64)>; 64] = [None; 64];
     let mut free_count = 0usize;
 
-    let mmap_addr = boot_info.memory_map_addr as usize;
-    let mmap_size = boot_info.memory_map_size as usize;
-    let desc_size = boot_info.memory_map_desc_size as usize;
+    let (Ok(mmap_addr), Ok(mmap_size), Ok(desc_size)) = (
+        usize::try_from(boot_info.memory_map_addr),
+        usize::try_from(boot_info.memory_map_size),
+        usize::try_from(boot_info.memory_map_desc_size),
+    ) else {
+        return;
+    };
 
-    if desc_size < size_of::<MemoryDescriptorV1>() || desc_size == 0 || mmap_size == 0 {
+    if mmap_addr == 0
+        || desc_size < size_of::<MemoryDescriptorV1>()
+        || desc_size == 0
+        || mmap_size == 0
+        || boot_info
+            .memory_map_addr
+            .checked_add(boot_info.memory_map_size)
+            .is_none()
+    {
         return;
     }
 
@@ -333,12 +345,19 @@ pub fn init(boot_info: &crate::BootInfo) {
         }
     }
 
+    let fb_reserved = if boot_info.fb_info.is_valid() {
+        let base = boot_info.fb_info.base_address;
+        (base, base.saturating_add(boot_info.fb_info.size as u64))
+    } else {
+        // Invalid/missing framebuffer: reserve nothing (the (0, 0) empty range
+        // is a no-op in the segment subtraction below).
+        (0, 0)
+    };
     let reserved: &[(u64, u64)] = &[
         (0, 0x10_0000),
         (unsafe { &__kernel_start as *const u8 as u64 },
          unsafe { &__kernel_end as *const u8 as u64 }),
-        (boot_info.fb_info.base_address,
-         boot_info.fb_info.base_address.saturating_add(boot_info.fb_info.size as u64)),
+        fb_reserved,
     ];
 
     let mut clean_segments: [(u64, u64); 64] = [(0, 0); 64];
