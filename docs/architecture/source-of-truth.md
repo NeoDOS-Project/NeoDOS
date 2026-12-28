@@ -219,20 +219,23 @@ and inherited child tokens can never revalidate across session-id reuse.
 Legacy unbound SYSTEM/session 0 and session 1 tokens remain valid; all real
 sessions require `id >= 2` and an active matching generation.
 
-**INV-23. TIMER EXPIRATION USES A CONSUMABLE SIGNAL.**
+**INV-23. TIMER EXPIRATION USES A CONSUMABLE SIGNAL AND MONOTONIC DEADLINES.**
 Timer expiry publishes a pending signal under `TIMER_MANAGER`; `ObWait(Timer)`
 performs consume-or-block atomically under `SCHEDULER -> TIMER_MANAGER` (with
 in-waiter deadline arming), and the timer IRQ uses non-blocking `try_lock` and
-retries on the next tick when contended. Restart/cancel clear stale pending
-signals, public timer ids never alias reused slots, and multiple waiters wake
-one consumable signal at a time.
+catches up from absolute monotonic deadlines on the next tick when contended
+(no per-tick drift). `TimerCancel` acts only on Running timers and leaves an
+already-expired one-shot signal latched until Start/free; Start clears stale
+pending signals. Public timer ids never alias reused slots, and multiple
+waiters wake one consumable signal at a time.
 
 **INV-24. PAGE-TABLE FRAMES ARE OWNED AND NEVER RECLAIMED EARLY.**
 Page-table frames are allocated/freed by the VMM, registered in the lock-free
 page-table ownership bitmap for panic validation, and only freed after
 `PAGE_TABLE_LOCK` confirms the root is not installing or active; `install_root`
 is serialized with root destruction. Mapping/split rollbacks MUST validate the
-current entry before restoring, retry remote shootdown for rollback, and
+current entry (ignoring hardware Accessed/Dirty bits but rejecting concurrent
+mapping changes) before restoring, retry remote shootdown for rollback, and
 quarantine a table frame after an unconfirmed shootdown. Failed shoots never
 clobber concurrent PTE changes.
 
@@ -401,19 +404,24 @@ linker scripts keep R/RX/RW segments page-separated, and stack/TEB/heap/mmap/dat
 per-target `ack_seq`; a late ACK from an old generation never satisfies the new one), ACK per
 target CPU, and frames MUST NOT return to the buddy allocator until the shootdown succeeds. A
 timeout quarantines the frames for retry; the BSP idle loop retries quarantined shootdowns
-periodically. The shootdown wait re-enables interrupts when it was entered with IF=0 so
-concurrent shootdowns cannot deadlock on undelivered IPIs, and restores IF before returning.
-The VMM metadata locks (`ROOTS`, `PAGE_TABLE_LOCK`, `SPLIT_LOCK`, `PENDING_FREES`,
+periodically. The shootdown wait MUST preserve caller IF/IRQL (never force STI), service
+inbound shootdown slots inline when waiting with IF=0, and use explicit cancellation with
+bounded in-flight drain/poisoning rather than unbounded loops.
+The VMM metadata locks (`ROOTS`, `PAGE_TABLE_LOCK`, `PENDING_FREES`,
 `SECTION_MANAGER`, `FAULT_LOCK`) MUST be IRQ-safe (IF saved/restored on acquire/release) and
-MUST NOT be held across a shootdown wait. Root creation/destruction, explicit-root walks and
-kernel-PDE propagation MUST be serialized by `PAGE_TABLE_LOCK` (and the root registry lock);
-failed teardown MUST retain the EPROCESS and retry. Demand-paging population (heap, mmap,
-TEB, file-backed mmap) MUST re-check the existing PTE under `FAULT_LOCK` and revalidate the
-VMA/heap range after mapping so concurrent faults or munmap/brk cannot duplicate or leak a
-frame. Present->present kernel remaps and unmaps MUST propagate shootdown failure (roll back
-for `map_kernel_page`/`unmap_kernel_page`/`split_kernel_2mb_page`, quarantine frames for
-`release_owned_pages_in_root`), and local invalidation MUST only run when the target root is
-the active root.
+MUST NOT be held across a shootdown wait. `SPLIT_LOCK` serializes a split publication through
+its shootdown/rollback transaction, so waiters for `SPLIT_LOCK` MUST service inbound TLB
+shootdowns inline while spinning; no lock inversion may make a shooter wait on a CPU blocked
+on `SPLIT_LOCK`. LAPIC ICR programming MUST be serialized per CPU with bounded
+delivery-status waits and propagate send timeouts. Root creation/destruction, explicit-root
+walks and kernel-PDE propagation MUST be serialized by `PAGE_TABLE_LOCK` (and the root
+registry lock); failed teardown MUST retain the EPROCESS and retry. Demand-paging population
+(heap, mmap, TEB, file-backed mmap) MUST re-check the existing PTE under `FAULT_LOCK` and
+revalidate the VMA/heap range after mapping so concurrent faults or munmap/brk cannot
+duplicate or leak a frame. Present->present kernel remaps and unmaps MUST propagate
+shootdown failure (roll back for `map_kernel_page`/`unmap_kernel_page`/`split_kernel_2mb_page`,
+quarantine frames for `release_owned_pages_in_root`), and local invalidation MUST only run
+when the target root is the active root.
 **Rule 4.3.8**: NXL libraries map immutable pages shared read-only into each process root;
 writable segments (GOT, initialized data/BSS) are private initialized copies per process, and
 the dependency closure is mapped before returning exports. Kernel templates live supervisor-only
