@@ -262,15 +262,23 @@ pub fn register_tests() {
 
     // ── #998: GPF diagnostics must not leave IF enabled ──
     test_case!("gpf_diag_preserves_if", {
-        // The test harness runs every case under `without_interrupts`.
-        test_false!(crate::hal::x64::interrupts_enabled());
-        super::frame_dump();
-        super::netd_diag_dump();
-        super::final_iretq_dump();
-        super::gdt_dump();
-        super::timer_diag_dump();
-        super::diag::timer::timer_diag_dump_secondary();
-        test_false!(crate::hal::x64::interrupts_enabled());
+        let outer_if = crate::hal::x64::interrupts_enabled();
+        let (started_off, ended_off, inside_if_after) =
+            crate::hal::without_interrupts(|| {
+                let started_off = !crate::hal::x64::interrupts_enabled();
+                super::frame_dump();
+                super::netd_diag_dump();
+                super::final_iretq_dump();
+                super::gdt_dump();
+                super::timer_diag_dump();
+                super::diag::timer::timer_diag_dump_secondary();
+                (started_off, !crate::hal::x64::interrupts_enabled(),
+                 crate::hal::x64::interrupts_enabled())
+            });
+        test_true!(started_off);
+        test_true!(ended_off);
+        test_false!(inside_if_after);
+        test_eq!(crate::hal::x64::interrupts_enabled(), outer_if);
     });
 
     // ── #1000: a Ring-0 #GP is never dispatched as a user exception ──
