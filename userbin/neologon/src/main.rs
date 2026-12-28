@@ -215,7 +215,9 @@ pub extern "C" fn _start() -> ! {
     let command = if ti < ntok { Some(toks[ti]) } else { None };
 
     // Interactive logon screen is about to appear: dismiss the boot splash.
-    libneodos::console::dismiss_boot_splash();
+    if libneodos::console::try_dismiss_boot_splash().is_err() {
+        write_str(b"[neologon] WARNING: boot splash dismissal failed\r\n");
+    }
 
     write_str(b"\r\n");
     let banner = if mode_runas {

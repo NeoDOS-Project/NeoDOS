@@ -98,60 +98,210 @@ fn spawn_and_wait(path: &str, as_user: bool) -> Result<(), i64> {
 // - A spawned UI signals readiness by calling DismissBootSplash.
 // - NeoInit polls BootSplash with short bounded wait slices while the splash is
 //   active; it never delays a boot where the splash is inactive.
-// - If the UI exits before dismissing, NeoInit dismisses once so the console
-//   is visible for the respawn.
-// - If the UI never dismisses within the bounded deadline, NeoInit dismisses as
-//   a fallback but keeps supervising the live child until it exits.
+// - Query failure is NOT treated as successful handoff: unsupported, access
+//   denied and generic query errors are reported distinctly and supervision
+//   falls back to waiting for the child exit only.
+// - If the UI exits before dismissing, NeoInit attempts the dismissal and
+//   reports success/failure accurately.
+// - If the UI never dismisses within the bounded deadline, NeoInit retries the
+//   fallback dismissal at a bounded interval while continuing to supervise the
+//   live child (never kills it and never returns early while it is alive).
 const SHELL_SPLASH_SLICE_MS: u64 = 100;
 const SHELL_SPLASH_FALLBACK_MS: u64 = 8_000;
+const SHELL_SPLASH_RETRY_MS: u64 = 1_000;
 
 enum ShellError {
     Spawn(i64),
     Wait(i64),
 }
 
-/// Wait for the interactive shell, applying the readiness/splash fallback.
-fn supervise_shell(fd: u8) -> Result<(), i64> {
-    if libneodos::console::boot_splash_active() == Some(true) {
-        let mut waited = 0u64;
-        loop {
-            match libneodos::console::boot_splash_active() {
-                Some(true) => {}
-                _ => break, // dismissed or query unavailable: normal hand-off
-            }
-            if waited >= SHELL_SPLASH_FALLBACK_MS {
-                libneodos::console::dismiss_boot_splash();
-                write_str(b"[neoinit] shell did not dismiss boot splash; fallback dismiss\r\n");
-                break;
-            }
-            let slice = SHELL_SPLASH_SLICE_MS.min(SHELL_SPLASH_FALLBACK_MS - waited);
-            match syscall::sys_ob_wait_timeout(fd, slice) {
+enum ShellOutcome {
+    /// UI dismissed the splash itself before exiting.
+    Handoff,
+    /// Kernel reported no graphical splash (GOP unavailable/verbose/splash off).
+    NoGraphicalSplash,
+    /// Child exited while the splash was still active; fallback dismissal result.
+    EarlyExit { dismiss_err: Option<i64> },
+    /// Bounded deadline elapsed; NeoInit dismissed the splash, child later exited.
+    FallbackDismissed,
+    /// Deadline elapsed but every fallback dismissal attempt failed; child later
+    /// exited and the error is retained for reporting.
+    FallbackDismissFailed(i64),
+    /// Query class unsupported by the kernel (ENOSYS/EINVAL).
+    QueryUnsupported(i64),
+    /// Query denied (EACCES/EPERM), e.g. DACL/token/session policy.
+    QueryDenied(i64),
+    /// Any other open/query failure.
+    QueryFailed(i64),
+}
+
+struct ShellRun {
+    outcome: ShellOutcome,
+    elapsed_ms: u64,
+}
+
+/// Wait indefinitely for the child after readiness supervision has ended (or
+/// was unavailable). Never returns while the child is alive.
+fn wait_after_readiness(fd: u8, outcome: ShellOutcome) -> Result<ShellOutcome, i64> {
+    match syscall::sys_ob_wait_timeout(fd, 0) {
+        Ok(()) => Ok(outcome),
+        Err(e) => Err(e),
+    }
+}
+
+fn classify_query_error(e: i64) -> ShellOutcome {
+    if e == syscall::ENOSYS || e == syscall::EINVAL {
+        ShellOutcome::QueryUnsupported(e)
+    } else if e == syscall::EACCES || e == syscall::EPERM {
+        ShellOutcome::QueryDenied(e)
+    } else {
+        ShellOutcome::QueryFailed(e)
+    }
+}
+
+/// Readiness query failed: never treat that as a successful handoff and never
+/// silently switch to an infinite wait while the splash state is unknown.
+/// Retry fallback dismissal in bounded slices (so a UI that exits is still
+/// reaped immediately, and a live UI is never respawned over); if dismissal
+/// succeeds readiness is established by the kernel transition and we can wait
+/// for the child exit. The original query error is reported when the child
+/// eventually exits unless a dismissal later succeeded.
+fn supervise_query_failure(fd: u8, query_err: i64) -> Result<ShellOutcome, i64> {
+    let mut waited = 0u64;
+    let mut next_retry = 0u64;
+    loop {
+        if waited >= next_retry {
+            match libneodos::console::try_dismiss_boot_splash() {
                 Ok(()) => {
-                    // The shell exited before handing off the console.
-                    libneodos::console::dismiss_boot_splash();
-                    write_str(b"[neoinit] shell exited before dismissing boot splash\r\n");
-                    return Ok(());
+                    write_str(b"[neoinit] splash query unavailable; fallback dismiss ok\r\n");
+                    return wait_after_readiness(fd, ShellOutcome::FallbackDismissed);
                 }
-                Err(e) if e == syscall::ETIMEDOUT => {
-                    waited += slice;
-                }
-                Err(e) => {
-                    libneodos::console::dismiss_boot_splash();
-                    return Err(e);
+                Err(_) => {
+                    next_retry = waited.saturating_add(SHELL_SPLASH_RETRY_MS);
                 }
             }
         }
+        let slice = SHELL_SPLASH_SLICE_MS
+            .min(next_retry.saturating_sub(waited))
+            .max(1);
+        match syscall::sys_ob_wait_timeout(fd, slice) {
+            Ok(()) => return Ok(classify_query_error(query_err)),
+            Err(e) if e == syscall::ETIMEDOUT => {
+                waited = waited.saturating_add(slice);
+            }
+            Err(e) => {
+                let _ = libneodos::console::try_dismiss_boot_splash();
+                return Err(e);
+            }
+        }
     }
-    // Hand-off complete (or no splash): wait indefinitely for the child exit.
-    syscall::sys_ob_wait_timeout(fd, 0)
 }
 
-fn spawn_and_supervise_shell(path: &str, as_user: bool) -> Result<(), ShellError> {
+/// Wait for the interactive shell, applying the readiness/splash fallback.
+fn supervise_shell(fd: u8) -> Result<ShellOutcome, i64> {
+    let initial = match libneodos::console::boot_splash_active_checked() {
+        Ok(v) => v,
+        Err(e) => {
+            return supervise_query_failure(fd, e);
+        }
+    };
+    if !initial {
+        return wait_after_readiness(fd, ShellOutcome::NoGraphicalSplash);
+    }
+
+    let mut waited = 0u64;
+    let mut next_dismiss_try = SHELL_SPLASH_FALLBACK_MS;
+    let mut last_dismiss_err: Option<i64> = None;
+    loop {
+        match libneodos::console::boot_splash_active_checked() {
+            Ok(false) => {
+                let outcome = match last_dismiss_err {
+                    Some(e) => ShellOutcome::FallbackDismissFailed(e),
+                    None => ShellOutcome::Handoff,
+                };
+                return wait_after_readiness(fd, outcome);
+            }
+            Ok(true) => {}
+            Err(e) => {
+                return supervise_query_failure(fd, e);
+            }
+        }
+
+        if waited >= next_dismiss_try {
+            match libneodos::console::try_dismiss_boot_splash() {
+                Ok(()) => {
+                    write_str(b"[neoinit] shell readiness timeout; fallback dismiss ok\r\n");
+                    return wait_after_readiness(fd, ShellOutcome::FallbackDismissed);
+                }
+                Err(e) => {
+                    if last_dismiss_err.is_none() {
+                        write_str(b"[neoinit] splash fallback dismiss FAILED: errno ");
+                        write_errno(e);
+                        write_str(b"\r\n");
+                    }
+                    last_dismiss_err = Some(e);
+                    next_dismiss_try = waited.saturating_add(SHELL_SPLASH_RETRY_MS);
+                }
+            }
+        }
+
+        let target = if waited < SHELL_SPLASH_FALLBACK_MS {
+            SHELL_SPLASH_FALLBACK_MS
+        } else {
+            next_dismiss_try
+        };
+        let slice = SHELL_SPLASH_SLICE_MS
+            .min(target.saturating_sub(waited))
+            .max(1);
+        match syscall::sys_ob_wait_timeout(fd, slice) {
+            Ok(()) => {
+                // Child exited before readiness; attempt dismissal once and
+                // report the actual result to the caller.
+                let dismiss_err = match libneodos::console::try_dismiss_boot_splash() {
+                    Ok(()) => None,
+                    Err(e) => Some(e),
+                };
+                return Ok(ShellOutcome::EarlyExit { dismiss_err });
+            }
+            Err(e) if e == syscall::ETIMEDOUT => {
+                waited = waited.saturating_add(slice);
+            }
+            Err(e) => {
+                // Wait itself failed; attempt to reveal the console for the
+                // diagnostics and return the wait error so the supervisor can
+                // terminate/reap the child before respawning.
+                let _ = libneodos::console::try_dismiss_boot_splash();
+                return Err(e);
+            }
+        }
+    }
+}
+
+fn spawn_and_supervise_shell(path: &str, as_user: bool) -> Result<ShellRun, ShellError> {
     let fd = syscall::sys_ob_create(path, 1, None, child_attrs(as_user))
         .map_err(ShellError::Spawn)?;
-    let res = supervise_shell(fd).map_err(ShellError::Wait);
-    let _ = syscall::sys_close(fd);
-    res
+    let started = syscall::ob_uptime_ms().unwrap_or(0);
+    match supervise_shell(fd) {
+        Ok(outcome) => {
+            let elapsed_ms = syscall::ob_uptime_ms()
+                .unwrap_or(started)
+                .saturating_sub(started);
+            let _ = syscall::sys_close(fd);
+            Ok(ShellRun { outcome, elapsed_ms })
+        }
+        Err(e) => {
+            // Do not respawn while a previous instance may still be alive:
+            // terminate and reap it (bounded) before closing the handle.
+            let _ = syscall::sys_ob_set_info(
+                fd,
+                syscall::ObSetInfoClass::ProcessTerminate,
+                &[],
+            );
+            let _ = syscall::sys_ob_wait_timeout(fd, 2_000);
+            let _ = syscall::sys_close(fd);
+            Err(ShellError::Wait(e))
+        }
+    }
 }
 
 fn try_spawn_test_as(path: &str, tag: &str, as_user: bool) {
@@ -396,14 +546,55 @@ pub extern "C" fn _start() -> ! {
         if enable_vt != 0 {
             set_vt(0);
         }
-        let started = syscall::ob_uptime_ms().unwrap_or(0);
         match spawn_and_supervise_shell(ob_path, true) {
-            Ok(()) => {
-                let ran = syscall::ob_uptime_ms()
-                    .unwrap_or(started)
-                    .saturating_sub(started);
-                write_str(b"[neoinit] shell exited, respawning...\r\n");
-                if ran < SHORT_SESSION_MS {
+            Ok(run) => {
+                let ran = run.elapsed_ms;
+                let mut session_failure = false;
+                match run.outcome {
+                    ShellOutcome::Handoff => {
+                        write_str(b"[neoinit] shell exited after UI readiness; respawning...\r\n");
+                    }
+                    ShellOutcome::NoGraphicalSplash => {
+                        write_str(b"[neoinit] shell exited (no graphical splash); respawning...\r\n");
+                    }
+                    ShellOutcome::EarlyExit { dismiss_err: None } => {
+                        write_str(b"[neoinit] shell exited before readiness; fallback dismiss ok\r\n");
+                    }
+                    ShellOutcome::EarlyExit { dismiss_err: Some(e) } => {
+                        session_failure = true;
+                        write_str(b"[neoinit] shell exited before readiness; dismiss FAILED: errno ");
+                        write_errno(e);
+                        write_str(b"\r\n");
+                    }
+                    ShellOutcome::FallbackDismissed => {
+                        write_str(b"[neoinit] shell exited after timeout fallback dismiss\r\n");
+                    }
+                    ShellOutcome::FallbackDismissFailed(e) => {
+                        session_failure = true;
+                        write_str(b"[neoinit] shell exited; fallback dismiss FAILED: errno ");
+                        write_errno(e);
+                        write_str(b"\r\n");
+                    }
+                    ShellOutcome::QueryUnsupported(e) => {
+                        session_failure = true;
+                        write_str(b"[neoinit] splash query unsupported: errno ");
+                        write_errno(e);
+                        write_str(b"\r\n");
+                    }
+                    ShellOutcome::QueryDenied(e) => {
+                        session_failure = true;
+                        write_str(b"[neoinit] splash query access denied: errno ");
+                        write_errno(e);
+                        write_str(b"\r\n");
+                    }
+                    ShellOutcome::QueryFailed(e) => {
+                        session_failure = true;
+                        write_str(b"[neoinit] splash query FAILED: errno ");
+                        write_errno(e);
+                        write_str(b"\r\n");
+                    }
+                }
+                if ran < SHORT_SESSION_MS || session_failure {
                     if syscall::sys_sleep_ms(backoff).is_err() {
                         for _ in 0..1024 { syscall::sys_yield(); }
                     }
@@ -415,7 +606,11 @@ pub extern "C" fn _start() -> ! {
             Err(ShellError::Spawn(e)) => {
                 // No interactive UI will appear; reveal the console so the
                 // failure diagnostics are visible instead of a stuck splash.
-                libneodos::console::dismiss_boot_splash();
+                if let Err(de) = libneodos::console::try_dismiss_boot_splash() {
+                    write_str(b"[neoinit] spawn failure fallback dismiss FAILED: errno ");
+                    write_errno(de);
+                    write_str(b"\r\n");
+                }
                 write_str(b"[neoinit] spawn FAILED: errno ");
                 write_errno(e);
                 write_str(b"\r\n");
@@ -425,7 +620,11 @@ pub extern "C" fn _start() -> ! {
                 backoff = (backoff * 2).min(BACKOFF_MAX_MS);
             }
             Err(ShellError::Wait(e)) => {
-                libneodos::console::dismiss_boot_splash();
+                if let Err(de) = libneodos::console::try_dismiss_boot_splash() {
+                    write_str(b"[neoinit] wait failure fallback dismiss FAILED: errno ");
+                    write_errno(de);
+                    write_str(b"\r\n");
+                }
                 write_str(b"[neoinit] shell wait FAILED: errno ");
                 write_errno(e);
                 write_str(b"\r\n");

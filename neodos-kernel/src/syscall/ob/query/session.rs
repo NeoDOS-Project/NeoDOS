@@ -439,6 +439,17 @@ pub(super) fn dispatch(
             if obj.obj_type != crate::object::ObType::Key || obj.native_id != 11 {
                 return err_to_u64(SyscallError::Inval);
             }
+            // Revalidate the object's current DACL and caller token (same
+            // policy as DismissBootSplash): a revoked DACL or logged-off
+            // session must not keep reading splash state via a stale handle.
+            let token = crate::security::current_token();
+            if !crate::object::ob_check_access(
+                entry.object_id,
+                &token,
+                crate::security::acl::ACCESS_READ,
+            ) {
+                return err_to_u64(SyscallError::Acces);
+            }
             if buf_size < 1 {
                 return err_to_u64(SyscallError::Inval);
             }
