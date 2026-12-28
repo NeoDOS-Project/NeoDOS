@@ -42,6 +42,55 @@
   command/shell completion markers and all required guest probes; prompt or
   shell startup no longer fabricates PASS, and DHCP failures return nonzero.
 
+### Stabilization follow-up (audit P0/P1)
+
+- **Huge-page PAT and paging hardening.** 2 MiB/1 GiB huge-leaf physical base
+  extraction masks PAT bit 12 (`entry_addr_2m`/`entry_addr_1g`); splits,
+  firmware RAM reservation and panic walks use the correct masks and reject
+  reserved bits. `create_address_space` rejects huge PDPT leaves, high
+  framebuffer verification requires WRITABLE, `protect_kernel_image` fails
+  closed if a split fails, and `set_pd_user_accessible` serializes, rejects
+  huge PDEs and performs remote TLB shootdown.
+- **Panic memory validation.** Firmware-reported RAM ranges are captured
+  lock-free and required before identity/diagnostic reads or page-table frame
+  dereferences, rejecting MMIO holes and kernel heap as stack memory. Panic
+  stack bounds use Kthread/IST/idle-stack ranges and fail closed otherwise;
+  UART emergency budget decrements atomically.
+- **TLB shootdown and SMP entry safety.** `tlb_shootdown` and
+  `call_function_async_wait` no longer force `sti`; shootdown waiters service
+  inbound shootdown slots inline, avoiding the SCHEDULER/USER_MEMORY_LOCK
+  IRQ inversion behind the residual SMP8 stall. Fixed SysV stack alignment in
+  timer/syscall/probe/user-entry stubs, added missing `cld` tails, per-CPU
+  probe cleanup and made `SERVICE_MANAGER` an IRQ-safe `IfMutex`.
+- **KWait capacity and explicit failure.** Deadline table capacity is tied to
+  `MAX_KTHREADS` (`1024`) plus legacy headroom; registration returns success
+  and a full table refuses to block finite waits, propagating `ENOMEM` from
+  `ObWait`/semaphore/sleep/poll/keyboard instead of parking without timeout.
+  Process waits reserve deadlines before activating a child, legacy entries
+  cannot wake generation-checked waiters, and IRP/APC wake paths clear stale
+  deadlines with IRQ-safe locking.
+- **Socket waitup races.** `socket_wait_reason` handles terminal/missing TCP
+  states and handshake transitions; post-block self-wake handles reason changes
+  (`SocketConnect -> SocketRead`), close/free (`Err`) and write waits in both
+  `ObWait` and `poll`; UDP delivery wakes readers, `socket_free` wakes every
+  freed socket/child, `socket_connect` propagates failure and closes wake
+  outside `SOCKET_MANAGER`.
+- **Transactional process/thread publication and query security.** Creator
+  handle/reference is reserved inside process finalization before namespace
+  publication with full rollback; thread creation creates one authoritative
+  Thread Ob with owner/DACL immediately before handle+Ready publication,
+  validates entry and distinct per-thread stack slices, and rolls back on
+  failure. Process/Thread queries require READ + live DACL and never report
+  reclaimed/terminated objects as Ready; ThreadPriority re-buckets Ready threads
+  and missing targets return errors.
+- **Namespace, image and session security.** User `ObCreate` rejects protected
+  namespace prefixes; process image loading enforces ancestor EXECUTE and
+  target READ|EXECUTE against VFS DACLs and fails closed when a non-root parent
+  disappears. Session logoff/lock accepts the session owner and destroyed
+  session ids remain fail-closed. Shell/NeoInit/NeoLogon retain unconfirmed
+  child handles with bounded/backoff cleanup (session logoff/drain cannot be
+  skipped), and `ob_terminate_and_reap` rejects timeout 0.
+
 ### Boot
 
 - **Boot ABI v2 con cabecera validada y marcador ELF (#1139).** Nuevo crate

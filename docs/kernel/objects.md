@@ -650,3 +650,11 @@ The following are locked decisions for the Ob architecture (archived from
    migration. No flag day.
 10. **ObOperations trait is the extension point.** Custom `on_destroy` for
     type-specific cleanup. The trait can grow new methods as needed.
+
+## Stabilization contract (audit follow-up)
+
+- `ObQueryInfo(Process)` requires handle `ACCESS_READ` plus live `ob_check_access`; a missing/reclaimed EPROCESS or a `Terminating`/`Quiescent`/`Reclaimed` lifecycle state reports `state = 3` (Terminated), while `Initializing`/`Suspended` reports `2` (Blocked). Only non-terminated threads participate in live-state aggregation. `ObQueryInfo(Thread)` accepts Process or Thread handles, requires READ + live DACL, and reports `state = 4` (Terminated) rather than Ready when no live KTHREAD exists.
+- Process finalization installs SD/token/argv/stdio and reserves the creator handle/reference under one scheduler critical section before `\Process\<pid>` becomes visible; every failure path rolls back state, stdio entries, handle slots and namespace insertion.
+- `ObCreate(Thread)` creates a single authoritative Thread object (`thread/<tid>`) with an owner/DACL, validates that the entry lies in the process code slot, allocates a distinct 64 KiB stack slice under the process stack top (initial + 3 additional threads), reserves the caller handle and only then publishes the thread Ready. Multiple user threads beyond the four slots fail with `NoMem` rather than sharing a stack.
+- User `ObCreate` rejects protected namespace paths (`\Process`, `\Ob`, `\Device`, `\Service`, `\Session`, ... except trusted internal Session/Service paths and VFS directory operations under `\Global\FileSystem`). Process image loading validates every ancestor directory for `ACCESS_EXECUTE` and the image for `ACCESS_READ|ACCESS_EXECUTE` using the caller token; a non-root caller with a vanished parent fails closed instead of inheriting SYSTEM.
+- Socket waits are level-triggered: post-block rechecks treat readiness, wait-reason change (`SocketConnect` to `SocketRead`), and socket disappearance (`Err`) as wake conditions. `socket_free` wakes every removed socket and accepted child; UDP delivery wakes readers; `socket_connect` returns failure if TCP has no connection object or `tcp_connect` fails.

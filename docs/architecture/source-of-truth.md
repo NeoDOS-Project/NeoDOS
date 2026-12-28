@@ -186,6 +186,21 @@ probe helpers) MUST execute `cld` before entering Rust: compiler_builtins
 `memmove`/`memset` use `std`/`rep stos` assuming DF=0, and an IRQ taken while
 DF=1 corrupts its own stack.
 
+**INV-19. TLB SHOOTDOWN PRESERVES CALLER IF/IRQL.**
+`tlb_shootdown` and cross-CPU wait loops MUST NOT forcibly enable interrupts
+(`sti`) while the caller may hold `SCHEDULER`, `USER_MEMORY_LOCK` or any other
+non-IRQ-safe lock. Concurrent senders with IF=0 service inbound shootdown
+slots inline while spinning, and hardware/frame reclamation waits for the ACK
+or times out fail-closed.
+
+**INV-20. QUERY, THREAD AND USER CREATE ENFORCE LIVE AUTHORIZATION.**
+Process/Thread queries require a handle with READ access and a live DACL grant;
+reclaimed/terminated objects never report Ready. User `ObCreate` cannot populate
+protected kernel namespace prefixes (`\Process`, `\Ob`, `\Device`, ...).
+User `ObCreate(Thread)` publishes one authoritative Thread object with an
+explicit owner/DACL only after its creator handle and distinct stack slice are
+reserved; failures never leave a runnable orphan.
+
 **INV-14. BOOT ABI IS SHARED, HEADER-VALIDATED AND VERSIONED SEPARATELY.**
 `BootInfo`, `FramebufferInfo`, their constants and layout assertions MUST live
 only in `libboot-abi`. `BootInfo` MUST start with the stable `BootHeader`
