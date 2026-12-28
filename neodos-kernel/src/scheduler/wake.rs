@@ -85,13 +85,53 @@ impl Scheduler {
         }
     }
 
+    /// Abort blocked waiters whose dispatcher object no longer exists. This
+    /// is the overflow recovery path: it does not depend on any queued magic,
+    /// so even an obligation dropped by a full ring is delivered exactly once.
+    fn reconcile_destroyed_waiters(&mut self) {
+        for k in self.kthreads.iter_mut().flatten() {
+            if !matches!(k.state, ThreadState::Blocked { .. }) {
+                continue;
+            }
+            let Some(magic) = k.waiting_for else { continue; };
+            let Some(result) = crate::object::wait_target_abort_result(magic) else { continue; };
+            if result == crate::scheduler::WAIT_RESULT_NONE {
+                k.waiting_for = None;
+                crate::kwait::clear_waiter_timeout(k, magic);
+                Self::make_thread_ready(k);
+            } else {
+                k.waiting_for = None;
+                crate::kwait::cancel_deadline_for_gen(magic, k.tid, k.wait_generation);
+                k.timed_out.store(true, core::sync::atomic::Ordering::Release);
+                k.wait_timeout_result.store(result, core::sync::atomic::Ordering::Release);
+                Self::make_thread_ready(k);
+            }
+        }
+    }
+
     /// Deliver all pending destroyed-object wait aborts. Must be called with
     /// the scheduler lock held.
     pub(crate) fn drain_deferred_wakes(&mut self) {
         loop {
-            let next = { crate::scheduler::DEFERRED_WAKES.lock().pop() };
-            let Some(w) = next else { break; };
-            self.abort_blocked_on_magic(w.magic, w.result);
+            let (next, overflow) = {
+                let mut q = crate::scheduler::DEFERRED_WAKES.lock();
+                let next = q.pop();
+                let overflow = if next.is_none() { q.take_overflow() } else { false };
+                (next, overflow)
+            };
+            if let Some(w) = next {
+                if w.result == crate::scheduler::WAIT_RESULT_NONE {
+                    self.wake_blocked_on_magic(w.magic);
+                } else {
+                    self.abort_blocked_on_magic(w.magic, w.result);
+                }
+                continue;
+            }
+            if overflow {
+                self.reconcile_destroyed_waiters();
+                continue;
+            }
+            break;
         }
     }
 

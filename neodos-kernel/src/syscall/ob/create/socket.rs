@@ -48,7 +48,7 @@ pub(super) fn dispatch(
             }
 
             let ob_id = match crate::object::ob_create_object_path(
-                &path_str, obj_type, socket_id, None,
+                &path_str, obj_type, socket_id, Some(&crate::net::socket::SOCKET_OPS),
             ) {
                 Ok(id) => id,
                 Err(e) => {

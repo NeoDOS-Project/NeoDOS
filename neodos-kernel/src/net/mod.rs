@@ -23,6 +23,7 @@ pub fn init_networking() {
         return;
     }
     kinfo!(LogSubsys::Net, "Initializing networking subsystem...");
+    crate::object::register_socket_liveness_hook(crate::net::socket::socket_exists_public);
 
     crate::object::namespace::ob_create_directory("\\Device\\Tcp").unwrap_or(());
     if let Ok(tcp_id) = crate::object::ob_create_object(

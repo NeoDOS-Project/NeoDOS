@@ -317,6 +317,13 @@ pub fn get_semaphore_count(sem_id: u32) -> i32 {
     with_semaphore(|m| m.get_count_public(sem_id))
 }
 
+/// True while a semaphore with this public id still exists. Used by the
+/// scheduler's deferred-wake overflow reconciliation; public ids are never
+/// reused so a stale id cannot match a recycled slot.
+pub fn semaphore_exists_public(public_id: u32) -> bool {
+    with_semaphore(|m| m.is_used_public(public_id))
+}
+
 pub fn register_semaphore_tests() {
     use crate::{test_case, test_eq, test_ne, test_true};
 

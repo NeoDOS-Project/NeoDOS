@@ -667,11 +667,15 @@ Current kernel tests cover:
   monotonic generations, so a late IPI from an old request can never execute or
   acknowledge a newer one. TLB shootdown slots use the same generation/ACK
   discipline; timed-out requests are retracted and drained before reuse.
-- **Waiting on destroyed objects.** Timers, semaphores and pipes use monotonic
-  public ids (independent of reusable manager slots). Object destruction wakes
-  blocked waiters with a staged error result via `abort_or_defer_wait`, using an
-  allocation-free deferred queue when the caller already holds the scheduler
-  lock. Check-after-publish rechecks close the wait-readiness race.
+- **Waiting on destroyed objects.** Timers, semaphores, pipes and sockets use
+  monotonic public ids (independent of reusable manager slots). Object
+  destruction wakes blocked waiters with a staged error result (or a normal
+  socket wake) via `abort_or_defer_wait`/`wake_or_defer_magic`, using an
+  allocation-free deferred ring when the caller already holds the scheduler
+  lock. The ring coalesces duplicate magics and, on saturation, reconciles all
+  blocked waiters against authoritative liveness tables instead of dropping an
+  obligation. Check-after-publish rechecks (including `None`/destroyed
+  results) close the wait-readiness race for pipes and ObWait.
 - **IRQ-safe locks and timers.** ZOMBIE_QUEUE, OB_TABLE, OB_SECURITY,
   OB_NAMESPACE, pipe, semaphore and timer managers are IRQ-safe; the timer ISR
   steps to DISPATCH before bounded per-CPU DPC dispatch and scheduler work, and

@@ -167,6 +167,42 @@ impl PipeManager {
         Some(f(&mut inner))
     }
 
+    /// Like `with_pipe`, but returns `None` once the slot was detached
+    /// (`in_use == false`). Closed-state peeks intentionally still observe the
+    /// retained flags until slot reuse, while real I/O and refcount changes
+    /// must never touch a detached pipe.
+    fn with_active_pipe<R>(&self, public_id: u16, f: impl FnOnce(&mut PipeInner) -> R) -> Option<R> {
+        let pipes = self.pipes.lock();
+        let idx = Self::slot_for_public_id(&pipes, public_id)?;
+        let entry = pipes.get(idx)?;
+        let mut inner = entry.inner.lock();
+        if !inner.in_use {
+            return None;
+        }
+        Some(f(&mut inner))
+    }
+
+    /// If a waiter on this pipe wait reason must be aborted, return the staged
+    /// result. `write_wait = false` is a blocked reader, `true` a blocked
+    /// writer. Used by the scheduler's deferred-wake overflow reconciliation.
+    pub fn wait_abort_result(&self, public_id: u16, write_wait: bool) -> Option<u64> {
+        let pipes = self.pipes.lock();
+        let Some(idx) = Self::slot_for_public_id(&pipes, public_id) else {
+            return Some(crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND);
+        };
+        let Some(entry) = pipes.get(idx) else {
+            return Some(crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND);
+        };
+        let inner = entry.inner.lock();
+        if !inner.in_use {
+            return Some(crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND);
+        }
+        if !write_wait && inner.read_closed {
+            return Some(crate::kwait::WAIT_ABORT_RESULT_BAD_HANDLE);
+        }
+        None
+    }
+
     pub fn alloc(&self) -> Result<u16, ObError> {
         let public_id = next_public_pipe_id().ok_or(ObError::TableFull)?;
         let index = {
@@ -212,13 +248,13 @@ impl PipeManager {
     }
 
     pub fn inc_read_ref(&self, pipe_id: u16) {
-        let _ = self.with_pipe(pipe_id, |pipe| {
+        let _ = self.with_active_pipe(pipe_id, |pipe| {
             pipe.read_refs = pipe.read_refs.saturating_add(1);
         });
     }
 
     pub fn inc_write_ref(&self, pipe_id: u16) {
-        let _ = self.with_pipe(pipe_id, |pipe| {
+        let _ = self.with_active_pipe(pipe_id, |pipe| {
             pipe.write_refs = pipe.write_refs.saturating_add(1);
         });
     }
@@ -253,7 +289,7 @@ impl PipeManager {
     /// `Scheduler::wake_blocked_on_magic` (deferred wake).
     pub fn dec_read_ref_deferred(&self, pipe_id: u16) -> bool {
         let closed = self
-            .with_pipe(pipe_id, |pipe| {
+            .with_active_pipe(pipe_id, |pipe| {
                 let was_closed = pipe.read_closed;
                 if pipe.read_refs > 0 {
                     pipe.read_refs -= 1;
@@ -290,7 +326,7 @@ impl PipeManager {
     /// lock, avoiding a re-entrant scheduler lock (#1138 pipeline deadlock).
     pub fn dec_write_ref_deferred(&self, pipe_id: u16) -> bool {
         let closed = self
-            .with_pipe(pipe_id, |pipe| {
+            .with_active_pipe(pipe_id, |pipe| {
                 let was_closed = pipe.write_closed;
                 if pipe.write_refs > 0 {
                     pipe.write_refs -= 1;
@@ -318,7 +354,7 @@ impl PipeManager {
             return Ok(0);
         }
         let result = self
-            .with_pipe(pipe_id, |pipe| {
+            .with_active_pipe(pipe_id, |pipe| {
                 if pipe.used() > 0 {
                     Ok(pipe.read_into(buf))
                 } else if pipe.write_closed {
@@ -339,7 +375,7 @@ impl PipeManager {
 
     pub fn write(&self, pipe_id: u16, buf: &[u8]) -> Result<usize, PipeWriteError> {
         let result = self
-            .with_pipe(pipe_id, |pipe| {
+            .with_active_pipe(pipe_id, |pipe| {
                 if pipe.read_closed {
                     Err(PipeWriteError::Closed)
                 } else if buf.is_empty() {
@@ -415,6 +451,11 @@ pub fn block_current_for_pipe(pipe_id: u16) {
     // were Blocked; self-wake here makes the retry happen.
     if matches!(pipe_peek_read_ready(pipe_id), Some(true)) {
         crate::kwait::kwait_wake(&reason);
+    } else if let Some(result) = PIPE_MANAGER.wait_abort_result(pipe_id, false) {
+        // The pipe was destroyed or its read side closed after the initial
+        // read failed and before we published Blocked: no future waker exists,
+        // so abort our own wait with the staged error result.
+        crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
     }
 }
 
@@ -426,6 +467,8 @@ pub fn block_current_for_pipe_write(pipe_id: u16) {
     crate::kwait::kwait_block(reason);
     if matches!(pipe_peek_write_ready(pipe_id), Some(true)) {
         crate::kwait::kwait_wake(&reason);
+    } else if let Some(result) = PIPE_MANAGER.wait_abort_result(pipe_id, true) {
+        crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
     }
 }
 
@@ -959,6 +1002,90 @@ pub fn register_tests() {
             k.wait_timeout_result.store(orig.0.4, Ordering::Relaxed);
             crate::scheduler::Scheduler::remove_from_run_queue(k);
             s.current_tid = orig.1;
+        });
+        crate::kwait::cancel_deadlines_for_tid(crate::scheduler::BOOT_TID);
+    });
+
+
+    test_case!("pipe_destroy_before_block_self_aborts_waits", {
+        use crate::scheduler::ThreadState;
+        let saved = crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            let saved_tid = s.current_tid;
+            s.current_tid = crate::scheduler::BOOT_TID;
+            let k = s.kthreads[0].as_mut().unwrap();
+            let saved = (
+                k.state, k.waiting_for, k.wait_generation,
+                k.timed_out.load(Ordering::Relaxed),
+                k.wait_timeout_result.load(Ordering::Relaxed),
+            );
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            k.state = ThreadState::Running;
+            k.waiting_for = None;
+            (saved, saved_tid)
+        });
+
+        // Reader wait published after the pipe was already destroyed: the
+        // post-block check sees no live pipe and self-aborts with NOT_FOUND.
+        let pid = PIPE_MANAGER.alloc().unwrap();
+        PIPE_MANAGER.free_pipe(pid);
+        block_current_for_pipe(pid);
+        let (state, waiting, timed_out, result) = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler().lock();
+            let k = s.kthreads[0].as_ref().unwrap();
+            (
+                k.state, k.waiting_for,
+                k.timed_out.load(Ordering::Relaxed),
+                k.wait_timeout_result.load(Ordering::Relaxed),
+            )
+        });
+        test_eq!(state, ThreadState::Ready);
+        test_eq!(waiting, None);
+        test_true!(timed_out);
+        test_eq!(result, crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND);
+
+        // Restore the test thread and repeat for a writer wait.
+        crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            let k = s.kthreads[0].as_mut().unwrap();
+            let orig = saved.0;
+            k.state = orig.0;
+            k.waiting_for = orig.1;
+            k.wait_generation = orig.2;
+            k.timed_out.store(orig.3, Ordering::Relaxed);
+            k.wait_timeout_result.store(orig.4, Ordering::Relaxed);
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            s.current_tid = saved.1;
+        });
+        let pid2 = PIPE_MANAGER.alloc().unwrap();
+        PIPE_MANAGER.free_pipe(pid2);
+        block_current_for_pipe_write(pid2);
+        let (state, waiting, timed_out, result) = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler().lock();
+            let k = s.kthreads[0].as_ref().unwrap();
+            (
+                k.state, k.waiting_for,
+                k.timed_out.load(Ordering::Relaxed),
+                k.wait_timeout_result.load(Ordering::Relaxed),
+            )
+        });
+        test_eq!(state, ThreadState::Ready);
+        test_eq!(waiting, None);
+        test_true!(timed_out);
+        test_eq!(result, crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND);
+
+        // Restore the original test-thread state.
+        crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            let k = s.kthreads[0].as_mut().unwrap();
+            let orig = saved.0;
+            k.state = orig.0;
+            k.waiting_for = orig.1;
+            k.wait_generation = orig.2;
+            k.timed_out.store(orig.3, Ordering::Relaxed);
+            k.wait_timeout_result.store(orig.4, Ordering::Relaxed);
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            s.current_tid = saved.1;
         });
         crate::kwait::cancel_deadlines_for_tid(crate::scheduler::BOOT_TID);
     });

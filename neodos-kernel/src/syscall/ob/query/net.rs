@@ -178,7 +178,8 @@ pub(super) fn dispatch(
             // caller. The listener keeps listening for further connections.
             let path = alloc::format!("\\TcpAccept-{}", conn_socket_id);
             let ob_id = match crate::object::ob_create_object_path(
-                &path, crate::object::ObType::Socket, conn_socket_id, None,
+                &path, crate::object::ObType::Socket, conn_socket_id,
+                Some(&crate::net::socket::SOCKET_OPS),
             ) {
                 Ok(id) => id,
                 Err(e) => {

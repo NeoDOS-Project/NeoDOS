@@ -2332,4 +2332,52 @@ pub fn register() {
         );
     });
 
+
+    test_case!("deferred_wake_overflow_reconciles_destroyed_waiter", {
+        // Make sure no stale obligations from earlier tests remain.
+        let mut sched = Scheduler::new();
+        sched.next_tid = 3;
+        // Coalescing: many obligations for one magic must not overflow.
+        let (_, events_before) = crate::scheduler::deferred_wake_overflow_stats();
+        for _ in 0..(crate::scheduler::MAX_KTHREADS + 32) {
+            crate::scheduler::defer_wait_abort(0xDEAD_0000_0000_0001, (-5i64) as u64);
+        }
+        sched.drain_deferred_wakes();
+        let (overflow, events_after) = crate::scheduler::deferred_wake_overflow_stats();
+        test_true!(!overflow);
+        test_eq!(events_after, events_before);
+
+        // Destroy a semaphore, block a thread on its magic, then saturate the
+        // deferred ring with distinct no-waiter obligations and force overflow.
+        let sem_id = crate::object::semaphore::alloc_semaphore(0xFFFF_FE61, 0, 1).unwrap();
+        let magic = crate::kwait::WaitReason::Semaphore { sem_id }.encode_magic();
+        add_test_thread(&mut sched, 2, 1, 0x400000, PRIORITY_NORMAL,
+            ThreadState::Blocked { waiting_for: magic });
+        sched.find_kthread_mut(2).unwrap().waiting_for = Some(magic);
+        set_test_current(&mut sched, IDLE_TID);
+        crate::object::semaphore::free_semaphore(sem_id);
+        crate::scheduler::deferred_wake_fill_for_test(
+            0x9000_0000_0000_0000, crate::scheduler::MAX_KTHREADS);
+        crate::scheduler::defer_wait_abort(magic, (-2i64) as u64);
+        let (overflow, _) = crate::scheduler::deferred_wake_overflow_stats();
+        test_true!(overflow);
+        sched.drain_deferred_wakes();
+        let (overflow_after, _) = crate::scheduler::deferred_wake_overflow_stats();
+        test_true!(!overflow_after);
+        let k = sched.find_kthread(2).unwrap();
+        test_eq!(k.state, ThreadState::Ready);
+        test_eq!(k.waiting_for, None);
+        test_true!(k.timed_out.load(core::sync::atomic::Ordering::Acquire));
+        test_eq!(
+            k.wait_timeout_result.load(core::sync::atomic::Ordering::Acquire),
+            (-2i64) as u64,
+        );
+        crate::arch::x64::cpu_local::with_runqueue(
+            unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as usize,
+            |rq| rq.clear(),
+        );
+    });
+
+
+
 }

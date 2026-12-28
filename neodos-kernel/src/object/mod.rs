@@ -19,6 +19,68 @@ pub use enum_mod::ob_enum_directory;
 
 // NEODOS-06 (#636): Ob dispatch — handlers consult the object's `ObOperations`
 // first; `None` means "not handled by Ob, use the legacy path".
+
+/// Determine whether a blocked wait on `magic` refers to a dispatcher object
+/// that no longer exists (or whose wait side was closed) and therefore must
+/// be aborted with the returned staged error result. Lock-free/callable with
+/// `SCHEDULER` held (lock order: SCHEDULER -> object manager locks). Returns
+/// `None` for live objects and for wait classes not owned by these managers.
+static SOCKET_LIVENESS_HOOK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Register the lock-free socket-id liveness probe (called by net init) so
+/// deferred wake overflow reconciliation can detect destroyed sockets without
+/// depending on net internals from the object layer.
+pub fn register_socket_liveness_hook(probe: fn(u32) -> bool) {
+    SOCKET_LIVENESS_HOOK.store(probe as usize, core::sync::atomic::Ordering::Release);
+}
+
+fn socket_public_alive(socket_id: u32) -> bool {
+    let raw = SOCKET_LIVENESS_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        return true; // net not initialized; no socket wait can exist yet
+    }
+    let probe: fn(u32) -> bool = unsafe { core::mem::transmute(raw) };
+    probe(socket_id)
+}
+
+pub fn wait_target_abort_result(magic: u64) -> Option<u64> {
+    use crate::kwait::{WaitReason, WAIT_ABORT_RESULT_NOT_FOUND};
+    match WaitReason::decode_magic(magic)? {
+        WaitReason::PipeRead { pipe_id } => {
+            crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, false)
+        }
+        WaitReason::PipeWrite { pipe_id } => {
+            crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, true)
+        }
+        WaitReason::Timer { timer_id } => {
+            if crate::object::timer::timer_exists_public(timer_id) {
+                None
+            } else {
+                Some(WAIT_ABORT_RESULT_NOT_FOUND)
+            }
+        }
+        WaitReason::Semaphore { sem_id } => {
+            if crate::object::semaphore::semaphore_exists_public(sem_id) {
+                None
+            } else {
+                Some(WAIT_ABORT_RESULT_NOT_FOUND)
+            }
+        }
+        WaitReason::SocketRead { socket_id }
+        | WaitReason::SocketConnect { socket_id }
+        | WaitReason::SocketAccept { socket_id }
+        | WaitReason::SocketWrite { socket_id } => {
+            if socket_public_alive(socket_id) {
+                None
+            } else {
+                Some(crate::scheduler::WAIT_RESULT_NONE)
+            }
+        }
+        _ => None,
+    }
+}
+
 pub fn ob_dispatch_read(object_id: ObId, offset: u64, buf: &mut [u8]) -> Option<usize> {
     let obj = ob_lookup(object_id)?;
     obj.ops?.read(object_id, obj.native_id, offset, buf)

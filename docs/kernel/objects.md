@@ -554,7 +554,12 @@ indefinite).
   `Suspended` child.
 - **Pipe**: signaled when data is available (pipe read end).
 - **Event**: signaled on `set` (manual-reset stays set until cleared).
-- **Timer**: signaled on expiry. Expiry publishes a consumable pending signal
+- **Timer**: signaled on expiry against an absolute monotonic deadline in ms,
+  so contended/skipped ticks catch up without drift; periodic timers advance to
+  the next future period and coalesce pending. `TimerCancel` cancels only a
+  `Running` timer (returns false for Idle/Expired/free) and does not clear an
+  already-expired one-shot signal; `TimerStart` re-arms and clears it. Public
+  timer ids are never reused. Expiry publishes a consumable pending signal
   under the timer manager; `ObWait` atomically consumes it or blocks with its
   deadline armed under `SCHEDULER -> TIMER_MANAGER`, so an expiry before
   registration is never lost and multiple waiters consume one signal each.
@@ -674,4 +679,4 @@ The following are locked decisions for the Ob architecture (archived from
   frames instead of returning them to the buddy allocator.
 - `ObCreate(Thread)` creates a single authoritative Thread object (`thread/<tid>`) with an owner/DACL, validates that the entry lies in the process code slot, allocates a distinct 64 KiB stack slice under the process stack top (initial + 3 additional threads), reserves the caller handle and only then publishes the thread Ready. Multiple user threads beyond the four slots fail with `NoMem` rather than sharing a stack.
 - User `ObCreate` rejects protected namespace paths (`\Process`, `\Ob`, `\Device`, `\Service`, `\Session`, ... except trusted internal Session/Service paths and VFS directory operations under `\Global\FileSystem`). Process image loading validates every ancestor directory for `ACCESS_EXECUTE` and the image for `ACCESS_READ|ACCESS_EXECUTE` using the caller token; a non-root caller with a vanished parent fails closed instead of inheriting SYSTEM.
-- Socket waits are level-triggered: post-block rechecks treat readiness, wait-reason change (`SocketConnect` to `SocketRead`), and socket disappearance (`Err`) as wake conditions. `socket_free` wakes every removed socket and accepted child; UDP delivery wakes readers; `socket_connect` returns failure if TCP has no connection object or `tcp_connect` fails.
+- Socket waits are level-triggered: post-block rechecks treat readiness, wait-reason change (`SocketConnect` to `SocketRead`), and socket disappearance (`Err`) as wake conditions. `ObType::Socket` objects register `SocketObOps` so final reference release (generic handle close, ObClose, or process teardown) frees the native socket; explicit `SocketClose` remains idempotent. `socket_free` wakes every removed socket and accepted child (deferred normal wake when SCHEDULER is held); UDP delivery wakes readers; `socket_connect` returns failure if TCP has no connection object or `tcp_connect` fails.

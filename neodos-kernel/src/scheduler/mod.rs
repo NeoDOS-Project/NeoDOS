@@ -719,7 +719,11 @@ struct DeferredWakes {
     entries: [DeferredWake; DEFERRED_WAKE_CAP],
     head: usize,
     len: usize,
-    dropped: u64,
+    /// Set when a distinct obligation could not fit in the fixed ring. The
+    /// obligation is NOT lost: the drain path reconciles every blocked waiter
+    /// against the authoritative dispatcher-object liveness tables.
+    overflow: bool,
+    overflow_events: u64,
 }
 
 impl DeferredWakes {
@@ -728,17 +732,31 @@ impl DeferredWakes {
             entries: [DeferredWake { magic: 0, result: 0 }; DEFERRED_WAKE_CAP],
             head: 0,
             len: 0,
-            dropped: 0,
+            overflow: false,
+            overflow_events: 0,
         }
     }
 
     fn push(&mut self, magic: u64, result: u64) {
+        // Coalesce repeated obligations for the same dispatcher object: one
+        // abort scan per magic is sufficient and keeps no-waiter churn from
+        // consuming ring capacity. Keep the first staged result (e.g. a
+        // closed read side reports BAD_HANDLE before later full teardown).
+        for i in 0..self.len {
+            let idx = (self.head + i) % DEFERRED_WAKE_CAP;
+            if self.entries[idx].magic == magic {
+                return;
+            }
+        }
         if self.len >= DEFERRED_WAKE_CAP {
-            self.dropped += 1;
-            // Lock-free diagnostic: this path can run in IRQ/teardown context.
-            crate::raw_serial_println!(
-                "[SCHED] deferred wake queue full (cap={} dropped={}) magic=0x{:x}",
-                DEFERRED_WAKE_CAP, self.dropped, magic);
+            self.overflow_events += 1;
+            if !self.overflow {
+                crate::raw_serial_println!(
+                    "[SCHED] deferred wake ring saturated (cap={}); draining via liveness reconciliation",
+                    DEFERRED_WAKE_CAP);
+            }
+            self.overflow = true;
+            let _ = result;
             return;
         }
         let idx = (self.head + self.len) % DEFERRED_WAKE_CAP;
@@ -756,7 +774,11 @@ impl DeferredWakes {
         Some(e)
     }
 
-    fn is_empty(&self) -> bool { self.len == 0 }
+    fn take_overflow(&mut self) -> bool {
+        core::mem::replace(&mut self.overflow, false)
+    }
+
+    fn is_empty(&self) -> bool { self.len == 0 && !self.overflow }
 }
 
 static DEFERRED_WAKES: crate::hal::x64::irql::IfMutex<DeferredWakes> =
@@ -783,8 +805,37 @@ pub(crate) fn abort_or_defer_wait(magic: u64, result: u64) {
     }
 }
 
+/// Normal wake when the scheduler lock is uncontended, otherwise defer a
+/// normal-wake obligation (`WAIT_RESULT_NONE` sentinel) without blocking.
+/// Safe from object destruction or paths that may already hold SCHEDULER.
+pub(crate) fn wake_or_defer_magic(magic: u64) {
+    let old_irql = unsafe { crate::hal::x64::irql::raise_irql(crate::hal::x64::irql::DISPATCH_LEVEL) };
+    if let Some(mut sched) = current_scheduler().try_lock() {
+        sched.wake_blocked_on_magic(magic);
+        drop(sched);
+        unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+    } else {
+        unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+        defer_wait_abort(magic, WAIT_RESULT_NONE);
+    }
+}
+
 pub(crate) fn deferred_wakes_pending() -> bool {
     !DEFERRED_WAKES.lock().is_empty()
+}
+
+#[doc(hidden)]
+pub(crate) fn deferred_wake_overflow_stats() -> (bool, u64) {
+    let q = DEFERRED_WAKES.lock();
+    (q.overflow, q.overflow_events)
+}
+
+#[doc(hidden)]
+pub(crate) fn deferred_wake_fill_for_test(base_magic: u64, count: usize) {
+    let mut q = DEFERRED_WAKES.lock();
+    for i in 0..count {
+        q.push(base_magic.wrapping_add(i as u64), 0);
+    }
 }
 
 /// Whether the scheduler singleton is already completely constructed.

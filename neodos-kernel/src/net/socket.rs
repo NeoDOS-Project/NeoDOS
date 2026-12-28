@@ -1,5 +1,6 @@
 use super::types::{Ipv4Addr, MacAddr, SocketAddrV4, SocketType, SocketDirection, MAX_SOCKETS};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 use crate::scheduler::PreemptMutex;
 use crate::net::ethernet::{ETH_TYPE_IPV4, build_ethernet_frame};
 use crate::net::ipv4::{IPV4_HDR_MIN_LEN, IPV4_PROTO_UDP, build_ipv4_header, Ipv4Header};
@@ -34,6 +35,18 @@ pub struct SocketManager {
     next_ephemeral_port: u16,
 }
 
+/// Lock-free mirror of live public socket ids, indexed by manager slot. Used
+/// by the scheduler's deferred-wake overflow reconciliation under SCHEDULER
+/// without taking SOCKET_MANAGER (avoids lock-order inversion).
+static ACTIVE_SOCKET_IDS: [AtomicU32; MAX_SOCKETS] =
+    [const { AtomicU32::new(0) }; MAX_SOCKETS];
+
+/// Lock-free liveness probe for a public socket id.
+pub fn socket_exists_public(id: u32) -> bool {
+    if id == 0 { return false; }
+    ACTIVE_SOCKET_IDS.iter().any(|a| a.load(Ordering::Acquire) == id)
+}
+
 impl SocketManager {
     pub const fn new() -> Self {
         SocketManager {
@@ -56,38 +69,33 @@ impl SocketManager {
 
     pub fn alloc_socket(&mut self, socket_type: SocketType) -> Option<u32> {
         let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-
-        for slot in self.sockets.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(Socket {
-                    id, socket_type,
-                    direction: SocketDirection::None,
-                    local: SocketAddrV4::new(Ipv4Addr::unspecified(), 0),
-                    remote: SocketAddrV4::new(Ipv4Addr::unspecified(), 0),
-                    tcp_conn_id: None,
-                    recv_buf: Vec::new(),
-                    send_buf: Vec::new(),
-                    nic_id: None,
-                    accept_backlog: Vec::new(),
-                    listener_id: None,
-                });
+        if id == 0 {
+            return None;
+        }
+        self.next_id = id.checked_add(1).unwrap_or(0);
+        let new_socket = || Socket {
+            id, socket_type,
+            direction: SocketDirection::None,
+            local: SocketAddrV4::new(Ipv4Addr::unspecified(), 0),
+            remote: SocketAddrV4::new(Ipv4Addr::unspecified(), 0),
+            tcp_conn_id: None,
+            recv_buf: Vec::new(),
+            send_buf: Vec::new(),
+            nic_id: None,
+            accept_backlog: Vec::new(),
+            listener_id: None,
+        };
+        for idx in 0..self.sockets.len() {
+            if self.sockets[idx].is_none() {
+                self.sockets[idx] = Some(new_socket());
+                ACTIVE_SOCKET_IDS[idx].store(id, Ordering::Release);
                 return Some(id);
             }
         }
         if self.sockets.len() < MAX_SOCKETS {
-            self.sockets.push(Some(Socket {
-                id, socket_type,
-                direction: SocketDirection::None,
-                local: SocketAddrV4::new(Ipv4Addr::unspecified(), 0),
-                remote: SocketAddrV4::new(Ipv4Addr::unspecified(), 0),
-                tcp_conn_id: None,
-                recv_buf: Vec::new(),
-                send_buf: Vec::new(),
-                nic_id: None,
-                accept_backlog: Vec::new(),
-                listener_id: None,
-            }));
+            let idx = self.sockets.len();
+            self.sockets.push(Some(new_socket()));
+            ACTIVE_SOCKET_IDS[idx].store(id, Ordering::Release);
             Some(id)
         } else {
             None
@@ -116,6 +124,7 @@ impl SocketManager {
                 }
             }
             self.sockets[idx] = None;
+            ACTIVE_SOCKET_IDS[idx].store(0, Ordering::Release);
             freed.push(id);
             if let Some(tcp_id) = tcp_id {
                 // Drain-then-free: unsent data/FIN are transmitted by
@@ -173,11 +182,10 @@ fn wake_socket_waiters_kind(socket_id: u32, kind: SocketWake) {
         SocketWake::Accept => crate::kwait::WaitReason::SocketAccept { socket_id },
     };
     let magic = reason.encode_magic();
-    crate::hal::without_interrupts(|| {
-        let s = crate::scheduler::current_scheduler();
-        let mut scheduler = s.lock();
-        scheduler.wake_blocked_on_magic(magic);
-    });
+    // Non-blocking scheduler hand-off: callers may hold SOCKET_MANAGER or
+    // already hold SCHEDULER (teardown/on_destroy). If contended the normal
+    // wake is queued in the scheduler's deferred ring and drained under lock.
+    crate::scheduler::wake_or_defer_magic(magic);
 }
 
 /// Wake every wait class on `socket_id` without taking SOCKET_MANAGER. Intended
@@ -192,6 +200,19 @@ pub fn wake_socket_all(socket_id: u32) {
 /// gate), so a plain spinlock holder descheduled by the timer would deadlock
 /// the only vCPU. Preemption is disabled while held; interrupts stay enabled.
 pub static SOCKET_MANAGER: PreemptMutex<SocketManager> = PreemptMutex::new(SocketManager::new());
+
+/// Object Manager destructor for `ObType::Socket`. Final reference release
+/// (generic handle close, ObClose, or process teardown) releases the native
+/// socket and wakes pending waiters; explicit SocketClose remains idempotent.
+pub struct SocketObOps;
+
+impl crate::object::ObOperations for SocketObOps {
+    fn on_destroy(&self, _id: crate::object::ObId, native_id: u64) {
+        socket_free(native_id as u32);
+    }
+}
+
+pub static SOCKET_OPS: SocketObOps = SocketObOps;
 
 pub fn socket_alloc(socket_type: SocketType) -> Option<u32> {
     SOCKET_MANAGER.lock().alloc_socket(socket_type)
