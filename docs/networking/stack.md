@@ -198,8 +198,12 @@ then re-enqueues it behind Ready Ring-3 threads after its yield.
 
 ### Blocking and timeouts
 
-The TCP connection table, the socket table and the TCP transmit lock are
-`PreemptMutex`es: acquiring them disables scheduler preemption. This matters
+The TCP connection table, the socket table, the ARP cache, the loopback queue
+and the TCP transmit lock are `PreemptMutex`es: acquiring them disables
+scheduler preemption. The ARP cache and loopback queue can be reached from
+the preemptible netpump/tcp path (IF=1) and from ARP/IPv4 RX or socket
+handling inside a syscall (IF=0); a plain spinlock allowed the worker to be
+preempted holding it and the single-vCPU syscall to spin forever on the lock. This matters
 because syscalls run with IF=0 (the `int 0x80` gate), so a plain spinlock held
 by a descheduled kernel thread would make the syscall spin forever on a single
 vCPU while the timer interrupt stays pending (NeoDOS #917). Preemption is

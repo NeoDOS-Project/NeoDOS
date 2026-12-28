@@ -66,6 +66,11 @@
   (`EFAULT` on failure), validates inherited streams (`EBADF`), and tears down
   suspended children/references on setup failure. `ObPipeInfo` reports real
   refcounts.
+- **SMP1 network-lock preemption deadlock.** `ARP_CACHE` and the loopback
+  queue are now `PreemptMutex`es: `arp_tick`/netpump run preemptible with IF=1
+  while ARP/IPv4 RX inside `sys_yield` runs with IF=0 (`int 0x80`); a plain
+  spinlock allowed the holder to be descheduled and the single vCPU to spin
+  forever. The network-lock preemption test covers the ARP cache too.
 - **SMP1 kernel-worker starvation (netpump/asyncio/writeback).** The syscall
   return path no longer defers a genuine Ring-0 kernel thread behind a Ready
   Ring-3 fallback: on one vCPU, continuously yielding userland services kept

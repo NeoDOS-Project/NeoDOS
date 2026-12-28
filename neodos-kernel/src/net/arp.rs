@@ -1,5 +1,5 @@
 use super::types::{MacAddr, Ipv4Addr};
-use spin::Mutex;
+use crate::scheduler::PreemptMutex;
 use lazy_static::lazy_static;
 use alloc::vec::Vec;
 
@@ -173,7 +173,11 @@ impl ArpCache {
 }
 
 lazy_static! {
-    pub static ref ARP_CACHE: Mutex<ArpCache> = Mutex::new(ArpCache::new());
+    /// Preemption-safe like TCP/SOCKET_MANAGER: syscalls (int 0x80) run with
+    /// IF=0 and can reach arp_insert/lookup while netpump calls arp_tick with
+    /// IF=1. A plain spinlock holder preempted on a single vCPU would deadlock
+    /// the syscall spinning with interrupts disabled.
+    pub static ref ARP_CACHE: PreemptMutex<ArpCache> = PreemptMutex::new(ArpCache::new());
 }
 
 pub fn arp_lookup(ip: Ipv4Addr) -> Option<MacAddr> {
