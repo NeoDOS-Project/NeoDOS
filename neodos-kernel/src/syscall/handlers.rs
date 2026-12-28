@@ -812,27 +812,27 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
         // the timeout.
         match reason {
             crate::kwait::WaitReason::PipeRead { pipe_id } => {
-                if matches!(
+                if let Some(result) =
+                    crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, false)
+                {
+                    crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
+                } else if matches!(
                     crate::object::pipe::pipe_peek_read_ready(pipe_id),
                     Some(true)
                 ) {
                     crate::kwait::kwait_wake(&reason);
-                } else if let Some(result) =
-                    crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, false)
-                {
-                    crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
                 }
             }
             crate::kwait::WaitReason::PipeWrite { pipe_id } => {
-                if matches!(
+                if let Some(result) =
+                    crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, true)
+                {
+                    crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
+                } else if matches!(
                     crate::object::pipe::pipe_peek_write_ready(pipe_id),
                     Some(true)
                 ) {
                     crate::kwait::kwait_wake(&reason);
-                } else if let Some(result) =
-                    crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, true)
-                {
-                    crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
                 }
             }
             crate::kwait::WaitReason::SocketRead { socket_id }

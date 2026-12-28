@@ -449,13 +449,14 @@ pub fn block_current_for_pipe(pipe_id: u16) {
     // readability (data or EOF).  A writer/close that ran between the caller's
     // failed read and kwait_block would otherwise have sent its wake before we
     // were Blocked; self-wake here makes the retry happen.
-    if matches!(pipe_peek_read_ready(pipe_id), Some(true)) {
-        crate::kwait::kwait_wake(&reason);
-    } else if let Some(result) = PIPE_MANAGER.wait_abort_result(pipe_id, false) {
+    if let Some(result) = PIPE_MANAGER.wait_abort_result(pipe_id, false) {
         // The pipe was destroyed or its read side closed after the initial
         // read failed and before we published Blocked: no future waker exists,
-        // so abort our own wait with the staged error result.
+        // so abort our own wait with the staged error result. Check this
+        // before readiness because a destroyed pipe retains its final flags.
         crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
+    } else if matches!(pipe_peek_read_ready(pipe_id), Some(true)) {
+        crate::kwait::kwait_wake(&reason);
     }
 }
 
@@ -465,10 +466,10 @@ pub fn block_current_for_pipe(pipe_id: u16) {
 pub fn block_current_for_pipe_write(pipe_id: u16) {
     let reason = crate::kwait::WaitReason::PipeWrite { pipe_id };
     crate::kwait::kwait_block(reason);
-    if matches!(pipe_peek_write_ready(pipe_id), Some(true)) {
-        crate::kwait::kwait_wake(&reason);
-    } else if let Some(result) = PIPE_MANAGER.wait_abort_result(pipe_id, true) {
+    if let Some(result) = PIPE_MANAGER.wait_abort_result(pipe_id, true) {
         crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
+    } else if matches!(pipe_peek_write_ready(pipe_id), Some(true)) {
+        crate::kwait::kwait_wake(&reason);
     }
 }
 

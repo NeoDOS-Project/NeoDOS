@@ -324,21 +324,21 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
     // its wakeup. Re-check after blocking and self-wake when ready.
     match reason {
         crate::kwait::WaitReason::PipeRead { pipe_id } => {
-            if matches!(crate::object::pipe::pipe_peek_read_ready(pipe_id), Some(true)) {
-                crate::kwait::kwait_wake(&reason);
-            } else if let Some(result) =
+            if let Some(result) =
                 crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, false)
             {
                 crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
+            } else if matches!(crate::object::pipe::pipe_peek_read_ready(pipe_id), Some(true)) {
+                crate::kwait::kwait_wake(&reason);
             }
         }
         crate::kwait::WaitReason::PipeWrite { pipe_id } => {
-            if matches!(crate::object::pipe::pipe_peek_write_ready(pipe_id), Some(true)) {
-                crate::kwait::kwait_wake(&reason);
-            } else if let Some(result) =
+            if let Some(result) =
                 crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, true)
             {
                 crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
+            } else if matches!(crate::object::pipe::pipe_peek_write_ready(pipe_id), Some(true)) {
+                crate::kwait::kwait_wake(&reason);
             }
         }
         crate::kwait::WaitReason::Event { event_type }
