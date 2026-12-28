@@ -1081,6 +1081,36 @@ pub fn register_slot_tests() {
         Ok(())
     });
 
+    crate::testing::register("vmm_rollback_match_preserves_hardware_ad_bits", || {
+        // Hardware may set Accessed/Dirty asynchronously on installed PTEs.
+        let mut old = vmm::make_entry(0x200000, vmm::PTE_PRESENT | vmm::PTE_WRITABLE);
+        let mut new = vmm::make_entry(0x300000, vmm::PTE_PRESENT | vmm::PTE_WRITABLE | vmm::PTE_SW_OWNED);
+        // Same mapping with A/D + accessed on non-leaf: still our publication.
+        let cur = new | vmm::PTE_ACCESSED | vmm::PTE_DIRTY;
+        crate::test_true!(vmm::leaf_entry_matches(cur, new));
+        let restored = vmm::leaf_entry_restore(old, cur);
+        crate::test_eq!(restored & !vmm::PTE_LEAF_HW_BITS, old & !vmm::PTE_LEAF_HW_BITS);
+        crate::test_eq!(restored & vmm::PTE_LEAF_HW_BITS, cur & vmm::PTE_LEAF_HW_BITS);
+        // Concurrent modification (different physical frame/flags) must not
+        // match and therefore must never be clobbered by rollback.
+        let concurrent = vmm::make_entry(0x400000, vmm::PTE_PRESENT);
+        crate::test_true!(!vmm::leaf_entry_matches(concurrent, new));
+        // Non-present rollback target strips A/D bits instead of leaving them
+        // set in an absent entry.
+        old &= !vmm::PTE_PRESENT;
+        let restored_absent = vmm::leaf_entry_restore(old, cur);
+        crate::test_eq!(restored_absent & vmm::PTE_LEAF_HW_BITS, 0);
+        crate::test_true!(vmm::table_entry_matches(
+            new | vmm::PTE_ACCESSED,
+            new,
+        ));
+        crate::test_true!(!vmm::table_entry_matches(
+            new | vmm::PTE_DIRTY,
+            new,
+        ));
+        Ok(())
+    });
+
     crate::testing::register("framebuffer_high_range_plan_and_flags", || {
         let flags = high_fb_flags();
         crate::test_true!(flags.contains(PageTableFlags::PRESENT));
@@ -2824,6 +2854,21 @@ fn load_file_mmap_page(virt: u64, region: &MmapRegion) -> bool {
 /// the new shared PT pointer to every registered process root.
 static SPLIT_LOCK: crate::hal::x64::irql::IfMutex<()> = crate::hal::x64::irql::IfMutex::new(());
 
+/// Acquire SPLIT_LOCK without creating an IPI/tlb-shootdown cycle. A CPU
+/// holding SPLIT_LOCK can be waiting for our TLB shootdown ACK; waiting for
+/// the lock with IF=0 or blindly disabling interrupts would never service
+/// that inbound shootdown. While spinning we inline-service shootdown slots
+/// and preserve caller IF/IRQL (IfMutex::try_lock restores IF on failure).
+fn lock_split() -> crate::hal::x64::irql::IfMutexGuard<'static, ()> {
+    loop {
+        if let Some(guard) = SPLIT_LOCK.try_lock() {
+            return guard;
+        }
+        crate::arch::x64::ipi::service_inbound_tlb_shootdowns_inline();
+        core::hint::spin_loop();
+    }
+}
+
 pub fn split_2mb_page(virt: u64) -> Result<(), ()> {
     let addr2m = virt & !(HUGE_PAGE_SIZE - 1);
     if vmm::is_private_virt(addr2m) {
@@ -2836,7 +2881,7 @@ pub fn split_2mb_page(virt: u64) -> Result<(), ()> {
 fn split_private_2mb_page(addr2m: u64) -> Result<(), ()> {
     // Serialize PDE observation + PT allocation; without this two CPUs can
     // both see HUGE_PAGE and leak one of the new page tables.
-    let _split = SPLIT_LOCK.lock();
+    let _split = lock_split();
     let _ptl = vmm::PAGE_TABLE_LOCK.lock();
     let root = vmm::active_root();
     let pd = vmm::private_pd_for_2mb(root, addr2m).ok_or(())?;
@@ -2883,7 +2928,7 @@ fn split_kernel_2mb_page(addr2m: u64) -> Result<(), ()> {
     // Serialize the entire publish -> remote shootdown -> commit/rollback
     // transaction so a concurrent split never observes an uncommitted PT as
     // "already split" and proceeds to mutate a table that may be rolled back.
-    let _split = SPLIT_LOCK.lock();
+    let _split = lock_split();
     let (pd, pd_idx, pde, pt, new_pde) = {
         let _ptl = vmm::PAGE_TABLE_LOCK.lock();
         let kroot = kernel_pml4();
@@ -3347,6 +3392,24 @@ unsafe extern "C" fn split_test_worker(_arg: u64) {
     }
 }
 
+// Shared-kernel split worker: contends for SPLIT_LOCK while the BSP holds it
+// waiting for this CPU's TLB shootdown ACK. Regression for the circular wait
+// where an IF=0 lock spinner cannot service inbound shootdowns.
+static SHARED_SPLIT_ADDR2: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SHARED_SPLIT_GO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SHARED_SPLIT_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SHARED_SPLIT_OK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+unsafe extern "C" fn shared_split_worker(_arg: u64) {
+    use core::sync::atomic::Ordering;
+    while SHARED_SPLIT_GO.load(Ordering::Acquire) == 0 {
+        core::hint::spin_loop();
+    }
+    let r = split_2mb_page(SHARED_SPLIT_ADDR2.load(Ordering::Acquire));
+    SHARED_SPLIT_OK.store(if r.is_ok() { 1 } else { 0 }, Ordering::Release);
+    SHARED_SPLIT_DONE.store(1, Ordering::Release);
+}
+
 /// Regression tests for #331: the TLB target mask must never re-acquire the
 /// scheduler lock from within the process-exit page-free path.
 pub fn register_paging_tests() {
@@ -3561,6 +3624,64 @@ pub fn register_paging_tests() {
         // Exactly one page-table frame allocated for the shared 2 MB split.
         test_eq!(before.saturating_sub(after), 1);
         test_true!(vmm::walk_pte_raw_in_root(root, addr).is_some());
+    });
+
+    test_case!("split_shared_kernel_tables_services_shootdown_while_locking", {
+        use core::sync::atomic::Ordering;
+        let online = crate::arch::x64::cpu_local::online_mask();
+        let remote_mask = online & !1u64;
+        if remote_mask == 0 {
+            return Ok::<(), &'static str>(());
+        }
+        let a1: u64 = 0x0C00_0000;
+        let a2: u64 = 0x0C20_0000;
+        let idx1 = ((a1 >> 21) & 0x1ff) as usize;
+        let idx2 = ((a2 >> 21) & 0x1ff) as usize;
+        let old1 = unsafe { core::ptr::read_volatile(&PD[0].0[idx1] as *const PageTableEntry as *const u64) };
+        let old2 = unsafe { core::ptr::read_volatile(&PD[0].0[idx2] as *const PageTableEntry as *const u64) };
+        if old1 & vmm::PTE_PRESENT == 0 || old1 & vmm::PTE_HUGE == 0
+            || old2 & vmm::PTE_PRESENT == 0 || old2 & vmm::PTE_HUGE == 0
+        {
+            return Ok::<(), &'static str>(());
+        }
+        SHARED_SPLIT_ADDR2.store(a2, Ordering::Release);
+        SHARED_SPLIT_GO.store(0, Ordering::Release);
+        SHARED_SPLIT_DONE.store(0, Ordering::Release);
+        SHARED_SPLIT_OK.store(0, Ordering::Release);
+        crate::scheduler::SCHED_TEST_MODE.store(true, Ordering::Relaxed);
+        let token = crate::arch::x64::ipi::call_function_async_start(
+            shared_split_worker, 0, remote_mask,
+        ).map_err(|_| "ipi start")?;
+        SHARED_SPLIT_GO.store(1, Ordering::Release);
+        let bsp_ok = split_2mb_page(a1).is_ok();
+        let wait_ok = crate::arch::x64::ipi::call_function_async_wait(token).is_ok();
+        crate::scheduler::SCHED_TEST_MODE.store(false, Ordering::Relaxed);
+        let remote_ok = SHARED_SPLIT_DONE.load(Ordering::Acquire) == 1
+            && SHARED_SPLIT_OK.load(Ordering::Acquire) == 1;
+        // Restore the shared kernel huge mappings and free the split PTs only
+        // after remote quiescence/shootdown.
+        let (pt1, pt2) = unsafe {
+            let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+            let new1 = core::ptr::read_volatile(&PD[0].0[idx1] as *const PageTableEntry as *const u64);
+            let new2 = core::ptr::read_volatile(&PD[0].0[idx2] as *const PageTableEntry as *const u64);
+            core::ptr::write_volatile(&mut PD[0].0[idx1] as *mut PageTableEntry as *mut u64, old1);
+            core::ptr::write_volatile(&mut PD[0].0[idx2] as *mut PageTableEntry as *mut u64, old2);
+            vmm::propagate_kernel_pde(a1, old1);
+            vmm::propagate_kernel_pde(a2, old2);
+            (
+                if new1 & vmm::PTE_PRESENT != 0 && new1 & vmm::PTE_HUGE == 0 { vmm::entry_addr(new1) } else { 0 },
+                if new2 & vmm::PTE_PRESENT != 0 && new2 & vmm::PTE_HUGE == 0 { vmm::entry_addr(new2) } else { 0 },
+            )
+        };
+        let mask = build_tlb_target_mask();
+        let _ = crate::arch::x64::ipi::tlb_shootdown(a1, a1 + HUGE_PAGE_SIZE, mask);
+        let _ = crate::arch::x64::ipi::tlb_shootdown(a2, a2 + HUGE_PAGE_SIZE, mask);
+        if pt1 != 0 { vmm::free_table(pt1); }
+        if pt2 != 0 { vmm::free_table(pt2); }
+        test_true!(bsp_ok);
+        test_true!(wait_ok);
+        test_true!(remote_ok);
+        Ok::<(), &'static str>(())
     });
 
     test_case!("mmap_concurrent_fault_allocates_one_frame_smp", {

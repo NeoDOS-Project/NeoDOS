@@ -788,8 +788,9 @@ pub fn register_stress_tests() {
         let rsp = unsafe { crate::hal::raw::raw_read_rsp() };
         test_true!(is_ram_range(rsp.saturating_sub(0x1000) & !0xFFF, 0x1000));
         test_true!(is_ram_range(0x0F00_0000, 0x1000));
-        // Known non-RAM address (top of identity window / no firmware RAM).
-        test_true!(!is_ram_range(0x1_0000_0000, 0x1000));
+        // Known non-RAM address well above any firmware RAM/MMIO window
+        // (4 GiB machines can legitimately have RAM starting at 0x1_0000_0000).
+        test_true!(!is_ram_range(0x0000_8000_0000_0000, 0x1000));
     });
 
     test_case!("memory_bitmap_sized_by_usable", {

@@ -189,35 +189,90 @@ impl CallFunctionToken {
 
 // ── LAPIC ICR access ────────────────────────────────────────────────────
 
+/// Bounded poll count for the xAPIC ICR delivery-status bit. A stuck bit is
+/// reported as an error instead of hanging the sending CPU forever.
+const ICR_DELIVERY_POLL_LIMIT: u32 = 1_000_000;
+/// TSC budget for draining in-flight handlers after cancellation.
+const IPI_DRAIN_TIMEOUT_CYCLES: u64 = 2_000_000_000;
+
+/// Per-CPU serialization for LAPIC ICR accesses. Each CPU owns its local
+/// LAPIC, so serialization is per logical CPU; IF is saved/restored by IfMutex
+/// and IRQL is untouched. The index falls back to CPU 0 before GS is set.
+static ICR_LOCKS: [crate::hal::x64::irql::IfMutex<()>; MAX_CPUS] =
+    [const { crate::hal::x64::irql::IfMutex::new(()) }; MAX_CPUS];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpiSendError {
+    NoLapic,
+    DeliveryTimeout,
+}
+
+impl IpiSendError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IpiSendError::NoLapic => "no local APIC",
+            IpiSendError::DeliveryTimeout => "ICR delivery-status timeout",
+        }
+    }
+}
+
+fn icr_lock_index() -> usize {
+    if crate::hal::safe::GsBase::read() == 0 {
+        return 0;
+    }
+    let id = unsafe { cpu_local::this_cpu_id() } as usize;
+    if id < MAX_CPUS { id } else { 0 }
+}
+
 /// Get the LAPIC MMIO base address.
 #[inline]
 fn lapic_base() -> u64 {
     msr::read_apic_base_msr() & !0xFFF
 }
 
-/// Write a 64-bit value to the LAPIC ICR (Interrupt Command Register).
-///
-/// # Safety
-/// LAPIC MMIO must be mapped and accessible.
-unsafe fn lapic_write_icr(val: u64) {
-    let base = lapic_base();
-    if base == 0 { return; }
+/// Bounded wait for the ICR delivery-status bit to clear. Parameterized over
+/// the status reader so fault-injection tests can prove the timeout policy.
+#[inline]
+pub(crate) fn wait_icr_idle_with(mut read_low: impl FnMut() -> u32, limit: u32) -> bool {
+    for _ in 0..limit {
+        if read_low() & ICR_DELIVERY_STATUS == 0 {
+            return true;
+        }
+        unsafe { crate::hal::raw::raw_pause(); }
+    }
+    false
+}
 
+/// Serialized raw LAPIC ICR write for one complete request. Waits for any
+/// previous delivery to finish before updating the destination register, then
+/// writes destination and low vector while interrupts stay disabled under the
+/// per-CPU lock, so local IRQ handlers cannot inject another IPI between the
+/// two halves. Returns an explicit error on missing LAPIC or timeout.
+pub(crate) unsafe fn send_icr_raw(val: u64) -> Result<(), IpiSendError> {
+    let base = lapic_base();
+    if base == 0 {
+        return Err(IpiSendError::NoLapic);
+    }
+    let _lock = ICR_LOCKS[icr_lock_index()].lock();
     let icr_high = (base + ICR_HIGH) as usize;
     let icr_low = (base + ICR_LOW) as usize;
-
-    // Write high dword (destination APIC ID) first
-    crate::hal::mmio::write32(icr_high, (val >> 32) as u32);
-
-    // Wait for delivery status to clear before writing low dword
-    loop {
-        let status = crate::hal::mmio::read32(icr_low);
-        if (status & ICR_DELIVERY_STATUS) == 0 { break; }
-        crate::hal::raw::raw_pause();
+    if !wait_icr_idle_with(
+        || crate::hal::mmio::read32(icr_low),
+        ICR_DELIVERY_POLL_LIMIT,
+    ) {
+        return Err(IpiSendError::DeliveryTimeout);
     }
-
-    // Write low dword (vector + delivery mode)
+    // Destination must be programmed only while the previous ICR request is
+    // no longer pending; IF is disabled for both writes.
+    crate::hal::mmio::write32(icr_high, (val >> 32) as u32);
+    if !wait_icr_idle_with(
+        || crate::hal::mmio::read32(icr_low),
+        ICR_DELIVERY_POLL_LIMIT,
+    ) {
+        return Err(IpiSendError::DeliveryTimeout);
+    }
     crate::hal::mmio::write32(icr_low, val as u32);
+    Ok(())
 }
 
 // ── IPI sending ──────────────────────────────────────────────────────────
@@ -226,45 +281,44 @@ unsafe fn lapic_write_icr(val: u64) {
 ///
 /// # Safety
 /// The APIC ID must be valid and the IPI vector must have a registered handler.
-pub unsafe fn send_ipi(dest_apic_id: u32, vector: u8) {
-    // ICR[63:56] is the destination APIC ID; lapic_write_icr writes the high
-    // dword to ICR_HIGH (0x310), whose bits 31:24 are the destination field.
-    lapic_write_icr(
+pub unsafe fn send_ipi(dest_apic_id: u32, vector: u8) -> Result<(), IpiSendError> {
+    send_icr_raw(
         ((dest_apic_id as u64) << 56)
         | (vector as u64)
         | ICR_DEST_FIXED as u64
         | ICR_TRIGGER_EDGE as u64
-        | ICR_LEVEL_ASSERT as u64
-    );
+        | ICR_LEVEL_ASSERT as u64,
+    )
 }
 
 /// Send an IPI to all CPUs (including self).
-pub unsafe fn send_ipi_all(vector: u8) {
-    lapic_write_icr(
+pub unsafe fn send_ipi_all(vector: u8) -> Result<(), IpiSendError> {
+    send_icr_raw(
         (2u64 << 18) // shorthand: all including self (01=self, 10=all, 11=all-excl-self)
         | (vector as u64)
         | ICR_DEST_FIXED as u64
         | ICR_TRIGGER_EDGE as u64
-        | ICR_LEVEL_ASSERT as u64
-    );
+        | ICR_LEVEL_ASSERT as u64,
+    )
 }
 
 /// Send an IPI to all CPUs excluding self.
-pub unsafe fn send_ipi_all_excl_self(vector: u8) {
-    lapic_write_icr(
+pub unsafe fn send_ipi_all_excl_self(vector: u8) -> Result<(), IpiSendError> {
+    send_icr_raw(
         (ICR_SHORTHAND_ALL_EXCL_SELF as u64)
         | (vector as u64)
         | ICR_DEST_FIXED as u64
         | ICR_TRIGGER_EDGE as u64
-        | ICR_LEVEL_ASSERT as u64
-    );
+        | ICR_LEVEL_ASSERT as u64,
+    )
 }
 
-/// Send an IPI to a bitmask of CPUs (by logical cpu_id).
-/// Only operational CPUs from `ONLINE_MASK` receive IPIs; offline/absent APs
-/// are ignored instead of being treated as a contiguous range (#950).
-pub unsafe fn send_ipi_mask(mask: u64, vector: u8) {
+/// Send an IPI to a bitmask of CPUs (by logical cpu_id). Only operational CPUs
+/// from `ONLINE_MASK` receive IPIs. Tries every online target and returns the
+/// first programming/delivery error, if any.
+pub unsafe fn send_ipi_mask(mask: u64, vector: u8) -> Result<(), IpiSendError> {
     let mut targets = mask & cpu_local::online_mask();
+    let mut first_err = None;
     while targets != 0 {
         let cpu = targets.trailing_zeros() as usize;
         targets &= targets - 1;
@@ -275,8 +329,16 @@ pub unsafe fn send_ipi_mask(mask: u64, vector: u8) {
             let apic_id = core::ptr::read_volatile(
                 (kprcb + 4) as *const u32 // apic_id at offset 0x004
             );
-            send_ipi(apic_id, vector);
+            if let Err(e) = send_ipi(apic_id, vector) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
@@ -287,6 +349,10 @@ pub unsafe fn send_ipi_mask(mask: u64, vector: u8) {
 fn start_tlb_slot(start: u64, end: u64, target_mask: u64) -> Option<usize> {
     for (idx, slot) in TLB_SHOOTDOWN.iter().enumerate() {
         let mut inner = slot.inner.lock();
+        if inner.state == TLB_SLOT_CANCELLED && inner.in_flight == 0 {
+            inner.state = TLB_SLOT_IDLE;
+            inner.target_mask = 0;
+        }
         if inner.state != TLB_SLOT_IDLE {
             continue;
         }
@@ -315,6 +381,33 @@ fn tlb_all_acked(inner: &TlbSlotData, generation: u64) -> bool {
         }
     }
     true
+}
+
+/// Try to drain in-flight handlers of a cancelled TLB slot within a bounded
+/// TSC budget. On success the slot returns to IDLE; on timeout it remains
+/// CANCELLED with in_flight > 0 and will never be reused.
+fn drain_tlb_in_flight(slot: &TlbShootdownPayload, generation: u64) -> bool {
+    let start_tsc = unsafe { crate::hal::raw::raw_read_tsc() };
+    loop {
+        service_inbound_tlb_shootdowns();
+        {
+            let mut inner = slot.inner.lock();
+            if inner.generation == generation && inner.in_flight == 0 {
+                inner.state = TLB_SLOT_IDLE;
+                inner.target_mask = 0;
+                return true;
+            }
+        }
+        if unsafe { crate::hal::raw::raw_read_tsc().wrapping_sub(start_tsc) } >= IPI_DRAIN_TIMEOUT_CYCLES {
+            // Leave the slot CANCELLED; never publish IDLE while a handler
+            // may still reference its range.
+            kwarn!(crate::log::LogSubsys::Memory,
+                "TLB shootdown slot gen={} poisoned: in-flight handler did not drain",
+                generation);
+            return false;
+        }
+        unsafe { crate::hal::raw::raw_pause(); }
+    }
 }
 
 /// Perform a synchronous TLB shootdown for a virtual address range.
@@ -351,7 +444,31 @@ pub fn tlb_shootdown(start: u64, end: u64, target_mask: u64) -> Result<(), ()> {
     };
     let slot = &TLB_SHOOTDOWN[slot_idx];
     let generation = slot.inner.lock().generation;
-    unsafe { send_ipi_mask(effective_mask, IPI_TLB_SHOOTDOWN); }
+    if let Err(e) = unsafe { send_ipi_mask(effective_mask, IPI_TLB_SHOOTDOWN) } {
+        let need_drain = {
+            let mut inner = slot.inner.lock();
+            if inner.generation == generation && inner.state == TLB_SLOT_ACTIVE {
+                inner.state = TLB_SLOT_CANCELLED;
+                inner.target_mask = 0;
+                inner.in_flight > 0
+            } else {
+                false
+            }
+        };
+        if need_drain {
+            drain_tlb_in_flight(slot, generation);
+        } else {
+            let mut inner = slot.inner.lock();
+            if inner.generation == generation && inner.in_flight == 0 {
+                inner.state = TLB_SLOT_IDLE;
+                inner.target_mask = 0;
+            }
+        }
+        kwarn!(crate::log::LogSubsys::Memory,
+            "TLB shootdown send failed start=0x{:x} end=0x{:x}: {}",
+            start, end, e.as_str());
+        return Err(());
+    }
 
     // Wait for per-CPU ACKs of this exact generation with timeout. Service
     // inbound shootdowns inline while waiting; no lock is held here.
@@ -388,30 +505,17 @@ pub fn tlb_shootdown(start: u64, end: u64, target_mask: u64) -> Result<(), ()> {
                 (pending, acked & inner.target_mask, inner.in_flight)
             };
             if pending != 0 {
-                unsafe { send_ipi_mask(pending, IPI_TLB_SHOOTDOWN); }
+                let _ = unsafe { send_ipi_mask(pending, IPI_TLB_SHOOTDOWN) };
             }
-            // Wait for any handler already flushing this slot before reuse.
-            // Flush work is bounded, so this cannot wedge on a healthy CPU.
-            loop {
-                service_inbound_tlb_shootdowns();
-                {
-                    let inner = slot.inner.lock();
-                    if inner.in_flight == 0 {
-                        break;
-                    }
-                }
-                unsafe { crate::hal::raw::raw_pause(); }
-            }
-            {
-                let mut inner = slot.inner.lock();
-                if inner.generation == generation && inner.in_flight == 0 {
-                    inner.state = TLB_SLOT_IDLE;
-                    inner.target_mask = 0;
-                }
-            }
+            // Bound the drain of already-claimed handlers. If a CPU is wedged
+            // inside the flush, leave the slot CANCELLED/poisoned (never
+            // reused) and return Err so callers quarantine their frames.
+            let drained = drain_tlb_in_flight(slot, generation);
+            let in_flight_left = slot.inner.lock().in_flight;
             kwarn!(crate::log::LogSubsys::Memory,
-                "TLB shootdown timeout gen={} start=0x{:x} end=0x{:x} targets=0x{:x} acked=0x{:x} in_flight={}",
-                generation, start, end, effective_mask, acked_mask, waiting);
+                "TLB shootdown timeout gen={} start=0x{:x} end=0x{:x} targets=0x{:x} acked=0x{:x} in_flight={} drained={}",
+                generation, start, end, effective_mask, acked_mask, waiting, drained);
+            let _ = in_flight_left;
             return Err(());
         }
     }
@@ -420,6 +524,13 @@ pub fn tlb_shootdown(start: u64, end: u64, target_mask: u64) -> Result<(), ()> {
 /// Handle IPI_TLB_SHOOTDOWN on the receiving CPU.
 #[no_mangle]
 pub extern "C" fn ipi_tlb_shootdown_handler_impl() {
+    service_inbound_tlb_shootdowns();
+}
+
+/// Service inbound TLB shootdowns from non-IPI wait loops (for example while
+/// spinning for SPLIT_LOCK with IF=0). Breaks the circular wait where one CPU
+/// holds SPLIT_LOCK awaiting a shootdown ACK from a CPU blocked on that lock.
+pub(crate) fn service_inbound_tlb_shootdowns_inline() {
     service_inbound_tlb_shootdowns();
 }
 
@@ -502,6 +613,33 @@ fn call_acked_mask(data: &CallSlotData, generation: u64) -> u64 {
     mask
 }
 
+fn drain_call_in_flight(slot: &CallFunctionSlot, generation: u64) -> bool {
+    let start_tsc = unsafe { crate::hal::raw::raw_read_tsc() };
+    loop {
+        service_inbound_tlb_shootdowns();
+        {
+            let mut data = slot.inner.lock();
+            if data.generation != generation || data.in_flight == 0 {
+                return true;
+            }
+        }
+        if unsafe { crate::hal::raw::raw_read_tsc().wrapping_sub(start_tsc) }
+            >= IPI_DRAIN_TIMEOUT_CYCLES
+        {
+            return false;
+        }
+        unsafe { crate::hal::raw::raw_pause(); }
+    }
+}
+
+#[cold]
+fn krnl_panic_ipi_cancel(generation: u64, reason: &str) -> ! {
+    crate::raw_serial_println!(
+        "[IPI] FATAL: call-function cancellation could not quiesce gen={} ({})",
+        generation, reason);
+    panic!("IPI call-function cancellation failed to quiesce (reason={})", reason);
+}
+
 /// Execute a function on all specified CPUs synchronously.
 /// Returns `Ok(())` once every target CPU executed (or acknowledged
 /// cancellation of) the request, and `Err(())` on timeout. A timed-out request
@@ -554,7 +692,34 @@ pub fn call_function_async_start(
             data.state = CALL_SLOT_ACTIVE;
             next
         };
-        unsafe { send_ipi_mask(effective_mask, IPI_CALL_FUNCTION); }
+        if let Err(e) = unsafe { send_ipi_mask(effective_mask, IPI_CALL_FUNCTION) } {
+            // Some targets may have received the IPI before the failure.
+            // Retract the slot and wait (bounded) for any claimed callback
+            // before returning an error to the caller.
+            let need_drain = {
+                let mut data = slot.inner.lock();
+                if data.generation == generation && data.state == CALL_SLOT_ACTIVE {
+                    data.state = CALL_SLOT_CANCELLED;
+                    data.target_mask = 0;
+                    data.in_flight > 0
+                } else {
+                    false
+                }
+            };
+            if need_drain && !drain_call_in_flight(slot, generation) {
+                krnl_panic_ipi_cancel(generation, "send failure");
+            }
+            {
+                let mut data = slot.inner.lock();
+                if data.generation == generation && data.in_flight == 0 {
+                    data.state = CALL_SLOT_IDLE;
+                    data.target_mask = 0;
+                }
+            }
+            kwarn!(crate::log::LogSubsys::Interrupts,
+                "call-function IPI send failed: {}", e.as_str());
+            return Err(());
+        }
         return Ok(CallFunctionToken {
             slot: idx,
             generation,
@@ -670,29 +835,22 @@ pub fn call_function_async_wait_timeout(
                 (pending, data.in_flight)
             };
             if pending != 0 {
-                unsafe { send_ipi_mask(pending, IPI_CALL_FUNCTION); }
+                let _ = unsafe { send_ipi_mask(pending, IPI_CALL_FUNCTION) };
             }
             let _ = waiting;
-            // Drain any callback already in flight before returning; state is
-            // CANCELLED so no new handler can enter the payload.
-            loop {
-                service_inbound_tlb_shootdowns();
-                let done = {
-                    let mut data = slot.inner.lock();
-                    if data.generation != token.generation {
-                        true
-                    } else if data.in_flight == 0 {
-                        data.state = CALL_SLOT_IDLE;
-                        data.target_mask = 0;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if done {
-                    break;
+            // Bound the drain of callbacks already in flight. State is
+            // CANCELLED so no new handler can enter the payload. If a target
+            // CPU is wedged inside the callback, returning would let the
+            // caller invalidate payload memory still in use: fail explicitly.
+            if !drain_call_in_flight(slot, token.generation) {
+                krnl_panic_ipi_cancel(token.generation, "timeout");
+            }
+            {
+                let mut data = slot.inner.lock();
+                if data.generation == token.generation && data.in_flight == 0 {
+                    data.state = CALL_SLOT_IDLE;
+                    data.target_mask = 0;
                 }
-                unsafe { crate::hal::raw::raw_pause(); }
             }
             break Err(());
         }
@@ -721,6 +879,22 @@ pub fn init() {
 // ── Tests ────────────────────────────────────────────────────────────────
 
 pub fn register_ipi_tests() {
+    crate::testing::register("lapic_icr_status_wait_bounded", || {
+        // Status stuck set: bounded poll must fail instead of spinning forever.
+        crate::test_true!(!wait_icr_idle_with(|| ICR_DELIVERY_STATUS, 16));
+        // Status clears after two polls: succeeds and respects the bound.
+        let mut polls = 0u32;
+        crate::test_true!(wait_icr_idle_with(
+            || {
+                polls += 1;
+                if polls <= 2 { ICR_DELIVERY_STATUS } else { 0 }
+            },
+            16,
+        ));
+        crate::test_eq!(polls, 3);
+        Ok(())
+    });
+
     crate::testing::register("ipi_constants", || {
         crate::test_eq!(IPI_RESCHEDULE, 0xF0u8);
         crate::test_eq!(IPI_TLB_SHOOTDOWN, 0xF1u8);
@@ -764,6 +938,44 @@ pub fn register_ipi_tests() {
         Ok(())
     });
 
+    crate::testing::register("ipi_call_function_timeout_retracts_and_reuses_slot", || {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "C" fn counted(_arg: u64) {
+            COUNT.fetch_add(1, Ordering::AcqRel);
+        }
+        let online = crate::arch::x64::cpu_local::online_mask();
+        let my_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
+        let remote_mask = online & !(1u64 << my_cpu);
+        if remote_mask == 0 {
+            return Ok(());
+        }
+        // Force cancellation with a zero/very small timeout while the remote
+        // callback may be pending or in flight. Whatever the winner, the
+        // callback may run at most once and the slot must be reusable later.
+        let expected = remote_mask.count_ones() as u64;
+        for _ in 0..32 {
+            COUNT.store(0, Ordering::Release);
+            let token = match call_function_async_start(counted, 0, remote_mask) {
+                Ok(t) => t,
+                Err(()) => return Err("call_function start failed"),
+            };
+            let _ = call_function_async_wait_timeout(token, 1);
+            let after_timeout = COUNT.load(Ordering::Acquire);
+            crate::test_true!(after_timeout <= expected);
+            // Let any cancelled late IPI arrive and prove it cannot execute
+            // the next generation's request early/multiple times.
+            COUNT.store(0, Ordering::Release);
+            let token2 = match call_function_async_start(counted, 0, remote_mask) {
+                Ok(t) => t,
+                Err(()) => return Err("call_function start failed"),
+            };
+            crate::test_true!(call_function_async_wait(token2).is_ok());
+            crate::test_eq!(COUNT.load(Ordering::Acquire), expected);
+        }
+        Ok(())
+    });
+
     crate::testing::register("ipi_tlb_shootdown_preserves_caller_if", || {
         use core::sync::atomic::AtomicU64;
         static REMOTE_MASK: AtomicU64 = AtomicU64::new(0);
@@ -775,17 +987,21 @@ pub fn register_ipi_tests() {
         }
 
         let before = unsafe { crate::hal::raw::raw_read_rflags() } & 0x200;
-        // IF=0 path: helper must preserve interrupts disabled and restore state.
-        let r = crate::hal::without_interrupts(|| tlb_shootdown(0x1000, 0x2000, 0));
-        crate::test_true!(r.is_ok());
-        crate::test_true!((unsafe { crate::hal::raw::raw_read_rflags() } & 0x200) == 0);
+        // Check IF *inside* the without_interrupts closure where IF is known
+        // to be 0, then verify the wrapper restores the outer runner state.
+        let (local_ok, inside_if_off) = crate::hal::without_interrupts(|| {
+            let ok = tlb_shootdown(0x1000, 0x2000, 0).is_ok();
+            (ok, (unsafe { crate::hal::raw::raw_read_rflags() } & 0x200) == 0)
+        });
+        crate::test_true!(local_ok);
+        crate::test_true!(inside_if_off);
         crate::test_eq!(
             unsafe { crate::hal::raw::raw_read_rflags() } & 0x200,
-            if before != 0 { 0x200 } else { 0 }
+            before
         );
 
-        // Real remote shootdown with caller IF unchanged (both enabled and
-        // disabled), exercising inline inbound servicing without forcing sti.
+        // Real remote shootdown with caller IF unchanged, exercising inline
+        // inbound servicing without forcing sti.
         let online = crate::arch::x64::cpu_local::online_mask();
         let my_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
         let remote_mask = online & !(1u64 << my_cpu);
@@ -800,23 +1016,21 @@ pub fn register_ipi_tests() {
                 if call_function_async_wait(expected).is_err() { return false; }
                 REMOTE_OK.load(Ordering::Acquire) == 1
             };
-            let if_before = unsafe { crate::hal::raw::raw_read_rflags() } & 0x200;
             crate::test_true!(run_remote(online));
             crate::test_eq!(
                 unsafe { crate::hal::raw::raw_read_rflags() } & 0x200,
-                if_before
+                before
             );
-            let ok = crate::hal::without_interrupts(|| run_remote(online));
+            let (ok, if_off) = crate::hal::without_interrupts(|| {
+                let ok = run_remote(online);
+                (ok, (unsafe { crate::hal::raw::raw_read_rflags() } & 0x200) == 0)
+            });
             crate::test_true!(ok);
-            crate::test_true!(
-                (unsafe { crate::hal::raw::raw_read_rflags() } & 0x200) == 0
+            crate::test_true!(if_off);
+            crate::test_eq!(
+                unsafe { crate::hal::raw::raw_read_rflags() } & 0x200,
+                before
             );
-        }
-        // Restore the exact runner IF state for subsequent tests.
-        if before == 0 {
-            x86_64::instructions::interrupts::disable();
-        } else {
-            x86_64::instructions::interrupts::enable();
         }
         crate::test_eq!(unsafe { crate::hal::raw::raw_read_rflags() } & 0x200, before);
         Ok(())
