@@ -99,6 +99,7 @@ pub fn register_tests() {
 
     // Phase 15-A.1: CPU execution accounting units.
     crate::scheduler::accounting::register_tests();
+    crate::scheduler::user_stack::register_tests();
 
     // ── Process tests ──
 

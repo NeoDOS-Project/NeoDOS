@@ -12,6 +12,7 @@ pub mod queue;
 pub mod smp;
 pub mod aging;
 pub mod lifecycle;
+pub mod user_stack;
 pub mod wake;
 pub use wake::set_foreground_clear_hook;
 pub mod schedule;
@@ -246,6 +247,14 @@ impl<'a, T: ?Sized> Drop for PreemptMutexGuard<'a, T> {
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use crate::id_index::IdIndex;
+
+/// Upper bound on EPROCESS slots (each process owns at least one KTHREAD, so
+/// this matches MAX_KTHREADS and keeps both tables and their indexes bounded).
+pub const MAX_EPROCESSES: usize = MAX_KTHREADS;
+
+/// IdIndex keys are ID+1 so every u32 ID (including 0) is representable.
+#[inline]
+fn id_key(id: u32) -> u64 { id as u64 + 1 }
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use spin::Mutex;
@@ -300,7 +309,7 @@ macro_rules! with_current {
 #[allow(clippy::new_without_default)]
 impl Scheduler {
     pub fn find_eprocess_mut(&mut self, pid: u32) -> Option<&mut Eprocess> {
-        if let Some(idx) = self.pid_index.get(pid as u64) {
+        if let Some(idx) = self.pid_index.get(id_key(pid)) {
             if self.eprocesses.get(idx).and_then(|e| e.as_ref()).is_some_and(|ep| ep.pid == pid) {
                 return self.eprocesses.get_mut(idx).and_then(|e| e.as_mut());
             }
@@ -311,7 +320,7 @@ impl Scheduler {
     }
 
     pub fn find_eprocess(&self, pid: u32) -> Option<&Eprocess> {
-        if let Some(idx) = self.pid_index.get(pid as u64) {
+        if let Some(idx) = self.pid_index.get(id_key(pid)) {
             if let Some(ep) = self.eprocesses.get(idx).and_then(|e| e.as_ref()) {
                 if ep.pid == pid { return Some(ep); }
             }
@@ -322,7 +331,7 @@ impl Scheduler {
     }
 
     pub fn find_kthread_mut(&mut self, tid: u32) -> Option<&mut Kthread> {
-        if let Some(idx) = self.tid_index.get(tid as u64) {
+        if let Some(idx) = self.tid_index.get(id_key(tid)) {
             if self.kthreads.get(idx).and_then(|t| t.as_ref()).is_some_and(|k| k.tid == tid) {
                 return self.kthreads.get_mut(idx).and_then(|t| t.as_mut().map(|k| &mut **k));
             }
@@ -333,7 +342,7 @@ impl Scheduler {
     }
 
     pub fn find_kthread(&self, tid: u32) -> Option<&Kthread> {
-        if let Some(idx) = self.tid_index.get(tid as u64) {
+        if let Some(idx) = self.tid_index.get(id_key(tid)) {
             if let Some(k) = self.kthreads.get(idx).and_then(|t| t.as_ref()) {
                 if k.tid == tid { return Some(k); }
             }
@@ -514,6 +523,13 @@ impl Scheduler {
         // runs on the BSP stack), so the exact value is irrelevant as
         // long as it is a valid, mapped address != 0.
         let boot_ks_top = crate::hal::bootstrap_stack_top();
+        // Register the reserved BSP bootstrap stack range so panic stack reads
+        // are positively verified across the full boot/test call depth.
+        let _ = crate::scheduler::stack::register_live_stack(
+            crate::scheduler::stack::BOOT_STACK_TOP
+                - crate::scheduler::stack::BOOT_STACK_REGION_SIZE as u64,
+            crate::scheduler::stack::BOOT_STACK_TOP,
+        );
         let boot_eproc = Eprocess::new_kernel(0);
         let boot_thread = Kthread {
             rax: 0, rbx: 0, rcx: 0, rdx: 0,
@@ -567,10 +583,12 @@ impl Scheduler {
         // here and give the Kthread the *exact* owned size so the canary checker
         // inspects the idle stack bottom (not `ks_top - KERNEL_STACK_SIZE`).
         unsafe { crate::scheduler::stack::init_idle_stack_canary(); }
-        let idle_stack_top = unsafe {
+        let idle_stack_base = unsafe {
             crate::scheduler::stack::IDLE_STACK.as_ptr() as u64
-                + crate::scheduler::stack::IDLE_STACK_SIZE as u64
         };
+        let idle_stack_top = idle_stack_base
+            + crate::scheduler::stack::IDLE_STACK_SIZE as u64;
+        let _ = crate::scheduler::stack::register_live_stack(idle_stack_base, idle_stack_top);
         let idle_thread = Kthread::new_idle(
             IDLE_TID, 0,
             crate::scheduler::stack::idle_task as *const () as u64,
@@ -586,7 +604,7 @@ impl Scheduler {
             kthreads.push(Some(Box::new(mut_idle)));
         }
 
-        Scheduler {
+        let mut sched = Scheduler {
             eprocesses,
             kthreads,
             current_tid: BOOT_TID,
@@ -597,28 +615,60 @@ impl Scheduler {
             pid_index: IdIndex::new(),
             tid_index: IdIndex::new(),
             reap_pending: Vec::new(),
-        }
+        };
+        // Seed indexes for the boot EPROCESS/KTHREAD (slot 0) and idle thread
+        // (slot 1) so every live object is authoritatively indexed from start.
+        sched.pid_index.insert(id_key(0), 0);
+        sched.tid_index.insert(id_key(BOOT_TID), 0);
+        sched.tid_index.insert(id_key(IDLE_TID), 1);
+        sched
     }
 
     /// NEODOS-05 (#635): slot writers that keep the id indexes consistent.
     pub(crate) fn put_kthread(&mut self, slot: usize, k: Box<Kthread>) {
         let tid = k.tid;
+        if let Some(old) = self.kthreads.get(slot).and_then(|s| s.as_ref()) {
+            if old.tid != tid {
+                self.tid_index.remove(id_key(old.tid));
+            }
+        }
+        if let Some(prev) = self.tid_index.get(id_key(tid)) {
+            if prev != slot {
+                self.tid_index.remove(id_key(tid));
+            }
+        }
+        if self.kthreads.len() <= slot { self.kthreads.resize_with(slot + 1, || None); }
         self.kthreads[slot] = Some(k);
-        self.tid_index.insert(tid as u64, slot);
+        self.tid_index.insert(id_key(tid), slot);
     }
     pub(crate) fn clear_kthread_slot(&mut self, slot: usize) {
-        if let Some(k) = self.kthreads[slot].take() {
-            self.tid_index.remove(k.tid as u64);
+        if let Some(k) = self.kthreads.get_mut(slot).and_then(|s| s.take()) {
+            if self.tid_index.get(id_key(k.tid)) == Some(slot) {
+                self.tid_index.remove(id_key(k.tid));
+            }
         }
     }
     pub(crate) fn put_eprocess(&mut self, slot: usize, ep: Eprocess) {
         let pid = ep.pid;
+        if let Some(old) = self.eprocesses.get(slot).and_then(|s| s.as_ref()) {
+            if old.pid != pid {
+                self.pid_index.remove(id_key(old.pid));
+            }
+        }
+        if let Some(prev) = self.pid_index.get(id_key(pid)) {
+            if prev != slot {
+                self.pid_index.remove(id_key(pid));
+            }
+        }
+        if self.eprocesses.len() <= slot { self.eprocesses.resize_with(slot + 1, || None); }
         self.eprocesses[slot] = Some(ep);
-        self.pid_index.insert(pid as u64, slot);
+        self.pid_index.insert(id_key(pid), slot);
     }
     pub(crate) fn clear_eprocess_slot(&mut self, slot: usize) {
-        if let Some(ep) = self.eprocesses[slot].take() {
-            self.pid_index.remove(ep.pid as u64);
+        if let Some(ep) = self.eprocesses.get_mut(slot).and_then(|s| s.take()) {
+            if self.pid_index.get(id_key(ep.pid)) == Some(slot) {
+                self.pid_index.remove(id_key(ep.pid));
+            }
         }
     }
     pub fn has_non_idle_processes(&self) -> bool {

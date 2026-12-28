@@ -154,6 +154,17 @@ pub fn install_root(root: u64) {
     if ACTIVE_ROOT[cpu].load(Ordering::Acquire) == root {
         return;
     }
+    // Serialize root installation with destroy_address_space and root
+    // creation/unregistration. `destroy_address_space` holds PAGE_TABLE_LOCK
+    // while confirming no CPU is active and freeing tables, so an installer
+    // cannot slip in after the quiescence check. The kernel root is always
+    // installable; every private root must still be registered.
+    let _ptl = PAGE_TABLE_LOCK.lock();
+    if root != (crate::arch::x64::paging::kernel_pml4() & PTE_ADDR_MASK)
+        && !ROOTS.lock().contains(&root)
+    {
+        return;
+    }
     crate::hal::write_cr3(root);
     note_root_installed(root);
 }
@@ -228,12 +239,17 @@ pub fn alloc_zero_table() -> Option<u64> {
         return None;
     }
     let phys = p as u64;
+    if !crate::arch::x64::paging::mark_page_table_frame(phys) {
+        crate::hal::free_page(p);
+        return None;
+    }
     unsafe { core::ptr::write_bytes(phys as *mut u8, 0, PAGE_4K as usize); }
     Some(phys)
 }
 
 /// Return a table frame to the buddy allocator.
 pub fn free_table(phys: u64) {
+    crate::arch::x64::paging::unmark_page_table_frame(phys);
     crate::hal::free_page(phys as *mut u8);
 }
 

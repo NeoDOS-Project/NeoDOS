@@ -27,6 +27,7 @@ impl Eprocess {
             token: crate::security::DEFAULT_SYSTEM_TOKEN.clone(),
             vt_num: 0,
             args: [0u8; 256],
+            user_stacks: crate::scheduler::user_stack::UserStackTable::for_process(None),
         }
     }
 
@@ -53,6 +54,7 @@ impl Eprocess {
             token: crate::security::DEFAULT_SYSTEM_TOKEN.clone(),
             vt_num: 0,
             args: [0u8; 256],
+            user_stacks: crate::scheduler::user_stack::UserStackTable::for_process(None),
         }
     }
 
@@ -79,6 +81,7 @@ impl Eprocess {
             token: crate::security::DEFAULT_SYSTEM_TOKEN.clone(),
             vt_num: 0,
             args: [0u8; 256],
+            user_stacks: crate::scheduler::user_stack::UserStackTable::for_process(Some(slot_idx)),
         }
     }
 

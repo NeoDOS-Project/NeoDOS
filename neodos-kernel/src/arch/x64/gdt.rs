@@ -120,6 +120,9 @@ unsafe fn install_ist_stacks(tss: *mut TaskStateSegment, cpu: usize) {
     let df_top = df_base as u64 + IST_STACK_SIZE as u64;
     let nmi_top = nmi_base as u64 + IST_STACK_SIZE as u64;
     let mc_top = mc_base as u64 + IST_STACK_SIZE as u64;
+    let _ = crate::scheduler::stack::register_live_stack(df_base as u64, df_top);
+    let _ = crate::scheduler::stack::register_live_stack(nmi_base as u64, nmi_top);
+    let _ = crate::scheduler::stack::register_live_stack(mc_base as u64, mc_top);
     (*tss).interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = VirtAddr::new(df_top);
     (*tss).interrupt_stack_table[NMI_IST_INDEX as usize] = VirtAddr::new(nmi_top);
     (*tss).interrupt_stack_table[MACHINE_CHECK_IST_INDEX as usize] = VirtAddr::new(mc_top);

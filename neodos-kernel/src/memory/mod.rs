@@ -146,6 +146,7 @@ unsafe fn range_writable(start: u64, size: u64) -> bool {
 unsafe fn reserve_firmware_paging_frames() {
     let cr3 = crate::hal::read_cr3() & !0xFFF;
     buddy::mark_used_region(cr3, PAGE_SIZE);
+    let _ = crate::arch::x64::paging::mark_page_table_frame(cr3);
 
     let pml4 = cr3 as *const u64;
     for i in 0..512usize {
@@ -153,6 +154,7 @@ unsafe fn reserve_firmware_paging_frames() {
         if e1 & PTE_PRESENT == 0 { continue; }
         let pdpt_frame = e1 & PTE_ADDR_MASK;
         buddy::mark_used_region(pdpt_frame, PAGE_SIZE);
+        let _ = crate::arch::x64::paging::mark_page_table_frame(pdpt_frame);
 
         let pdpt = pdpt_frame as *const u64;
         for j in 0..512usize {
@@ -166,6 +168,7 @@ unsafe fn reserve_firmware_paging_frames() {
             }
             let pd_frame = e2 & PTE_ADDR_MASK;
             buddy::mark_used_region(pd_frame, PAGE_SIZE);
+            let _ = crate::arch::x64::paging::mark_page_table_frame(pd_frame);
 
             let pd = pd_frame as *const u64;
             for k in 0..512usize {
@@ -179,6 +182,7 @@ unsafe fn reserve_firmware_paging_frames() {
                 }
                 let pt_frame = e3 & PTE_ADDR_MASK;
                 buddy::mark_used_region(pt_frame, PAGE_SIZE);
+                let _ = crate::arch::x64::paging::mark_page_table_frame(pt_frame);
 
                 // 4 KiB leaves: coalesce adjacent read-only pages.
                 let pt = pt_frame as *const u64;
@@ -546,6 +550,14 @@ pub fn init(boot_info: &crate::BootInfo) {
     // and stacks, so the buddy allocator must never hand them to the kernel:
     // a page table or heap object placed there would be writable from Ring 3.
     buddy::mark_used_region(USER_WINDOW.0, USER_WINDOW.1 - USER_WINDOW.0);
+    // Kernel heap (36-52 MB) is a fixed identity-mapped virtual range owned by
+    // the kernel allocator; never hand its physical frames to buddies/user
+    // mappings (a zeroed user page or page table could corrupt live heap
+    // objects such as kernel stacks).
+    buddy::mark_used_region(
+        crate::memory::allocator::HEAP_START,
+        crate::memory::allocator::HEAP_SIZE,
+    );
     // Process heaps are identity-mapped USER_ACCESSIBLE; never hand their
     // frames to the kernel (SMAP fault / Ring 3 exposure).
     buddy::mark_used_region(
@@ -689,6 +701,11 @@ fn overlaps_user_window(addr: u64, size: u64) -> bool {
 
 pub fn allocate_frame() -> Option<u64> {
     let addr = buddy::allocate_frame()?;
+    if addr >= crate::memory::allocator::HEAP_START
+        && addr < crate::memory::allocator::HEAP_START + crate::memory::allocator::HEAP_SIZE
+    {
+        panic!("buddy allocator returned frame 0x{:x} inside kernel heap", addr);
+    }
     if overlaps_user_window(addr, PAGE_SIZE) {
         USER_WINDOW_ALLOCS.fetch_add(1, Ordering::Relaxed);
         panic!(
@@ -706,6 +723,11 @@ pub fn free_frame(phys: u64) {
 pub fn alloc_frames(order: usize) -> Option<u64> {
     let addr = buddy::alloc_frames(order)?;
     let size = PAGE_SIZE << order;
+    if addr + size > crate::memory::allocator::HEAP_START
+        && addr < crate::memory::allocator::HEAP_START + crate::memory::allocator::HEAP_SIZE
+    {
+        panic!("buddy allocator returned block 0x{:x}+0x{:x} inside kernel heap", addr, size);
+    }
     if overlaps_user_window(addr, size) {
         USER_WINDOW_ALLOCS.fetch_add(1, Ordering::Relaxed);
         panic!(
@@ -780,6 +802,23 @@ pub fn register_stress_tests() {
 
     // Regression for #761: the identity-mapped user window must be reserved in
     // the buddy allocator, so no kernel allocation can alias Ring 3 memory.
+    test_case!("memory_kernel_heap_reserved_from_buddy", {
+        // The kernel heap is a fixed identity-mapped range owned by the slab
+        // allocator; its physical frames must never be handed out as generic
+        // user/page-table frames.
+        let start = crate::memory::allocator::HEAP_START;
+        let end = start + crate::memory::allocator::HEAP_SIZE;
+        test_true!(!buddy::is_free_frame(start));
+        test_true!(!buddy::is_free_frame(end - PAGE_SIZE));
+        let frames = 64usize;
+        for _ in 0..frames {
+            if let Some(p) = allocate_frame() {
+                test_true!(p < start || p >= end);
+                free_frame(p);
+            }
+        }
+    });
+
     test_case!("memory_user_window_reserved", {
         let base = crate::arch::x64::paging::USER_BASE;
         let limit = crate::arch::x64::paging::USER_LIMIT;

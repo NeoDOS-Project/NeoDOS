@@ -72,6 +72,15 @@ fn user_byte_allowed(sched: &Scheduler, p: u64, write: bool) -> bool {
         return false;
     }
 
+    // Additional thread stacks live in the per-process arena; only regions
+    // currently owned/Active in this process's table are valid user pointers.
+    if crate::arch::x64::paging::is_thread_stack_arena(p) {
+        if ep.user_stacks.contains_active(p) {
+            return page_effective(p, write);
+        }
+        return false;
+    }
+
     // User slot code+stack, args page, TEB and loaded NXL slots only exist in
     // this root if they belong to this process.  Range checks keep stale PTEs
     // (if any) from authorizing unrelated addresses.

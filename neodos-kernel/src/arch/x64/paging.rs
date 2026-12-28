@@ -71,21 +71,36 @@ pub fn map_kernel_page(phys: u64, virt: u64, flags: u64) -> i32 {
     // other CPUs.  Absent -> present needs no remote invalidation: hardware
     // cannot have cached a valid translation for an absent leaf.
     if old & PTE_PRESENT != 0 {
+        let new_raw = (phys & PTE_ADDR_MASK) | raw;
         let mask = build_tlb_target_mask();
         if mask != 0 {
             if crate::arch::x64::ipi::tlb_shootdown(virt, virt + PAGE_4K, mask).is_err() {
-                // Roll back to the previous valid mapping so an error return
-                // never leaves a live frame half-mapped or frees a frame that
-                // remote CPUs could still reference (#943 C1).
-                let _ptl = vmm::PAGE_TABLE_LOCK.lock();
-                if let Some(pte) = vmm::walk_pte_in_root(kroot, virt) {
-                    let ptr = pte as *const _ as *mut u64;
-                    unsafe { core::ptr::write_volatile(ptr, old); }
-                }
-                drop(_ptl);
+                // Roll back only if the entry is still exactly our publication;
+                // never clobber a concurrent modification (#943 C1).
+                let restored = {
+                    let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+                    if let Some(pte) = vmm::walk_pte_in_root(kroot, virt) {
+                        let ptr = pte as *const _ as *mut u64;
+                        let cur = unsafe { core::ptr::read_volatile(ptr) };
+                        if cur == new_raw {
+                            unsafe { core::ptr::write_volatile(ptr, old); }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
                 crate::hal::flush_tlb(virt);
+                if restored {
+                    let _ = crate::arch::x64::ipi::tlb_shootdown(
+                        virt, virt + PAGE_4K, build_tlb_target_mask(),
+                    );
+                }
                 kwarn!(crate::log::LogSubsys::Memory,
-                    "map_kernel_page shootdown timeout virt=0x{:x}; rolled back", virt);
+                    "map_kernel_page shootdown timeout virt=0x{:x}; rollback_restored={}",
+                    virt, restored);
                 return -1;
             }
         }
@@ -118,16 +133,32 @@ pub fn unmap_kernel_page(virt: u64) -> i32 {
     if mask != 0 {
         if crate::arch::x64::ipi::tlb_shootdown(virt, virt + PAGE_4K, mask).is_err() {
             // A timed-out unmap must not report success: restore the valid
-            // mapping and leave the frame owned by its caller (#943 C1).
-            let _ptl = vmm::PAGE_TABLE_LOCK.lock();
-            if let Some(pte) = vmm::walk_pte_in_root(kroot, virt) {
-                let ptr = pte as *const _ as *mut u64;
-                unsafe { core::ptr::write_volatile(ptr, old); }
-            }
-            drop(_ptl);
+            // mapping only if the entry is still empty; a concurrent mapping
+            // that owns the entry now must not be clobbered (#943 C1).
+            let restored = {
+                let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+                if let Some(pte) = vmm::walk_pte_in_root(kroot, virt) {
+                    let ptr = pte as *const _ as *mut u64;
+                    let cur = unsafe { core::ptr::read_volatile(ptr) };
+                    if cur & PTE_PRESENT == 0 {
+                        unsafe { core::ptr::write_volatile(ptr, old); }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
             crate::hal::flush_tlb(virt);
+            if restored {
+                let _ = crate::arch::x64::ipi::tlb_shootdown(
+                    virt, virt + PAGE_4K, build_tlb_target_mask(),
+                );
+            }
             kwarn!(crate::log::LogSubsys::Memory,
-                "unmap_kernel_page shootdown timeout virt=0x{:x}; restored", virt);
+                "unmap_kernel_page shootdown timeout virt=0x{:x}; restored={}",
+                virt, restored);
             return -1;
         }
     }
@@ -566,6 +597,7 @@ fn retry_pending_frees() {
         // are no remote targets; never skip the call on `mask == 0` (#943 P0).
         let ok = crate::arch::x64::ipi::tlb_shootdown(p.start, p.end, mask).is_ok();
         if ok {
+            unmark_page_table_frame(p.phys);
             crate::hal::free_page(p.phys as *mut u8);
         } else {
             keep.push(p);
@@ -725,6 +757,86 @@ pub const USER_SLOT_COUNT: u64 = (USER_LIMIT - USER_BASE) / USER_SLOT_SIZE; // 2
 /// legacy arguments page at 0x41F000.  Never assign it to a process so ELF
 /// code/data cannot overlap (or be made read-only under) that ABI buffer.
 pub const USER_SLOT_FIRST_ALLOC: usize = 1;
+
+/// Fixed per-process arena for additional user-thread stacks. It occupies the
+/// unused tail of the user window after the 25 process slots. Every thread
+/// owns a unique region here (guard page + usable stack), independent of
+/// `thread_count`; the initial thread keeps its legacy slot stack untouched.
+pub const THREAD_STACK_ARENA_BASE: u64 = USER_BASE + USER_SLOT_COUNT * USER_SLOT_SIZE;
+pub const THREAD_STACK_ARENA_END: u64 = USER_LIMIT;
+pub const USER_THREAD_STACK_SIZE: u64 = 64 * 1024;
+pub const USER_THREAD_STACK_GUARD: u64 = PAGE_4K;
+pub const USER_THREAD_STACK_STRIDE: u64 =
+    USER_THREAD_STACK_SIZE + USER_THREAD_STACK_GUARD;
+pub const MAX_ADDITIONAL_USER_STACKS: usize =
+    ((THREAD_STACK_ARENA_END - THREAD_STACK_ARENA_BASE) / USER_THREAD_STACK_STRIDE) as usize;
+/// Region 0 is the legacy initial-thread stack; regions 1.. are arena stacks.
+pub const MAX_USER_STACK_REGIONS: usize = 1 + MAX_ADDITIONAL_USER_STACKS;
+
+#[inline]
+pub const fn thread_stack_arena_base_region(id: usize) -> u64 {
+    THREAD_STACK_ARENA_BASE + (id as u64) * USER_THREAD_STACK_STRIDE
+}
+
+#[inline]
+pub fn is_thread_stack_arena(addr: u64) -> bool {
+    addr >= THREAD_STACK_ARENA_BASE && addr < THREAD_STACK_ARENA_END
+}
+
+/// Map and zero one additional thread stack region in `root`. The guard page
+/// below `usable_base` must remain non-present. Used only for thread creation;
+/// region reuse keeps the mapping and sanitizes the pages in place.
+pub fn map_thread_stack_in_root(root: u64, usable_base: u64, usable_top: u64, guard_base: u64) -> bool {
+    if root == 0 || usable_base >= usable_top || usable_base < PAGE_4K
+        || usable_base & (PAGE_4K - 1) != 0 || usable_top & (PAGE_4K - 1) != 0
+        || guard_base != usable_base - PAGE_4K
+    {
+        return false;
+    }
+    // The guard page must never be present.
+    if let Some(raw) = vmm::walk_pte_raw_in_root(root, guard_base) {
+        if raw & PTE_PRESENT != 0 {
+            return false;
+        }
+    }
+    let nx = if crate::arch::x64::features::nx_enabled() { 1u64 << 63 } else { 0 };
+    let mut page = usable_base;
+    while page < usable_top {
+        if map_fresh_user_page_in_root(root, page, 0x6 | nx).is_none() {
+            // Roll back pages mapped for this failed reservation.
+            let _ = release_owned_pages_in_root(root, usable_base, page);
+            return false;
+        }
+        page += PAGE_4K;
+    }
+    true
+}
+
+/// Zero every present owned page in a thread stack region (sanitization on
+/// quiescent release/reuse). The mapping stays present; data writes are
+/// coherent across CPUs and the guard page is untouched.
+pub fn sanitize_thread_stack_in_root(root: u64, usable_base: u64, usable_top: u64) {
+    if root == 0 {
+        return;
+    }
+    let mut page = usable_base;
+    while page < usable_top {
+        if let Some(raw) = vmm::walk_pte_raw_in_root(root, page) {
+            if raw & PTE_PRESENT != 0
+                && raw & PTE_SW_OWNED != 0
+                && raw & PTE_SW_SHARED == 0
+            {
+                let phys = vmm::entry_addr(raw);
+                if phys != 0 {
+                    unsafe {
+                        core::ptr::write_bytes(phys as *mut u8, 0, PAGE_4K as usize);
+                    }
+                }
+            }
+        }
+        page += PAGE_4K;
+    }
+}
 
 pub struct UserSlot {
     pub code_base: u64,
@@ -1767,29 +1879,37 @@ pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) -> bool {
             }
         }
         if !framebuffer_mapping_verified_plan(&plan) {
-            // Restore before dropping the table lock.
+            // Restore before dropping the table lock. Only touch entries that
+            // still hold the value this transaction published.
             for edit in edits.iter().rev() {
                 match edit {
-                    FbEdit::Leaf { ptr, old, .. } => {
-                        core::ptr::write_volatile(*ptr, *old);
+                    FbEdit::Leaf { ptr, old, new, pde2m } => {
+                        let cur = core::ptr::read_volatile(*ptr);
+                        if cur == *new {
+                            core::ptr::write_volatile(*ptr, *old);
+                            if let Some((addr2m, _)) = pde2m {
+                                vmm::propagate_kernel_pde(*addr2m, *old);
+                            }
+                        }
                     }
-                    FbEdit::Pdpt { idx, old, .. } => {
+                    FbEdit::Pdpt { idx, old, new } => {
                         let ptr = &mut PDPT.0[*idx] as *mut PageTableEntry as *mut u64;
-                        core::ptr::write_volatile(ptr, *old);
+                        let cur = core::ptr::read_volatile(ptr);
+                        if cur == *new {
+                            core::ptr::write_volatile(ptr, *old);
+                            vmm::propagate_kernel_pdpt(*idx, *old);
+                        }
                     }
                 }
             }
-            for edit in edits.iter().rev() {
-                match edit {
-                    FbEdit::Leaf { pde2m: Some((addr2m, _)), old, .. } => {
-                        // Recompute old PDE raw from the stored old value.
-                        vmm::propagate_kernel_pde(*addr2m, *old);
-                    }
-                    FbEdit::Pdpt { idx, old, .. } => {
-                        vmm::propagate_kernel_pdpt(*idx, *old);
-                    }
-                    _ => {}
-                }
+            drop(_ptl);
+            flush_fb_plan_local(&plan);
+            let rollback_mask = build_tlb_target_mask();
+            if !fb_shootdown_plan(&plan, rollback_mask) {
+                quarantine_fb_range(fb_start, fb_end);
+                kerror!(crate::log::LogSubsys::Memory,
+                    "FB verification rollback 0x{:x}+0x{:x} quarantine: restore TLB shootdown failed",
+                    fb_start, fb_size);
             }
             return false;
         }
@@ -1802,26 +1922,28 @@ pub unsafe fn configure_framebuffer(fb_start: u64, fb_size: u64) -> bool {
             "FB mapping 0x{:x}+0x{:x}: TLB shootdown failed; rolling back",
             fb_start, fb_size);
         let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+        // Roll back only entries still equal to what this transaction wrote;
+        // a concurrent page-table edit must never be clobbered. Propagate
+        // the restored PDE values to process roots only when restored.
         for edit in edits.iter().rev() {
             match edit {
-                FbEdit::Leaf { ptr, old, .. } => {
-                    core::ptr::write_volatile(*ptr, *old);
+                FbEdit::Leaf { ptr, old, new, pde2m } => {
+                    let cur = core::ptr::read_volatile(*ptr);
+                    if cur == *new {
+                        core::ptr::write_volatile(*ptr, *old);
+                        if let Some((addr2m, _)) = pde2m {
+                            vmm::propagate_kernel_pde(*addr2m, *old);
+                        }
+                    }
                 }
-                FbEdit::Pdpt { idx, old, .. } => {
+                FbEdit::Pdpt { idx, old, new } => {
                     let ptr = &mut PDPT.0[*idx] as *mut PageTableEntry as *mut u64;
-                    core::ptr::write_volatile(ptr, *old);
+                    let cur = core::ptr::read_volatile(ptr);
+                    if cur == *new {
+                        core::ptr::write_volatile(ptr, *old);
+                        vmm::propagate_kernel_pdpt(*idx, *old);
+                    }
                 }
-            }
-        }
-        for edit in edits.iter().rev() {
-            match edit {
-                FbEdit::Leaf { pde2m: Some((addr2m, _)), old, .. } => {
-                    vmm::propagate_kernel_pde(*addr2m, *old);
-                }
-                FbEdit::Pdpt { idx, old, .. } => {
-                    vmm::propagate_kernel_pdpt(*idx, *old);
-                }
-                _ => {}
             }
         }
         drop(_ptl);
@@ -2049,6 +2171,7 @@ fn identity_table_readable(phys: u64) -> bool {
         && phys & (PAGE_4K - 1) == 0
         && !vmm::is_private_2mb_page(phys & !(HUGE_PAGE_SIZE - 1))
         && crate::memory::is_ram_frame(phys)
+        && is_page_table_frame(phys)
 }
 
 /// Walk the active 4-level page tables for `va` and require a present,
@@ -2070,7 +2193,9 @@ fn active_identity_supervisor_page(root: u64, va: u64) -> bool {
         Some(e) => e,
         None => return false,
     };
-    if pml4e & vmm::PTE_PRESENT == 0 || pml4e & vmm::PTE_HUGE != 0 {
+    if pml4e & vmm::PTE_PRESENT == 0 || pml4e & vmm::PTE_HUGE != 0
+        || pml4e & 0x7ff0_0000_0000_0000 != 0
+    {
         return false;
     }
     let pdpt = vmm::entry_addr(pml4e);
@@ -2079,7 +2204,9 @@ fn active_identity_supervisor_page(root: u64, va: u64) -> bool {
         Some(e) => e,
         None => return false,
     };
-    if pdpte & vmm::PTE_PRESENT == 0 {
+    if pdpte & vmm::PTE_PRESENT == 0
+        || pdpte & 0x7ff0_0000_0000_0000 != 0
+    {
         return false;
     }
     if pdpte & vmm::PTE_HUGE != 0 {
@@ -2096,7 +2223,9 @@ fn active_identity_supervisor_page(root: u64, va: u64) -> bool {
         Some(e) => e,
         None => return false,
     };
-    if pde & vmm::PTE_PRESENT == 0 {
+    if pde & vmm::PTE_PRESENT == 0
+        || pde & 0x7ff0_0000_0000_0000 != 0
+    {
         return false;
     }
     if pde & vmm::PTE_HUGE != 0 {
@@ -2156,6 +2285,15 @@ pub unsafe fn init_custom_page_tables() {
     if pml4_addr & 0xFFF != 0 {
         panic!("PML4 address 0x{:x} not 4 KB-aligned", pml4_addr);
     }
+    // Register static kernel table frames as owned page tables.
+    let _ = mark_page_table_frame(pml4_addr);
+    let _ = mark_page_table_frame(&PDPT as *const _ as u64);
+    for pd in PD.iter() {
+        let _ = mark_page_table_frame(pd as *const _ as u64);
+    }
+    for pdh in PD_HIGH.iter() {
+        let _ = mark_page_table_frame(pdh as *const _ as u64);
+    }
     crate::hal::write_cr3(pml4_addr);
     KERNEL_PML4.store(pml4_addr, core::sync::atomic::Ordering::Release);
     kinfo!(crate::log::LogSubsys::Kernel,
@@ -2166,6 +2304,43 @@ pub unsafe fn init_custom_page_tables() {
 
     // #650: make the kernel image W^X now that the tables are active.
     protect_kernel_image();
+}
+
+// ── Page-table frame ownership registry ─────────────────────────────────
+//
+// Lock-free bitmap of physical frames that are (or were, until safely freed)
+// owned as page tables. Panic diagnostics dereference table frames from CR3 /
+// entries only when this registry says the frame is an owned table frame in
+// firmware RAM, preventing arbitrary RAM/heap frames from being interpreted as
+// page tables. Writes are atomic; readers need no lock or allocation.
+const PT_FRAME_MAX_PHYS: u64 = 0x1_0000_0000;
+const PT_FRAME_WORDS: usize = (PT_FRAME_MAX_PHYS as usize / PAGE_4K as usize) / 64;
+static PAGE_TABLE_FRAMES: [core::sync::atomic::AtomicU64; PT_FRAME_WORDS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; PT_FRAME_WORDS];
+
+fn pt_frame_index(phys: u64) -> Option<(usize, usize)> {
+    if phys == 0 || phys >= PT_FRAME_MAX_PHYS || phys & (PAGE_4K - 1) != 0 {
+        return None;
+    }
+    let idx = (phys / PAGE_4K) as usize;
+    Some((idx / 64, idx % 64))
+}
+
+pub fn mark_page_table_frame(phys: u64) -> bool {
+    let Some((word, bit)) = pt_frame_index(phys) else { return false; };
+    PAGE_TABLE_FRAMES[word].fetch_or(1u64 << bit, core::sync::atomic::Ordering::Release);
+    true
+}
+
+pub fn unmark_page_table_frame(phys: u64) {
+    if let Some((word, bit)) = pt_frame_index(phys) {
+        PAGE_TABLE_FRAMES[word].fetch_and(!(1u64 << bit), core::sync::atomic::Ordering::Release);
+    }
+}
+
+pub fn is_page_table_frame(phys: u64) -> bool {
+    let Some((word, bit)) = pt_frame_index(phys) else { return false; };
+    PAGE_TABLE_FRAMES[word].load(core::sync::atomic::Ordering::Acquire) & (1u64 << bit) != 0
 }
 
 /// Returns true if the 2 MB huge page starting at `addr` overlaps the user window.
@@ -2382,16 +2557,20 @@ pub fn mmap_free_page(virt: u64) {
         return;
     }
     let root = vmm::active_root();
-    let entry = match vmm::walk_pte_in_root(root, virt) {
-        Some(e) => e,
-        None => return,
+    let raw = {
+        let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+        let entry = match vmm::walk_pte_in_root(root, virt) {
+            Some(e) => e,
+            None => return,
+        };
+        let raw = unsafe { core::ptr::read_volatile(entry as *const _ as *const u64) };
+        if raw & PTE_PRESENT == 0 || raw & PTE_SW_OWNED == 0 {
+            return;
+        }
+        entry.set_unused();
+        raw
     };
-    let raw = unsafe { core::ptr::read_volatile(entry as *const _ as *const u64) };
-    if raw & PTE_PRESENT == 0 || raw & PTE_SW_OWNED == 0 {
-        return;
-    }
     let phys = vmm::entry_addr(raw);
-    entry.set_unused();
     if shootdown_single_page(virt) {
         crate::hal::free_page(phys as *mut u8);
     } else {
@@ -2650,71 +2829,102 @@ fn split_private_2mb_page(addr2m: u64) -> Result<(), ()> {
 }
 
 fn split_kernel_2mb_page(addr2m: u64) -> Result<(), ()> {
+    // Serialize the entire publish -> remote shootdown -> commit/rollback
+    // transaction so a concurrent split never observes an uncommitted PT as
+    // "already split" and proceeds to mutate a table that may be rolled back.
     let _split = SPLIT_LOCK.lock();
-    let _ptl = vmm::PAGE_TABLE_LOCK.lock();
-    let kroot = kernel_pml4();
-    if kroot == 0 {
-        return Err(());
-    }
-    let pml4e = unsafe { vmm::read_raw(kroot, 0) };
-    if !vmm::entry_present(pml4e) || pml4e & vmm::PTE_HUGE != 0 {
-        return Err(());
-    }
-    let pdpt = vmm::entry_addr(pml4e);
-    let pdpt_idx = ((addr2m >> 30) & 0x1ff) as usize;
-    if pdpt_idx >= 4 {
-        return Err(());
-    }
-    let pdpe = unsafe { vmm::read_raw(pdpt, pdpt_idx) };
-    if !vmm::entry_present(pdpe) || pdpe & vmm::PTE_HUGE != 0 {
-        return Err(());
-    }
-    let pd = vmm::entry_addr(pdpe);
-    let pd_idx = ((addr2m >> 21) & 0x1ff) as usize;
-    let pde = unsafe { vmm::read_raw(pd, pd_idx) };
-    if !vmm::entry_present(pde) {
-        return Err(());
-    }
-    if pde & vmm::PTE_HUGE == 0 {
-        return Ok(()); // Already split
-    }
+    let (pd, pd_idx, pde, pt, new_pde) = {
+        let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+        let kroot = kernel_pml4();
+        if kroot == 0 {
+            return Err(());
+        }
+        let pml4e = unsafe { vmm::read_raw(kroot, 0) };
+        if !vmm::entry_present(pml4e) || pml4e & vmm::PTE_HUGE != 0 {
+            return Err(());
+        }
+        let pdpt = vmm::entry_addr(pml4e);
+        let pdpt_idx = ((addr2m >> 30) & 0x1ff) as usize;
+        if pdpt_idx >= 4 {
+            return Err(());
+        }
+        let pdpe = unsafe { vmm::read_raw(pdpt, pdpt_idx) };
+        if !vmm::entry_present(pdpe) || pdpe & vmm::PTE_HUGE != 0 {
+            return Err(());
+        }
+        let pd = vmm::entry_addr(pdpe);
+        let pd_idx = ((addr2m >> 21) & 0x1ff) as usize;
+        let pde = unsafe { vmm::read_raw(pd, pd_idx) };
+        if !vmm::entry_present(pde) {
+            return Err(());
+        }
+        if pde & vmm::PTE_HUGE == 0 {
+            return Ok(()); // Already committed split
+        }
 
-    let huge_base = vmm::entry_addr_2m(pde);
-    let huge_flags = pde & !vmm::PTE_ADDR_MASK;
-    let pat_4k = if pde & PTE_PAT_HUGE != 0 { PTE_PAT_4K } else { 0 };
-    let pt = vmm::alloc_zero_table().ok_or(())?;
-    for i in 0..512u64 {
-        let leaf_phys = huge_base + i * PAGE_4K;
-        let leaf_flags = (huge_flags & !(vmm::PTE_HUGE | PTE_USER | PTE_SW_OWNED | PTE_SW_SHARED))
-            | PTE_PRESENT | pat_4k;
-        unsafe { vmm::write_raw(pt, i as usize, vmm::make_entry(leaf_phys, leaf_flags)); }
-    }
-    let new_flags = (pde & !(vmm::PTE_ADDR_MASK | vmm::PTE_HUGE | PTE_USER))
-        | PTE_PRESENT | PTE_WRITABLE;
-    let new_pde = vmm::make_entry(pt, new_flags);
-    unsafe { vmm::write_raw(pd, pd_idx, new_pde); }
-    // Every process root that copied this 2 MB kernel PDE now points at the
-    // same shared PT page.
-    vmm::propagate_kernel_pde(addr2m, new_pde);
-    drop(_ptl);
-    drop(_split);
+        let huge_base = vmm::entry_addr_2m(pde);
+        let huge_flags = pde & !vmm::PTE_ADDR_MASK;
+        let pat_4k = if pde & PTE_PAT_HUGE != 0 { PTE_PAT_4K } else { 0 };
+        let pt = vmm::alloc_zero_table().ok_or(())?;
+        for i in 0..512u64 {
+            let leaf_phys = huge_base + i * PAGE_4K;
+            let leaf_flags = (huge_flags & !(vmm::PTE_HUGE | PTE_USER | vmm::PTE_SW_OWNED | vmm::PTE_SW_SHARED))
+                | PTE_PRESENT | pat_4k;
+            unsafe { vmm::write_raw(pt, i as usize, vmm::make_entry(leaf_phys, leaf_flags)); }
+        }
+        let new_flags = (pde & !(vmm::PTE_ADDR_MASK | vmm::PTE_HUGE | PTE_USER))
+            | PTE_PRESENT | PTE_WRITABLE;
+        let new_pde = vmm::make_entry(pt, new_flags);
+        unsafe { vmm::write_raw(pd, pd_idx, new_pde); }
+        // Every process root that copied this 2 MB kernel PDE now points at
+        // the same shared PT page.
+        vmm::propagate_kernel_pde(addr2m, new_pde);
+        (pd, pd_idx, pde, pt, new_pde)
+    };
     crate::hal::flush_tlb(addr2m);
     let mask = build_tlb_target_mask();
     if mask != 0 {
         if crate::arch::x64::ipi::tlb_shootdown(addr2m, addr2m + HUGE_PAGE_SIZE, mask).is_err() {
-            // Restore the original huge PDE; the split and huge mappings refer
-            // to the same physical frames, so returning Err after rollback is
-            // safe and the caller won't proceed on half-split tables (#943 C1).
-            let _split = SPLIT_LOCK.lock();
-            let _ptl = vmm::PAGE_TABLE_LOCK.lock();
-            unsafe { vmm::write_raw(pd, pd_idx, pde); }
-            vmm::propagate_kernel_pde(addr2m, pde);
-            drop(_ptl);
-            drop(_split);
-            vmm::free_table(pt);
+            // Roll back only if the entry is still exactly our publication;
+            // never clobber a concurrent modification. The rollback itself is
+            // a new publication and requires its own full remote invalidation
+            // before the PT frame can be reclaimed.
+            let rolled_back = {
+                let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+                let cur = unsafe { vmm::read_raw(pd, pd_idx) };
+                if cur == new_pde {
+                    unsafe { vmm::write_raw(pd, pd_idx, pde); }
+                    vmm::propagate_kernel_pde(addr2m, pde);
+                    true
+                } else {
+                    false
+                }
+            };
             crate::hal::flush_tlb(addr2m);
-            kwarn!(crate::log::LogSubsys::Memory,
-                "split_kernel_2mb_page shootdown timeout @ 0x{:x}; rolled back", addr2m);
+            if rolled_back {
+                let rollback_mask = build_tlb_target_mask();
+                let rollback_ok = rollback_mask == 0
+                    || crate::arch::x64::ipi::tlb_shootdown(
+                        addr2m, addr2m + HUGE_PAGE_SIZE, rollback_mask,
+                    ).is_ok();
+                if rollback_ok {
+                    vmm::free_table(pt);
+                } else {
+                    // A CPU may still hold a paging-structure reference to the
+                    // restored-then-removed PT. Quarantine it until a later
+                    // full shootdown succeeds; never return it to buddy now.
+                    defer_free_frame(addr2m, addr2m + HUGE_PAGE_SIZE, pt);
+                }
+                kwarn!(crate::log::LogSubsys::Memory,
+                    "split_kernel_2mb_page shootdown timeout @ 0x{:x}; rolled back (pt_quarantined={})",
+                    addr2m, !rollback_ok);
+            } else {
+                // Concurrent modification won the race: leave the current
+                // entry untouched and quarantine our orphaned PT frame.
+                defer_free_frame(addr2m, addr2m + HUGE_PAGE_SIZE, pt);
+                kwarn!(crate::log::LogSubsys::Memory,
+                    "split_kernel_2mb_page rollback conflict @ 0x{:x}; PT quarantined", addr2m);
+            }
             return Err(());
         }
     }
@@ -2816,16 +3026,20 @@ pub fn heap_free_page(virt: u64) {
         return;
     }
     let root = vmm::active_root();
-    let entry = match vmm::walk_pte_in_root(root, virt) {
-        Some(e) => e,
-        None => return,
+    let raw = {
+        let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+        let entry = match vmm::walk_pte_in_root(root, virt) {
+            Some(e) => e,
+            None => return,
+        };
+        let raw = unsafe { core::ptr::read_volatile(entry as *const _ as *const u64) };
+        if raw & PTE_PRESENT == 0 || raw & PTE_SW_OWNED == 0 {
+            return;
+        }
+        entry.set_unused();
+        raw
     };
-    let raw = unsafe { core::ptr::read_volatile(entry as *const _ as *const u64) };
-    if raw & PTE_PRESENT == 0 || raw & PTE_SW_OWNED == 0 {
-        return;
-    }
     let phys = vmm::entry_addr(raw);
-    entry.set_unused();
     if shootdown_single_page(virt) {
         crate::hal::free_page(phys as *mut u8);
     } else {
@@ -2934,28 +3148,93 @@ pub fn map_mmio_4k(virt: u64, phys: u64, size: u64, flags: PageTableFlags) -> bo
     if size == 0 {
         return true;
     }
+    if virt & (PAGE_4K - 1) != 0 || phys & (PAGE_4K - 1) != 0 {
+        return false;
+    }
+    let pages = match size.checked_add(PAGE_4K - 1).map(|n| n & !(PAGE_4K - 1)) {
+        Some(n) => n / PAGE_4K,
+        None => return false,
+    };
+    if pages == 0 || pages > 512 {
+        return false;
+    }
+    let end = match virt.checked_add(pages * PAGE_4K) {
+        Some(e) => e,
+        None => return false,
+    };
+    if phys.checked_add(pages * PAGE_4K).is_none() {
+        return false;
+    }
+    let flag_bits = flags.bits();
+    let mut old_raw = [0u64; 512];
+    let mut applied = 0usize;
     {
         let _ptl = vmm::PAGE_TABLE_LOCK.lock();
-        for off in (0..size).step_by(PAGE_4K as usize) {
-            let v = virt + off;
-            let p = phys + off;
+        // Prevalidate every target PTE before any mutation.
+        for i in 0..pages as usize {
+            let v = virt + (i as u64) * PAGE_4K;
             let pte = match crate::hal::walk_ptes_4k(v) {
                 Some(e) => e,
                 None => return false,
             };
-            pte.set_addr(PhysAddr::new(p), flags);
+            old_raw[i] = unsafe { core::ptr::read_volatile(pte as *const _ as *const u64) };
+        }
+        for i in 0..pages as usize {
+            let v = virt + (i as u64) * PAGE_4K;
+            let pte = match crate::hal::walk_ptes_4k(v) {
+                Some(e) => e,
+                None => break,
+            };
+            pte.set_addr(PhysAddr::new(phys + (i as u64) * PAGE_4K), flags);
+            applied = i + 1;
         }
     }
-    let end = virt + ((size + PAGE_4K - 1) & !(PAGE_4K - 1));
-    for v in (virt..end).step_by(PAGE_4K as usize) {
-        crate::hal::flush_tlb(v);
+    if applied != pages as usize {
+        // Should not happen: the PTs were validated under the same lock.
+        let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+        for i in 0..applied {
+            let v = virt + (i as u64) * PAGE_4K;
+            if let Some(pte) = crate::hal::walk_ptes_4k(v) {
+                let ptr = pte as *const _ as *mut u64;
+                let cur = unsafe { core::ptr::read_volatile(ptr) };
+                if cur == ((phys + (i as u64) * PAGE_4K) & !(PAGE_4K - 1) | flag_bits) {
+                    unsafe { core::ptr::write_volatile(ptr, old_raw[i]); }
+                }
+            }
+        }
+        return false;
+    }
+    for i in 0..pages as usize {
+        crate::hal::flush_tlb(virt + (i as u64) * PAGE_4K);
     }
     let mask = build_tlb_target_mask();
     if mask != 0
         && crate::arch::x64::ipi::tlb_shootdown(virt, end, mask).is_err()
     {
+        // Restore only entries still equal to our publication; never clobber
+        // concurrent edits. Then flush local and retry shootdown for rollback.
+        {
+            let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+            for i in 0..pages as usize {
+                let v = virt + (i as u64) * PAGE_4K;
+                let expected = ((phys + (i as u64) * PAGE_4K) & !(PAGE_4K - 1)) | flag_bits;
+                if let Some(pte) = crate::hal::walk_ptes_4k(v) {
+                    let ptr = pte as *const _ as *mut u64;
+                    let cur = unsafe { core::ptr::read_volatile(ptr) };
+                    if cur == expected {
+                        unsafe { core::ptr::write_volatile(ptr, old_raw[i]); }
+                    }
+                }
+            }
+        }
+        for i in 0..pages as usize {
+            crate::hal::flush_tlb(virt + (i as u64) * PAGE_4K);
+        }
+        if mask != 0 {
+            let _ = crate::arch::x64::ipi::tlb_shootdown(virt, end, mask);
+        }
         kwarn!(crate::log::LogSubsys::Memory,
-            "map_mmio_4k shootdown timeout 0x{:x}..0x{:x}", virt, end);
+            "map_mmio_4k shootdown timeout 0x{:x}..0x{:x}; rolled back", virt, end);
         return false;
     }
     true
@@ -3298,6 +3577,18 @@ pub fn register_paging_tests() {
         });
         test_true!(after.is_none());
         crate::hal::free_page(phys as *mut u8);
+    });
+
+    test_case!("page_table_frame_ownership_registry", {
+        let frame = vmm::alloc_zero_table().expect("table frame");
+        test_true!(is_page_table_frame(frame));
+        // A fresh data frame is not marked as a table frame.
+        let data = crate::hal::alloc_page() as u64;
+        test_true!(data != 0);
+        test_true!(!is_page_table_frame(data));
+        crate::hal::free_page(data as *mut u8);
+        vmm::free_table(frame);
+        test_true!(!is_page_table_frame(frame));
     });
 
     test_case!("address_space_destroy_refuses_active_root", {

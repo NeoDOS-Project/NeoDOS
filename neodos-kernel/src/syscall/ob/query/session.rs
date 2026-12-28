@@ -31,20 +31,23 @@ pub(super) fn dispatch(
 ) -> u64 {
     match info_class {
         _ if info_class == ObInfoClass::SessionInfo as u32 => {
-            let session_id = match crate::security::session::id_for_ob(entry.object_id) {
-                Some(id) => id,
-                None => return err_to_u64(SyscallError::Inval),
-            };
+            let (session_id, session_generation) =
+                match crate::security::session::lifetime_for_ob(entry.object_id) {
+                    Some(v) => v,
+                    None => return err_to_u64(SyscallError::Inval),
+                };
             let (state, vt_num, is_admin, login_tick, username, user_sid) = {
                 let mgr = crate::security::SESSIONS.lock();
                 let s = match mgr.get(session_id) {
-                    Some(s) => s,
-                    None => return err_to_u64(SyscallError::NoEnt),
+                    Some(s) if s.generation == session_generation => s,
+                    _ => return err_to_u64(SyscallError::NoEnt),
                 };
                 (
                     s.state,
                     s.vt_num,
-                    s.token.as_ref().is_some_and(|t| t.is_admin_token()),
+                    s.token.as_ref().is_some_and(|t| {
+                        t.is_effective_admin() && t.session_generation == s.generation
+                    }),
                     s.login_tick,
                     s.username.clone(),
                     s.user_sid,
@@ -56,8 +59,10 @@ pub(super) fn dispatch(
                 lock.eprocesses
                     .iter()
                     .filter(|e| {
-                        e.as_ref()
-                            .is_some_and(|ep| ep.token.session_id == session_id)
+                        e.as_ref().is_some_and(|ep| {
+                            ep.token.session_id == session_id
+                                && ep.token.session_generation == session_generation
+                        })
                     })
                     .count() as u32
             });

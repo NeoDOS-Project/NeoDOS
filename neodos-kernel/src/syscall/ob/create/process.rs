@@ -125,6 +125,9 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Inval);
             }
             let creator_token = crate::security::current_token();
+            if !crate::security::session::token_session_valid(&creator_token) {
+                return err_to_u64(SyscallError::Perm);
+            }
             let user_token = if spawn_session {
                 let session_fd = ((attrs >> 40) & 0xFF) as u8;
                 let entry = crate::syscall::current_handle_entry(session_fd);
@@ -142,24 +145,30 @@ pub(super) fn dispatch(
                 {
                     return err_to_u64(SyscallError::Perm);
                 }
-                let session_id = match crate::security::session::id_for_ob(entry.object_id) {
-                    Some(id) => id,
-                    None => return err_to_u64(SyscallError::Inval),
-                };
+                let (session_id, session_generation) =
+                    match crate::security::session::lifetime_for_ob(entry.object_id) {
+                        Some(v) => v,
+                        None => return err_to_u64(SyscallError::Inval),
+                    };
                 let caller_pid = crate::hal::without_interrupts(|| {
                     crate::scheduler::current_scheduler().lock().current_pid()
                 });
                 let token = {
                     let mgr = crate::security::SESSIONS.lock();
                     match mgr.get(session_id) {
-                        Some(s) if s.state == crate::security::session::SessionState::Active => {
+                        Some(s)
+                            if s.state == crate::security::session::SessionState::Active
+                                && s.generation == session_generation =>
+                        {
                             // Using another process's session requires
                             // SE_IMPERSONATE_PRIVILEGE on the CALLER token; the
                             // login UI may use the session it just created.
                             if crate::security::token::token_may_impersonate_session(
                                 &creator_token, caller_pid, s.owner_pid,
                             ) {
-                                s.token.clone()
+                                s.token.clone().filter(|t| {
+                                    t.session_generation == session_generation
+                                })
                             } else {
                                 None
                             }

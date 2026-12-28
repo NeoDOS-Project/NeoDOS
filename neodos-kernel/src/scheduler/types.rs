@@ -355,4 +355,7 @@ pub struct Eprocess {
     pub token: Token,
     pub vt_num: u8,
     pub args: [u8; 256],
+    /// Authoritative per-thread user-stack ownership (independent of
+    /// `thread_count`); see `scheduler/user_stack.rs`.
+    pub user_stacks: crate::scheduler::user_stack::UserStackTable,
 }

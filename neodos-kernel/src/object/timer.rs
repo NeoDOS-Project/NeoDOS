@@ -2,7 +2,8 @@ use crate::object::{ObError, ObOperations, ObId};
 use crate::log::LogSubsys;
 use crate::kwait::{self, WaitReason};
 use crate::slot_table::SlotTable;
-use spin::Mutex;
+use crate::hal::x64::irql::{IrqMutex, raise_irql, lower_irql, DISPATCH_LEVEL};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 const MAX_TIMERS: usize = 64;
 
@@ -26,6 +27,10 @@ struct TimerEntry {
     period_ms: u64,
     remaining_ms: u64,
     ob_id: ObId,
+    /// Public Ob native id, unique across slot reuse (KWait magic source).
+    public_id: u32,
+    /// Consumable expiry signal (coalesced to at most one per expiry).
+    pending: u32,
 }
 
 pub struct TimerManager {
@@ -46,11 +51,30 @@ impl TimerManager {
             period_ms,
             remaining_ms: 0,
             ob_id,
+            public_id: 0,
+            pending: 0,
         };
-        self.timers
-            .alloc(entry)
-            .map(|index| index as u32)
-            .map_err(|_| ObError::TableFull)
+        let slot = self.timers.alloc(entry).map_err(|_| ObError::TableFull)?;
+        if let Some(t) = self.timers.get_mut(slot) {
+            t.public_id = slot as u32;
+        }
+        Ok(slot as u32)
+    }
+
+    fn alloc_with_public_id(
+        &mut self, ob_id: ObId, period_ms: u64, periodic: bool, public_id: u32,
+    ) -> Result<u32, ObError> {
+        let slot = self.alloc(ob_id, period_ms, periodic)?;
+        if let Some(s) = self.timers.get_mut(slot as usize) {
+            s.public_id = public_id;
+        }
+        Ok(slot)
+    }
+
+    fn slot_for_public_id(&self, public_id: u32) -> Option<usize> {
+        self.timers.iter().find_map(|(i, t)| {
+            if t.public_id == public_id { Some(i) } else { None }
+        })
     }
 
     pub fn free(&mut self, timer_id: u32) {
@@ -61,6 +85,8 @@ impl TimerManager {
         if let Some(t) = self.timers.get_mut(timer_id as usize) {
             t.state = TimerState::Running;
             t.remaining_ms = t.period_ms;
+            // Restart discards any unconsumed signal from an older expiry.
+            t.pending = 0;
             return true;
         }
         false
@@ -71,15 +97,16 @@ impl TimerManager {
             if t.state == TimerState::Running {
                 t.state = TimerState::Idle;
                 t.remaining_ms = 0;
+                t.pending = 0;
                 return true;
             }
         }
         false
     }
 
-    /// Advance timers and collect expired timer ids.  Never wakes waiters while
-    /// holding TIMER_MANAGER: the caller must call `kwait_wake` after dropping
-    /// the manager lock so TIMER_MANAGER -> SCHEDULER cannot deadlock (#938).
+    /// Advance timers and collect expired public ids. Caller holds the timer
+    /// manager lock; pending signals are recorded per entry so an expiry
+    /// before waiter registration is never lost.
     pub fn tick_collect(&mut self, expired: &mut [u32; MAX_TIMERS]) -> usize {
         let mut count = 0usize;
         for (i, t) in self.timers.iter_mut() {
@@ -91,13 +118,15 @@ impl TimerManager {
                 continue;
             }
             t.remaining_ms = 0;
+            t.pending = t.pending.saturating_add(1).min(1);
             t.state = TimerState::Expired;
             if t.timer_type == TimerType::Periodic {
                 t.state = TimerState::Running;
                 t.remaining_ms = t.period_ms;
             }
             if count < MAX_TIMERS {
-                expired[count] = i as u32;
+                let _ = i;
+                expired[count] = t.public_id;
                 count += 1;
             }
         }
@@ -109,22 +138,55 @@ impl TimerManager {
         let mut expired = [0u32; MAX_TIMERS];
         let _ = self.tick_collect(&mut expired);
     }
+
+    fn pending_for(&self, public_id: u32) -> u32 {
+        self.slot_for_public_id(public_id)
+            .and_then(|slot| self.timers.get(slot as usize))
+            .map(|t| t.pending)
+            .unwrap_or(0)
+    }
+
+    fn consume_pending(&mut self, public_id: u32) -> bool {
+        let Some(slot) = self.slot_for_public_id(public_id) else { return false; };
+        let Some(t) = self.timers.get_mut(slot) else { return false; };
+        if t.pending == 0 { return false; }
+        t.pending -= 1;
+        true
+    }
+
+    fn subtract_pending(&mut self, public_id: u32, n: u32) {
+        if let Some(slot) = self.slot_for_public_id(public_id) {
+            if let Some(t) = self.timers.get_mut(slot) {
+                t.pending = t.pending.saturating_sub(n);
+            }
+        }
+    }
 }
 
-static TIMER_MANAGER: Mutex<TimerManager> = Mutex::new(TimerManager::new());
+/// IRQ-safe leaf lock (never acquire SCHEDULER while holding it; canonical
+/// order is SCHEDULER -> TIMER_MANAGER).
+static TIMER_MANAGER: IrqMutex<TimerManager> = IrqMutex::new(TimerManager::new());
+static NEXT_PUBLIC_TIMER_ID: AtomicU32 = AtomicU32::new(1);
+static TICK_CONTENTION: AtomicU32 = AtomicU32::new(0);
 
-/// Access TIMER_MANAGER through the lock-order checker.  The guard is always
-/// dropped before the caller wakes waiters (#938).
+/// Observed timer ticks skipped because scheduler/timer locks were contended.
+#[allow(dead_code)] // diagnostic counter for tests/forensics
+pub fn tick_contention_count() -> u32 {
+    TICK_CONTENTION.load(Ordering::Relaxed)
+}
+
+/// Access TIMER_MANAGER through the lock-order checker.
 fn with_timer<R>(f: impl FnOnce(&mut TimerManager) -> R) -> R {
     let _order = crate::lock_order::Guard::new(crate::lock_order::TIMER_MANAGER);
-    f(&mut TIMER_MANAGER.lock())
+    let mut guard = TIMER_MANAGER.lock();
+    f(&mut guard)
 }
 
 pub struct TimerObOps;
 
 impl ObOperations for TimerObOps {
     fn on_destroy(&self, _id: ObId, native_id: u64) {
-        with_timer(|m| m.free(native_id as u32));
+        free_timer(native_id as u32);
     }
 }
 
@@ -134,28 +196,181 @@ pub fn init_timer_manager() {
     kinfo!(LogSubsys::Kernel, "Timer Manager initialized ({} slots)", MAX_TIMERS);
 }
 
-pub fn tick() {
-    let mut expired = [0u32; MAX_TIMERS];
-    let count = with_timer(|m| m.tick_collect(&mut expired));
-    for &timer_id in &expired[..count] {
-        kwait::kwait_wake(&WaitReason::Timer { timer_id });
-    }
+fn next_public_id() -> Option<u32> {
+    NEXT_PUBLIC_TIMER_ID
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            if v == 0 || v == u32::MAX { None } else { Some(v + 1) }
+        })
+        .ok()
 }
 
 pub fn alloc_timer(ob_id: ObId, period_ms: u64, periodic: bool) -> Result<u32, ObError> {
-    with_timer(|m| m.alloc(ob_id, period_ms, periodic))
+    let public_id = next_public_id().ok_or(ObError::TableFull)?;
+    with_timer(|m| m.alloc_with_public_id(ob_id, period_ms, periodic, public_id))?;
+    Ok(public_id)
 }
 
 pub fn free_timer(timer_id: u32) {
-    with_timer(|m| m.free(timer_id));
+    let existed = with_timer(|m| {
+        if let Some(slot) = m.slot_for_public_id(timer_id) {
+            m.free(slot as u32);
+            true
+        } else {
+            false
+        }
+    });
+    if existed {
+        // Wake blocked waiters without risking SCHEDULER deadlock when object
+        // destruction happens inside scheduler teardown. Public ids are never
+        // reused, so a skipped wake can never alias a new timer.
+        let old_irql = unsafe { raise_irql(DISPATCH_LEVEL) };
+        if let Some(mut sched) = crate::scheduler::current_scheduler().try_lock() {
+            let _ = kwait::wake_waiters_n_locked(
+                &mut sched,
+                &WaitReason::Timer { timer_id },
+                None,
+            );
+            drop(sched);
+        }
+        unsafe { lower_irql(old_irql) };
+    }
 }
 
 pub fn start_timer(timer_id: u32) -> bool {
-    with_timer(|m| m.start(timer_id))
+    with_timer(|m| {
+        let Some(slot) = m.slot_for_public_id(timer_id) else { return false; };
+        m.start(slot as u32)
+    })
 }
 
 pub fn cancel_timer(timer_id: u32) -> bool {
-    with_timer(|m| m.cancel(timer_id))
+    with_timer(|m| {
+        let Some(slot) = m.slot_for_public_id(timer_id) else { return false; };
+        m.cancel(slot as u32)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerWaitOutcome {
+    /// Consumed an already-pending expiry signal (or no current thread).
+    Acquired,
+    /// Published Blocked under the scheduler+timer locks.
+    Blocked,
+    /// Timer no longer exists.
+    Missing,
+    /// Deadline table exhausted; caller was not blocked.
+    DeadlineTableFull,
+}
+
+/// Atomic check-and-block for ObWait(Timer): consumes a pending expiry or
+/// publishes the waiter Blocked while holding SCHEDULER -> TIMER_MANAGER.
+pub fn wait_timer_atomic(
+    timer_id: u32,
+    deadline_tsc: u64,
+    timeout_result: u64,
+) -> TimerWaitOutcome {
+    let magic = WaitReason::Timer { timer_id }.encode_magic();
+    let old_irql = unsafe { raise_irql(DISPATCH_LEVEL) };
+    let mut sched = crate::scheduler::current_scheduler().lock();
+    let _order = crate::lock_order::Guard::new(crate::lock_order::TIMER_MANAGER);
+    let mut mgr = TIMER_MANAGER.lock();
+    if mgr.slot_for_public_id(timer_id).is_none() {
+        drop(mgr);
+        drop(_order);
+        drop(sched);
+        unsafe { lower_irql(old_irql) };
+        return TimerWaitOutcome::Missing;
+    }
+    if mgr.consume_pending(timer_id) {
+        drop(mgr);
+        drop(_order);
+        drop(sched);
+        unsafe { lower_irql(old_irql) };
+        return TimerWaitOutcome::Acquired;
+    }
+    let mut blocked = false;
+    let mut deadline_full = false;
+    if let Some(k) = sched.current_kthread_mut() {
+        if k.state != crate::scheduler::ThreadState::Terminated {
+            let generation = kwait::prepare_waiter(k, timeout_result, deadline_tsc);
+            if kwait::arm_waiter_deadline_gen(magic, k.tid, generation, deadline_tsc) {
+                crate::scheduler::Scheduler::remove_from_run_queue(k);
+                k.state = crate::scheduler::ThreadState::Blocked { waiting_for: magic };
+                k.waiting_for = Some(magic);
+                blocked = true;
+            } else {
+                deadline_full = true;
+            }
+        }
+    }
+    drop(mgr);
+    drop(_order);
+    if blocked {
+        crate::scheduler::request_resched();
+    }
+    drop(sched);
+    unsafe { lower_irql(old_irql) };
+    if deadline_full {
+        TimerWaitOutcome::DeadlineTableFull
+    } else if blocked {
+        TimerWaitOutcome::Blocked
+    } else {
+        TimerWaitOutcome::Acquired
+    }
+}
+
+/// Timer IRQ tick. Non-blocking: try_locks scheduler then TIMER_MANAGER; if
+/// either is contended the timers are advanced on the next tick (contention is
+/// observable via `tick_contention_count`). Expiry sets a consumable pending
+/// signal and wakes at most one waiter atomically.
+pub fn tick() {
+    let old_irql = unsafe { raise_irql(DISPATCH_LEVEL) };
+    let mut sched = match crate::scheduler::current_scheduler().try_lock() {
+        Some(g) => g,
+        None => {
+            TICK_CONTENTION.fetch_add(1, Ordering::Relaxed);
+            unsafe { lower_irql(old_irql) };
+            return;
+        }
+    };
+    let _order = crate::lock_order::Guard::new(crate::lock_order::TIMER_MANAGER);
+    let mut mgr = match TIMER_MANAGER.try_lock() {
+        Some(g) => g,
+        None => {
+            TICK_CONTENTION.fetch_add(1, Ordering::Relaxed);
+            drop(sched);
+            unsafe { lower_irql(old_irql) };
+            return;
+        }
+    };
+    let mut expired = [0u32; MAX_TIMERS];
+    let count = mgr.tick_collect(&mut expired);
+    for &public_id in &expired[..count] {
+        let reason = WaitReason::Timer { timer_id: public_id };
+        let woken = kwait::wake_waiters_n_locked(&mut sched, &reason, Some(1));
+        if woken > 0 {
+            mgr.subtract_pending(public_id, woken);
+        }
+    }
+    drop(mgr);
+    drop(_order);
+    drop(sched);
+    unsafe { lower_irql(old_irql) };
+}
+
+pub fn public_timer_pending(timer_id: u32) -> u32 {
+    with_timer(|m| m.pending_for(timer_id))
+}
+
+pub fn free_timer_for_test(public_id: u32) -> bool {
+    with_timer(|m| {
+        if let Some(slot) = m.slot_for_public_id(public_id) {
+            m.free(slot as u32);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 pub fn register_timer_tests() {
@@ -194,14 +409,13 @@ pub fn register_timer_tests() {
         let mut mgr = TimerManager::new();
         let id = mgr.alloc(42, 2, false).unwrap();
         mgr.start(id);
-        // After 1 tick, still running
         mgr.tick();
         let t = *mgr.timers.get(id as usize).unwrap();
         test_eq!(t.state, TimerState::Running);
-        // After 2nd tick, expired
         mgr.tick();
         let t = *mgr.timers.get(id as usize).unwrap();
         test_eq!(t.state, TimerState::Expired);
+        test_eq!(t.pending, 1);
         mgr.free(id);
     });
 
@@ -214,6 +428,7 @@ pub fn register_timer_tests() {
         let t = *mgr.timers.get(id as usize).unwrap();
         test_eq!(t.state, TimerState::Running);
         test_eq!(t.remaining_ms, t.period_ms);
+        test_eq!(t.pending, 1);
         mgr.free(id);
     });
 
@@ -222,7 +437,7 @@ pub fn register_timer_tests() {
         let id = mgr.alloc(42, 1, false).unwrap();
         mgr.start(id);
         mgr.tick();
-        test_true!(!mgr.cancel(id)); // already expired, cancel returns false
+        test_true!(!mgr.cancel(id));
         mgr.free(id);
     });
 
@@ -231,5 +446,136 @@ pub fn register_timer_tests() {
         let id = mgr.alloc(42, 100, false).unwrap();
         mgr.free(id);
         test_true!(mgr.timers.get(id as usize).is_none());
+    });
+
+    test_case!("timer_pending_consumable_and_start_clears", {
+        let mut mgr = TimerManager::new();
+        let id = mgr.alloc(42, 1, false).unwrap();
+        mgr.start(id);
+        mgr.tick();
+        test_eq!(mgr.pending_for(id), 1);
+        // Multiple ticks on an already-expired one-shot do not add signals.
+        mgr.tick();
+        test_eq!(mgr.pending_for(id), 1);
+        test_true!(mgr.consume_pending(id));
+        test_eq!(mgr.pending_for(id), 0);
+        test_true!(!mgr.consume_pending(id));
+        // Restart clears pending from the old expiry.
+        mgr.start(id);
+        test_eq!(mgr.pending_for(id), 0);
+        mgr.tick();
+        test_eq!(mgr.pending_for(id), 1);
+    });
+
+    test_case!("timer_pending_periodic_coalesces_and_cancel_clears", {
+        let mut mgr = TimerManager::new();
+        let id = mgr.alloc(42, 1, true).unwrap();
+        mgr.start(id);
+        mgr.tick();
+        mgr.tick();
+        test_eq!(mgr.pending_for(id), 1);
+        test_true!(mgr.cancel(id));
+        test_eq!(mgr.pending_for(id), 0);
+        mgr.free(id);
+    });
+
+
+    test_case!("timer_atomic_wait_expiry_before_and_during_registration", {
+        let timer_id = alloc_timer(0xFFFF_FE50, 1, false).unwrap();
+        let orig = crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            let saved_tid = s.current_tid;
+            s.current_tid = crate::scheduler::BOOT_TID;
+            let k = s.kthreads[0].as_mut().unwrap();
+            let saved = (k.state, k.waiting_for, k.wait_generation,
+                k.timed_out.load(core::sync::atomic::Ordering::Relaxed),
+                k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed));
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            k.state = crate::scheduler::ThreadState::Running;
+            k.waiting_for = None;
+            (saved, saved_tid)
+        });
+
+        // Already-expired before registration: pending signal is consumable
+        // and the waiter returns immediately without blocking.
+        test_true!(start_timer(timer_id));
+        let expired_count = with_timer(|m| {
+            let mut expired = [0u32; MAX_TIMERS];
+            m.tick_collect(&mut expired)
+        });
+        test_true!(expired_count >= 1);
+        test_eq!(public_timer_pending(timer_id), 1);
+        test_eq!(wait_timer_atomic(timer_id, 0, 0), TimerWaitOutcome::Acquired);
+        test_eq!(public_timer_pending(timer_id), 0);
+        let still_running = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler().lock();
+            s.kthreads[0].as_ref().unwrap().state
+        });
+        test_eq!(still_running, crate::scheduler::ThreadState::Running);
+
+        // Expiry while blocked wakes the waiter and consumes pending atomically.
+        test_true!(start_timer(timer_id));
+        let far = crate::hal::rdtsc().saturating_add(1_000_000_000_000_000);
+        test_eq!(
+            wait_timer_atomic(timer_id, far, 0xFFFF_FFFF_FFFF_FFEF),
+            TimerWaitOutcome::Blocked,
+        );
+        let blocked = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler().lock();
+            let k = s.kthreads[0].as_ref().unwrap();
+            (k.state, k.waiting_for)
+        });
+        let magic = WaitReason::Timer { timer_id }.encode_magic();
+        test_eq!(blocked.0, crate::scheduler::ThreadState::Blocked { waiting_for: magic });
+        test_eq!(blocked.1, Some(magic));
+        crate::object::timer::tick();
+        let woken = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler().lock();
+            let k = s.kthreads[0].as_ref().unwrap();
+            (k.state, k.waiting_for)
+        });
+        test_eq!(woken.0, crate::scheduler::ThreadState::Ready);
+        test_eq!(woken.1, None);
+        test_eq!(public_timer_pending(timer_id), 0);
+
+        // Timeout firing before expiry wakes the waiter with timeout; the
+        // later timer expiry remains pending (no lost expiry).
+        test_true!(start_timer(timer_id));
+        test_eq!(
+            wait_timer_atomic(timer_id, far, 0xFFFF_FFFF_FFFF_FFEF),
+            TimerWaitOutcome::Blocked,
+        );
+        test_true!(crate::kwait::deadline_tick(far) >= 1);
+        let timed = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler().lock();
+            let k = s.kthreads[0].as_ref().unwrap();
+            (k.state, k.timed_out.load(core::sync::atomic::Ordering::Relaxed),
+             k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed))
+        });
+        test_eq!(timed.0, crate::scheduler::ThreadState::Ready);
+        test_true!(timed.1);
+        test_eq!(timed.2, 0xFFFF_FFFF_FFFF_FFEF);
+        crate::object::timer::tick();
+        test_eq!(public_timer_pending(timer_id), 1);
+
+        // Missing timer is reported without blocking.
+        test_eq!(
+            wait_timer_atomic(u32::MAX - 7, 0, 0),
+            TimerWaitOutcome::Missing,
+        );
+
+        crate::hal::without_interrupts(|| {
+            let mut s = crate::scheduler::current_scheduler().lock();
+            let k = s.kthreads[0].as_mut().unwrap();
+            k.state = orig.0.0;
+            k.waiting_for = orig.0.1;
+            k.wait_generation = orig.0.2;
+            k.timed_out.store(orig.0.3, core::sync::atomic::Ordering::Relaxed);
+            k.wait_timeout_result.store(orig.0.4, core::sync::atomic::Ordering::Relaxed);
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            s.current_tid = orig.1;
+        });
+        crate::kwait::cancel_deadlines_for_tid(crate::scheduler::BOOT_TID);
+        let _ = free_timer_for_test(timer_id);
     });
 }

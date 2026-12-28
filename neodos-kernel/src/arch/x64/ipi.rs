@@ -433,6 +433,10 @@ pub fn call_function_async_wait(expected_acks: u8) -> Result<(), ()> {
     // inbound CALL_FUNCTION IPI remains pending and this bounded wait times out
     // with Err instead of creating an IRQ/lock inversion.
     let result = loop {
+        // A remote callback may itself perform a TLB shootdown that targets
+        // this CPU while the caller is waiting with IF=0. Service inbound
+        // shootdowns inline so such callbacks cannot deadlock.
+        service_inbound_tlb_shootdowns();
         let acked = CALL_FUNCTION.ack_count.load(Ordering::SeqCst);
         if acked >= expected_acks {
             break Ok(());
@@ -510,18 +514,60 @@ pub fn register_ipi_tests() {
     });
 
     crate::testing::register("ipi_tlb_shootdown_preserves_caller_if", || {
+        use core::sync::atomic::AtomicU64;
+        static REMOTE_MASK: AtomicU64 = AtomicU64::new(0);
+        static REMOTE_OK: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "C" fn remote_shootdown_worker(_arg: u64) {
+            let mask = REMOTE_MASK.load(Ordering::Acquire);
+            let ok = tlb_shootdown(0x1000, 0x2000, mask).is_ok();
+            REMOTE_OK.store(if ok { 1 } else { 0 }, Ordering::Release);
+        }
+
         let before = unsafe { crate::hal::raw::raw_read_rflags() } & 0x200;
+        // IF=0 path: helper must preserve interrupts disabled and restore state.
         let r = crate::hal::without_interrupts(|| tlb_shootdown(0x1000, 0x2000, 0));
         crate::test_true!(r.is_ok());
-        let after_cli = unsafe { crate::hal::raw::raw_read_rflags() } & 0x200;
-        crate::test_true!(after_cli == 0);
-        let _ = before;
-        // With interrupts enabled the helper must also leave IF enabled.
-        x86_64::instructions::interrupts::enable();
-        let r = tlb_shootdown(0x1000, 0x2000, 0);
-        crate::test_true!(r.is_ok());
-        let after = unsafe { crate::hal::raw::raw_read_rflags() } & 0x200;
-        crate::test_true!(after != 0);
+        crate::test_true!((unsafe { crate::hal::raw::raw_read_rflags() } & 0x200) == 0);
+        crate::test_eq!(
+            unsafe { crate::hal::raw::raw_read_rflags() } & 0x200,
+            if before != 0 { 0x200 } else { 0 }
+        );
+
+        // Real remote shootdown with caller IF unchanged (both enabled and
+        // disabled), exercising inline inbound servicing without forcing sti.
+        let online = crate::arch::x64::cpu_local::online_mask();
+        let my_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
+        let remote_mask = online & !(1u64 << my_cpu);
+        if remote_mask != 0 {
+            let run_remote = |mask: u64| -> bool {
+                REMOTE_MASK.store(mask, Ordering::Release);
+                REMOTE_OK.store(0, Ordering::Release);
+                let expected = match call_function_async_start(remote_shootdown_worker, 0, remote_mask) {
+                    Ok(n) => n,
+                    Err(()) => return false,
+                };
+                if call_function_async_wait(expected).is_err() { return false; }
+                REMOTE_OK.load(Ordering::Acquire) == 1
+            };
+            let if_before = unsafe { crate::hal::raw::raw_read_rflags() } & 0x200;
+            crate::test_true!(run_remote(online));
+            crate::test_eq!(
+                unsafe { crate::hal::raw::raw_read_rflags() } & 0x200,
+                if_before
+            );
+            let ok = crate::hal::without_interrupts(|| run_remote(online));
+            crate::test_true!(ok);
+            crate::test_true!(
+                (unsafe { crate::hal::raw::raw_read_rflags() } & 0x200) == 0
+            );
+        }
+        // Restore the exact runner IF state for subsequent tests.
+        if before == 0 {
+            x86_64::instructions::interrupts::disable();
+        } else {
+            x86_64::instructions::interrupts::enable();
+        }
+        crate::test_eq!(unsafe { crate::hal::raw::raw_read_rflags() } & 0x200, before);
         Ok(())
     });
 

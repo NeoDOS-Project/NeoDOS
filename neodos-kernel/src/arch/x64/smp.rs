@@ -845,6 +845,13 @@ pub fn init_smp_with_ids(madt_ids: &[u32]) -> usize {
             match crate::memory::alloc_frames(2) {
                 Some(base) => {
                     *slot = base + AP_STACK_SIZE as u64;
+                    if !crate::scheduler::stack::register_live_stack(
+                        base, *slot,
+                    ) {
+                        crate::memory::free_frames(base, 2);
+                        *slot = 0;
+                        break;
+                    }
                     ap_stack_count += 1;
                     crate::serial_println!("[SMP] AP{} stack 0x{:x}..0x{:x}", cpu, base, *slot);
                 }
@@ -876,6 +883,7 @@ pub fn init_smp_with_ids(madt_ids: &[u32]) -> usize {
                     "Unsupported APIC topology for xAPIC trampoline; continuing single CPU");
                 for slot in AP_STACK_PTRS.iter_mut() {
                     if *slot != 0 {
+                        crate::scheduler::stack::unregister_live_stack(*slot - AP_STACK_SIZE as u64);
                         crate::memory::free_frames(*slot - AP_STACK_SIZE as u64, 2);
                         *slot = 0;
                     }

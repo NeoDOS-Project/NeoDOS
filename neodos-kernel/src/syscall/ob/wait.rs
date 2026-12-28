@@ -124,6 +124,23 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
     let timeout_result = err_to_u64(SyscallError::Timeout);
     let magic = reason.encode_magic();
 
+    // Timers use an atomic consumable-signal check-and-block under
+    // SCHEDULER -> TIMER_MANAGER so an expiry before registration or between
+    // readiness check and block is never lost.
+    if obj.obj_type == crate::object::ObType::Timer {
+        let timer_id = obj.native_id as u32;
+        return match crate::object::timer::wait_timer_atomic(
+            timer_id, deadline, timeout_result,
+        ) {
+            crate::object::timer::TimerWaitOutcome::Acquired
+            | crate::object::timer::TimerWaitOutcome::Blocked => 0,
+            crate::object::timer::TimerWaitOutcome::Missing =>
+                err_to_u64(SyscallError::BadF),
+            crate::object::timer::TimerWaitOutcome::DeadlineTableFull =>
+                err_to_u64(SyscallError::NoMem),
+        };
+    }
+
     // Semaphores use an atomic check-and-block path under the scheduler lock
     // (canonical SCHEDULER -> SEMAPHORE_MANAGER order) so a release/waiter
     // registration race can never lose a permit or satisfy two waiters.

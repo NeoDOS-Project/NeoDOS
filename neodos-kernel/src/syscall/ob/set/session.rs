@@ -29,19 +29,27 @@ fn session_id_of(entry: crate::handle::HandleEntry) -> Option<u32> {
 
 fn caller_controls(session_id: u32) -> bool {
     let token = crate::security::current_token();
-    if token.is_admin_token() || token.session_id == session_id {
+    if !crate::security::session::token_session_valid(&token) {
+        return false;
+    }
+    if token.is_admin_token() {
+        return true;
+    }
+    let pid = crate::hal::without_interrupts(|| {
+        crate::scheduler::current_scheduler().lock().current_pid()
+    });
+    let mgr = crate::security::SESSIONS.lock();
+    let Some(s) = mgr.get(session_id) else { return false; };
+    if token.session_id == session_id
+        && s.state == SessionState::Active
+        && token.session_generation == s.generation
+    {
         return true;
     }
     // The process that created the session object may lock/logoff its own
     // session (neologon creates a fresh session while its own token still
     // belongs to the caller's session).
-    let pid = crate::hal::without_interrupts(|| {
-        crate::scheduler::current_scheduler().lock().current_pid()
-    });
-    crate::security::SESSIONS
-        .lock()
-        .get(session_id)
-        .is_some_and(|s| s.owner_pid == pid)
+    s.owner_pid == pid
 }
 
 /// Extract a NUL-terminated UTF-8 field from a fixed-size credentials buffer.
