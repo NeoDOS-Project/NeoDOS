@@ -69,6 +69,32 @@ impl Scheduler {
         }
     }
 
+    /// Abort waiters blocked on `magic` because the underlying dispatcher
+    /// object was destroyed. Unlike a normal wake, the synthetic return value
+    /// is staged so `syscall_apply_wait_result` reports an error instead of a
+    /// spurious success once the thread resumes.
+    pub fn abort_blocked_on_magic(&mut self, magic: u64, result: u64) {
+        for k in self.kthreads.iter_mut().flatten() {
+            if k.waiting_for == Some(magic) && matches!(k.state, ThreadState::Blocked { .. }) {
+                k.waiting_for = None;
+                crate::kwait::cancel_deadline_for_gen(magic, k.tid, k.wait_generation);
+                k.timed_out.store(true, core::sync::atomic::Ordering::Release);
+                k.wait_timeout_result.store(result, core::sync::atomic::Ordering::Release);
+                Self::make_thread_ready(k);
+            }
+        }
+    }
+
+    /// Deliver all pending destroyed-object wait aborts. Must be called with
+    /// the scheduler lock held.
+    pub(crate) fn drain_deferred_wakes(&mut self) {
+        loop {
+            let next = { crate::scheduler::DEFERRED_WAKES.lock().pop() };
+            let Some(w) = next else { break; };
+            self.abort_blocked_on_magic(w.magic, w.result);
+        }
+    }
+
     // ── Priority ──
 
 }

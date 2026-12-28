@@ -505,6 +505,7 @@ impl Scheduler {
                 crate::arch::x64::cpu_local::cpu_run_queue_mut(0).clear();
             }
         }
+        crate::scheduler::queue::reset_deferred_ready_for_new_scheduler();
         let mut eprocesses = Vec::with_capacity(32);
         let mut kthreads = Vec::with_capacity(64);
 
@@ -568,6 +569,7 @@ impl Scheduler {
             is_idle: false,
             is_kernel: true,
             yield_requested: false,
+            run_queue_deferred: core::sync::atomic::AtomicBool::new(false),
             timed_out: core::sync::atomic::AtomicBool::new(false),
             wait_timeout_result: core::sync::atomic::AtomicU64::new(WAIT_RESULT_NONE),
             name: KernelName::from_str("boot"),
@@ -643,6 +645,7 @@ impl Scheduler {
     }
     pub(crate) fn clear_kthread_slot(&mut self, slot: usize) {
         if let Some(k) = self.kthreads.get_mut(slot).and_then(|s| s.take()) {
+            crate::scheduler::queue::clear_deferred_ready(&k);
             if self.tid_index.get(id_key(k.tid)) == Some(slot) {
                 self.tid_index.remove(id_key(k.tid));
             }
@@ -695,6 +698,95 @@ impl Scheduler {
 /// lazy allocation nor spin behind an in-progress initializer on another CPU.
 static SCHEDULER: spin::Once<Mutex<Scheduler>> = spin::Once::new();
 
+// ── Deferred wait-abort delivery (object destruction under SCHEDULER lock) ──
+//
+// Destroying a dispatcher object (Timer/Semaphore) may happen while the caller
+// already holds the global scheduler lock (process teardown closes Ob handles
+// through `free_eprocess_resources`). Re-acquiring SCHEDULER there would
+// self-deadlock, while skipping the wake would leave a waiter parked forever
+// (or let a recycled object id satisfy a stale waiter). Bound the obligation
+// in a fixed-size queue (no allocation in IRQ/teardown) and drain it from
+// every scheduler/timer pass, where the scheduler lock is already held.
+#[derive(Clone, Copy)]
+struct DeferredWake {
+    magic: u64,
+    result: u64,
+}
+
+const DEFERRED_WAKE_CAP: usize = MAX_KTHREADS;
+
+struct DeferredWakes {
+    entries: [DeferredWake; DEFERRED_WAKE_CAP],
+    head: usize,
+    len: usize,
+    dropped: u64,
+}
+
+impl DeferredWakes {
+    const fn new() -> Self {
+        Self {
+            entries: [DeferredWake { magic: 0, result: 0 }; DEFERRED_WAKE_CAP],
+            head: 0,
+            len: 0,
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, magic: u64, result: u64) {
+        if self.len >= DEFERRED_WAKE_CAP {
+            self.dropped += 1;
+            // Lock-free diagnostic: this path can run in IRQ/teardown context.
+            crate::raw_serial_println!(
+                "[SCHED] deferred wake queue full (cap={} dropped={}) magic=0x{:x}",
+                DEFERRED_WAKE_CAP, self.dropped, magic);
+            return;
+        }
+        let idx = (self.head + self.len) % DEFERRED_WAKE_CAP;
+        self.entries[idx] = DeferredWake { magic, result };
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<DeferredWake> {
+        if self.len == 0 {
+            return None;
+        }
+        let e = self.entries[self.head];
+        self.head = (self.head + 1) % DEFERRED_WAKE_CAP;
+        self.len -= 1;
+        Some(e)
+    }
+
+    fn is_empty(&self) -> bool { self.len == 0 }
+}
+
+static DEFERRED_WAKES: crate::hal::x64::irql::IfMutex<DeferredWakes> =
+    crate::hal::x64::irql::IfMutex::new(DeferredWakes::new());
+
+/// Enqueue a wait-abort notification (destroyed dispatcher object). Safe from
+/// IRQ/teardown context: never blocks on SCHEDULER and allocates nothing.
+pub(crate) fn defer_wait_abort(magic: u64, result: u64) {
+    DEFERRED_WAKES.lock().push(magic, result);
+}
+
+/// Wake blocked waiters for a destroyed object now when the scheduler lock is
+/// uncontended; otherwise record a deferred abort. The scheduler lock may be
+/// held by this CPU, so only `try_lock` is attempted.
+pub(crate) fn abort_or_defer_wait(magic: u64, result: u64) {
+    let old_irql = unsafe { crate::hal::x64::irql::raise_irql(crate::hal::x64::irql::DISPATCH_LEVEL) };
+    if let Some(mut sched) = current_scheduler().try_lock() {
+        sched.abort_blocked_on_magic(magic, result);
+        drop(sched);
+        unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+    } else {
+        unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+        defer_wait_abort(magic, result);
+    }
+}
+
+pub(crate) fn deferred_wakes_pending() -> bool {
+    !DEFERRED_WAKES.lock().is_empty()
+}
+
 /// Whether the scheduler singleton is already completely constructed.
 /// Allocation-free, non-blocking and safe in panic/early-boot paths.
 pub fn is_initialized() -> bool {
@@ -710,13 +802,18 @@ pub fn try_lock_for_panic() -> Option<spin::MutexGuard<'static, Scheduler, spin:
 
 /// True when any live process holds an open handle on `drive`.
 pub fn drive_has_open_handles(drive: u8) -> bool {
-    let sched = current_scheduler();
-    let sched = sched.lock();
-    sched
-        .eprocesses
-        .iter()
-        .flatten()
-        .any(|ep| ep.handle_table.any_on_drive(drive))
+    // May be called from normal kernel/FS context with interrupts enabled.
+    // Disable interrupts around SCHEDULER so a timer IRQ can never re-enter
+    // the non-reentrant scheduler mutex on the same CPU.
+    crate::hal::without_interrupts(|| {
+        let sched = current_scheduler();
+        let sched = sched.lock();
+        sched
+            .eprocesses
+            .iter()
+            .flatten()
+            .any(|ep| ep.handle_table.any_on_drive(drive))
+    })
 }
 
 pub fn current_scheduler() -> &'static Mutex<Scheduler> {
@@ -762,37 +859,43 @@ pub fn sync_bsp_identity() {
     if crate::hal::safe::GsBase::read() == 0 {
         return;
     }
-    let s = current_scheduler();
-    let lock = s.lock();
-    if let Some(k) = lock.find_kthread(BOOT_TID) {
-        let ptr = k as *const Kthread as *mut Kthread;
-        unsafe {
-            crate::arch::x64::cpu_local::sync_per_cpu_current(ptr, k.pid);
+    crate::hal::without_interrupts(|| {
+        let s = current_scheduler();
+        let lock = s.lock();
+        if let Some(k) = lock.find_kthread(BOOT_TID) {
+            let ptr = k as *const Kthread as *mut Kthread;
+            unsafe {
+                crate::arch::x64::cpu_local::sync_per_cpu_current(ptr, k.pid);
+            }
         }
-    }
+    });
 }
 
 /// Phase 7 diagnostic: dump every KTHREAD (tid/pid/state/cpu/rsp) plus each
 /// per-CPU runqueue's TIDs. Read-only, used by Ctrl+Alt+V / syscall 99 to
 /// localize a consumer that never wakes. No scheduler behavior change.
 pub fn sched_dump() {
-    let s = current_scheduler().lock();
-    crate::serial_println!("[SCHED_DUMP] current_tid={} next_tid={} schedule_count={}",
-        s.current_tid, s.next_tid, s.schedule_count);
-    for k_opt in s.kthreads.iter() {
-        if let Some(k) = k_opt {
-            let st = match k.state {
-                ThreadState::Ready => "READY",
-                ThreadState::Running => "RUNNING",
-                ThreadState::Blocked { .. } => "BLOCKED",
-                ThreadState::Suspended => "SUSPENDED",
-                ThreadState::Terminated => "TERMINATED",
-            };
-            crate::serial_println!("[SCHED_DUMP] tid={} pid={} state={} cpu={} prio={} rsp=0x{:x} wait={:?}",
-                k.tid, k.pid, st, k.cpu, k.priority, k.rsp, k.waiting_for);
+    // Diagnostic may be invoked from IRQ/Ctrl+Alt+V context: mask interrupts
+    // while taking the non-reentrant scheduler lock. Stay allocation-free
+    // because this path can run in IRQ context.
+    crate::hal::without_interrupts(|| {
+        let s = current_scheduler().lock();
+        crate::serial_println!("[SCHED_DUMP] current_tid={} next_tid={} schedule_count={}",
+            s.current_tid, s.next_tid, s.schedule_count);
+        for k_opt in s.kthreads.iter() {
+            if let Some(k) = k_opt {
+                let st = match k.state {
+                    ThreadState::Ready => "READY",
+                    ThreadState::Running => "RUNNING",
+                    ThreadState::Blocked { .. } => "BLOCKED",
+                    ThreadState::Suspended => "SUSPENDED",
+                    ThreadState::Terminated => "TERMINATED",
+                };
+                crate::serial_println!("[SCHED_DUMP] tid={} pid={} state={} cpu={} prio={} rsp=0x{:x} wait={:?}",
+                    k.tid, k.pid, st, k.cpu, k.priority, k.rsp, k.waiting_for);
+            }
         }
-    }
-    drop(s);
+    });
     // Best-effort lock-free read: this diagnostic is called from IRQ context
     // (Ctrl+Alt+V) and MUST NOT spin on RUNQUEUE_LOCKS held by the interrupted
     // context (self-deadlock). try_lock and skip if busy.
@@ -1004,19 +1107,18 @@ pub fn free_current_mmap_pages(base: u64, len: u64) {
 
 /// Find a thread's TEB base address.
 pub fn current_teb_base() -> u64 {
-    // F-01: try per-CPU first
-    if let Some(tid) = crate::arch::x64::cpu_local::try_per_cpu_tid() {
-        let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-        let lock = current_scheduler().lock();
-        let result = lock.find_kthread(tid).map(|k| k.teb_base).unwrap_or(0);
-        drop(lock);
-        unsafe { crate::hal::irql::lower_irql(old_irql) };
-        if result != 0 { return result; }
-    }
+    // Prefer this CPU's KPRCB identity. Do not fall back to the global
+    // current_tid when per-CPU identity exists: kernel/idle threads legitimately
+    // have teb_base == 0, and falling back could return another CPU's user TEB.
     let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
-    let lock = current_scheduler().lock();
-    let result = lock.find_kthread(lock.current_tid).map(|k| k.teb_base).unwrap_or(0);
-    drop(lock);
+    let result = {
+        let lock = current_scheduler().lock();
+        if let Some(tid) = crate::arch::x64::cpu_local::try_per_cpu_tid() {
+            lock.find_kthread(tid).map(|k| k.teb_base).unwrap_or(0)
+        } else {
+            lock.find_kthread(lock.current_tid).map(|k| k.teb_base).unwrap_or(0)
+        }
+    };
     unsafe { crate::hal::irql::lower_irql(old_irql) };
     result
 }
@@ -1112,6 +1214,12 @@ pub fn request_resched() {
 /// lock is busy, the tick path still observes NEED_RESCHED.
 pub fn handle_resched_ipi() {
     unsafe { crate::arch::x64::cpu_local::this_cpu_set_need_resched(true); }
+    // Never publish the idle thread Ready while this CPU is inside a
+    // preempt-disabled (lock-holding) critical section. The timer's idle
+    // preemption branch also checks preempt_disabled and need_resched.
+    if crate::scheduler::preempt_disabled() {
+        return;
+    }
     if let Some(mut sched) = current_scheduler().try_lock() {
         let tid = crate::arch::x64::cpu_local::try_per_cpu_tid()
             .unwrap_or(sched.current_tid);

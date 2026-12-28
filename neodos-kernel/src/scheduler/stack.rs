@@ -29,7 +29,10 @@ static LIVE_STACK_BASE: [AtomicU64; MAX_LIVE_STACKS] =
 static LIVE_STACK_TOP: [AtomicU64; MAX_LIVE_STACKS] =
     [const { AtomicU64::new(0) }; MAX_LIVE_STACKS];
 static LIVE_STACK_NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
-static LIVE_STACK_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+// IRQ-safe: stack creation/drop can happen in kernel workers and during
+// timer-driven reclamation while other CPUs allocate stacks.
+static LIVE_STACK_LOCK: crate::hal::x64::irql::IfMutex<()> =
+    crate::hal::x64::irql::IfMutex::new(());
 
 pub fn live_stack_count() -> usize {
     let _g = LIVE_STACK_LOCK.lock();
@@ -320,12 +323,18 @@ pub(crate) fn idle_task() -> ! {
         // BSP idle thread may drain them. AP idle threads just halt (their
         // timer drives preemption). Running these on both CPUs corrupts the
         // shared queues (Phase 13 SMP).
-        // Safe point for deferred reclamation: zombies whose victim switched
-        // away on this or another CPU can be freed here on the idle stack
-        // even when no other runnable thread exists (#945 D945-5).
-        crate::scheduler::lifecycle::reap_zombies_from_idle();
         let is_bsp = crate::hal::safe::GsBase::read() == 0
             || unsafe { crate::arch::x64::cpu_local::this_cpu_id() == 0 };
+        // While AP scheduling is disabled (boot test suite), AP idles must
+        // stay completely out of scheduler/reaper state so tests are
+        // deterministic. Once enabled, every idle CPU may reap quiescent
+        // zombies on its own stack.
+        if is_bsp || crate::scheduler::ap_sched_active() {
+            // Safe point for deferred reclamation: zombies whose victim switched
+            // away on this or another CPU can be freed here on the idle stack
+            // even when no other runnable thread exists (#945 D945-5).
+            crate::scheduler::lifecycle::reap_zombies_from_idle();
+        }
         if is_bsp {
             // Periodically retry quarantined frames whose TLB shootdown timed
             // out (#943 C10); without this they would leak until the next

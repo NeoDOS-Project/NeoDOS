@@ -133,11 +133,12 @@ impl UserStackTable {
     /// Reserve a unique region for `tid` (independent of active count).
     /// Region 0 first if free, else the first free arena region.
     pub fn reserve(&mut self, tid: u32) -> Option<(u16, StackRegion)> {
-        let idx = self.regions.iter().position(|r| r.state == StackState::Free)?;
+        // Skip slots without geometry (region 0 when the process owns no user
+        // slot) instead of failing while a valid arena region is still free.
+        let idx = self.regions.iter().position(|r| {
+            r.state == StackState::Free && r.usable_base != 0 && r.usable_top > r.usable_base
+        })?;
         let r = &mut self.regions[idx];
-        if r.usable_base == 0 || r.usable_top <= r.usable_base {
-            return None;
-        }
         r.state = StackState::Reserved;
         r.owner_tid = tid;
         r.generation = r.generation.wrapping_add(1).max(1);

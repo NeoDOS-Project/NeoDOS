@@ -2202,4 +2202,134 @@ pub fn register() {
         test_eq!(crate::allocator::heap_used_bytes(), base_heap);
     });
 
+
+    test_case!("kill_pid_immediate_removes_ready_thread_from_runqueue", {
+        // Regression: immediate kill (no CPU currently running the PID) used
+        // to clear KTHREAD slots without removing Ready threads from their
+        // per-CPU run queue, leaving a stale TID behind.
+        let mut sched = Scheduler::new();
+        sched.next_tid = 6;
+        let ep_slot = sched.alloc_eprocess_slot().unwrap();
+        let mut ep = Eprocess::new_ring3(42, 0, 2, "\\", 0, 0);
+        ep.user_slot = None;
+        ep.heap_base = 0;
+        ep.heap_break = 0;
+        sched.eprocesses[ep_slot] = Some(ep);
+        add_test_thread(&mut sched, 5, 42, 0x400000, PRIORITY_NORMAL, ThreadState::Ready);
+        let this_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as usize;
+        let queued_before = crate::arch::x64::cpu_local::with_runqueue(this_cpu, |rq| rq.contains(5));
+        test_true!(queued_before);
+        test_true!(sched.kill_pid(42));
+        let queued_after = crate::arch::x64::cpu_local::with_runqueue(this_cpu, |rq| rq.contains(5));
+        test_true!(!queued_after);
+        test_true!(sched.find_kthread(5).is_none());
+        test_true!(sched.find_eprocess(42).is_none());
+        // Leave a clean run queue for subsequent tests.
+        crate::arch::x64::cpu_local::with_runqueue(this_cpu, |rq| rq.clear());
+    });
+
+    test_case!("queue_overflow_defers_ready_and_forces_priority_scan", {
+        let this_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as usize;
+        let mut sched = Scheduler::new();
+        sched.next_tid = 2;
+        // Fill the NORMAL priority sub-queue (capacity 64).
+        for i in 0..64u32 {
+            let tid = 2 + i;
+            add_test_thread(&mut sched, tid, 100 + i, 0x400000, PRIORITY_NORMAL, ThreadState::Ready);
+        }
+        // 65th NORMAL thread overflows the sub-queue and must be marked deferred.
+        add_test_thread(&mut sched, 66, 166, 0x400000, PRIORITY_NORMAL, ThreadState::Ready);
+        test_eq!(crate::scheduler::queue::deferred_ready_count(), 1);
+        test_true!(sched.find_kthread(66).unwrap().run_queue_deferred.load(core::sync::atomic::Ordering::Acquire));
+        // Promote the deferred thread: the queue fast path must be bypassed
+        // so the global priority scan selects it despite 64 queued NORMAL work.
+        sched.find_kthread_mut(66).unwrap().priority = PRIORITY_HIGH;
+        let next = sched.schedule_with(false);
+        test_eq!(unsafe { (*next).tid }, 66);
+        test_eq!(crate::scheduler::queue::deferred_ready_count(), 0);
+        test_true!(!sched.find_kthread(66).unwrap().run_queue_deferred.load(core::sync::atomic::Ordering::Acquire));
+        crate::arch::x64::cpu_local::with_runqueue(this_cpu, |rq| rq.clear());
+        // Reset stale local scheduler references (threads dropped with sched).
+        let _ = this_cpu;
+    });
+
+    test_case!("pid_tid_namespace_exhaustion_refuses_wrap", {
+        // IDs are monotonic and never reused; when the u32 namespace is
+        // exhausted creation must fail closed rather than wrap to 0/old ids.
+        let mut sched = Scheduler::new();
+        sched.next_pid = u32::MAX;
+        sched.next_tid = 10;
+        test_true!(sched.spawn_kthread_named(0x500000, PRIORITY_NORMAL, "pid_exhausted").is_none());
+        test_eq!(sched.next_pid, u32::MAX);
+        test_eq!(sched.next_tid, 10);
+
+        let mut sched = Scheduler::new();
+        sched.next_pid = 10;
+        sched.next_tid = u32::MAX;
+        test_true!(sched.spawn_kthread_named(0x500000, PRIORITY_NORMAL, "tid_exhausted").is_none());
+        test_eq!(sched.next_pid, 10);
+        test_eq!(sched.next_tid, u32::MAX);
+    });
+
+    test_case!("abort_blocked_on_magic_stages_error_result", {
+        let mut sched = Scheduler::new();
+        sched.next_tid = 3;
+        let magic = 0x0005_0000_0042u64;
+        add_test_thread(&mut sched, 2, 1, 0x400000, PRIORITY_NORMAL,
+            ThreadState::Blocked { waiting_for: magic });
+        sched.find_kthread_mut(2).unwrap().waiting_for = Some(magic);
+        set_test_current(&mut sched, IDLE_TID);
+        sched.abort_blocked_on_magic(magic, (-2i64) as u64);
+        let k = sched.find_kthread(2).unwrap();
+        test_eq!(k.state, ThreadState::Ready);
+        test_eq!(k.waiting_for, None);
+        test_true!(k.timed_out.load(core::sync::atomic::Ordering::Acquire));
+        test_eq!(k.wait_timeout_result.load(core::sync::atomic::Ordering::Acquire), (-2i64) as u64);
+        crate::arch::x64::cpu_local::with_runqueue(
+            unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as usize,
+            |rq| rq.clear(),
+        );
+    });
+
+    test_case!("create_thread_rollback_signature_helpers_compile", {
+        // The rollback paths in create_thread_in_current_process and
+        // add_thread_to_process must release Ob references and abort stack
+        // reservations. Exercise the primitives they rely on directly.
+        let mut table = crate::scheduler::user_stack::UserStackTable::for_process(Some(0));
+        let (id, region) = table.reserve(77).unwrap();
+        test_eq!(table.state_for_tid(77), Some(crate::scheduler::user_stack::StackState::Reserved));
+        // Activation with a mismatched generation fails and leaves the
+        // reservation abortable exactly once.
+        test_true!(!table.activate(id, 77, region.generation.wrapping_add(1)));
+        let aborted = table.abort_reservation(id, 77, region.generation);
+        test_eq!(aborted, Some(false));
+        test_eq!(table.state_for_tid(77), None);
+    });
+
+
+    test_case!("inv10_kill_pid_refuses_actual_neoinit_pid", {
+        // Kernel workers spawned before NeoInit consume earlier PIDs, so the
+        // real NeoInit PID is recorded at hand-off instead of assuming PID 1.
+        let saved = crate::usermode::neoinit_pid();
+        crate::usermode::set_neoinit_pid(4242);
+        let mut sched = Scheduler::new();
+        sched.next_tid = 6;
+        let ep_slot = sched.alloc_eprocess_slot().unwrap();
+        let mut ep = Eprocess::new_ring3(4242, 0, 2, "\\", 0, 0);
+        ep.user_slot = None;
+        ep.heap_base = 0;
+        ep.heap_break = 0;
+        sched.eprocesses[ep_slot] = Some(ep);
+        add_test_thread(&mut sched, 5, 4242, 0x400000, PRIORITY_NORMAL, ThreadState::Ready);
+        let refused = !sched.kill_pid(4242);
+        let still_there = sched.find_kthread(5).is_some();
+        crate::usermode::set_neoinit_pid(saved);
+        test_true!(refused);
+        test_true!(still_there);
+        crate::arch::x64::cpu_local::with_runqueue(
+            unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as usize,
+            |rq| rq.clear(),
+        );
+    });
+
 }

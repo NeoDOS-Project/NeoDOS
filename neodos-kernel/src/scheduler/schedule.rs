@@ -234,11 +234,19 @@ impl Scheduler {
     /// threshold? Such a thread cannot be committed from a Ring-3 selection.
     pub(crate) fn kernel_thread_starved(&self, cpu: u32) -> bool {
         self.kthreads.iter().flatten().any(|k| {
-            !k.is_idle
-                && k.state == ThreadState::Ready
-                && k.cpu == cpu
-                && k.ticks_since_scheduled >= MAX_STARVATION_TICKS
-                && self.is_kernel_thread(k)
+            if k.is_idle || k.state != ThreadState::Ready || k.cpu != cpu
+                || !self.is_kernel_thread(k) {
+                return false;
+            }
+            // apply_aging resets ticks_since_scheduled after each boost to
+            // measure the next boost window; reconstruct total Ready age from
+            // the number of gained priority levels so #355 hand-off still sees
+            // 5000 real ticks of starvation instead of resetting to zero.
+            let boosts = k.base_priority.saturating_sub(k.priority) as u64;
+            let ready_age = boosts
+                .saturating_mul(MAX_STARVATION_TICKS)
+                .saturating_add(k.ticks_since_scheduled);
+            ready_age >= MAX_STARVATION_TICKS
         })
     }
 
@@ -467,6 +475,9 @@ impl Scheduler {
                 if k.state != ThreadState::Ready {
                     return Err("non-Ready thread found in run queue");
                 }
+                if k.run_queue_deferred.load(core::sync::atomic::Ordering::Acquire) {
+                    return Err("deferred Ready thread found in run queue");
+                }
                 queue_tids.push(tid);
                 total_entries += 1;
             }
@@ -480,11 +491,22 @@ impl Scheduler {
                 }
                 continue;
             }
-            if k.state == ThreadState::Ready && count != 1 {
-                return Err("Ready thread not in run queue exactly once");
-            }
-            if k.state != ThreadState::Ready && count != 0 {
-                return Err("Non-Ready thread found in run queue");
+            let deferred = k.run_queue_deferred.load(core::sync::atomic::Ordering::Acquire);
+            if k.state == ThreadState::Ready {
+                if deferred {
+                    if count != 0 {
+                        return Err("deferred Ready thread also present in run queue");
+                    }
+                } else if count != 1 {
+                    return Err("Ready thread not in run queue exactly once");
+                }
+            } else {
+                if count != 0 {
+                    return Err("Non-Ready thread found in run queue");
+                }
+                if deferred {
+                    return Err("non-Ready thread marked deferred");
+                }
             }
         }
         Ok(total_entries)
@@ -668,6 +690,11 @@ impl Scheduler {
         ktrace!(LogSubsys::Sched, "schedule entry");
         // #765: safe point to reclaim terminated threads from earlier switches.
         let _ = self.reap_terminated();
+        // Deliver wait aborts queued by object destruction that could not take
+        // the scheduler lock (e.g. process teardown closing handles).
+        if crate::scheduler::deferred_wakes_pending() {
+            self.drain_deferred_wakes();
+        }
         SCHEDULE_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // Count every schedule decision, not just global-scan fallbacks.
         self.schedule_count += 1;
@@ -691,7 +718,13 @@ impl Scheduler {
             }
         }
 
+        // Queue-overflow recovery: if any Ready thread could not be queued,
+        // skip the queue fast paths and use the global priority scan below so
+        // that thread (and any higher-priority work) cannot be starved.
+        let has_deferred = crate::scheduler::queue::has_deferred_ready();
+
         // 1. Try per-CPU local run queue (fast path)
+        if !has_deferred {
         if let Some(tid) = Self::try_dequeue_local() {
             let ptr = self.find_kthread_ptr(tid);
             if !ptr.is_null() {
@@ -747,7 +780,10 @@ impl Scheduler {
             }
         }
 
-        // 2. Try work stealing from another CPU
+        }
+        // 2. Try work stealing from another CPU. Re-check the deferred flag
+        // because step 1 may have failed to re-enqueue a rejected candidate.
+        if !crate::scheduler::queue::has_deferred_ready() {
         if let Some(tid) = self.try_work_steal() {
             let ptr = self.find_kthread_ptr(tid);
             if !ptr.is_null() {
@@ -793,6 +829,7 @@ impl Scheduler {
             }
         }
 
+        }
         // 3. Fallback: global priority scan (existing algorithm)
         let effective_tid = if self.kprcb_thread_in_self() {
             crate::arch::x64::cpu_local::try_per_cpu_tid().unwrap_or(self.current_tid)
@@ -973,10 +1010,18 @@ impl Scheduler {
         if crate::scheduler::SCHED_TEST_MODE.load(core::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        self.timer_ticks += 1;
-
-        if self.timer_ticks.is_multiple_of(AGING_INTERVAL_TICKS) {
-            self.apply_aging();
+        let this_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
+        if crate::scheduler::deferred_wakes_pending() {
+            self.drain_deferred_wakes();
+        }
+        // Global aging cadence is owned by the BSP: every CPU runs the timer
+        // tick, but a shared counter would otherwise multiply the aging rate
+        // by the number of online CPUs.
+        if this_cpu == 0 {
+            self.timer_ticks += 1;
+            if self.timer_ticks.is_multiple_of(AGING_INTERVAL_TICKS) {
+                self.apply_aging();
+            }
         }
 
         let _tid = if self.kprcb_thread_in_self() {
@@ -985,7 +1030,6 @@ impl Scheduler {
 
         let mut needs_resched = false;
         let mut expired_priority: u8 = 0;
-        let this_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
         // #338: compute the exemption *before* the mutable borrow below (the
         // helper reads the eprocess table, so it needs an immutable borrow).
         // Kernel/idle threads run in Ring 0 by design; the Ring-3 publication

@@ -278,6 +278,10 @@ pub struct Kthread {
     /// timer/syscall switch-out path, which saves `rsp` first and only then
     /// publishes the thread as Ready.
     pub yield_requested: bool,
+    /// True when this Ready thread could not be inserted into its per-CPU
+    /// run queue (queue overflow). The global priority scan is then forced so
+    /// the thread cannot be starved behind lower-priority queued work.
+    pub run_queue_deferred: AtomicBool,
     /// Set by `kwait::deadline_tick` when this thread's finite wait deadline
     /// expired. Consumed by the syscall/timer return hook, which then delivers
     /// `wait_timeout_result` in the saved `RAX` slot of a Ring 3 frame.
