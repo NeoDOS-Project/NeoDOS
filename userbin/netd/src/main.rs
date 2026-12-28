@@ -122,6 +122,12 @@ pub extern "C" fn _start() -> ! {
         }
 
         // Block until the next sample; the scheduler runs other work meanwhile.
-        let _ = syscall::sys_sleep_ms(POLL_INTERVAL_MS);
+        if syscall::sys_sleep_ms(POLL_INTERVAL_MS).is_err() {
+            // Deadline table temporarily full: yield before resampling instead
+            // of turning the polling loop into a tight retry.
+            for _ in 0..16 {
+                let _ = syscall::sys_yield();
+            }
+        }
     }
 }

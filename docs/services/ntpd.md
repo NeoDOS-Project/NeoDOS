@@ -202,7 +202,7 @@ logs `[ntpd] cold start: stepped clock to <secs> stratum=N`.
 | No clock discipline: no slew, no drift compensation, no step threshold. Each sync is a hard step. | New Issue: clock discipline |
 | Timezone/DST: NTP time is UTC and is written to the RTC directly; no local-time offset is applied. | New Issue: timezone support |
 | RTC resolution is 1 second, bounding offset accuracy; `libntp` still computes sub-second offsets. | This document |
-| No timed sleep in userland; periodic waits use an RDTSC budget. | #283, #307 |
+| The shared UDP request/reply path still uses a bounded RDTSC reply poll. | #283, #307 |
 | Symmetric-key MD5 MAC supported (RFC 5905, #361); **NTS (RFC 8915) is not** — no TLS in the userland stack. MD5 is not collision-resistant. | #361 (MAC done), NTS out of scope |
 | Service shutdown is now graceful (notification + bounded timeout). | #358 (resolved) |
 

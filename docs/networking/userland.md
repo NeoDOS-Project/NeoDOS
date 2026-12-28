@@ -739,8 +739,8 @@ a esa dirección.
 búsqueda de inmediato; un timeout o servidor inalcanzable pasa al siguiente.
 Solo se implementa resolución A/IPv4 (y seguimiento de CNAME); no hay fallback
 TCP (una respuesta con el bit TC se reporta como `Truncated`). La espera de
-respuesta usa un presupuesto de tiempo RDTSC (no hay `ob_wait` para sockets ni
-sleep con duración en userland).
+respuesta UDP usa un presupuesto de tiempo RDTSC acotado; el scheduler ya
+ofrece `ObWait` para sockets y `sys_sleep_ms` con duración.
 
 ### 3.5 ping.nxe — integración con DNS (implementado)
 

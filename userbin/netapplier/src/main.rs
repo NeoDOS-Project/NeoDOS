@@ -146,11 +146,19 @@ pub extern "C" fn _start() -> ! {
                 Err(_) => {
                     // Hard wait failure: degrade to the bounded poll fallback
                     // instead of spinning or ignoring the error.
-                    let _ = syscall::sys_sleep_ms(POLL_SLEEP_MS);
+                    if syscall::sys_sleep_ms(POLL_SLEEP_MS).is_err() {
+                        for _ in 0..16 {
+                            let _ = syscall::sys_yield();
+                        }
+                    }
                 }
             },
             None => {
-                let _ = syscall::sys_sleep_ms(POLL_SLEEP_MS);
+                if syscall::sys_sleep_ms(POLL_SLEEP_MS).is_err() {
+                    for _ in 0..16 {
+                        let _ = syscall::sys_yield();
+                    }
+                }
             }
         }
     }

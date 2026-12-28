@@ -579,7 +579,12 @@ pub extern "C" fn _start() -> ! {
             if libneodos::service::shutdown_requested() {
                 graceful_exit();
             }
-            let _ = syscall::sys_sleep_ms(WAIT_SLICE_MS);
+            if syscall::sys_sleep_ms(WAIT_SLICE_MS).is_err() {
+                // Full deadline table: yield and retry, then re-check shutdown.
+                for _ in 0..16 {
+                    let _ = syscall::sys_yield();
+                }
+            }
         }
     }
 
