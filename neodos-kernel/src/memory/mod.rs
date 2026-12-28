@@ -257,6 +257,10 @@ const DRIVER_ISO_WINDOW: (u64, u64) = (
     crate::memory::layout::DRIVER_ISO_BASE + 0x0100_0000,
 );
 
+/// Crash-dump area zeroed by `crash::init_crash_dump_area()` during boot
+/// (mirrors `crash::CRASH_DUMP_AREA_BASE/SIZE`; memory must not depend on crash).
+const CRASH_DUMP_WINDOW: (u64, u64) = (0x0F00_0000, 0x1000_0000);
+
 #[inline]
 fn overlaps_window(start: u64, size: u64) -> bool {
     let end = start.saturating_add(size);
@@ -266,6 +270,7 @@ fn overlaps_window(start: u64, size: u64) -> bool {
         || hits(MMAP_WINDOW)
         || hits(NXL_WINDOW)
         || hits(DRIVER_ISO_WINDOW)
+        || hits(CRASH_DUMP_WINDOW)
         || hits((
             crate::memory::allocator::HEAP_START,
             crate::memory::allocator::HEAP_START + crate::memory::allocator::HEAP_SIZE,
@@ -950,6 +955,7 @@ pub fn register_stress_tests() {
             MMAP_WINDOW,
             NXL_WINDOW,
             DRIVER_ISO_WINDOW,
+            CRASH_DUMP_WINDOW,
         ] {
             let mut seg = [(window.0, window.1)];
             let phys = place_bitmap(&mut seg, 1, 1, (0, 0));
