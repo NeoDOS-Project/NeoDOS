@@ -3485,6 +3485,7 @@ pub fn register_paging_tests() {
     test_case!("address_space_destroy_reclaims_all_frames", {
         let before = crate::memory::stats().free_pages;
         test_eq!(pending_free_count(), 0);
+        test_eq!(pending_free_drop_count(), 0);
         // Repeat so a per-root leak (root + PDPT + PDs + PTs + stack pages)
         // stands out far above any concurrent allocation on another CPU.
         for _ in 0..4 {
