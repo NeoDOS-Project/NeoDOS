@@ -588,18 +588,10 @@ pub(super) fn handler_set_exception_handler(regs: super::Registers) -> u64 {
         return 0;
     }
 
-    if !is_user_ptr_valid(handler_fn_addr, 1) {
-        return err_to_u64(SyscallError::Fault);
-    }
-
-    let handler_fn = unsafe {
-        core::mem::transmute::<u64, extern "C" fn(u32, u64, u64) -> u32>(handler_fn_addr)
-    };
-
-    match crate::exception::set_thread_exception_handler(Some(handler_fn)) {
-        0 => 0,
-        _ => (-1i64) as u64,
-    }
+    // #984: a user exception handler cannot be invoked safely from Ring 0.
+    // Fail closed until handlers are entered at CPL3 via a proper Ring-3
+    // transition; clearing (handler_fn_addr == 0) remains supported.
+    err_to_u64(SyscallError::Inval)
 }
 
 pub(super) fn handler_cursor_blink(regs: super::Registers) -> u64 {

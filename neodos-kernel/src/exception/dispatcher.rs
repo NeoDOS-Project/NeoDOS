@@ -1,6 +1,5 @@
 //! Exception dispatcher — routes CPU exceptions to kernel panic or user-mode SEH handlers.
 
-use alloc::boxed::Box;
 use crate::log::LogSubsys;
 use crate::scheduler::current_teb_base;
 use crate::panic_classification::PanicClass;
@@ -127,61 +126,13 @@ pub fn init_teb_paging() {
     }
 }
 
-// ── Invoke TEB exception chain ──
+// ── User exception delivery ──
 
-/// Walk the TEB exception handler chain and invoke handlers.
-///
-/// Returns the ExceptionAction returned by the handler.
-/// If no handler is registered or all return ReevaluateFilters,
-/// returns ExceptionAction::Terminate.
-fn teb_invoke_exception_handler(
-    exception_type: u32,
-    fault_addr: u64,
-    fault_code: u64,
-) -> ExceptionAction {
-    let teb_base = current_teb_base();
-    if teb_base == 0 {
-        return ExceptionAction::Terminate;
-    }
-
-    let teb = teb_base as *const Teb;
-    // The TEB lives in a user-accessible page (#639): kernel reads must open a
-    // SMAP window or every user exception turns into a recursive #PF here.
-    let exception_list = crate::hal::safe::with_user_access(|| unsafe {
-        (*teb).exception_list
-    });
-
-    let mut current = exception_list;
-    while let Some(frame) = current {
-        // The chain is built from kernel heap frames; reject a tampered TEB
-        // pointer into user memory before dereferencing it.
-        let frame_addr = frame as *const ExceptionFrame as u64;
-        if crate::arch::x64::vmm::effective_user_access(
-            crate::arch::x64::vmm::active_root(), frame_addr,
-        ).is_some() {
-            return ExceptionAction::Terminate;
-        }
-        if let Some(handler_fn) = frame.handler_fn {
-            let action_raw = handler_fn(exception_type, fault_addr, fault_code);
-            let action = match action_raw {
-                0 => ExceptionAction::Continue,
-                1 => ExceptionAction::Terminate,
-                2 => ExceptionAction::ReevaluateFilters,
-                _ => ExceptionAction::Terminate,
-            };
-            match action {
-                ExceptionAction::ReevaluateFilters => {
-                    current = frame.prev_frame;
-                    continue;
-                }
-                _ => return action,
-            }
-        }
-        current = frame.prev_frame;
-    }
-
-    ExceptionAction::Terminate
-}
+/// SEH handlers are user-mode callbacks. Executing them from a Ring-0
+/// exception handler via a function pointer would either execute user code at
+/// CPL0 or fault on SMEP, and the TEB chain itself is writable by user mode
+/// (#984). Until proper Ring-3 delivery exists, user exceptions terminate the
+/// faulting process and the kernel never dereferences the TEB handler chain.
 
 /// Set the exception handler for the current thread's TEB.
 ///
@@ -195,20 +146,15 @@ pub fn set_thread_exception_handler(
     if teb_base == 0 {
         return -1;
     }
-
+    // #984: user callbacks cannot be invoked safely from Ring 0. Reject
+    // registration until the handler can be entered at CPL3; clearing remains
+    // available so userland can reset the TEB field.
+    if handler_fn.is_some() {
+        return -1;
+    }
     let teb = teb_base as *mut Teb;
-    let current_list = crate::hal::safe::with_user_access(|| unsafe {
-        (*teb).exception_list
-    });
-    // Allocate a new ExceptionFrame from the slab allocator
-    let frame = alloc::boxed::Box::new(ExceptionFrame {
-        prev_frame: current_list,
-        handler_fn,
-        exception_type: 0,
-    });
-    let frame_ptr = Box::into_raw(frame);
     crate::hal::safe::with_user_access(|| unsafe {
-        (*teb).exception_list = Some(&*frame_ptr);
+        (*teb).exception_list = None;
     });
     0
 }
@@ -266,8 +212,9 @@ pub fn exception_dispatch(
 
         DispatchResult::Panic
     } else {
-        // Ring 3: user exception — attempt to deliver via TEB chain
-        let action = teb_invoke_exception_handler(exception_type, fault_addr, fault_code);
+        // Ring 3: user SEH handlers are not entered from Ring 0 (#984);
+        // unhandled user exceptions terminate the faulting process.
+        let action = ExceptionAction::Terminate;
 
         match action {
             ExceptionAction::Continue => {
@@ -331,6 +278,12 @@ pub fn register_exception_tests() {
         test_eq!(EXCEPTION_GPF, 13);
         test_eq!(EXCEPTION_PAGE_FAULT, 14);
         test_eq!(EXCEPTION_BREAKPOINT, 3);
+    });
+
+    test_case!("seh_nonzero_handler_is_rejected", {
+        extern "C" fn dummy(_: u32, _: u64, _: u64) -> u32 { 1 }
+        // Registration cannot succeed until handlers run at CPL3 (#984).
+        test_eq!(set_thread_exception_handler(Some(dummy)), -1);
     });
 
     // test_case!("seh_dispatch_kernel_classification", {

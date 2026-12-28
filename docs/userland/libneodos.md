@@ -32,7 +32,7 @@ All wrappers return `Result<T, i64>` where `T` is the return type and `i64` is t
 | 1 | `yield` | Yield CPU |
 | 2 | `wait_alertable` | Alertable wait (dispatch pending APC) |
 | 3 | `sleep_ex` / `sleep_ms` | Alertable yield (`sys_sleep_ex`) or bounded sleep (`sys_sleep_ms`) |
-| 4 | `set_exception_handler` | Set SEH handler |
+| 4 | `set_exception_handler` | Clear SEH chain; non-zero registration rejected until CPL3 delivery (#984) |
 | 10 | `brk` | Set program break |
 | 11 | `mmap` | Map memory (lazy) |
 | 12 | `munmap` | Unmap memory |
