@@ -138,22 +138,54 @@ impl SocketManager {
         }
     }
 
-    /// Collect TCP connection ids owned by `id` (and accepted children) that
-    /// still need a TCP close before the sockets are freed. Must be called
-    /// without holding SOCKET_MANAGER across `tcp_close`, which may transmit.
-    pub fn collect_tcp_close_ids(&self, id: u32, out: &mut alloc::vec::Vec<u32>) {
-        let Some(s) = self.get_socket(id) else { return; };
-        if s.direction != SocketDirection::Closed {
-            if let Some(tcp_id) = s.tcp_conn_id {
-                if !out.contains(&tcp_id) {
-                    out.push(tcp_id);
+    /// Atomically mark `id` and its current accepted children destroyed:
+    /// close their directions, detach children from listener backlogs, and
+    /// collect socket ids plus TCP ids that still need `tcp_close` outside
+    /// SOCKET_MANAGER. Marking Closed under this lock prevents new accepts/SYNs
+    /// from claiming a child while `tcp_close` transmits.
+    pub fn prepare_destroy_tree(
+        &mut self,
+        id: u32,
+        tree: &mut alloc::vec::Vec<u32>,
+        close_tcp: &mut alloc::vec::Vec<u32>,
+    ) {
+        let mut stack = alloc::vec![id];
+        while let Some(cur) = stack.pop() {
+            if tree.contains(&cur) {
+                continue;
+            }
+            let Some(idx) = self.sockets.iter().position(|s| {
+                s.as_ref().is_some_and(|s| s.id == cur)
+            }) else {
+                continue;
+            };
+            let (tcp_id, children, listener_id) = {
+                let s = self.sockets[idx].as_mut().unwrap();
+                let was_open = s.direction != SocketDirection::Closed;
+                s.direction = SocketDirection::Closed;
+                let tcp_id = if was_open { s.tcp_conn_id } else { None };
+                let children = core::mem::take(&mut s.accept_backlog);
+                (tcp_id, children, s.listener_id)
+            };
+            if let Some(lid) = listener_id {
+                if let Some(lidx) = self.sockets.iter().position(|s| {
+                    s.as_ref().is_some_and(|s| s.id == lid)
+                }) {
+                    if lidx != idx {
+                        if let Some(l) = self.sockets[lidx].as_mut() {
+                            l.accept_backlog.retain(|&x| x != cur);
+                        }
+                    }
                 }
             }
-        }
-        if !s.accept_backlog.is_empty() {
-            let children = s.accept_backlog.clone();
+            tree.push(cur);
+            if let Some(tcp_id) = tcp_id {
+                if !close_tcp.contains(&tcp_id) {
+                    close_tcp.push(tcp_id);
+                }
+            }
             for child in children {
-                self.collect_tcp_close_ids(child, out);
+                stack.push(child);
             }
         }
     }
@@ -257,13 +289,14 @@ fn abort_socket_all(socket_id: u32, result: u64) {
 }
 
 pub fn socket_free(id: u32) {
-    // Close open TCP connections before removal so FIN/state transitions run
-    // without holding SOCKET_MANAGER (tcp_close may transmit and re-enter it).
-    let close_ids = {
-        let mgr = SOCKET_MANAGER.lock();
-        let mut ids = alloc::vec::Vec::new();
-        mgr.collect_tcp_close_ids(id, &mut ids);
-        ids
+    // Atomically mark the socket + current accepted children Closed and detach
+    // them from backlogs before closing TCP outside the manager lock.
+    let (tree, close_ids) = {
+        let mut mgr = SOCKET_MANAGER.lock();
+        let mut tree = alloc::vec::Vec::new();
+        let mut close_ids = alloc::vec::Vec::new();
+        mgr.prepare_destroy_tree(id, &mut tree, &mut close_ids);
+        (tree, close_ids)
     };
     for tcp_id in close_ids {
         crate::net::tcp::tcp_close(tcp_id);
@@ -271,7 +304,9 @@ pub fn socket_free(id: u32) {
     let freed = {
         let mut mgr = SOCKET_MANAGER.lock();
         let mut freed = alloc::vec::Vec::new();
-        mgr.free_socket_collect(id, &mut freed);
+        for sid in &tree {
+            mgr.free_socket_collect(*sid, &mut freed);
+        }
         freed
     };
     // Abort waiters for the destroyed socket and any accepted children after
@@ -524,32 +559,30 @@ pub fn listener_has_pending(listener_id: u32) -> bool {
 
 /// Pop an established connection from a listener's backlog, returning its
 /// socket id. Connections still handshaking are left for a later `accept`.
+/// Selection and removal are atomic under SOCKET_MANAGER so a concurrent
+/// listener destruction cannot close a connection already handed to accept().
 pub fn socket_accept_take(listener_id: u32) -> Option<u32> {
-    let ids: alloc::vec::Vec<u32> = {
-        let mgr = SOCKET_MANAGER.lock();
-        match mgr.get_socket(listener_id) {
-            Some(s) => s.accept_backlog.clone(),
-            None => return None,
-        }
-    };
-    let mut chosen = None;
-    for sid in ids {
-        let tcp_id = SOCKET_MANAGER.lock().get_socket(sid).and_then(|s| s.tcp_conn_id);
-        let established = match tcp_id {
-            Some(t) => crate::net::tcp::tcp_get_state(t) == Some(crate::net::types::TcpState::Established),
-            None => false,
-        };
-        if established {
-            chosen = Some(sid);
-            break;
-        }
-    }
-    let sid = chosen?;
     let mut mgr = SOCKET_MANAGER.lock();
-    if let Some(l) = mgr.get_socket_mut(listener_id) {
-        l.accept_backlog.retain(|&x| x != sid);
+    let lidx = mgr.sockets.iter().position(|s| {
+        s.as_ref().is_some_and(|s| s.id == listener_id)
+    })?;
+    let (direction, ids) = {
+        let l = mgr.sockets[lidx].as_ref()?;
+        (l.direction, l.accept_backlog.clone())
+    };
+    if direction != SocketDirection::Listening {
+        return None;
     }
-    Some(sid)
+    let chosen = ids.into_iter().find(|sid| {
+        mgr.get_socket(*sid)
+            .and_then(|s| s.tcp_conn_id)
+            .and_then(crate::net::tcp::tcp_get_state)
+            == Some(crate::net::types::TcpState::Established)
+    })?;
+    if let Some(l) = mgr.get_socket_mut(listener_id) {
+        l.accept_backlog.retain(|&x| x != chosen);
+    }
+    Some(chosen)
 }
 
 /// Handle an incoming SYN for a listening socket: allocate a distinct socket
@@ -589,7 +622,7 @@ pub fn socket_accept_incoming(
     let tcp_id = match crate::net::tcp::tcp_alloc_connection() {
         Some(id) => id,
         None => {
-            SOCKET_MANAGER.lock().free_socket(new_id);
+            socket_free(new_id);
             return false;
         }
     };
@@ -607,7 +640,7 @@ pub fn socket_accept_incoming(
             c.last_tx_tsc = crate::net::tcp::tcp_now_tsc();
         }
     }
-    {
+    let attached = {
         let mut mgr = SOCKET_MANAGER.lock();
         if let Some(s) = mgr.get_socket_mut(new_id) {
             s.direction = SocketDirection::Connecting;
@@ -617,9 +650,20 @@ pub fn socket_accept_incoming(
             s.nic_id = nic;
             s.listener_id = Some(listener_id);
         }
-        if let Some(l) = mgr.get_socket_mut(listener_id) {
-            l.accept_backlog.push(new_id);
+        let listening = mgr.get_socket(listener_id)
+            .is_some_and(|l| l.direction == SocketDirection::Listening);
+        if listening {
+            if let Some(l) = mgr.get_socket_mut(listener_id) {
+                l.accept_backlog.push(new_id);
+            }
         }
+        listening
+    };
+    if !attached {
+        // Listener was destroyed concurrently: close/release the child and
+        // its half-open TCP connection instead of orphaning them.
+        socket_free(new_id);
+        return false;
     }
     let local = SocketAddrV4::new(our_ip, our_port);
     let remote = SocketAddrV4::new(peer_ip, peer_port);

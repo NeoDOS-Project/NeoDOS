@@ -358,12 +358,28 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
             if crate::net::socket::socket_wait_needs_self_wake(
                 socket_id, write_intent, reason,
             ) {
-                crate::kwait::kwait_wake(&reason);
+                if let Some(result) = crate::object::wait_target_abort_result(
+                    reason.encode_magic(),
+                ) {
+                    crate::scheduler::abort_or_defer_wait(
+                        reason.encode_magic(), result,
+                    );
+                } else {
+                    crate::kwait::kwait_wake(&reason);
+                }
             }
         }
         crate::kwait::WaitReason::SocketWrite { socket_id } => {
             if crate::net::socket::socket_wait_needs_self_wake(socket_id, true, reason) {
-                crate::kwait::kwait_wake(&reason);
+                if let Some(result) = crate::object::wait_target_abort_result(
+                    reason.encode_magic(),
+                ) {
+                    crate::scheduler::abort_or_defer_wait(
+                        reason.encode_magic(), result,
+                    );
+                } else {
+                    crate::kwait::kwait_wake(&reason);
+                }
             }
         }
         _ => {}

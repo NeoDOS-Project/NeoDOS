@@ -7,7 +7,7 @@ use alloc::vec;
 use super::super::types::{TcpState, MacAddr, Ipv4Addr, SocketType, SocketDirection, SocketAddrV4};
 use super::super::arp::ArpCache;
 use super::super::socket::{
-    SocketManager, SOCKET_MANAGER, SendError, socket_bind, socket_close, socket_connect,
+    SocketManager, SOCKET_MANAGER, SendError, socket_alloc, socket_bind, socket_close, socket_connect,
     socket_free, socket_listen, socket_poll_writable, socket_recv, socket_send,
     socket_set_tcp_conn, socket_write_wait_reason,
 };
@@ -218,6 +218,75 @@ pub fn register() {
         test_eq!(tcp_get_state(tcp_id), Some(TcpState::FinWait1));
         test_true!(TCP.lock().get_connection(tcp_id).unwrap().reap_pending);
         tcp_free_connection(tcp_id);
+    });
+
+    test_case!("socket_free_removes_listener_backlog_and_closes_children", {
+        let listener = SOCKET_MANAGER.lock().alloc_socket(SocketType::Tcp).unwrap();
+        test_true!(socket_listen(listener));
+        let (child, tcp_id) = tcp_socket_established();
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let l = mgr.get_socket_mut(listener).unwrap();
+            l.accept_backlog.push(child);
+            let c = mgr.get_socket_mut(child).unwrap();
+            c.listener_id = Some(listener);
+        }
+        socket_free(listener);
+        test_true!(SOCKET_MANAGER.lock().get_socket(listener).is_none());
+        test_true!(SOCKET_MANAGER.lock().get_socket(child).is_none());
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::FinWait1));
+        test_true!(TCP.lock().get_connection(tcp_id).unwrap().reap_pending);
+        tcp_free_connection(tcp_id);
+    });
+
+    test_case!("tcp_tick_flushes_closewait_orphan", {
+        let tcp_id = tcp_alloc_connection().unwrap();
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::CloseWait;
+            c.local = SocketAddrV4::new(Ipv4Addr::localhost(), 40010);
+            c.remote = SocketAddrV4::new(Ipv4Addr::localhost(), 50010);
+            c.send_base = 10;
+            c.send_seq = 10;
+            c.send_buf.extend(b"abc".iter().copied());
+        }
+        tcp_close(tcp_id);
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::CloseWait));
+        test_true!(TCP.lock().get_connection(tcp_id).unwrap().fin_pending);
+        tcp_tick();
+        // The CloseWait job was scheduled and transmitted the buffered bytes;
+        // without the snapshot fix send_seq would still be 10.
+        let tcp = TCP.lock();
+        let c = tcp.get_connection(tcp_id).unwrap();
+        test_eq!(c.send_seq, 13);
+        drop(c);
+        drop(tcp);
+        super::super::loopback::loopback_pump();
+        tcp_free_connection(tcp_id);
+    });
+
+    test_case!("tcp_tick_reaps_finwait2_orphan", {
+        let tcp_id = tcp_alloc_connection().unwrap();
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::FinWait2;
+            c.reap_pending = true;
+        }
+        tcp_tick();
+        test_eq!(tcp_get_state(tcp_id), None);
+    });
+
+    test_case!("socket_wait_abort_result_tracks_liveness", {
+        let sid = socket_alloc(SocketType::Udp).unwrap();
+        let magic = crate::kwait::WaitReason::SocketRead { socket_id: sid }.encode_magic();
+        test_eq!(crate::object::wait_target_abort_result(magic), None);
+        socket_free(sid);
+        test_eq!(
+            crate::object::wait_target_abort_result(magic),
+            Some(crate::kwait::WAIT_ABORT_RESULT_BAD_HANDLE)
+        );
     });
 
     test_case!("socket_free_defers_abort_under_scheduler_lock", {

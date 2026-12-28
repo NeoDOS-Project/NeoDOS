@@ -671,13 +671,15 @@ The following are locked decisions for the Ob architecture (archived from
   registered in the live-stack registry and allocated without large stack
   temporaries; the kernel heap range is reserved from the buddy allocator.
 - Session tokens carry a monotonic `session_generation` validated against the
-  lock-free per-slot `(generation, active)` record; destroy, logoff, lock and
-  rebind advance/invalidate it so stale or inherited tokens never revalidate
-  across session-id reuse. Legacy SYSTEM/session 0/1 tokens remain valid.
+  lock-free per-slot `(generation, active)` record; destroy, logoff and rebind
+  advance/invalidate it so stale or inherited tokens never revalidate across
+  session-id reuse. Lock clears the published Active bit (revoking tokens) for
+  the same still-bound incarnation; Unlock re-authenticates and restores Active
+  only for that exact object/generation. Legacy SYSTEM/session 0/1 tokens remain valid.
 - Page-table frames are registered in a lock-free ownership bitmap; root
   installation is serialized with teardown, map rollbacks validate current
   entries and retry shootdown before freeing, and failed shoots quarantine
   frames instead of returning them to the buddy allocator.
 - `ObCreate(Thread)` creates a single authoritative Thread object (`thread/<tid>`) with an owner/DACL, validates that the entry lies in the process code slot, allocates a distinct 64 KiB stack slice under the process stack top (initial + 3 additional threads), reserves the caller handle and only then publishes the thread Ready. Multiple user threads beyond the four slots fail with `NoMem` rather than sharing a stack.
 - User `ObCreate` rejects protected namespace paths (`\Process`, `\Ob`, `\Device`, `\Service`, `\Session`, ... except trusted internal Session/Service paths and VFS directory operations under `\Global\FileSystem`). Process image loading validates every ancestor directory for `ACCESS_EXECUTE` and the image for `ACCESS_READ|ACCESS_EXECUTE` using the caller token; a non-root caller with a vanished parent fails closed instead of inheriting SYSTEM.
-- Socket waits are level-triggered: post-block rechecks treat readiness, wait-reason change (`SocketConnect` to `SocketRead`), and socket disappearance (`Err`) as wake conditions. `ObType::Socket` objects register `SocketObOps` so final reference release (generic handle close, ObClose, or process teardown) frees the native socket; explicit `SocketClose` remains idempotent. `socket_free` wakes every removed socket and accepted child (deferred normal wake when SCHEDULER is held); UDP delivery wakes readers; `socket_connect` returns failure if TCP has no connection object or `tcp_connect` fails.
+- Socket waits are level-triggered: post-block rechecks wake normally on readiness or wait-reason change (`SocketConnect` to `SocketRead`), while socket disappearance aborts with a staged `EBADF` result (never synthetic success). `ObType::Socket` objects register `SocketObOps` so final reference release (generic handle close, ObClose, or process teardown) atomically marks the socket and current accepted children closed, closes open TCP connections, frees the native sockets and aborts blocked waiters; explicit `SocketClose` uses the same destroy path and remains idempotent. `socket_free` aborts every removed socket and accepted child (deferred abort when SCHEDULER is held); UDP delivery wakes readers; `socket_connect` returns failure if TCP has no connection object or `tcp_connect` fails.

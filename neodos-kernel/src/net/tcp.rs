@@ -401,7 +401,12 @@ fn reap_orphans() {
     {
         let tcp = TCP.lock();
         for c in tcp.connections.iter().flatten() {
-            if c.reap_pending && c.state == TcpState::Closed && c.send_buf.is_empty() {
+            // FinWait2 means our FIN was ACKed and send_buf is already drained;
+            // an orphan has no local reader to wait for the peer's FIN.
+            if c.reap_pending
+                && c.send_buf.is_empty()
+                && matches!(c.state, TcpState::Closed | TcpState::FinWait2)
+            {
                 orphans.push(c.id);
             }
         }
@@ -694,6 +699,7 @@ pub fn tcp_tick() {
         for conn in tcp.connections.iter().flatten() {
             match conn.state {
                 TcpState::Established
+                | TcpState::CloseWait
                 | TcpState::SynSent
                 | TcpState::SynReceived
                 | TcpState::FinWait1
@@ -703,7 +709,9 @@ pub fn tcp_tick() {
                     let total = conn.send_buf.len();
                     let unsent = total.saturating_sub(in_flight.min(total));
                     let mut chunk = alloc::vec::Vec::new();
-                    if conn.state == TcpState::Established && unsent > 0 {
+                    if matches!(conn.state, TcpState::Established | TcpState::CloseWait)
+                        && unsent > 0
+                    {
                         let n = unsent
                             .min(TCP_MSS)
                             .min(conn.window as usize)
