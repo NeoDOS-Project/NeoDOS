@@ -390,6 +390,77 @@ pub fn register() {
         crate::kwait::cancel_deadlines_for_tid(crate::scheduler::BOOT_TID);
     });
 
+    test_case!("tcp_reset_aborts_backlog_child_and_frees_slot", {
+        let listener = SOCKET_MANAGER.lock().alloc_socket(SocketType::Tcp).unwrap();
+        test_true!(socket_listen(listener));
+        let child = SOCKET_MANAGER.lock().alloc_socket(SocketType::Tcp).unwrap();
+        let tcp_id = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(child, tcp_id);
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::SynReceived;
+        }
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            mgr.get_socket_mut(child).unwrap().listener_id = Some(listener);
+            mgr.get_socket_mut(listener).unwrap().accept_backlog.push(child);
+        }
+        crate::net::tcp::tcp_handle_reset(tcp_id);
+        let mgr = SOCKET_MANAGER.lock();
+        test_true!(mgr.get_socket(child).is_none());
+        test_true!(mgr.get_socket(listener).unwrap().accept_backlog.is_empty());
+        drop(mgr);
+        test_eq!(tcp_get_state(tcp_id), None);
+        socket_free(listener);
+    });
+
+    test_case!("tcp_ack_requires_exact_socket_tcp_pair", {
+        let sock_a = socket_alloc(SocketType::Tcp).unwrap();
+        let tcp_a = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sock_a, tcp_a);
+        let sock_b = socket_alloc(SocketType::Udp).unwrap();
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_a).unwrap();
+            c.state = TcpState::SynSent;
+            c.send_base = 100;
+            c.send_seq = 101;
+        }
+        // Wrong public socket id paired with tcp_a must be ignored.
+        crate::net::tcp::tcp_handle_ack(sock_b, tcp_a, 0, 101, 65535);
+        test_eq!(tcp_get_state(tcp_a), Some(TcpState::SynSent));
+        // Correct pair completes the handshake.
+        crate::net::tcp::tcp_handle_ack(sock_a, tcp_a, 0, 101, 65535);
+        test_eq!(tcp_get_state(tcp_a), Some(TcpState::Established));
+        tcp_free_connection(tcp_a);
+        socket_free(sock_a);
+        socket_free(sock_b);
+    });
+
+    test_case!("tcp_dead_connection_releases_orphan_after_retry_exhaustion", {
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tcp_id = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tcp_id);
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::FinWait1;
+            c.local = SocketAddrV4::new(Ipv4Addr::new([10, 0, 72, 1]), 40172);
+            c.remote = SocketAddrV4::new(Ipv4Addr::new([10, 0, 72, 2]), 50172);
+            c.send_base = 100;
+            c.send_seq = 105;
+            c.send_buf.extend(b"hello".iter().copied());
+            c.last_tx_tsc = 0;
+            c.retries = crate::net::tcp::TCP_MAX_RETRIES;
+        }
+        tcp_tick();
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::Closed));
+        test_true!(TCP.lock().get_connection(tcp_id).unwrap().send_buf.is_empty());
+        socket_free(sid);
+        test_eq!(tcp_get_state(tcp_id), None);
+    });
+
     test_case!("socket_free_defers_abort_under_scheduler_lock", {
         use crate::scheduler::ThreadState;
         let sid = crate::net::socket::socket_alloc(SocketType::Udp).unwrap();

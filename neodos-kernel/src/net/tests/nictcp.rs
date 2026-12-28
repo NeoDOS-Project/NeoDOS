@@ -782,14 +782,8 @@ pub fn register() {
             }
         }
         SOCKET_MANAGER.lock().get_socket_mut(sock).unwrap().direction = SocketDirection::Connected;
-        let idx = SOCKET_MANAGER
-            .lock()
-            .sockets
-            .iter()
-            .position(|s| s.as_ref().map(|x| x.id) == Some(sock))
-            .unwrap();
         let ack = (u32::MAX - 3).wrapping_add(6); // wraps to 2
-        super::super::tcp::tcp_handle_ack(idx, 500, ack, 65535);
+        super::super::tcp::tcp_handle_ack(sock, tcp_id, 500, ack, 65535);
         let c = super::super::tcp::tcp_get_connection(tcp_id).unwrap();
         test_eq!(c.send_base, ack);
         test_eq!(c.send_buf.len(), 8);

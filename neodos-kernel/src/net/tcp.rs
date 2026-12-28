@@ -992,7 +992,13 @@ fn close_dead(id: u32) {
     {
         let mut tcp = TCP.lock();
         if let Some(conn) = tcp.get_connection_mut(id) {
+            // Retry exhaustion discards the dead stream; clear buffered data
+            // and align sequence state so an orphan can be released/reaped.
             conn.state = TcpState::Closed;
+            conn.send_buf.clear();
+            conn.send_base = conn.send_seq;
+            conn.fin_pending = false;
+            conn.ack_pending = false;
         }
     }
     let mut mgr = crate::net::socket::SOCKET_MANAGER.lock();
@@ -1318,113 +1324,98 @@ pub fn tcp_send_syn_ack(socket_id: usize, src_port: u16, dst_port: u16, their_se
 
 /// Handle an incoming ACK (#486). Caller must NOT hold SOCKET_MANAGER.
 /// Advances the send window, completes handshakes, and steps FIN states.
-pub fn tcp_handle_ack(socket_id: usize, their_seq: u32, their_ack: u32, window: u16) {
+/// Validates the exact socket public id + TCP id under SOCKET_MANAGER while
+/// updating TCP state so slot reuse or destruction cannot redirect the ACK.
+pub fn tcp_handle_ack(
+    socket_id: u32,
+    tcp_id: u32,
+    their_seq: u32,
+    their_ack: u32,
+    window: u16,
+) {
     use crate::net::types::TcpState;
-    let (sid, tcp_id) = {
-        let mgr = crate::net::socket::SOCKET_MANAGER.lock();
-        match mgr.sockets.get(socket_id).and_then(|s| s.as_ref()) {
-            Some(s) => (s.id, s.tcp_conn_id),
-            None => return,
-        }
-    };
-    let tcp_id = match tcp_id {
-        Some(id) => id,
-        None => return,
-    };
     let now = crate::hal::rdtsc();
     let mut became_established = false;
-    // ACK drained unacknowledged bytes: send-buffer space opened up.
     let mut space_freed = false;
     let mut hs_ack: Option<(SocketAddrV4, SocketAddrV4, u32, u32)> = None;
     {
-        let mut tcp = TCP.lock();
-        let conn = match tcp.get_connection_mut(tcp_id) {
-            Some(c) => c,
-            None => return,
-        };
-        match conn.state {
-            TcpState::SynSent => {
-                // Our SYN consumed send_base; expect its ACK.
-                if their_ack == conn.send_seq {
-                    conn.send_base = their_ack;
-                    conn.recv_seq = their_seq.wrapping_add(1);
-                    conn.window = window;
-                    conn.state = TcpState::Established;
-                    became_established = true;
-                    hs_ack = Some((conn.local, conn.remote, conn.send_seq, conn.recv_seq));
-                }
-            }
-            TcpState::SynReceived => {
-                if their_ack == conn.send_seq {
-                    // Our SYN+ACK is acked: advance past it, like SynSent.
-                    // Otherwise a phantom in-flight byte corrupts the
-                    // unsent math for everything sent afterwards (#486).
-                    conn.send_base = their_ack;
-                    conn.state = TcpState::Established;
-                    became_established = true;
-                }
-                conn.window = window;
-            }
-            TcpState::Established
-            | TcpState::FinWait1
-            | TcpState::FinWait2
-            | TcpState::CloseWait
-            | TcpState::LastAck => {
-                // Wraparound-safe window check: `acked` must be in (0, in_flight].
-                // Plain `>`/`<=` break once sequence numbers wrap past u32::MAX.
-                let acked = their_ack.wrapping_sub(conn.send_base);
-                let in_flight = conn.send_seq.wrapping_sub(conn.send_base);
-                if acked != 0 && acked <= in_flight {
-                    let acked = acked as usize;
-                    let drop_n = acked.min(conn.send_buf.len());
-                    conn.send_buf.drain(..drop_n);
-                    conn.send_base = their_ack;
-                    conn.last_tx_tsc = now;
-                    conn.retries = 0;
-                    space_freed = true;
-                }
-                conn.window = window;
-                if conn.state == TcpState::FinWait1 && their_ack == conn.send_seq {
-                    conn.state = TcpState::FinWait2;
-                } else if conn.state == TcpState::LastAck && their_ack == conn.send_seq {
-                    conn.state = TcpState::Closed;
-                }
-            }
-            _ => {}
-        }
-    }
-    {
+        // Canonical order: SOCKET_MANAGER -> TCP (also used by socket_free).
         let mut mgr = crate::net::socket::SOCKET_MANAGER.lock();
-        if let Some(sock) = mgr.get_socket_mut(sid) {
-            if became_established {
+        let sid = match mgr.get_socket(socket_id) {
+            Some(s) if s.tcp_conn_id == Some(tcp_id) => s.id,
+            _ => return,
+        };
+        {
+            let mut tcp = TCP.lock();
+            let conn = match tcp.get_connection_mut(tcp_id) {
+                Some(c) => c,
+                None => return,
+            };
+            match conn.state {
+                TcpState::SynSent => {
+                    // Our SYN consumed send_base; expect its ACK.
+                    if their_ack == conn.send_seq {
+                        conn.send_base = their_ack;
+                        conn.recv_seq = their_seq.wrapping_add(1);
+                        conn.window = window;
+                        conn.state = TcpState::Established;
+                        became_established = true;
+                        hs_ack = Some((conn.local, conn.remote, conn.send_seq, conn.recv_seq));
+                    }
+                }
+                TcpState::SynReceived => {
+                    if their_ack == conn.send_seq {
+                        // Our SYN+ACK is acked: advance past it, like SynSent.
+                        // Otherwise a phantom in-flight byte corrupts the
+                        // unsent math for everything sent afterwards (#486).
+                        conn.send_base = their_ack;
+                        conn.state = TcpState::Established;
+                        became_established = true;
+                    }
+                    conn.window = window;
+                }
+                TcpState::Established
+                | TcpState::FinWait1
+                | TcpState::FinWait2
+                | TcpState::CloseWait
+                | TcpState::LastAck => {
+                    // Wraparound-safe window check: `acked` must be in (0, in_flight].
+                    // Plain `>`/`<=` break once sequence numbers wrap past u32::MAX.
+                    let acked = their_ack.wrapping_sub(conn.send_base);
+                    let in_flight = conn.send_seq.wrapping_sub(conn.send_base);
+                    if acked != 0 && acked <= in_flight {
+                        let acked = acked as usize;
+                        let drop_n = acked.min(conn.send_buf.len());
+                        conn.send_buf.drain(..drop_n);
+                        conn.send_base = their_ack;
+                        conn.last_tx_tsc = now;
+                        conn.retries = 0;
+                        space_freed = true;
+                    }
+                    conn.window = window;
+                    if conn.state == TcpState::FinWait1 && their_ack == conn.send_seq {
+                        conn.state = TcpState::FinWait2;
+                    } else if conn.state == TcpState::LastAck && their_ack == conn.send_seq {
+                        conn.state = TcpState::Closed;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if became_established {
+            if let Some(sock) = mgr.get_socket_mut(sid) {
                 sock.direction = crate::net::types::SocketDirection::Connected;
             }
-        } else {
-            // The socket entered destruction while the ACK was processed;
-            // never resurrect it or wake waiters with synthetic success.
-            return;
+            mgr.wake_socket_connect_waiters(sid);
+            mgr.wake_socket_accept_waiters(sid);
+            mgr.wake_socket_readers(sid);
+            // Accepted connections wake their listener's accept waiters so a
+            // blocked `accept` can pick the now-established connection.
+            if let Some(listener_id) = mgr.get_socket(sid).and_then(|s| s.listener_id) {
+                mgr.wake_socket_accept_waiters(listener_id);
+            }
         }
-    }
-    if became_established {
-        let mut mgr = crate::net::socket::SOCKET_MANAGER.lock();
-        // Re-check inside the lock: destroy may have started between the two
-        // critical sections.
-        if mgr.get_socket(sid).is_none() {
-            return;
-        }
-        mgr.wake_socket_connect_waiters(sid);
-        mgr.wake_socket_accept_waiters(sid);
-        mgr.wake_socket_readers(sid);
-        // Accepted connections wake their listener's accept waiters so a
-        // blocked `accept` can pick the now-established connection.
-        if let Some(listener_id) = mgr.get_socket(sid).and_then(|s| s.listener_id) {
-            mgr.wake_socket_accept_waiters(listener_id);
-        }
-    }
-    // A blocked writer can proceed now that the peer acknowledged data.
-    if space_freed {
-        let mut mgr = crate::net::socket::SOCKET_MANAGER.lock();
-        if mgr.get_socket(sid).is_some() {
+        if space_freed {
             mgr.wake_socket_writers(sid);
         }
     }
@@ -1607,6 +1598,28 @@ pub fn tcp_handle_reset(tcp_id: u32) {
         }
     }
     let Some(socket_id) = socket_id else { return };
+    // A connection still sitting in its listener's backlog was never handed
+    // to userland: remove and free it so aborted SYNs cannot fill the backlog.
+    let backlog_child = {
+        let mut mgr = crate::net::socket::SOCKET_MANAGER.lock();
+        let lid = mgr.get_socket(socket_id).and_then(|s| s.listener_id);
+        let in_backlog = lid.is_some_and(|lid| {
+            mgr.get_socket(lid)
+                .is_some_and(|l| l.accept_backlog.contains(&socket_id))
+        });
+        if in_backlog {
+            if let Some(lid) = lid {
+                if let Some(l) = mgr.get_socket_mut(lid) {
+                    l.accept_backlog.retain(|&x| x != socket_id);
+                }
+            }
+        }
+        in_backlog
+    };
+    if backlog_child {
+        crate::net::socket::socket_free(socket_id);
+        return;
+    }
     let mut mgr = crate::net::socket::SOCKET_MANAGER.lock();
     if let Some(s) = mgr.get_socket_mut(socket_id) {
         s.direction = crate::net::types::SocketDirection::Closed;

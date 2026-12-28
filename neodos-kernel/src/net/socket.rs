@@ -1129,14 +1129,13 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
     // of an existing connection's handshake and must reach that connection.
     let is_pure_syn = is_syn && (flags & crate::net::tcp::TCP_FLAG_ACK == 0);
     struct Hit {
-        idx: usize,
         socket_id: u32,
         tcp_id: u32,
     }
     let hit = {
         let mgr = SOCKET_MANAGER.lock();
         let mut out = None;
-        for (i, slot) in mgr.sockets.iter().enumerate() {
+        for slot in mgr.sockets.iter() {
             let socket = match slot {
                 Some(s) if !s.destroyed => s,
                 _ => continue,
@@ -1157,7 +1156,7 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
                 continue;
             }
             if let Some(tcp_id) = socket.tcp_conn_id {
-                out = Some(Hit { idx: i, socket_id: socket.id, tcp_id });
+                out = Some(Hit { socket_id: socket.id, tcp_id });
                 break;
             }
         }
@@ -1178,7 +1177,7 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
     }
     let state = crate::net::tcp::tcp_get_state(hit.tcp_id);
     if flags & crate::net::tcp::TCP_FLAG_ACK != 0 {
-        crate::net::tcp::tcp_handle_ack(hit.idx, seq, ack, window);
+        crate::net::tcp::tcp_handle_ack(hit.socket_id, hit.tcp_id, seq, ack, window);
     }
     // Pure ACKs (no payload) must not trigger data ACKs: that would
     // answer every ACK with another ACK.
