@@ -4,6 +4,44 @@
 
 ## Unreleased
 
+### Stabilization / security
+
+- **Process initialization contract.** Processes start `Initializing` with
+  private Ob objects only, are excluded from `\Process\<pid>` until final
+  token/argv/stdio/security-descriptor installation, and cannot be activated
+  through `ProcessActivate`/`ObWait` beforehand. Process operations enforce
+  handle access rights and current-DACL revalidation; creation/finalization
+  failures roll back every resource.
+- **Exactly-once Ob teardown and completion.** Scheduler-owned process/thread
+  references are released once at the quiescent completion point; repeated
+  kills, failed recycle retries, zombie reaping loops and premature completion
+  on `thread_count == 0` are fixed; retries preserve namespace/handles until
+  teardown succeeds.
+- **IRQ-safe KWait deadlines and atomic semaphores.** Deadline registry is a
+  fixed-size IRQ-safe table; timer sweeps use non-blocking `try_lock` with no
+  allocation/reinsertion; thread termination cancels deadlines. Semaphore
+  release/wait transfer permits atomically under the scheduler lock; sockets
+  recheck readiness after blocking to close check-before-block races.
+- **Residual #UD root cause.** Custom timer/syscall/user-return/AP/probe asm
+  entries now execute `cld`; compiler-builtins `memmove`/`memset` (`std`/`rep
+  stos`) could no longer corrupt the timer stack when interrupted with DF=1
+  (observed as Ring-0 `#UD rip=0x44b`).
+- **Panic/diagnostics hardening.** Lazy scheduler singleton uses `spin::Once`
+  and panic-safe snapshots; early exceptions avoid GS/scheduler lazy init;
+  stack walks validate known stack bounds; crash header/table reads are
+  validated; UART has a global emergency polling budget; panic classification
+  no longer guesses from stale RIP ranges.
+- **Framebuffer PAT / boot ELF validation.** 4 KiB PTE bit 7 is treated as PAT
+  (not huge), PAT is preserved across splits/updates, low framebuffer mappings
+  enforce writable; kernel ELF validation rejects non-executable/BSS entries,
+  overlapping/non-identity/W+X segments, and out-of-range load windows.
+- **Supervision hardening.** `libneodos::ob_terminate_and_reap` distinguishes
+  termination/wait/timeout; NeoInit/NeoShell/NeoLogon no longer respawn or log
+  off before confirmed stop, query session process count before logoff, and
+  report cleanup failures. NeoDev test validation now requires explicit
+  command/shell completion markers and all required guest probes; prompt or
+  shell startup no longer fabricates PASS, and DHCP failures return nonzero.
+
 ### Boot
 
 - **Boot ABI v2 con cabecera validada y marcador ELF (#1139).** Nuevo crate
