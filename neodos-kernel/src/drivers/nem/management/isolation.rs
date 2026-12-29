@@ -249,7 +249,6 @@ pub fn init_isolated_region() {
     let mut foreign_phys = 0u32;
     {
         let _ptl = crate::arch::x64::vmm::PAGE_TABLE_LOCK.lock();
-        let _fault = crate::arch::x64::paging::FAULT_LOCK.lock();
         addr = DRIVER_ISO_BASE;
         while addr < DRIVER_ISO_END {
             if let Some(entry) = hal::walk_ptes_4k(addr) {
@@ -284,14 +283,31 @@ pub fn init_isolated_region() {
 
 // ── Per-driver page allocation in the isolated region ──
 
+/// Serialize isolated-page map/unmap/permission transactions. This lock may be
+/// held across a TLB shootdown wait (present->present remap or unmap), so
+/// waiters inline-service inbound shootdowns instead of spinning with IF=0.
+/// `FAULT_LOCK` must never be held across a shootdown wait (Rule 4.3.7).
+static ISO_PAGE_LOCK: crate::hal::x64::irql::IfMutex<()> =
+    crate::hal::x64::irql::IfMutex::new(());
+
+fn lock_iso_page() -> crate::hal::x64::irql::IfMutexGuard<'static, ()> {
+    loop {
+        if let Some(guard) = ISO_PAGE_LOCK.try_lock() {
+            return guard;
+        }
+        crate::arch::x64::ipi::service_inbound_tlb_shootdowns_inline();
+        core::hint::spin_loop();
+    }
+}
+
 /// Allocate an isolated 4 KB page at the given virtual address within the region.
 /// Returns the physical address on success.
 pub fn alloc_isolated_page(virt: u64, flags: u64) -> Option<u64> {
     if !is_in_isolated_region(virt) || virt & 0xFFF != 0 {
         return None;
     }
-    // Serialize with other demand/allocation/free paths on the same VA.
-    let _fault = crate::arch::x64::paging::FAULT_LOCK.lock();
+    // Serialize with other isolation map/unmap/permission paths on the same VA.
+    let _iso = lock_iso_page();
     if let Some(entry) = hal::walk_ptes_4k(virt) {
         if entry.flags().contains(PageTableFlags::PRESENT) {
             return None; // Never overwrite a live mapping or leak its frame.
@@ -327,7 +343,7 @@ pub fn free_isolated_page(virt: u64) -> bool {
     if !is_in_isolated_region(virt) || virt & 0xFFF != 0 {
         return false;
     }
-    let _fault = crate::arch::x64::paging::FAULT_LOCK.lock();
+    let _iso = lock_iso_page();
     let Some(entry) = hal::walk_ptes_4k(virt) else { return true; };
     if !entry.flags().contains(PageTableFlags::PRESENT) {
         return true;
@@ -378,7 +394,7 @@ fn set_page_flags(virt: u64, writable: bool, executable: bool) -> bool {
     if !is_in_isolated_region(virt) || virt & 0xFFF != 0 {
         return false;
     }
-    let _fault = crate::arch::x64::paging::FAULT_LOCK.lock();
+    let _iso = lock_iso_page();
     let Some(entry) = hal::walk_ptes_4k(virt) else { return false; };
     if !entry.flags().contains(PageTableFlags::PRESENT) {
         return false;
