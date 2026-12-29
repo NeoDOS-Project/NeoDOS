@@ -470,9 +470,9 @@ fn subtract_clean_range(
     true
 }
 
-/// Kernel custom page tables only identity-map 0..4 GiB. The buddy bitmap is
-/// dereferenced directly (virtual == physical) after the CR3 switch, so its
-/// placement must never use higher RAM even when firmware maps it writable.
+/// The base custom identity map is guaranteed for 0..4 GiB; high RAM is mapped
+/// separately through PD_HIGH. The buddy bitmap is dereferenced directly after
+/// the CR3 switch, so keep its placement inside the guaranteed 0..4 GiB window.
 const BITMAP_IDENTITY_LIMIT: u64 = 0x1_0000_0000;
 
 fn bitmap_candidate_in_identity(candidate: u64, bytes: u64) -> bool {

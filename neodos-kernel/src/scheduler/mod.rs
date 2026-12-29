@@ -924,7 +924,7 @@ pub(crate) fn abort_current_waiter(result: u64) {
     unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
 }
 
-/// Normal wake when the scheduler lock is uncontended, otherwise defer a/// Normal wake when the scheduler lock is uncontended, otherwise defer a
+/// Normal wake when the scheduler lock is uncontended, otherwise defer a
 /// normal-wake obligation (`WAIT_RESULT_NONE` sentinel) without blocking.
 /// Safe from object destruction or paths that may already hold SCHEDULER.
 pub(crate) fn wake_or_defer_magic(magic: u64) {

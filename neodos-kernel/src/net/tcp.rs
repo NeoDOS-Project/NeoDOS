@@ -178,6 +178,9 @@ pub struct TcpConnection {
     pub retries: u32,
     /// App closed with unsent data: emit FIN once caught up (#486).
     pub fin_pending: bool,
+    /// True while a prepared ephemeral port is reserved in Closed state before
+    /// socket_connect publishes SynSent; bind checks must treat it as in use.
+    pub port_reserved: bool,
     pub send_buf: VecDeque<u8>,
     pub recv_buf: VecDeque<u8>,
     pub window: u16,
@@ -226,7 +229,7 @@ impl TcpControlBlock {
                     local: SocketAddrV4::new(Ipv4Addr::unspecified(), 0),
                     remote: SocketAddrV4::new(Ipv4Addr::unspecified(), 0),
                     send_seq: 0, recv_seq: 0, send_ack: 0,
-                    send_base: 0, last_tx_tsc: 0, retries: 0, fin_pending: false,
+                    send_base: 0, last_tx_tsc: 0, retries: 0, fin_pending: false, port_reserved: false,
                     send_buf: VecDeque::new(),
                     recv_buf: VecDeque::new(),
                     window: TCP_DEFAULT_WINDOW,
@@ -244,7 +247,7 @@ impl TcpControlBlock {
                 local: SocketAddrV4::new(Ipv4Addr::unspecified(), 0),
                 remote: SocketAddrV4::new(Ipv4Addr::unspecified(), 0),
                 send_seq: 0, recv_seq: 0, send_ack: 0,
-                send_base: 0, last_tx_tsc: 0, retries: 0, fin_pending: false,
+                send_base: 0, last_tx_tsc: 0, retries: 0, fin_pending: false, port_reserved: false,
                 send_buf: VecDeque::new(),
                 recv_buf: VecDeque::new(),
                 window: TCP_DEFAULT_WINDOW,
@@ -529,6 +532,7 @@ pub fn tcp_prepare_local_port(id: u32) -> Option<SocketAddrV4> {
     let conn = tcp.get_connection_mut(id)?;
     if let Some(p) = port {
         conn.local.port = p;
+        conn.port_reserved = true;
     }
     Some(conn.local)
 }
@@ -542,6 +546,7 @@ pub fn tcp_cancel_prepared_port(id: u32, prepared: SocketAddrV4) {
     if let Some(conn) = tcp.get_connection_mut(id) {
         if conn.state == TcpState::Closed && conn.local == prepared {
             conn.local.port = 0;
+            conn.port_reserved = false;
         }
     }
 }
@@ -568,6 +573,7 @@ pub fn tcp_connect(id: u32, remote: SocketAddrV4) -> bool {
                 conn.local.port = p;
             }
             conn.state = TcpState::SynSent;
+            conn.port_reserved = false;
             // Random RFC 6528-style ISN: the SYN below consumes it, so
             // send_seq points past it and the RTO clock starts now.
             let iss = tcp_random_u32();
@@ -683,13 +689,18 @@ pub fn tcp_port_in_use(port: u16) -> bool {
 /// True when another TCP TCB binds the exact same local endpoint (IP+port).
 pub fn tcp_local_in_use_except(local: SocketAddrV4, exclude_id: Option<u32>) -> bool {
     TCP.lock().connections.iter().flatten().any(|c| {
-        if c.state == TcpState::Closed || c.local.port != local.port || Some(c.id) == exclude_id {
+        if c.local.port != local.port || Some(c.id) == exclude_id {
+            return false;
+        }
+        // Live socket-owned TCBs are covered by the SocketManager check. Only
+        // TCBs invisible there (reserved pre-publish ports and draining
+        // orphans) need checking here.
+        if !(c.port_reserved || c.reap_pending) {
             return false;
         }
         c.local.ip == local.ip
-            || (!local.ip.is_unspecified() && c.local.ip.is_unspecified()
-                && c.state != TcpState::Listen)
-            || (local.ip.is_unspecified() && c.state != TcpState::Listen)
+            || (!local.ip.is_unspecified() && c.local.ip.is_unspecified())
+            || local.ip.is_unspecified()
     })
 }
 

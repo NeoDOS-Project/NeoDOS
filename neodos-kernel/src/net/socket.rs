@@ -352,12 +352,14 @@ pub fn socket_free(id: u32) {
         let mut tree = alloc::vec::Vec::new();
         let mut close_ids = alloc::vec::Vec::new();
         mgr.prepare_destroy_tree(id, &mut tree, &mut close_ids);
+        // Mark before releasing SOCKET_MANAGER so concurrent bind checks see
+        // these TCBs as draining/in-use during the destruction window.
+        for tcp_id in &close_ids {
+            crate::net::tcp::tcp_mark_reap_pending(*tcp_id);
+        }
         (tree, close_ids)
     };
     for tcp_id in close_ids {
-        // Mark first so loopback FIN/ACK handling sees the connection as an
-        // orphan while the socket is already hidden from the manager.
-        crate::net::tcp::tcp_mark_reap_pending(tcp_id);
         crate::net::tcp::tcp_close(tcp_id);
     }
     let freed = {
@@ -412,9 +414,13 @@ pub fn socket_bind(id: u32, local: SocketAddrV4) -> bool {
                 return true;
             }
             if self_type == SocketType::Tcp {
-                // A wildcard TCP endpoint that is no longer a listener (e.g.
-                // connecting with an ephemeral wildcard local address) cannot
-                // coexist with a specific bind on the same port.
+                // A specific listener's accepted child belongs to that
+                // listening port and must not prevent adding a wildcard
+                // listener on the same port. Otherwise non-listener wildcard
+                // endpoints (e.g. connecting ephemeral reservations) conflict.
+                if local.ip.is_unspecified() && s.listener_id.is_some() && !s.local.ip.is_unspecified() {
+                    return false;
+                }
                 (s.local.ip.is_unspecified() && s.direction != SocketDirection::Listening)
                     || (local.ip.is_unspecified() && s.direction != SocketDirection::Listening)
             } else {

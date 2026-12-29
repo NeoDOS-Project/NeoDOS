@@ -553,11 +553,12 @@ indefinite).
   immediately. ObWait is also the activation hand-off for a newly created
   `Suspended` child.
 - **Pipe**: signaled when data is available (pipe read end).
-- **Event**: signaled on `set` (manual-reset stays set until cleared). Event
-  objects are tracked per event type; destroying the last live Event of a type
-  aborts blocked waiters with `WAIT_ABORT_RESULT_NOT_FOUND` (deferred if the
-  scheduler lock is held), and post-block liveness recheck closes the
-  check-then-destroy race.
+- **Event**: signaled on `set` (manual-reset stays set until cleared). Each
+  Event wait records its exact `ObId`; destroying that object aborts only its
+  bound waiters with `WAIT_ABORT_RESULT_NOT_FOUND` (using an ObId-specific
+  deferred ring when the scheduler lock is contended). Type-level liveness is
+  reserved for direct kernel waits by event type, and post-block object lookup
+  closes the check-then-destroy race.
 - **Timer**: signaled on expiry against an absolute monotonic deadline in ms,
   so contended/skipped ticks catch up without drift; periodic timers advance to
   the next future period and coalesce pending. `TimerCancel` cancels only a
