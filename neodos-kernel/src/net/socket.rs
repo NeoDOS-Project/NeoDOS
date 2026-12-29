@@ -1354,8 +1354,8 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
                         None => continue,
                     }
                 }
-                if out.as_ref().is_none_or(|(best, best_p, _)| (score, priority) > (*best, *best_p)) {
-                    out = Some((score, priority, Hit { socket_id: socket.id, tcp_id }));
+                if out.as_ref().is_none_or(|(best_p, best_s, _)| (priority, score) > (*best_p, *best_s)) {
+                    out = Some((priority, score, Hit { socket_id: socket.id, tcp_id }));
                 }
             }
         }

@@ -199,6 +199,59 @@ pub fn validate_driver_ptr(
 }
 
 /// Validate that a string pointer (null-terminated) falls within the driver's region.
+/// Validate a pointer+range strictly inside the isolated driver's own region
+/// (no kernel/user fallback): used for metadata passed from a driver export.
+pub fn validate_driver_local_ptr(
+    ptr: *const u8,
+    size: usize,
+    driver_id: u32,
+    writable: bool,
+) -> Result<(), &'static str> {
+    if ptr.is_null() {
+        return Err("Null pointer");
+    }
+    let addr = ptr as u64;
+    let end = addr.wrapping_add(size as u64);
+    if end < addr || size == 0 {
+        return Err("Pointer range invalid");
+    }
+    if !is_in_driver_region(addr, driver_id)
+        || !is_in_driver_region(end.wrapping_sub(1), driver_id)
+    {
+        return Err("Pointer outside driver region");
+    }
+    if writable {
+        for region in ISOLATED_REGIONS.lock().iter() {
+            if region.in_use && region.driver_id == driver_id {
+                let text_end = region.base + region.text_size;
+                let rodata_end = text_end + region.rodata_size;
+                if (addr < text_end && end > region.base)
+                    || (addr >= text_end && addr < rodata_end)
+                    || (addr < rodata_end && end > rodata_end)
+                {
+                    return Err("Write to read-only section denied");
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// True when `ptr` lies inside the driver's own executable text section.
+pub fn validate_driver_exec_ptr(ptr: *const u8, driver_id: u32) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    let addr = ptr as u64;
+    for region in ISOLATED_REGIONS.lock().iter() {
+        if region.in_use && region.driver_id == driver_id {
+            return addr >= region.base && addr < region.base + region.text_size;
+        }
+    }
+    false
+}
+
 pub fn validate_driver_str_ptr(ptr: *const u8, driver_id: u32) -> Result<usize, &'static str> {
     if ptr.is_null() {
         return Err("Null string pointer");

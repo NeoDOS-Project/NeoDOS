@@ -10,14 +10,30 @@ static NEXT_NEM_NIC_ID: AtomicU32 = AtomicU32::new(0x8000_0000);
 /// and the `SetNicIp` syscall path.
 static NEM_NIC_LINK_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-fn valid_callback_address(addr: usize) -> bool {
-    (0x0010_0000..0x1000_0000).contains(&addr)
-        || (0x3000_0000..0x3100_0000).contains(&addr)
+fn valid_callback_for_driver(ptr: *const u8, driver_id: u32) -> bool {
+    crate::drivers::isolation::validate_driver_exec_ptr(ptr, driver_id)
+}
+
+fn valid_network_arg_ptr(ptr: *const u8, len: usize, driver_id: u32) -> bool {
+    if len == 0 {
+        return false;
+    }
+    if crate::drivers::isolation::validate_driver_local_ptr(ptr, len, driver_id, false).is_ok() {
+        return true;
+    }
+    // Drivers may pass short-lived stack buffers during init (e.g. e1000 name/
+    // MAC). Permit only the current stack window, never arbitrary kernel/user
+    // memory; copy immediately before the frame can go away.
+    let addr = ptr as u64;
+    let Some(end) = addr.checked_add(len as u64) else { return false; };
+    let rsp = unsafe { crate::hal::raw::raw_read_rsp() };
+    addr >= rsp && end <= rsp.saturating_add(64 * 1024)
 }
 
 #[repr(C)]
 pub struct NemNetworkDevice {
     device_id: u32,
+    driver_id: u32,
     mac: MacAddr,
     ip: Ipv4Addr,
     name: [u8; 24],
@@ -45,7 +61,7 @@ impl NetworkInterface for NemNetworkDevice {
     fn is_link_up(&self) -> bool { NEM_NIC_LINK_UP.load(Ordering::Acquire) }
 
     fn send_packet(&mut self, packet: &[u8]) -> Result<(), ()> {
-        if !valid_callback_address(self.send_fn as usize) {
+        if !valid_callback_for_driver(self.send_fn as *const u8, self.driver_id) {
             return Err(());
         }
         let len = packet.len().min(2048) as u32;
@@ -56,7 +72,7 @@ impl NetworkInterface for NemNetworkDevice {
     }
 
     fn poll_packet(&mut self, buf: &mut [u8]) -> Option<usize> {
-        if !valid_callback_address(self.poll_fn as usize) {
+        if !valid_callback_for_driver(self.poll_fn as *const u8, self.driver_id) {
             return None;
         }
         let mut len: u32 = buf.len() as u32;
@@ -86,17 +102,17 @@ pub unsafe extern "C" fn hst_register_network_device(
 ) -> i32 {
     let driver_id = crate::drivers::nem::driver::current_driver_id();
     if driver_id == 0 { return -1; }
-    if !valid_callback_address(send_fn as usize) || !valid_callback_address(poll_fn as usize) {
+    if !valid_callback_for_driver(send_fn as *const u8, driver_id)
+        || !valid_callback_for_driver(poll_fn as *const u8, driver_id)
+    {
+        kerror!(LogSubsys::Isolation, "DENIED: hst_register_network_device invalid callback from driver {}", driver_id);
         return -1;
     }
     let name_read = (name_len as usize).min(23);
     let desc_read = (desc_len as usize).min(47);
-    if name.is_null() || name_read == 0
-        || crate::drivers::isolation::validate_export_ptr(name, name_read, false).is_err()
-        || mac_addr.is_null()
-        || crate::drivers::isolation::validate_export_ptr(mac_addr, 6, false).is_err()
-        || (desc_read > 0 && (desc.is_null()
-            || crate::drivers::isolation::validate_export_ptr(desc, desc_read, false).is_err()))
+    if !valid_network_arg_ptr(name, name_read, driver_id)
+        || !valid_network_arg_ptr(mac_addr, 6, driver_id)
+        || (desc_read > 0 && !valid_network_arg_ptr(desc, desc_read, driver_id))
     {
         kerror!(LogSubsys::Isolation, "DENIED: hst_register_network_device invalid pointer from driver {}", driver_id);
         return -1;
@@ -126,6 +142,7 @@ pub unsafe extern "C" fn hst_register_network_device(
 
     let nic = NemNetworkDevice {
         device_id: inner_device_id,
+        driver_id,
         mac: MacAddr(mac),
         ip: Ipv4Addr::unspecified(),
         name: name_buf,
