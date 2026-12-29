@@ -698,4 +698,37 @@ pub fn register() {
         socket_free(wild);
         socket_free(spec);
     });
+
+    test_case!("tcp_closewait_zero_window_bounds_retries", {
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tid = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tid);
+        let local = SocketAddrV4::new(Ipv4Addr::new([10, 0, 87, 1]), 48701);
+        let remote = SocketAddrV4::new(Ipv4Addr::new([10, 0, 87, 2]), 58701);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid).unwrap();
+            s.direction = SocketDirection::Connected;
+            s.local = local;
+            s.remote = remote;
+        }
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.state = TcpState::CloseWait;
+            c.local = local;
+            c.remote = remote;
+            c.window = 0;
+            c.send_base = 10;
+            c.send_seq = 10;
+            c.send_buf.extend(b"abc".iter().copied());
+            c.retries = crate::net::tcp::TCP_MAX_RETRIES;
+            c.last_tx_tsc = 0;
+        }
+        tcp_tick();
+        test_eq!(tcp_get_state(tid), Some(TcpState::Closed));
+        test_true!(TCP.lock().get_connection(tid).unwrap().send_buf.is_empty());
+        socket_free(sid);
+        test_eq!(tcp_get_state(tid), None);
+    });
 }

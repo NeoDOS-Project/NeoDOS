@@ -455,17 +455,18 @@ pub fn network_poll_all() {
     // first TCP segment received over a real NIC.
     const RX_BATCH_MAX: usize = 64;
     let mut batch: alloc::vec::Vec<(u32, alloc::vec::Vec<u8>)> = alloc::vec::Vec::new();
-    {
-        let mut registry = nic::nic_registry();
-        registry.for_each(|nic_id, nic| {
-            let mut buf = [0u8; 2048];
-            while batch.len() < RX_BATCH_MAX {
-                match nic.poll_packet(&mut buf) {
-                    Some(len) => batch.push((nic_id, buf[..len].to_vec())),
-                    None => break,
-                }
+    let nic_ids = nic::nic_registry().callback_ids();
+    for nic_id in nic_ids {
+        let mut buf = [0u8; 2048];
+        while batch.len() < RX_BATCH_MAX {
+            let Some(mut nic) = nic::nic_registry().take_for_callback(nic_id) else { break; };
+            let polled = nic.poll_packet(&mut buf);
+            nic::nic_registry().restore_after_callback(nic_id, nic);
+            match polled {
+                Some(len) => batch.push((nic_id, buf[..len].to_vec())),
+                None => break,
             }
-        });
+        }
     }
     for (nic_id, frame) in batch.iter() {
         net_handle_incoming_packet(*nic_id, frame);

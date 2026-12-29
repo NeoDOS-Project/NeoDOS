@@ -65,21 +65,16 @@ impl SocketManager {
     /// Allocate an ephemeral port in the IANA dynamic range 49152–65535,
     /// skipping ports currently held by live sockets.
     pub fn allocate_ephemeral_port(&mut self) -> Option<u16> {
-        if self.next_ephemeral_port < crate::net::tcp::SOCKET_EPHEMERAL_PORT_START
-            || self.next_ephemeral_port > crate::net::tcp::SOCKET_EPHEMERAL_PORT_END
-        {
-            self.next_ephemeral_port = crate::net::tcp::tcp_random_bind_port();
-        }
+        let last = self.next_ephemeral_port;
         for _ in 0..8192u32 {
-            let port = self.next_ephemeral_port;
-            self.next_ephemeral_port = if port == crate::net::tcp::SOCKET_EPHEMERAL_PORT_END {
-                crate::net::tcp::SOCKET_EPHEMERAL_PORT_START
-            } else {
-                port + 1
-            };
+            let port = crate::net::tcp::tcp_random_bind_port();
+            if port == last {
+                continue;
+            }
             if !self.sockets.iter().flatten().any(|s| s.local.port == port)
                 && !crate::net::tcp::tcp_port_in_use(port)
             {
+                self.next_ephemeral_port = port;
                 return Some(port);
             }
         }

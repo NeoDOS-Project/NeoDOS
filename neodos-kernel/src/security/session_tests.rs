@@ -134,6 +134,22 @@ pub fn register_session_tests() {
         crate::security::SESSIONS.lock().remove_by_ob(903);
     });
 
+    test_case!("session_logoff_then_destroy_revokes_token", {
+        let entry = {
+            let db = SAM_DB.lock();
+            db.find_by_username("NeoDOS").unwrap().clone()
+        };
+        let id = crate::security::SESSIONS.lock().register(None, 907, 0, 0).unwrap();
+        let token = crate::security::SESSIONS.lock().bind(id, &entry).unwrap();
+        test_true!(token_session_valid(&token));
+        crate::security::SESSIONS.lock().logoff(id).unwrap();
+        // Real SessionObOps::on_destroy/sys_close path after logoff.
+        destroy_session(907);
+        test_false!(token_session_valid(&token));
+        test_false!(allows_token(&token));
+        test_false!(crate::security::SESSIONS.lock().allows_token(&token));
+    });
+
     test_case!("session_logoff_denies_access", {
         use crate::security::acl::ACCESS_READ;
         use crate::security::access::se_access_check;

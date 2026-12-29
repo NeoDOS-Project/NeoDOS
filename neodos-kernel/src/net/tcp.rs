@@ -279,22 +279,16 @@ impl TcpControlBlock {
     }
 
     pub fn allocate_ephemeral_port(&mut self) -> Option<u16> {
-        // Seed the sequence from the CSPRNG on first use, then advance and
-        // skip ports already held by a live TCB (listeners, handshakes or
-        // established connections) so a random start never self-collides.
-        if self.next_ephemeral_port < TCP_EPHEMERAL_PORT_START
-            || self.next_ephemeral_port > TCP_EPHEMERAL_PORT_END
-        {
-            self.next_ephemeral_port = tcp_random_port();
-        }
+        // Draw every ephemeral port from the CSPRNG, skipping the immediately
+        // previous port and any port held by a live TCB.
+        let last = self.next_ephemeral_port;
         for _ in 0..8192u32 {
-            let port = self.next_ephemeral_port;
-            self.next_ephemeral_port = if port == TCP_EPHEMERAL_PORT_END {
-                TCP_EPHEMERAL_PORT_START
-            } else {
-                port + 1
-            };
+            let port = tcp_random_port();
+            if port == last {
+                continue;
+            }
             if !self.connections.iter().flatten().any(|c| c.local.port == port) {
+                self.next_ephemeral_port = port;
                 return Some(port);
             }
         }
@@ -876,6 +870,7 @@ pub fn tcp_tick() {
         next: u32,
         rack: u32,
         rused: usize,
+        window: u16,
         unsent_bytes: usize,
         unacked_span: usize,
         retries: u32,
@@ -932,6 +927,7 @@ pub fn tcp_tick() {
                         next: conn.send_seq,
                         rack: conn.recv_seq,
                         rused: conn.recv_buf.len(),
+                        window: conn.window,
                         unsent_bytes: unsent,
                         unacked_span: conn
                             .send_seq
@@ -958,7 +954,7 @@ pub fn tcp_tick() {
         if job.state == TcpState::SynSent {
             if job.unacked_span > 0 && expired {
                 if job.retries >= TCP_MAX_RETRIES {
-                    close_dead(job.id);
+                    let _ = close_dead_if_unchanged(job.id, job.state, job.last_tx, job.retries);
                     continue;
                 }
                 let _ = send_syn_segment(job.id, job.local, job.remote, job.base);
@@ -972,7 +968,7 @@ pub fn tcp_tick() {
         if job.state == TcpState::SynReceived {
             if job.unacked_span > 0 && expired {
                 if job.retries >= TCP_MAX_RETRIES {
-                    close_dead(job.id);
+                    let _ = close_dead_if_unchanged(job.id, job.state, job.last_tx, job.retries);
                     continue;
                 }
                 let _ = send_synack_segment(job.local, job.remote, job.base, job.rack, nic);
@@ -999,11 +995,19 @@ pub fn tcp_tick() {
                 commit_sent(job.id, job.next, chunk.len() as u32, now);
             } else if expired {
                 if job.retries >= TCP_MAX_RETRIES {
-                    close_dead(job.id);
+                    let _ = close_dead_if_unchanged(job.id, job.state, job.last_tx, job.retries);
                     continue;
                 }
                 touch_tx(job.id, now, job.retries + 1);
             }
+        } else if job.unsent_bytes > 0 && job.window == 0 && expired {
+            // Zero-window peer: count bounded probes/retries so pending data
+            // cannot strand the connection forever.
+            if job.retries >= TCP_MAX_RETRIES {
+                let _ = close_dead_if_unchanged(job.id, job.state, job.last_tx, job.retries);
+                continue;
+            }
+            touch_tx(job.id, now, job.retries + 1);
         }
         // FIN once all data is out.
         if job.fin_pending && job.unsent_bytes == 0 {
@@ -1024,7 +1028,7 @@ pub fn tcp_tick() {
                     commit_fin(job.id, next_state, now);
                 } else if expired {
                     if job.retries >= TCP_MAX_RETRIES {
-                        close_dead(job.id);
+                        let _ = close_dead_if_unchanged(job.id, job.state, job.last_tx, job.retries);
                         continue;
                     }
                     touch_tx(job.id, now, job.retries + 1);
@@ -1034,7 +1038,7 @@ pub fn tcp_tick() {
         // RTO retransmit of the oldest unacked span (data and/or FIN).
         if job.unacked_span > 0 && expired {
             if job.retries >= TCP_MAX_RETRIES {
-                close_dead(job.id);
+                let _ = close_dead_if_unchanged(job.id, job.state, job.last_tx, job.retries);
                 continue;
             }
             retransmit_oldest(
@@ -1154,6 +1158,21 @@ fn touch_tx(id: u32, now: u64, retries: u32) {
         conn.last_tx_tsc = now;
         conn.retries = retries;
     }
+}
+
+/// Close only if the TCB still matches the snapshot that timed out; an ACK or
+/// state transition arriving between snapshot and expiry wins the race.
+fn close_dead_if_unchanged(id: u32, state: TcpState, last_tx: u64, retries: u32) -> bool {
+    let same = {
+        let tcp = TCP.lock();
+        tcp.get_connection(id).is_some_and(|c| {
+            c.state == state && c.last_tx_tsc == last_tx && c.retries == retries
+        })
+    };
+    if same {
+        close_dead(id);
+    }
+    same
 }
 
 /// Give up on an unresponsive peer: connection (and socket) to Closed.
@@ -1885,10 +1904,7 @@ pub fn tcp_handle_reset_checked(
                 | TcpState::FinWait2
                 | TcpState::Closing
                 | TcpState::LastAck
-                | TcpState::TimeWait => {
-                    let window = (adv_window(c.recv_buf.len()) as u32).max(1);
-                    seq.wrapping_sub(c.recv_seq) < window
-                }
+                | TcpState::TimeWait => seq == c.recv_seq,
                 TcpState::Listen | TcpState::Closed => false,
             },
             None => false,

@@ -24,6 +24,12 @@ pub trait NetworkInterface: Send + Sync {
 
 struct NicSlot {
     interface: Option<Box<dyn NetworkInterface>>,
+    /// True while a send/poll callback has temporarily removed `interface`
+    /// from the registry so the callback runs without NIC_REGISTRY held.
+    callback_active: bool,
+    /// Set when unregister() arrives during callback_active; restore drops the
+    /// interface instead of putting it back.
+    callback_cancelled: bool,
     ip: Ipv4Addr,
     mask: Ipv4Addr,
     gateway: Ipv4Addr,
@@ -46,6 +52,8 @@ impl NicRegistry {
     pub const fn new() -> Self {
         const EMPTY: NicSlot = NicSlot {
             interface: None,
+            callback_active: false,
+            callback_cancelled: false,
             ip: Ipv4Addr::new([0; 4]),
             mask: Ipv4Addr::new([0; 4]),
             gateway: Ipv4Addr::new([0; 4]),
@@ -63,7 +71,7 @@ impl NicRegistry {
 
     pub fn register(&mut self, interface: Box<dyn NetworkInterface>) -> Option<u32> {
         for i in 0..MAX_NICS {
-            if self.nics[i].interface.is_none() {
+            if self.nics[i].interface.is_none() && !self.nics[i].callback_active {
                 let mac = interface.mac_address();
                 let vendor = interface.vendor_id();
                 let device = interface.device_id();
@@ -75,6 +83,8 @@ impl NicRegistry {
                 let link_up = false;
                 self.nics[i] = NicSlot {
                     interface: Some(interface),
+                    callback_active: false,
+                    callback_cancelled: false,
                     ip: Ipv4Addr::unspecified(),
                     mask: Ipv4Addr::new([255, 255, 255, 0]),
                     gateway: Ipv4Addr::unspecified(),
@@ -115,10 +125,58 @@ impl NicRegistry {
     }
 
     pub fn unregister(&mut self, id: u32) {
-        if (id as usize) < MAX_NICS && self.nics[id as usize].interface.is_some() {
-            self.nics[id as usize].interface = None;
-            self.active_count -= 1;
+        if (id as usize) >= MAX_NICS { return; }
+        let slot = &mut self.nics[id as usize];
+        if slot.interface.is_some() {
+            slot.interface = None;
+            self.active_count = self.active_count.saturating_sub(1);
+        } else if slot.callback_active && !slot.callback_cancelled {
+            // Callback owns the interface box; mark tombstone so restore drops it.
+            slot.callback_cancelled = true;
+            self.active_count = self.active_count.saturating_sub(1);
         }
+    }
+
+    /// Temporarily take a NIC interface out of the registry so its callback can
+    /// run without holding NIC_REGISTRY (reentrant unregister/send safe).
+    pub fn take_for_callback(&mut self, id: u32) -> Option<Box<dyn NetworkInterface>> {
+        if (id as usize) >= MAX_NICS { return None; }
+        let slot = &mut self.nics[id as usize];
+        if slot.callback_active { return None; }
+        let nic = slot.interface.take()?;
+        slot.callback_active = true;
+        slot.callback_cancelled = false;
+        Some(nic)
+    }
+
+    /// Put back (or drop if unregistered during the callback) a callback-taken NIC.
+    pub fn restore_after_callback(&mut self, id: u32, nic: Box<dyn NetworkInterface>) {
+        if (id as usize) >= MAX_NICS {
+            drop(nic);
+            return;
+        }
+        let slot = &mut self.nics[id as usize];
+        if !slot.callback_active {
+            drop(nic);
+            return;
+        }
+        slot.callback_active = false;
+        if !slot.callback_cancelled && slot.interface.is_none() {
+            slot.interface = Some(nic);
+        } else {
+            drop(nic);
+        }
+        slot.callback_cancelled = false;
+    }
+
+    pub fn callback_ids(&self) -> alloc::vec::Vec<u32> {
+        let mut out = alloc::vec::Vec::new();
+        for i in 0..MAX_NICS {
+            if self.nics[i].interface.is_some() && !self.nics[i].callback_active {
+                out.push(i as u32);
+            }
+        }
+        out
     }
 
     pub fn get(&mut self, id: u32) -> Option<&mut Box<dyn NetworkInterface>> {
@@ -321,9 +379,9 @@ pub fn nic_default_link_up() -> bool {
 }
 
 pub fn nic_send_packet(nic_id: u32, packet: &[u8]) -> Result<(), ()> {
-    let r = nic_registry().get_mut(nic_id)
-        .ok_or(())?
-        .send_packet(packet);
+    let mut nic = nic_registry().take_for_callback(nic_id).ok_or(())?;
+    let r = nic.send_packet(packet);
+    nic_registry().restore_after_callback(nic_id, nic);
     // Per-interface accounting (#373); unknown ids are never counted.
     if let Some(slot) = crate::net::counters::stats_slot_for_nic(nic_id) {
         match r {

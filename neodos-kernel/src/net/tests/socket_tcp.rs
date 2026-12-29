@@ -49,6 +49,7 @@ pub fn register() {
                 c.remote = remote;
                 c.send_base = 100;
                 c.send_seq = 105;
+                c.recv_seq = 500;
                 c.send_buf.extend(b"hello".iter().copied());
             }
             made.push((sid, tcp_id));
@@ -71,14 +72,14 @@ pub fn register() {
         let other = SocketAddrV4::new(Ipv4Addr::new([10, 0, 80, 9]), 58000);
         let rst_bad = crate::net::tcp::build_tcp_segment(
             other.ip.0, local.ip.0, other.port, local.port,
-            1, 105, crate::net::tcp::TCP_FLAG_RST, 65535, &[],
+            500, 105, crate::net::tcp::TCP_FLAG_RST, 65535, &[],
         );
         crate::net::socket::tcp_dispatch(other.ip, local.ip, &rst_bad);
         test_eq!(tcp_get_state(made[0].1), Some(TcpState::Established));
         // Correct peer reset closes only conn 2.
         let rst2 = crate::net::tcp::build_tcp_segment(
             peer2.ip.0, local.ip.0, peer2.port, local.port,
-            1, 105, crate::net::tcp::TCP_FLAG_RST, 65535, &[],
+            500, 105, crate::net::tcp::TCP_FLAG_RST, 65535, &[],
         );
         crate::net::socket::tcp_dispatch(peer2.ip, local.ip, &rst2);
         test_eq!(tcp_get_state(made[0].1), Some(TcpState::Established));
@@ -399,6 +400,13 @@ pub fn register() {
         );
         crate::net::socket::tcp_dispatch(remote.ip, local.ip, &bad_rst);
         test_eq!(tcp_get_state(tcp_id), Some(TcpState::Established));
+        // In-window but non-exact seq must also be ignored (RFC 5961 exact match).
+        let off_seq_rst = crate::net::tcp::build_tcp_segment(
+            remote.ip.0, local.ip.0, remote.port, local.port,
+            501, 101, crate::net::tcp::TCP_FLAG_RST, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(remote.ip, local.ip, &off_seq_rst);
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::Established));
         let good_rst = crate::net::tcp::build_tcp_segment(
             remote.ip.0, local.ip.0, remote.port, local.port,
             500, 101, crate::net::tcp::TCP_FLAG_RST, 65535, &[],
@@ -494,7 +502,7 @@ pub fn register() {
         let p2 = mgr.allocate_ephemeral_port().unwrap();
         test_true!(p1 >= 49152 && p1 <= 57343);
         test_true!(p2 >= 49152 && p2 <= 57343);
-        test_eq!(p2, if p1 == 57343 { 49152 } else { p1 + 1 });
+        test_true!(p2 != p1);
         let rp = crate::net::tcp::tcp_random_port();
         test_true!(rp >= 57344 && rp <= 65535);
     });
