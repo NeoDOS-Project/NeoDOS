@@ -639,14 +639,14 @@ pub fn tcp_recv(id: u32, buf: &mut [u8]) -> Result<usize, ()> {
     Ok(available)
 }
 
-/// Current local address/port of a TCP connection (port may have been
-/// allocated by tcp_connect or resolved during SYN transmission).
 /// True when any TCP TCB (including listeners and draining orphans) owns
 /// `port` as its local port. Caller must follow SOCKET_MANAGER -> TCP order.
 pub fn tcp_port_in_use(port: u16) -> bool {
     TCP.lock().connections.iter().flatten().any(|c| c.local.port == port)
 }
 
+/// Current local address/port of a TCP connection (port may have been
+/// allocated by tcp_connect or resolved during SYN transmission).
 pub fn tcp_local_addr(id: u32) -> Option<SocketAddrV4> {
     TCP.lock().get_connection(id).map(|c| c.local)
 }
