@@ -1,0 +1,218 @@
+//! Scripted-NIC regressions for TCP backlog recovery and forged segment
+//! rejection. Frames travel through the full Ethernet/IPv4/TCP RX path.
+#![allow(unused_imports)]
+use crate::test_case;
+use crate::test_eq;
+use crate::test_true;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use spin::Mutex;
+
+use super::super::nic::{nic_register, nic_unregister, NetworkInterface, NIC_REGISTRY};
+use super::super::socket::{
+    socket_alloc, socket_bind, socket_free, socket_listen, socket_set_tcp_conn,
+    SOCKET_MANAGER, MAX_ACCEPT_BACKLOG,
+};
+use super::super::tcp::{
+    tcp_alloc_connection, tcp_get_state, tcp_tick, TCP_FLAG_ACK, TCP_FLAG_RST,
+    TCP_FLAG_SYN, TCP,
+};
+use super::super::types::{
+    Ipv4Addr, MacAddr, SocketAddrV4, SocketDirection, SocketType, TcpState,
+};
+
+struct ScriptedNic {
+    mac: MacAddr,
+    ip: Ipv4Addr,
+    sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    rx: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl NetworkInterface for ScriptedNic {
+    fn mac_address(&self) -> MacAddr { self.mac }
+    fn name(&self) -> &str { "scripted-nic" }
+    fn send_packet(&mut self, packet: &[u8]) -> Result<(), ()> {
+        self.sent.lock().push(packet.to_vec());
+        Ok(())
+    }
+    fn poll_packet(&mut self, buf: &mut [u8]) -> Option<usize> {
+        let mut q = self.rx.lock();
+        if q.is_empty() { return None; }
+        let pkt = q.remove(0);
+        let len = pkt.len().min(buf.len());
+        buf[..len].copy_from_slice(&pkt[..len]);
+        Some(len)
+    }
+    fn set_ip_address(&mut self, ip: Ipv4Addr) { self.ip = ip; }
+    fn ip_address(&self) -> Ipv4Addr { self.ip }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tcp_frame(
+    src_mac: MacAddr,
+    dst_mac: MacAddr,
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let segment = super::super::tcp::build_tcp_segment(
+        src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, payload,
+    );
+    let ip_hdr = super::super::ipv4::build_ipv4_header(
+        Ipv4Addr(src_ip),
+        Ipv4Addr(dst_ip),
+        super::super::ipv4::IPV4_PROTO_TCP,
+        segment.len(),
+        0,
+    );
+    let ip_bytes = unsafe {
+        core::slice::from_raw_parts(
+            &ip_hdr as *const super::super::ipv4::Ipv4Header as *const u8,
+            super::super::ipv4::IPV4_HDR_MIN_LEN,
+        )
+    };
+    let mut ip_pkt = Vec::with_capacity(super::super::ipv4::IPV4_HDR_MIN_LEN + segment.len());
+    ip_pkt.extend_from_slice(ip_bytes);
+    ip_pkt.extend_from_slice(&segment);
+    super::super::ethernet::build_ethernet_frame(
+        dst_mac,
+        src_mac,
+        super::super::ethernet::ETH_TYPE_IPV4,
+        &ip_pkt,
+    )
+}
+
+fn register_scripted_nic(
+    our_mac: MacAddr,
+    our_ip: Ipv4Addr,
+) -> (u32, Arc<Mutex<Vec<Vec<u8>>>>, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let rx = Arc::new(Mutex::new(Vec::new()));
+    let nic_id = nic_register(alloc::boxed::Box::new(ScriptedNic {
+        mac: our_mac,
+        ip: our_ip,
+        sent: sent.clone(),
+        rx: rx.clone(),
+    })).expect("register scripted NIC");
+    {
+        let mut reg = NIC_REGISTRY.lock();
+        reg.set_ip(nic_id, our_ip);
+        reg.set_mask(nic_id, Ipv4Addr::new([255, 255, 255, 0]));
+    }
+    super::super::arp::arp_insert(Ipv4Addr::new([10, 7, 0, 1]), our_mac);
+    (nic_id, sent, rx)
+}
+
+pub fn register() {
+    test_case!("net_tcp_scripted_backlog_after_eight_timeouts", {
+        let our_mac = MacAddr::new([0x02, 0, 0, 0, 0x33, 1]);
+        let peer_mac = MacAddr::new([0x02, 0, 0, 0, 0x33, 2]);
+        let our_ip = Ipv4Addr::new([10, 7, 0, 1]);
+        let peer_ip = Ipv4Addr::new([10, 7, 0, 2]);
+        let (nic_id, _sent, rx) = register_scripted_nic(our_mac, our_ip);
+        let listener = socket_alloc(SocketType::Tcp).unwrap();
+        let ltcp = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(listener, ltcp);
+        let local = SocketAddrV4::new(our_ip, 48700);
+        test_true!(socket_bind(listener, local));
+        test_true!(socket_listen(listener));
+        for i in 0..MAX_ACCEPT_BACKLOG {
+            rx.lock().push(tcp_frame(
+                peer_mac, our_mac, peer_ip.0, our_ip.0,
+                62000 + i as u16, local.port,
+                1000 + i as u32 * 10, 0, TCP_FLAG_SYN, 65535, &[],
+            ));
+        }
+        super::super::network_poll_all();
+        let children = SOCKET_MANAGER.lock().get_socket(listener).unwrap().accept_backlog.clone();
+        test_eq!(children.len(), MAX_ACCEPT_BACKLOG);
+        for sid in &children {
+            let tid = SOCKET_MANAGER.lock().get_socket(*sid).unwrap().tcp_conn_id.unwrap();
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.retries = crate::net::tcp::TCP_MAX_RETRIES;
+            c.last_tx_tsc = 0;
+        }
+        tcp_tick();
+        test_eq!(SOCKET_MANAGER.lock().get_socket(listener).unwrap().accept_backlog.len(), 0);
+        for sid in &children {
+            test_true!(SOCKET_MANAGER.lock().get_socket(*sid).is_none());
+        }
+        rx.lock().push(tcp_frame(
+            peer_mac, our_mac, peer_ip.0, our_ip.0,
+            62009, local.port, 9999, 0, TCP_FLAG_SYN, 65535, &[],
+        ));
+        super::super::network_poll_all();
+        test_eq!(SOCKET_MANAGER.lock().get_socket(listener).unwrap().accept_backlog.len(), 1);
+        socket_free(listener);
+        nic_unregister(nic_id);
+    });
+
+    test_case!("net_tcp_scripted_negative_rst_and_forged_ack", {
+        let our_mac = MacAddr::new([0x02, 0, 0, 0, 0x34, 1]);
+        let peer_mac = MacAddr::new([0x02, 0, 0, 0, 0x34, 2]);
+        let our_ip = Ipv4Addr::new([10, 7, 1, 1]);
+        let peer_ip = Ipv4Addr::new([10, 7, 1, 2]);
+        let (nic_id, _sent, rx) = register_scripted_nic(our_mac, our_ip);
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tid = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tid);
+        let local = SocketAddrV4::new(our_ip, 49001);
+        let remote = SocketAddrV4::new(peer_ip, 55001);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid).unwrap();
+            s.direction = SocketDirection::Connecting;
+            s.local = local;
+            s.remote = remote;
+            s.nic_id = Some(nic_id);
+        }
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.state = TcpState::SynSent;
+            c.local = local;
+            c.remote = remote;
+            c.send_base = 1000;
+            c.send_seq = 1001;
+        }
+        // Plain ACK in SynSent must not complete the handshake.
+        rx.lock().push(tcp_frame(
+            peer_mac, our_mac, peer_ip.0, our_ip.0,
+            remote.port, local.port, 123, 1001, TCP_FLAG_ACK, 65535, &[],
+        ));
+        super::super::network_poll_all();
+        test_eq!(tcp_get_state(tid), Some(TcpState::SynSent));
+        // Real SYN|ACK completes it.
+        rx.lock().push(tcp_frame(
+            peer_mac, our_mac, peer_ip.0, our_ip.0,
+            remote.port, local.port, 5000, 1001,
+            TCP_FLAG_SYN | TCP_FLAG_ACK, 65535, &[],
+        ));
+        super::super::network_poll_all();
+        test_eq!(tcp_get_state(tid), Some(TcpState::Established));
+        // RST far outside the receive window must be ignored.
+        rx.lock().push(tcp_frame(
+            peer_mac, our_mac, peer_ip.0, our_ip.0,
+            remote.port, local.port, 40_000, 1001, TCP_FLAG_RST, 65535, &[],
+        ));
+        super::super::network_poll_all();
+        test_eq!(tcp_get_state(tid), Some(TcpState::Established));
+        // In-window RST closes it.
+        rx.lock().push(tcp_frame(
+            peer_mac, our_mac, peer_ip.0, our_ip.0,
+            remote.port, local.port, 5001, 1001, TCP_FLAG_RST, 65535, &[],
+        ));
+        super::super::network_poll_all();
+        test_eq!(tcp_get_state(tid), Some(TcpState::Closed));
+        socket_free(sid);
+        nic_unregister(nic_id);
+    });
+}

@@ -103,6 +103,7 @@ fn capture_nic(mac_last: u8) -> CaptureNic {
 mod net;
 mod socket;
 mod socket_tcp;
+mod socket_scripted;
 mod nictcp;
 
 pub fn register_net_tests() {
@@ -181,5 +182,6 @@ pub fn register_net_tests() {
     net::register();
     socket::register();
     socket_tcp::register();
+    socket_scripted::register();
     nictcp::register();
 }

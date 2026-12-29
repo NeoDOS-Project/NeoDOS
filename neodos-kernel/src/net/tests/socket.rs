@@ -287,6 +287,8 @@ pub fn register() {
             let c = tcp.get_connection_mut(tcp_id).unwrap();
             c.state = TcpState::FinWait2;
             c.reap_pending = true;
+            // Ensure the bounded linger has elapsed regardless of boot uptime.
+            c.last_tx_tsc = crate::net::tcp::tcp_now_tsc().wrapping_sub(1u64 << 60);
         }
         tcp_tick();
         test_eq!(tcp_get_state(tcp_id), None);
