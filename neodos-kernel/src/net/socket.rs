@@ -1366,7 +1366,17 @@ pub fn udp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port:
                     if socket.remote.port != 0 && socket.remote.port != src_port {
                         continue;
                     }
-                    let Some(remote_score) = tcp_ip_score(socket.remote.ip, src_ip) else { continue };
+                    // A socket connected to the limited broadcast address (DHCP
+                    // clients bind 0.0.0.0:68 and connect 255.255.255.255:67)
+                    // accepts the server reply from its unicast source address.
+                    let remote_score = if socket.remote.ip.is_broadcast() {
+                        1u8
+                    } else {
+                        match tcp_ip_score(socket.remote.ip, src_ip) {
+                            Some(score) => score,
+                            None => continue,
+                        }
+                    };
                     (1u16, remote_score as u16)
                 }
                 SocketDirection::None => (0u16, 0u16),

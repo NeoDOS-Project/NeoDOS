@@ -9,14 +9,20 @@ use core::mem::size_of;
 use libneocfg::{
     AboutInfo, CertEntry, CertImport, CertOps, CertRejection, CfgError, CfgPlatform, CpuInfo,
     DriveInfo, LocaleOps, LocaleScope, LocaleSource, MemInfo, PowerOps, PowerPlan, ServiceInfo,
-    VersionInfo,
+    TimeZoneOps, TimeZoneStatus, VersionInfo,
 };
 use libneodos::i18n;
 use libneodos::keyboard;
 use libneodos::syscall::{
     self, ob_access, MemInfo as SysMemInfo, ObEnumEntry, ObInfoClass, ObSetInfoClass,
+    SysTimeZoneConfig,
 };
 use libneodos::sysinfo;
+use libtimezone::{
+    parse_tzdata_version, parse_zone_catalog, zone_file_path, TzError, Tzif, ZoneSource,
+    AVAILABLE_ZONES, INSTALLED_ZONE_ROOT, SYSTEM_ZONE_ROOT, TZDATA_VERSION, TZDATA_VERSION_FILE,
+    ZONE_CATALOG_FILE,
+};
 
 /// Syscall ABI revision (`docs/kernel/syscalls.md`).
 const SYSCALL_ABI: u32 = 8;
@@ -34,6 +40,7 @@ pub struct NeodosPlatform {
     locale: Option<NeodosLocale>,
     certs: NeodosCerts,
     power: NeodosPower,
+    timezone: Option<NeodosTimeZone>,
 }
 
 impl NeodosPlatform {
@@ -44,6 +51,7 @@ impl NeodosPlatform {
             locale: Some(NeodosLocale),
             certs: NeodosCerts,
             power: NeodosPower,
+            timezone: Some(NeodosTimeZone),
         }
     }
 }
@@ -194,6 +202,10 @@ impl CfgPlatform for NeodosPlatform {
         self.locale.as_ref().map(|l| l as &dyn LocaleOps)
     }
 
+    fn timezone(&self) -> Option<&dyn TimeZoneOps> {
+        self.timezone.as_ref().map(|t| t as &dyn TimeZoneOps)
+    }
+
     fn certificates(&self) -> Option<&dyn CertOps> {
         Some(&self.certs)
     }
@@ -338,6 +350,114 @@ impl CertOps for NeodosCerts {
 
     fn remove(&self, fingerprint: &str) -> Result<(), CfgError> {
         libtrust::store::remove(fingerprint).map_err(|_| CfgError::ModuleUnavailable)
+    }
+}
+
+const ZONE_ROOTS: [&str; 2] = [INSTALLED_ZONE_ROOT, SYSTEM_ZONE_ROOT];
+
+fn read_zone_info(root: &str, name: &str) -> Option<Vec<u8>> {
+    let mut path = String::from(root);
+    path.push('\\');
+    path.push_str(name);
+    read_file(&path)
+}
+
+/// Timezone operations over `libtimezone`, Zoneinfo files (installed tzdata
+/// package first, image copy as fallback) and the kernel's
+/// `TimeZoneInfo`/`TimeZone` ABI.
+struct NeodosTimeZone;
+
+impl ZoneSource for NeodosTimeZone {
+    fn by_name(&self, iana: &str) -> Result<Tzif, TzError> {
+        for root in ZONE_ROOTS {
+            let Some(path) = zone_file_path(root, iana) else {
+                return Err(TzError::NotFound);
+            };
+            let Some(bytes) = read_file(&path) else {
+                continue;
+            };
+            if let Ok(tz) = Tzif::parse_named(&bytes, iana) {
+                return Ok(tz);
+            }
+        }
+        Err(TzError::NotFound)
+    }
+
+    fn available(&self) -> &[&str] {
+        AVAILABLE_ZONES
+    }
+
+    fn version(&self) -> Option<&str> {
+        Some(TZDATA_VERSION)
+    }
+
+    fn zone_names(&self) -> Vec<String> {
+        for root in ZONE_ROOTS {
+            if let Some(bytes) = read_zone_info(root, ZONE_CATALOG_FILE) {
+                let zones = parse_zone_catalog(&bytes);
+                if !zones.is_empty() {
+                    return zones;
+                }
+            }
+        }
+        AVAILABLE_ZONES.iter().map(|z| String::from(*z)).collect()
+    }
+
+    fn tzdata_version(&self) -> Option<String> {
+        for root in ZONE_ROOTS {
+            if let Some(bytes) = read_zone_info(root, TZDATA_VERSION_FILE) {
+                if let Some(version) = parse_tzdata_version(&bytes) {
+                    return Some(version);
+                }
+            }
+        }
+        Some(String::from(TZDATA_VERSION))
+    }
+}
+
+impl TimeZoneOps for NeodosTimeZone {
+    fn current(&self) -> Result<TimeZoneStatus, CfgError> {
+        let info = syscall::ob_get_timezone_info().map_err(power_error)?;
+        let end = info
+            .key_name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(info.key_name.len());
+        let raw = core::str::from_utf8(&info.key_name[..end]).unwrap_or("");
+        Ok(TimeZoneStatus {
+            name: if raw.is_empty() { String::from("UTC") } else { String::from(raw) },
+            offset_minutes: info.effective_offset_minutes,
+            dst_active: info.dst_active != 0,
+        })
+    }
+
+    fn available(&self) -> Result<Vec<String>, CfgError> {
+        Ok(NeodosTimeZone.zone_names())
+    }
+
+    fn set_zone(&self, iana: &str) -> Result<(), CfgError> {
+        if iana.len() > 63 {
+            return Err(CfgError::ModuleUnavailable);
+        }
+        let tz = self.by_name(iana).map_err(|_| CfgError::ModuleUnavailable)?;
+        let year = syscall::ob_datetime()
+            .ok()
+            .filter(|d| d.valid != 0)
+            .map(|d| 2000 + d.year as i32)
+            .unwrap_or(2026);
+        let fb = tz.fallback_config(year);
+        let mut cfg = SysTimeZoneConfig::default();
+        cfg.utc_offset_minutes = fb.utc_offset_minutes;
+        cfg.dst_offset_minutes = fb.dst_offset_minutes;
+        cfg.dst_enabled = if fb.dst_enabled { 1 } else { 0 };
+        cfg.dst_start_month = fb.dst_start_month;
+        cfg.dst_start_day = fb.dst_start_day;
+        cfg.dst_start_hour = fb.dst_start_hour;
+        cfg.dst_end_month = fb.dst_end_month;
+        cfg.dst_end_day = fb.dst_end_day;
+        cfg.dst_end_hour = fb.dst_end_hour;
+        cfg.key_name[..iana.len()].copy_from_slice(iana.as_bytes());
+        syscall::ob_set_timezone(&cfg).map_err(power_error)
     }
 }
 

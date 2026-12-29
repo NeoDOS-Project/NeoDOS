@@ -7,6 +7,7 @@ const NEOH_VERSION: u32 = 1;
 const NULL_CELL: u32 = 0xFFFFFFFF;
 const REG_SZ: u32 = 1;
 const REG_DWORD: u32 = 2;
+const REG_BINARY: u32 = 3;
 
 fn put_u32_le(buf: &mut [u8], off: usize, val: u32) {
     buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
@@ -86,6 +87,12 @@ impl HiveBuilder {
         let (type_name, display) = if value_type == REG_DWORD {
             let val = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
             ("REG_DWORD", val.to_string())
+        } else if value_type == REG_BINARY {
+            let mut hex = String::new();
+            for b in data.iter().take(16) {
+                hex.push_str(&format!("{b:02x}"));
+            }
+            ("REG_BINARY", hex)
         } else {
             let s = String::from_utf8_lossy(data).trim_end_matches('\0').to_string();
             ("REG_SZ", format!("'{}'", s))
@@ -408,6 +415,47 @@ fn build_default_system_hive(
 
 /// Minimal SOFTWARE hive: the app configuration root, the public CA store and
 /// the NXE signature policy/key store (#89).
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn parse_hex_key(text: &str) -> Option<Vec<u8>> {
+    let t = text.trim();
+    if t.len() % 2 != 0 || t.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(t.len() / 2);
+    for pair in t.as_bytes().chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)? as u8;
+        let lo = (pair[1] as char).to_digit(16)? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn package_key_from_env() -> Option<[u8; 32]> {
+    let mut text = env::var("NEODOS_PACKAGE_KEY").ok();
+    if text.is_none() {
+        if let Ok(path) = env::var("NEODOS_PACKAGE_KEY_FILE") {
+            text = fs::read_to_string(path).ok().map(|s| s.trim().to_string());
+        }
+    }
+    let bytes = parse_hex_key(text.as_deref()?)?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&bytes);
+    libcrypto::ed25519::public_from_seed(&seed)
+}
+
 fn build_default_software_hive() -> HiveResult {
     let mut b = HiveBuilder::new();
     const ROOT: u32 = 0;
@@ -415,6 +463,13 @@ fn build_default_software_hive() -> HiveResult {
     const TRUST: u32 = 2;
     const SECURITY: u32 = 3;
     const V_NXE_POLICY: u32 = 4;
+    const PACKAGES: u32 = 5;
+    const PKG_CFG: u32 = 6;
+    const PKG_KEYRING: u32 = 7;
+    const V_PKG_ALLOW: u32 = 8;
+    const PKG_KEY: u32 = 9;
+    const V_PKG_KEY: u32 = 10;
+
     // Explicit default: unsigned images keep loading, so the shipped image
     // boots before any binary is signed. Flip to `warn`/`enforce` once the
     // image carries signatures.
@@ -426,7 +481,34 @@ fn build_default_software_hive() -> HiveResult {
         NULL_CELL,
         SECURITY,
     );
-    b.add_key(SECURITY, "Security", NEO, NULL_CELL, NULL_CELL, V_NXE_POLICY, NULL_CELL, 0);
+    let pkg_pub = package_key_from_env();
+    let allow_unsigned = match env::var("NEODOS_ALLOW_UNSIGNED") {
+        Ok(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+        Err(_) => pkg_pub.is_none(),
+    };
+    let allow_val: u32 = if allow_unsigned { 1 } else { 0 };
+    b.add_value(
+        V_PKG_ALLOW,
+        "AllowUnsigned",
+        REG_DWORD,
+        &allow_val.to_le_bytes(),
+        NULL_CELL,
+        PKG_CFG,
+    );
+
+    let keyring_head = if let Some(pk) = pkg_pub {
+        let kid = crc32(&pk);
+        let name = format!("{:08x}", kid);
+        b.add_value(V_PKG_KEY, "Key", REG_BINARY, &pk, NULL_CELL, PKG_KEY);
+        b.add_key(PKG_KEY, &name, PKG_KEYRING, NULL_CELL, NULL_CELL, V_PKG_KEY, NULL_CELL, 0);
+        PKG_KEY
+    } else {
+        NULL_CELL
+    };
+    b.add_key(PKG_KEYRING, ".Keyring", PACKAGES, keyring_head, NULL_CELL, NULL_CELL, NULL_CELL, 0);
+    b.add_key(PKG_CFG, ".Config", PACKAGES, NULL_CELL, PKG_KEYRING, V_PKG_ALLOW, NULL_CELL, 0);
+    b.add_key(PACKAGES, "Packages", SECURITY, PKG_CFG, NULL_CELL, NULL_CELL, NULL_CELL, 0);
+    b.add_key(SECURITY, "Security", NEO, PACKAGES, NULL_CELL, V_NXE_POLICY, NULL_CELL, 0);
     b.add_key(TRUST, "Trust", NEO, NULL_CELL, SECURITY, NULL_CELL, NULL_CELL, 0);
     b.add_key(NEO, "NeoDOS", ROOT, TRUST, NULL_CELL, NULL_CELL, NULL_CELL, 0);
     b.add_key(ROOT, "SOFTWARE", NULL_CELL, NEO, NULL_CELL, NULL_CELL, NULL_CELL, 0);

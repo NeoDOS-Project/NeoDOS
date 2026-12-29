@@ -214,6 +214,10 @@ pub const MIN_PLAUSIBLE_UNIX: i64 = 1_577_836_800;
 pub const MAX_PLAUSIBLE_UNIX: i64 = 4_102_444_800;
 /// A round trip longer than this is not a usable measurement.
 pub const MAX_PLAUSIBLE_DELAY_NS: i128 = 10 * 1_000_000_000;
+/// The system RTC has one-second resolution. Subtracting the server's
+/// sub-second processing time from a same-second RTC round trip yields a
+/// small negative delay; allow exactly one RTC quantum of quantization error.
+pub const RTC_QUANTUM_NS: i128 = 1_000_000_000;
 
 /// A clock step derived from one exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,13 +275,15 @@ pub fn clock_step(
     match (plausible(local_before), plausible(local_after)) {
         (Some(t1), Some(t4)) => {
             let (offset_ns, delay_ns) = offset_and_delay(t1, t2, t3, t4);
-            if !(0..=MAX_PLAUSIBLE_DELAY_NS).contains(&delay_ns) {
+            if !(-RTC_QUANTUM_NS..=MAX_PLAUSIBLE_DELAY_NS).contains(&delay_ns) {
                 return Err(StepError::ImplausibleDelay);
             }
             let unix_secs = check_time((t4 + offset_ns).div_euclid(1_000_000_000) as i64)?;
             Ok(ClockStep {
                 offset_ns,
-                delay_ns,
+                // A same-second RTC round trip cannot resolve sub-second
+                // network/server time; report the usable delay as zero.
+                delay_ns: delay_ns.max(0),
                 unix_secs,
                 cold: false,
             })
@@ -674,6 +680,23 @@ mod tests {
             assert!(step.cold);
             assert_eq!(step.unix_secs, 1_794_831_330);
         }
+    }
+
+    #[test]
+    fn clock_step_accepts_rtc_quantized_negative_delay() {
+        // The RTC reports whole seconds: t1 == t4 when the exchange completes
+        // within one second, while t3 - t2 (server processing) is positive.
+        let t2 = NOW + 10_000_000;
+        let t3 = NOW + 15_000_000;
+        let step = clock_step(Some(NOW), t2, t3, Some(NOW)).unwrap();
+        assert!(!step.cold);
+        assert_eq!(step.delay_ns, 0);
+        assert_eq!(step.unix_secs, 1_794_831_330);
+        // More than one RTC quantum of negative delay is still impossible.
+        assert_eq!(
+            clock_step(Some(NOW), NOW, NOW, Some(NOW - 2_000_000_000)),
+            Err(StepError::ImplausibleDelay)
+        );
     }
 
     #[test]

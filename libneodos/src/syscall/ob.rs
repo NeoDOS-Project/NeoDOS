@@ -110,6 +110,9 @@ pub enum ObInfoClass {
     /// Boot splash state on `\Global\Info\VtInfo`: 1 byte, 1 = splash active,
     /// 0 = dismissed/not shown (+#1146).
     BootSplash = 63,
+    /// Full timezone configuration + current effective offset/DST state on
+    /// `\Global\Info\DateTime`. Payload: `SysTimeZoneInfo` (84 bytes).
+    TimeZoneInfo = 64,
 }
 
 pub mod ob_type {
@@ -245,6 +248,10 @@ pub enum ObSetInfoClass {
     /// Publish a suspended process's initial thread Ready so pipeline stages
     /// run concurrently. Empty payload; target a Process object; idempotent.
     ProcessActivate = 72,
+    /// Set the validated timezone configuration (`SysTimeZoneConfig`, 84 bytes)
+    /// and persist it to the Registry. Admin-only; targets
+    /// `\Global\Info\DateTime`.
+    TimeZone = 73,
 }
 
 /// Backward-compatible constants for `ObSetInfoClass`.

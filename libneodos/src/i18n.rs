@@ -23,15 +23,14 @@ use crate::{res, syscall};
 const MAX_TABLES: usize = 8;
 /// Maximum raw `.nlt` file size (payload + optional region/signature blocks).
 ///
-/// Kept modest on purpose (#576): the table pool and the three load scratch
+/// Kept modest on purpose (#576): the table pool and the four load/format
 /// buffers are all `MAX_FILE`-sized, so the static footprint is
-/// `(MAX_TABLES + 3) * MAX_FILE`. The largest shipped NLT is ~1 KB, so 8 KiB
-/// leaves ample headroom while keeping the per-binary `.bss` well under
-/// `MAX_BIN_SIZE` (192 KiB). A `.bss` larger than `MAX_BIN_SIZE` makes the ELF
-/// loader's zero-fill spill into the process stack region, silently clobbering
-/// i18n statics such as `NLT_COUNT` (observed with neotop, whose large stack
-/// buffers reached the pool tail).
-const MAX_FILE: usize = 12288;
+/// `(MAX_TABLES + 4) * MAX_FILE`. The largest shipped decoded table is ~3.4 KiB
+/// (`neocfg`), so 4 KiB leaves headroom while keeping the per-binary `.bss`
+/// around 48 KiB. The ELF loader maps file segments plus `.bss` inside the
+/// 1 MiB `MAX_BIN_SIZE` code region; an oversized `.bss` makes large userland
+/// binaries (`neoget`) fail process creation before they can launch.
+const MAX_FILE: usize = 4096;
 const MAX_APP_NAME: usize = 32;
 const MAX_LANG: usize = 16;
 
@@ -1430,19 +1429,16 @@ pub fn i18n_load_from_package() -> Result<(), LoadError> {
     if i18n_is_loaded(app) {
         return Ok(());
     }
-    let l = lang_str();
-
-    let mut path = [0u8; 256];
-    let mut pos = 0;
-    for part in ["locale/", l, "/", app, ".nlt"] {
-        let b = part.as_bytes();
-        if pos + b.len() > path.len() {
-            return i18n_load(app);
-        }
-        path[pos..pos + b.len()].copy_from_slice(b);
-        pos += b.len();
+    // `res_open_locale` prepends `locale/<lang>/` (and its fallbacks), so
+    // pass only the file name `{app}.nlt` here.
+    let mut name_buf = [0u8; 160];
+    let name_len = app.len() + 4;
+    if name_len > name_buf.len() {
+        return i18n_load(app);
     }
-    let locale_path = str::from_utf8(&path[..pos]).map_err(|_| LoadError::BadFormat)?;
+    name_buf[..app.len()].copy_from_slice(app.as_bytes());
+    name_buf[app.len()..name_len].copy_from_slice(b".nlt");
+    let locale_path = str::from_utf8(&name_buf[..name_len]).map_err(|_| LoadError::BadFormat)?;
 
     if let Ok(fd) = res::res_open_locale(app, locale_path) {
         let n = res::res_read_all(fd, unsafe { &mut *core::ptr::addr_of_mut!(LOAD_RAW) })

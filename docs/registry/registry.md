@@ -101,8 +101,11 @@ Root path: `\Registry\Machine` maps to an `ObType::Key` object in the Ob namespa
         DaylightEnabled
         DaylightStartMonth
         DaylightStartDay
+        DaylightStartHour
         DaylightEndMonth
         DaylightEndDay
+        DaylightEndHour
+        TimeZoneKeyName
       \Library
         math      C:\System\Libraries\math.nxl
         net       C:\System\Libraries\net.nxl
@@ -129,7 +132,7 @@ Default keys created at boot (Phase 3.881):
 - `\Registry\Machine\Network\Interfaces\0\DHCPEnabled` = `1` (REG_DWORD)
 - `\Registry\Machine\Control\WaitForNetwork` = `0` (REG_DWORD)
 - `\Registry\Machine\System\CurrentControlSet\Control\ComputerName\ComputerName` = `"NeoDOS-PC"` (REG_SZ)
-- `\Registry\Machine\System\CurrentControlSet\Control\TimeZoneInformation\UtcOffsetMinutes` = `0` (REG_DWORD, signed minutes; `local = UTC + offset`). DST fields (`DaylightOffsetMinutes`, `DaylightEnabled`, `DaylightStartMonth/Day`, `DaylightEndMonth/Day`) default to disabled (#357).
+- `\Registry\Machine\System\CurrentControlSet\Control\TimeZoneInformation\UtcOffsetMinutes` = `0` (REG_DWORD, signed minutes; `local = UTC + offset`). DST fields (`DaylightOffsetMinutes`, `DaylightEnabled`, `DaylightStartMonth/Day/Hour`, `DaylightEndMonth/Day/Hour`) default to disabled (#357). `TimeZoneKeyName` (REG_SZ) holds the selected IANA id (e.g. `Europe/Madrid`), empty = UTC/no zone; `Libtimezone` uses it with TZif files under `C:\NeoDOS\System\Zoneinfo` for precise conversion. Writes go through `ObSetInfoClass::TimeZone = 73` (admin-only, validated and flushed).
 
 ### Power Plan Registry Structure (Phase 3.883, PM-PHASE2)
 

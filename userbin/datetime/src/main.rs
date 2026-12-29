@@ -11,6 +11,8 @@ fn noop_test_runner(_tests: &[&dyn Fn()]) {
 
 // `datetime` links `libntp` (which uses `alloc`), so it needs a global
 // allocator like the other time/net tools.
+extern crate alloc;
+
 use core::alloc::{GlobalAlloc, Layout};
 
 struct SbrkAlloc;
@@ -27,11 +29,20 @@ unsafe impl GlobalAlloc for SbrkAlloc {
 #[global_allocator]
 static ALLOC: SbrkAlloc = SbrkAlloc;
 
+use alloc::string::String;
+use alloc::vec::Vec;
+use libneodos::fs::File;
 use libneodos::i18n;
 use libneodos::syscall;
 use libneodos::syscall::DateTime;
 use libneodos::syscall::ObInfoClass;
+use libneodos::syscall::SysTimeZoneConfig;
 use libneodos::tr_id;
+use libtimezone::{
+    parse_tzdata_version, parse_zone_catalog, zone_file_path, Civil, Instant, TzError, Tzif,
+    ZoneSource, AVAILABLE_ZONES, INSTALLED_ZONE_ROOT, SYSTEM_ZONE_ROOT, TZDATA_VERSION,
+    TZDATA_VERSION_FILE, ZONE_CATALOG_FILE,
+};
 
 const APP_NAME: &str = "datetime";
 const IDS_CUR_DATE: u32 = libneodos::i18n::key_id("datetime.cur.date");
@@ -45,6 +56,16 @@ const IDS_USAGE_LINE7: u32 = libneodos::i18n::key_id("datetime.usage.line7");
 const IDS_ERR_SET_FAIL: u32 = libneodos::i18n::key_id("datetime.err.set.fail");
 const IDS_USAGE_LINE8: u32 = libneodos::i18n::key_id("datetime.usage.line8");
 const IDS_UTC_SUFFIX: u32 = libneodos::i18n::key_id("datetime.utc.suffix");
+const IDS_USAGE_LINE9: u32 = libneodos::i18n::key_id("datetime.usage.line9");
+const IDS_USAGE_LINE10: u32 = libneodos::i18n::key_id("datetime.usage.line10");
+const IDS_TZ_LABEL: u32 = libneodos::i18n::key_id("datetime.tz.label");
+const IDS_TZ_OFFSET: u32 = libneodos::i18n::key_id("datetime.tz.offset");
+const IDS_TZ_DST: u32 = libneodos::i18n::key_id("datetime.tz.dst");
+const IDS_TZ_SET_OK: u32 = libneodos::i18n::key_id("datetime.tz.set.ok");
+const IDS_TZ_SET_FAIL: u32 = libneodos::i18n::key_id("datetime.tz.set.fail");
+const IDS_TZ_NOT_FOUND: u32 = libneodos::i18n::key_id("datetime.tz.not.found");
+const IDS_TZ_ZONES_HEADER: u32 = libneodos::i18n::key_id("datetime.tz.zones.header");
+const IDS_TZ_DATA: u32 = libneodos::i18n::key_id("datetime.tz.data");
 
 /// `SyscallError::Perm` maps to `-16` at the syscall boundary.
 const EPERM: i64 = -16;
@@ -53,11 +74,241 @@ fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
 }
 
+const ZONE_ROOTS: [&str; 2] = [INSTALLED_ZONE_ROOT, SYSTEM_ZONE_ROOT];
+
+fn read_zone_info_file(root: &str, name: &str) -> Option<Vec<u8>> {
+    let mut path = String::from(root);
+    path.push('\\');
+    path.push_str(name);
+    let mut file = File::open(&path).ok()?;
+    let mut buf = [0u8; 8192];
+    let n = file.read(&mut buf).ok()?;
+    Some(buf[..n].to_vec())
+}
+
+/// Guest zone source. An installed `org.neodos/tzdata` package
+/// (`C:\ProgramData\tzdata\Zoneinfo`) overrides individual zones and the
+/// catalog, falling back to the image copy in `C:\NeoDOS\System\Zoneinfo`.
+struct GuestZoneSource;
+
+impl ZoneSource for GuestZoneSource {
+    fn by_name(&self, iana: &str) -> Result<Tzif, TzError> {
+        for root in ZONE_ROOTS {
+            let Some(path) = zone_file_path(root, iana) else {
+                return Err(TzError::NotFound);
+            };
+            let Ok(mut file) = File::open(&path) else {
+                continue;
+            };
+            let mut buf = [0u8; 8192];
+            let Ok(n) = file.read(&mut buf) else {
+                continue;
+            };
+            if let Ok(tz) = Tzif::parse_named(&buf[..n], iana) {
+                return Ok(tz);
+            }
+        }
+        Err(TzError::NotFound)
+    }
+
+    fn available(&self) -> &[&str] {
+        AVAILABLE_ZONES
+    }
+
+    fn version(&self) -> Option<&str> {
+        Some(TZDATA_VERSION)
+    }
+
+    fn zone_names(&self) -> Vec<String> {
+        for root in ZONE_ROOTS {
+            if let Some(bytes) = read_zone_info_file(root, ZONE_CATALOG_FILE) {
+                let zones = parse_zone_catalog(&bytes);
+                if !zones.is_empty() {
+                    return zones;
+                }
+            }
+        }
+        AVAILABLE_ZONES.iter().map(|z| String::from(*z)).collect()
+    }
+
+    fn tzdata_version(&self) -> Option<String> {
+        for root in ZONE_ROOTS {
+            if let Some(bytes) = read_zone_info_file(root, TZDATA_VERSION_FILE) {
+                if let Some(version) = parse_tzdata_version(&bytes) {
+                    return Some(version);
+                }
+            }
+        }
+        Some(String::from(TZDATA_VERSION))
+    }
+}
+
+fn write_offset_minutes(minutes: i32) {
+    let sign = if minutes < 0 { b'-' } else { b'+' };
+    let abs = minutes.unsigned_abs();
+    let h = (abs / 60) as u8;
+    let m = (abs % 60) as u8;
+    let out = [
+        sign,
+        b'0' + (h / 10) % 10,
+        b'0' + h % 10,
+        b':',
+        b'0' + (m / 10) % 10,
+        b'0' + m % 10,
+    ];
+    write_str(&out);
+}
+
+fn print_timezone_info() {
+    let info = match syscall::ob_get_timezone_info() {
+        Ok(i) => i,
+        Err(_) => {
+            write_str(tr_id!(IDS_RTC_UNAVAIL).as_bytes());
+            write_str(b"\r\n");
+            return;
+        }
+    };
+    let end = info.key_name.iter().position(|&b| b == 0).unwrap_or(info.key_name.len());
+    let name = core::str::from_utf8(&info.key_name[..end]).unwrap_or("");
+    write_str(tr_id!(IDS_TZ_LABEL).as_bytes());
+    write_str(if name.is_empty() { b"UTC" } else { name.as_bytes() });
+    write_str(b"\r\n");
+    if info.valid != 0 {
+        write_str(tr_id!(IDS_TZ_OFFSET).as_bytes());
+        write_offset_minutes(info.effective_offset_minutes);
+        if info.dst_active != 0 {
+            write_str(tr_id!(IDS_TZ_DST).as_bytes());
+        }
+        write_str(b"\r\n");
+    }
+    if let Some(version) = GuestZoneSource.tzdata_version() {
+        write_str(tr_id!(IDS_TZ_DATA).as_bytes());
+        write_str(version.as_bytes());
+        write_str(b"\r\n");
+    }
+}
+
+fn print_zone_error(msg: u32, name: &str) -> ! {
+    write_str(b"\r\n");
+    write_str(tr_id!(msg).as_bytes());
+    if !name.is_empty() {
+        write_str(name.as_bytes());
+    }
+    write_str(b"\r\n");
+    syscall::sys_exit(1);
+}
+
+fn set_timezone(name: &str) -> ! {
+    let tz = match GuestZoneSource.by_name(name) {
+        Ok(t) => t,
+        Err(_) => print_zone_error(IDS_TZ_NOT_FOUND, name),
+    };
+    if name.len() > 63 {
+        print_zone_error(IDS_TZ_NOT_FOUND, name);
+    }
+    let year = match syscall::ob_datetime() {
+        Ok(dt) if dt.valid != 0 => 2000 + dt.year as i32,
+        _ => 2026,
+    };
+    let fb = tz.fallback_config(year);
+    let mut cfg = SysTimeZoneConfig::default();
+    cfg.utc_offset_minutes = fb.utc_offset_minutes;
+    cfg.dst_offset_minutes = fb.dst_offset_minutes;
+    cfg.dst_enabled = if fb.dst_enabled { 1 } else { 0 };
+    cfg.dst_start_month = fb.dst_start_month;
+    cfg.dst_start_day = fb.dst_start_day;
+    cfg.dst_start_hour = fb.dst_start_hour;
+    cfg.dst_end_month = fb.dst_end_month;
+    cfg.dst_end_day = fb.dst_end_day;
+    cfg.dst_end_hour = fb.dst_end_hour;
+    cfg.key_name[..name.len()].copy_from_slice(name.as_bytes());
+    match syscall::ob_set_timezone(&cfg) {
+        Ok(()) => {
+            write_str(b"\r\n");
+            write_str(tr_id!(IDS_TZ_SET_OK).as_bytes());
+            write_str(name.as_bytes());
+            write_str(b"\r\n");
+            syscall::sys_exit(0);
+        }
+        Err(e) if e == EPERM || e == syscall::EACCES => print_zone_error(IDS_ERR_PERM, ""),
+        Err(_) => print_zone_error(IDS_TZ_SET_FAIL, ""),
+    }
+}
+
+fn list_zones() -> ! {
+    write_str(b"\r\n");
+    write_str(tr_id!(IDS_TZ_ZONES_HEADER).as_bytes());
+    write_str(b"\r\n");
+    for zone in GuestZoneSource.zone_names() {
+        write_str(zone.as_bytes());
+        write_str(b"\r\n");
+    }
+    syscall::sys_exit(0);
+}
+
+fn datetime_to_unix(dt: &DateTime) -> Option<i64> {
+    Civil::new(
+        2000 + dt.year as i32,
+        dt.month,
+        dt.day,
+        dt.hour,
+        dt.minute,
+        dt.second,
+    )
+    .to_unix_utc()
+}
+
+fn civil_to_datetime(c: Civil) -> Option<DateTime> {
+    if !(2000..=2099).contains(&c.year) || c.month > 12 || c.day > 31 {
+        return None;
+    }
+    Some(DateTime {
+        second: c.second,
+        minute: c.minute,
+        hour: c.hour,
+        day: c.day,
+        month: c.month,
+        year: (c.year - 2000) as u8,
+        valid: 1,
+    })
+}
+
+/// Resolve local time through the configured TZif zone, falling back to the
+/// kernel's fixed-offset LocalDateTime when no zone file is available.
+fn get_local_datetime(utc: &DateTime) -> Result<DateTime, i64> {
+    if utc.valid != 0 {
+        if let Ok(info) = syscall::ob_get_timezone_info() {
+            let end = info
+                .key_name
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(info.key_name.len());
+            if let Ok(name) = core::str::from_utf8(&info.key_name[..end]) {
+                if !name.is_empty() {
+                    if let Ok(tz) = GuestZoneSource.by_name(name) {
+                        if let Some(secs) = datetime_to_unix(utc) {
+                            let local = tz.to_local(Instant(secs));
+                            if let Some(dt) = civil_to_datetime(local) {
+                                return Ok(dt);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut dt = DateTime {
+        second: 0, minute: 0, hour: 0, day: 0, month: 0, year: 0, valid: 0,
+    };
+    get_datetime_via_ob(&mut dt, ObInfoClass::LocalDateTime)?;
+    Ok(dt)
+}
+
 fn show_date(dt: &DateTime) {
     // #886: the catalog's regional profile decides the date pattern; without
     // a region block this falls back to ISO `YYYY-MM-DD`.
     let mut buf = [0u8; 32];
-    let text = i18n::i18n_format_date(dt.year as i32, dt.month, dt.day, false, &mut buf);
+    let text = i18n::i18n_format_date(2000 + dt.year as i32, dt.month, dt.day, false, &mut buf);
     write_str(tr_id!(IDS_CUR_DATE).as_bytes());
     write_str(text.as_bytes());
 }
@@ -157,6 +408,10 @@ fn print_usage() {
     write_str(b"\r\n");
     write_str(tr_id!(IDS_USAGE_LINE8).as_bytes());
     write_str(b"\r\n");
+    write_str(tr_id!(IDS_USAGE_LINE9).as_bytes());
+    write_str(b"\r\n");
+    write_str(tr_id!(IDS_USAGE_LINE10).as_bytes());
+    write_str(b"\r\n");
 }
 
 fn set_datetime(date_tok: &str, time_tok: &str) -> ! {
@@ -245,6 +500,9 @@ pub extern "C" fn _start() -> ! {
     let mut show_t = false;
     let mut show_utc = false;
     let mut set_mode = false;
+    let mut show_tz = false;
+    let mut list_zones_flag = false;
+    let mut set_tz: Option<&str> = None;
     let mut date_tok = "";
     let mut time_tok = "";
     let mut positional = 0;
@@ -252,12 +510,22 @@ pub extern "C" fn _start() -> ! {
         let bytes = token.as_bytes();
         let is_flag = bytes.len() >= 2 && bytes[0] == b'/';
         if is_flag {
-            match bytes[1].to_ascii_uppercase() {
-                b'D' => show_d = true,
-                b'T' => show_t = true,
-                b'U' => show_utc = true,
-                b'S' => set_mode = true,
-                _ => {}
+            if token.eq_ignore_ascii_case("/ZONES") {
+                list_zones_flag = true;
+            } else if token.eq_ignore_ascii_case("/TZ") {
+                show_tz = true;
+            } else if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"/TZ:") {
+                if let Some(zone) = token.get(4..) {
+                    set_tz = Some(zone);
+                }
+            } else {
+                match bytes[1].to_ascii_uppercase() {
+                    b'D' => show_d = true,
+                    b'T' => show_t = true,
+                    b'U' => show_utc = true,
+                    b'S' => set_mode = true,
+                    _ => {}
+                }
             }
         } else {
             if positional == 0 {
@@ -269,6 +537,16 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
+    if list_zones_flag {
+        list_zones();
+    }
+    if let Some(zone) = set_tz {
+        if zone.is_empty() {
+            print_usage();
+            syscall::sys_exit(1);
+        }
+        set_timezone(zone);
+    }
     if set_mode {
         if date_tok.is_empty() || time_tok.is_empty() {
             print_usage();
@@ -276,25 +554,32 @@ pub extern "C" fn _start() -> ! {
         }
         set_datetime(date_tok, time_tok);
     }
+    if show_tz {
+        print_timezone_info();
+        if !show_d && !show_t && !show_utc {
+            syscall::sys_exit(0);
+        }
+    }
 
     if !show_d && !show_t { show_d = true; show_t = true; }
 
-    let mut dt = DateTime {
+    let mut utc = DateTime {
         second: 0, minute: 0, hour: 0,
         day: 0, month: 0, year: 0, valid: 0,
     };
-
-    // Local time is derived by the kernel from the authoritative UTC RTC.
-    let class = if show_utc { ObInfoClass::DateTime } else { ObInfoClass::LocalDateTime };
-    match get_datetime_via_ob(&mut dt, class) {
+    match get_datetime_via_ob(&mut utc, ObInfoClass::DateTime) {
         Ok(_) => {
-            if dt.valid == 0 {
+            if utc.valid == 0 {
                 write_str(b"\r\n");
                 write_str(tr_id!(IDS_RTC_UNAVAIL).as_bytes());
                 write_str(b"\r\n");
                 syscall::sys_exit(1);
             }
-
+            let dt = if show_utc {
+                utc
+            } else {
+                get_local_datetime(&utc).unwrap_or(utc)
+            };
             write_str(b"\r\n");
             if show_d && show_t {
                 show_date(&dt);

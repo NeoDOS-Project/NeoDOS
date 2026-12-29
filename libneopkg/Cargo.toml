@@ -1,15 +1,27 @@
 [package]
 name = "libneopkg"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "NXP package container v1 (parser, verifier and builder)"
+description = "NXP/NXI/NXB package container, resolver and engine (no_std, host-testable)"
 
 [lib]
 name = "libneopkg"
 path = "src/lib.rs"
 
+[features]
+default = []
+# Ring 3 backend: Registry package DB, VFS I/O and HTTP(S) downloads.
+guest = ["dep:libneodos", "dep:libneoutil", "dep:libhttp", "dep:libnet", "dep:libclock", "dep:libtrust"]
+
 [dependencies]
 libnlt = { path = "../libnlt" }
+libcrypto = { path = "../libcrypto", features = ["ed25519"] }
+libneodos = { path = "../libneodos", optional = true }
+libneoutil = { path = "../libneoutil", optional = true }
+libhttp = { path = "../libhttp", optional = true }
+libnet = { path = "../libnet", optional = true }
+libclock = { path = "../libclock", features = ["sys"], optional = true }
+libtrust = { path = "../libtrust", features = ["store"], optional = true }
 
 [profile.release]
 panic = "abort"

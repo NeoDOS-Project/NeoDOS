@@ -316,6 +316,39 @@ pub struct SysTimeZone {
     pub dst_end_day: u8,
 }
 
+/// Full timezone state returned by `ObInfoClass::TimeZoneInfo` (84 bytes).
+#[repr(C)]
+pub struct SysTimeZoneInfo {
+    pub utc_offset_minutes: i32,
+    pub dst_offset_minutes: i32,
+    pub effective_offset_minutes: i32,
+    pub dst_active: u8,
+    pub valid: u8,
+    pub dst_start_month: u8,
+    pub dst_start_day: u8,
+    pub dst_start_hour: u8,
+    pub dst_end_month: u8,
+    pub dst_end_day: u8,
+    pub dst_end_hour: u8,
+    pub key_name: [u8; 64],
+}
+
+/// Payload for `ObSetInfoClass::TimeZone` (84 bytes).
+#[repr(C)]
+pub struct SysTimeZoneConfig {
+    pub utc_offset_minutes: i32,
+    pub dst_offset_minutes: i32,
+    pub dst_enabled: u32,
+    pub dst_start_month: u8,
+    pub dst_start_day: u8,
+    pub dst_start_hour: u8,
+    pub dst_end_month: u8,
+    pub dst_end_day: u8,
+    pub dst_end_hour: u8,
+    pub _pad: [u8; 2],
+    pub key_name: [u8; 64],
+}
+
 
 #[repr(C)]
 pub struct DriveInfoRaw {

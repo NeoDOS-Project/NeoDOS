@@ -10,7 +10,8 @@ use crate::i18n::Translator;
 use crate::model::{Intent, View};
 use crate::platform::{
     AboutInfo, CertEntry, CertImport, CertOps, CfgError, CfgPlatform, CpuInfo, DriveInfo,
-    LocaleOps, LocaleScope, LocaleSource, MemInfo, PowerOps, PowerPlan, ServiceInfo, VersionInfo,
+    LocaleOps, LocaleScope, LocaleSource, MemInfo, PowerOps, PowerPlan, ServiceInfo, TimeZoneOps,
+    TimeZoneStatus, VersionInfo,
 };
 use crate::ui::CfgUi;
 
@@ -260,6 +261,44 @@ impl LocaleOps for MockLocale {
     }
 }
 
+/// Timezone-op recorder.
+pub struct MockTimeZone {
+    pub active: RefCell<String>,
+    available: Vec<String>,
+    pub writes: RefCell<Vec<String>>,
+}
+
+impl MockTimeZone {
+    pub fn new(active: &str, available: &[&str]) -> Self {
+        MockTimeZone {
+            active: RefCell::new(active.to_owned()),
+            available: available.iter().map(|s| String::from(*s)).collect(),
+            writes: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl TimeZoneOps for MockTimeZone {
+    fn current(&self) -> Result<TimeZoneStatus, CfgError> {
+        let name = self.active.borrow().clone();
+        Ok(TimeZoneStatus {
+            name: name.clone(),
+            offset_minutes: if name == "Europe/Madrid" { 60 } else { 0 },
+            dst_active: false,
+        })
+    }
+
+    fn available(&self) -> Result<Vec<String>, CfgError> {
+        Ok(self.available.clone())
+    }
+
+    fn set_zone(&self, iana: &str) -> Result<(), CfgError> {
+        *self.active.borrow_mut() = iana.to_owned();
+        self.writes.borrow_mut().push(iana.to_owned());
+        Ok(())
+    }
+}
+
 /// In-memory [`CfgPlatform`] with sensible defaults.
 pub struct MockPlatform {
     pub version: String,
@@ -273,6 +312,7 @@ pub struct MockPlatform {
     pub keyboard: RefCell<String>,
     pub power: Option<MockPower>,
     pub locale: Option<MockLocale>,
+    pub timezone: Option<MockTimeZone>,
     pub certs: Option<MockCerts>,
     /// When set, `version()` fails with this error (to exercise error paths).
     pub version_error: Option<CfgError>,
@@ -317,6 +357,7 @@ impl Default for MockPlatform {
             keyboard: RefCell::new("us".to_owned()),
             power: None,
             locale: None,
+            timezone: None,
             certs: None,
             version_error: None,
         }
@@ -396,6 +437,10 @@ impl CfgPlatform for MockPlatform {
 
     fn locale(&self) -> Option<&dyn LocaleOps> {
         self.locale.as_ref().map(|l| l as &dyn LocaleOps)
+    }
+
+    fn timezone(&self) -> Option<&dyn TimeZoneOps> {
+        self.timezone.as_ref().map(|t| t as &dyn TimeZoneOps)
     }
 
     fn certificates(&self) -> Option<&dyn CertOps> {

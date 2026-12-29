@@ -26,3 +26,7 @@ __pycache__/
 # Graphify - knowledge graph artifacts (regenerable, large)
 graphify-out/
 .graphify_cache/
+
+# Generated NXP packages (built and signed by NeoDev)
+data/packages/*.nxp
+data/packages/*.nxi

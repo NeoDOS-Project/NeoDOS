@@ -671,6 +671,8 @@ pub extern "C" fn _start() -> ! {
         try_spawn_test_with_args("C:\\Programs\\datetime.nxe", "DATETIME", true, b"/SELFTEST");
         // #885 pilot: ver translates through libi18n directly.
         try_spawn_test_with_args("C:\\System\\Tools\\ver.nxe", "VER-I18N", true, b"/?");
+        try_spawn_test_with_args("C:\\NeoDOS\\System\\Tools\\nxptest.nxe", "NXPTEST", false, b"/SELFTEST");
+        try_spawn_test_with_args("C:\\NeoDOS\\System\\Tools\\nxptest.nxe", "NXPTEST-E2E", false, b"/E2E");
         try_spawn_test("C:\\Programs\\cmdtest.nxe", "CMDTEST");
         // #468: seek/read-at-offset before the Doom port.
         try_spawn_test_with_args("C:\\Programs\\cmdtest.nxe", "SEEKTEST", false, b"SEEKTEST");

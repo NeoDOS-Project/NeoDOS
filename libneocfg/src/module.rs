@@ -18,6 +18,7 @@ pub enum ModuleId {
     Keyboard,
     Certificates,
     About,
+    TimeZone,
 }
 
 /// What a [`ModuleSession::update`] wants to happen next.

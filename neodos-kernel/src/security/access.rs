@@ -258,9 +258,7 @@ pub fn descriptor_for_mode(token: &Token, mode: u32) -> SecurityDescriptor {
     }
 }
 
-/// Descriptor for a newly created file/directory: the caller owns it; the
-/// owner gets full access and Everyone can read.
-pub fn descriptor_for_token(token: &Token) -> SecurityDescriptor {
+fn descriptor_for_token_with_world(token: &Token, world_access: u32) -> SecurityDescriptor {
     let group = token
         .groups
         .first()
@@ -268,7 +266,7 @@ pub fn descriptor_for_token(token: &Token) -> SecurityDescriptor {
         .unwrap_or_else(crate::security::sid::sid_builtin_administrators);
     let mut dacl = Acl::new();
     dacl.insert_ace_canonical(Ace::allow(token.sid, super::acl::ACCESS_ALL));
-    dacl.insert_ace_canonical(Ace::allow(crate::security::sid::sid_world(), super::acl::ACCESS_READ));
+    dacl.insert_ace_canonical(Ace::allow(crate::security::sid::sid_world(), world_access));
     SecurityDescriptor {
         revision: 1,
         owner: Some(token.sid),
@@ -276,6 +274,19 @@ pub fn descriptor_for_token(token: &Token) -> SecurityDescriptor {
         dacl: Some(dacl),
         sacl: None,
     }
+}
+
+/// Descriptor for a newly created file/directory: the caller owns it; the
+/// owner gets full access and Everyone can read.
+pub fn descriptor_for_token(token: &Token) -> SecurityDescriptor {
+    descriptor_for_token_with_world(token, super::acl::ACCESS_READ)
+}
+
+/// Descriptor for a newly created directory: same as [`descriptor_for_token`]
+/// plus Everyone traverse/execute rights so regular users can enter it (a
+/// package installed by an administrator must be usable by all users).
+pub fn descriptor_for_directory_token(token: &Token) -> SecurityDescriptor {
+    descriptor_for_token_with_world(token, super::acl::ACCESS_READ | super::acl::ACCESS_EXECUTE)
 }
 
 /// Descriptor for a newly created process object.
@@ -483,6 +494,27 @@ pub fn register_access_tests() {
         let sd = SecurityDescriptor::new().with_dacl(dacl);
         crate::test_true!(se_access_check_inner(&user, Some(&sd), super::acl::ACCESS_READ));
         crate::test_false!(se_access_check_inner(&user, Some(&sd), super::acl::ACCESS_WRITE));
+    });
+
+    crate::test_case!("new_directory_descriptor_is_traversable_by_users", {
+        let admin = Token::new(crate::security::sid::sid_builtin_administrators(), true);
+        let user = Token::new(crate::security::sid::sid_builtin_users(), false);
+        let sd = descriptor_for_directory_token(&admin);
+        crate::test_true!(se_access_check_inner(
+            &user,
+            Some(&sd),
+            super::acl::ACCESS_READ | super::acl::ACCESS_EXECUTE
+        ));
+        crate::test_false!(se_access_check_inner(
+            &user,
+            Some(&sd),
+            super::acl::ACCESS_WRITE
+        ));
+        crate::test_false!(se_access_check_inner(
+            &user,
+            Some(&sd),
+            super::acl::ACCESS_DELETE
+        ));
     });
 
     crate::test_case!("default_file_modes_by_extension", {

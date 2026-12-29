@@ -60,12 +60,14 @@ pub(super) fn dispatch(
                         let b = vfs_path.as_bytes().first().copied().unwrap_or(b'C');
                         (b.to_ascii_uppercase() - b'A') as usize
                     };
-                    if let Some(bytes) = crate::security::acl::serialize_security_descriptor(
-                        &crate::security::access::child_descriptor(
-                            parent_descriptor.as_deref(),
-                            &token,
-                        ),
-                    ) {
+                    let descriptor = if parent_descriptor.is_some() {
+                        crate::security::access::child_descriptor(parent_descriptor.as_deref(), &token)
+                    } else {
+                        crate::security::access::descriptor_for_directory_token(&token)
+                    };
+                    if let Some(bytes) =
+                        crate::security::acl::serialize_security_descriptor(&descriptor)
+                    {
                         let _ = crate::globals::with_vfs(|vfs| {
                             vfs.set_security_bytes(drive_idx, node.inode, &bytes)
                         });

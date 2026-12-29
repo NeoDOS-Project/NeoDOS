@@ -102,6 +102,12 @@ language = "en-US"
 "power.plan.powersaver.active" = 1096
 "power.action.failed" = 1097
 
+"module.timezone.name" = 1100
+"module.timezone.desc" = 1101
+"timezone.not.available" = 1102
+"timezone.set.failed" = 1103
+"timezone.footer" = 1104
+
 [strings]
 "neocfg.title" = "NeoCfg - Control Panel"
 "neocfg.exit" = "Exit"
@@ -200,3 +206,8 @@ language = "en-US"
 "power.plan.performance.active" = "High performance (active)"
 "power.plan.powersaver.active" = "Power saver (active)"
 "power.action.failed" = "The power action could not be completed."
+"module.timezone.name" = "Time zone"
+"module.timezone.desc" = "Set the system time zone (IANA tzdata)"
+"timezone.not.available" = "Time zone information is not available."
+"timezone.set.failed" = "The time zone was not applied."
+"timezone.footer" = "Select a time zone; DST is applied automatically"

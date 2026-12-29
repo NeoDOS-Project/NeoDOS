@@ -217,10 +217,10 @@ fn run(raw: &[u8]) -> Result<(), u32> {
                 }
             }
         }
-        None => {
-            // The trust store is revalidated against the trusted clock before
-            // it is handed to TLS. Without a trusted clock the validation
-            // cannot be answered, and the handshake would fail anyway.
+        None if is_https => {
+            // TLS validates the trust bundle against the trusted clock.
+            // Plain HTTP does not need TLS or trust anchors, so the clock
+            // policy is enforced only for HTTPS.
             let now = match libclock::system::trusted_now_unix() {
                 Ok(now) => now,
                 Err(_) => {
@@ -228,9 +228,6 @@ fn run(raw: &[u8]) -> Result<(), u32> {
                     return Err(1);
                 }
             };
-            // D8: the image's bundle. A stale or future-dated one is worth
-            // saying out loud, but it does not change what we trust: the
-            // anchors themselves are what get verified.
             match libnet::http_transport::trust_status() {
                 libnet::http_transport::TrustStatus::Missing => {}
                 libnet::http_transport::TrustStatus::Ok => {}
@@ -250,6 +247,7 @@ fn run(raw: &[u8]) -> Result<(), u32> {
             let roots = libnet::http_transport::system_roots(now);
             (None, roots)
         }
+        None => (None, alloc::vec::Vec::new()),
     };
     if is_https && roots.is_empty() {
         fail("no trust anchors: system bundle missing (see --ca)");

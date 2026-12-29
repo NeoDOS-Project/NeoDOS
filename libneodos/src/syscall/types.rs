@@ -112,6 +112,7 @@ pub struct DateTime {
 
 /// Timezone configuration — matches the kernel's `SysTimeZone` (RAX=44/#357).
 #[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct SysTimeZone {
     pub utc_offset_minutes: i32,
     pub dst_offset_minutes: i32,
@@ -120,6 +121,78 @@ pub struct SysTimeZone {
     pub dst_start_day: u8,
     pub dst_end_month: u8,
     pub dst_end_day: u8,
+}
+
+/// Full timezone state — matches `ObInfoClass::TimeZoneInfo` (84 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SysTimeZoneInfo {
+    pub utc_offset_minutes: i32,
+    pub dst_offset_minutes: i32,
+    pub effective_offset_minutes: i32,
+    pub dst_active: u8,
+    pub valid: u8,
+    pub dst_start_month: u8,
+    pub dst_start_day: u8,
+    pub dst_start_hour: u8,
+    pub dst_end_month: u8,
+    pub dst_end_day: u8,
+    pub dst_end_hour: u8,
+    pub key_name: [u8; 64],
+}
+
+impl Default for SysTimeZoneInfo {
+    fn default() -> Self {
+        SysTimeZoneInfo {
+            utc_offset_minutes: 0,
+            dst_offset_minutes: 0,
+            effective_offset_minutes: 0,
+            dst_active: 0,
+            valid: 0,
+            dst_start_month: 0,
+            dst_start_day: 0,
+            dst_start_hour: 0,
+            dst_end_month: 0,
+            dst_end_day: 0,
+            dst_end_hour: 0,
+            key_name: [0u8; 64],
+        }
+    }
+}
+
+/// Timezone configuration payload — matches `ObSetInfoClass::TimeZone` (84 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SysTimeZoneConfig {
+    pub utc_offset_minutes: i32,
+    pub dst_offset_minutes: i32,
+    pub dst_enabled: u32,
+    pub dst_start_month: u8,
+    pub dst_start_day: u8,
+    pub dst_start_hour: u8,
+    pub dst_end_month: u8,
+    pub dst_end_day: u8,
+    pub dst_end_hour: u8,
+    pub _pad: [u8; 2],
+    pub key_name: [u8; 64],
+}
+
+impl Default for SysTimeZoneConfig {
+    fn default() -> Self {
+        SysTimeZoneConfig {
+            utc_offset_minutes: 0,
+            dst_offset_minutes: 0,
+            dst_enabled: 0,
+            dst_start_month: 0,
+            dst_start_day: 0,
+            dst_start_hour: 0,
+            dst_end_month: 0,
+            dst_end_day: 0,
+            dst_end_hour: 0,
+            _pad: [0; 2],
+            key_name: [0u8; 64],
+        }
+    }
 }
 
 /// MemInfo — matches kernel's extended MemoryStats (NeoMem v0.1).

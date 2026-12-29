@@ -391,41 +391,71 @@ impl Shell {
 
     // ── Command execution ───────────────────
 
+    /// Build a command path under `dir`. `nested` selects the installed
+    /// package layout `<dir>\<cmd>\<cmd>.nxe`; otherwise `<dir>\<cmd>.nxe`.
+    fn command_candidate(&self, dir: &[u8], cmd: &[u8], nested: bool) -> [u8; 260] {
+        let dr = self.get_drive();
+        let mut f = [0u8; 260];
+        let mut p = 0usize;
+        let is_abs = dir.len() >= 2 && dir[1] == b':'
+            && ((dir[0] >= b'A' && dir[0] <= b'Z') || (dir[0] >= b'a' && dir[0] <= b'z'));
+        if is_abs {
+            for &b in dir { if p < 255 { f[p] = b; p += 1; } }
+        } else {
+            f[p] = dr; p += 1; f[p] = b':'; p += 1;
+            for &b in dir { if p < 255 { f[p] = b; p += 1; } }
+        }
+        if p > 0 && f[p - 1] != b'\\' && p < 255 { f[p] = b'\\'; p += 1; }
+        for pass in 0..if nested { 2 } else { 1 } {
+            for &b in cmd {
+                if p < 255 {
+                    f[p] = if b.is_ascii_uppercase() { b + 32 } else { b };
+                    p += 1;
+                }
+            }
+            if pass == 0 && nested {
+                if p < 255 && f[p - 1] != b'\\' { f[p] = b'\\'; p += 1; }
+            }
+        }
+        if p + 4 < 260 { f[p] = b'.'; f[p+1] = b'n'; f[p+2] = b'x'; f[p+3] = b'e'; p += 4; }
+        f
+    }
+
     fn resolve_path(&self, cmd: &[u8]) -> Result<[u8; 260], ()> {
         let pv = self.env_get(b"PATH").unwrap_or(b"\\Programs");
-        let dr = self.get_drive();
         let mut s = 0usize;
         loop {
             while s < pv.len() && pv[s] == b';' { s += 1; }
             if s >= pv.len() { break; }
             let mut e = s; while e < pv.len() && pv[e] != b';' { e += 1; }
             let dir = &pv[s..e];
-            let mut f = [0u8; 260]; let mut p = 0;
-            let is_abs = dir.len() >= 2 && dir[1] == b':'
-                && ((dir[0] >= b'A' && dir[0] <= b'Z') || (dir[0] >= b'a' && dir[0] <= b'z'));
-            if is_abs {
-                for &b in dir { if p < 255 { f[p] = b; p += 1; } }
-            } else {
-                f[p] = dr; p += 1; f[p] = b':'; p += 1;
-                for &b in dir { if p < 255 { f[p] = b; p += 1; } }
+            // Installed app packages live at `<programs>\<cmd>\<cmd>.nxe`
+            // (side-by-side updates); fall back to the flat system binary.
+            for nested in [true, false] {
+                let f = self.command_candidate(dir, cmd, nested);
+                let n = f.iter().position(|&b| b == 0).unwrap_or(f.len());
+                let fs = core::str::from_utf8(&f[..n]).unwrap_or("");
+                let mut ob = [0u8; 512];
+                let obp = to_ob_path(fs, &mut ob);
+                if let Ok(fd) = syscall::sys_ob_open(obp, syscall::ob_access::READ) {
+                    let _ = syscall::sys_close(fd);
+                    return Ok(f);
+                }
             }
-            if p > 0 && f[p-1] != b'\\' && p < 255 { f[p] = b'\\'; p += 1; }
-            for &b in cmd { if p < 255 { f[p] = if b.is_ascii_uppercase() { b + 32 } else { b }; p += 1; } }
-            if p+4 < 260 { f[p]=b'.'; f[p+1]=b'n'; f[p+2]=b'x'; f[p+3]=b'e'; p+=4; }
-            let fs = core::str::from_utf8(&f[..p]).unwrap_or("");
-            let mut ob = [0u8; 512];
-            let obp = to_ob_path(fs, &mut ob);
-            if let Ok(fd) = syscall::sys_ob_open(obp, syscall::ob_access::READ) { let _ = syscall::sys_close(fd); return Ok(f); }
             s = e + 1;
         }
         let mut cwb = [0u8; 256];
         let cwd = match syscall::sys_getcwd(&mut cwb) { Ok(n) if n>2 => &cwb[..n], _ => return Err(()) };
-        let mut f = [0u8; 260]; let mut p = 0;
-        for &b in cwd { if p < 255 { f[p] = b; p += 1; } }
-        if p > 0 && f[p-1] != b'\\' && p < 255 { f[p] = b'\\'; p += 1; }
-        for &b in cmd { if p < 255 { f[p] = if b.is_ascii_uppercase() { b + 32 } else { b }; p += 1; } }
-        if p+4 < 260 { f[p]=b'.'; f[p+1]=b'n'; f[p+2]=b'x'; f[p+3]=b'e'; p+=4; }
-        let fs = core::str::from_utf8(&f[..p]).unwrap_or("");
+        let f = {
+            let mut f = [0u8; 260]; let mut p = 0;
+            for &b in cwd { if p < 255 { f[p] = b; p += 1; } }
+            if p > 0 && f[p-1] != b'\\' && p < 255 { f[p] = b'\\'; p += 1; }
+            for &b in cmd { if p < 255 { f[p] = if b.is_ascii_uppercase() { b + 32 } else { b }; p += 1; } }
+            if p+4 < 260 { f[p]=b'.'; f[p+1]=b'n'; f[p+2]=b'x'; f[p+3]=b'e'; p+=4; }
+            f
+        };
+        let n = f.iter().position(|&b| b == 0).unwrap_or(f.len());
+        let fs = core::str::from_utf8(&f[..n]).unwrap_or("");
         let mut ob = [0u8; 512];
         let obp = to_ob_path(fs, &mut ob);
         if let Ok(fd) = syscall::sys_ob_open(obp, syscall::ob_access::READ) { let _ = syscall::sys_close(fd); return Ok(f); }

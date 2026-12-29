@@ -3,9 +3,23 @@
 version = 4
 
 [[package]]
-name = "libneopkg"
-version = "0.1.0"
+name = "ed25519-compact"
+version = "2.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "635a2c55660028df17abb43c09bcf7b7e04cad40f7cd4c6faf2f5edc8b0b7843"
+
+[[package]]
+name = "libcrypto"
+version = "0.2.0"
 dependencies = [
+ "ed25519-compact",
+]
+
+[[package]]
+name = "libneopkg"
+version = "0.2.0"
+dependencies = [
+ "libcrypto",
  "libnlt",
 ]
 
@@ -15,7 +29,7 @@ version = "0.1.0"
 
 [[package]]
 name = "nxpbuild"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libneopkg",
 ]

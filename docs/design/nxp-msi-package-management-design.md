@@ -1,6 +1,8 @@
 # NXP Packages, MSI Installation and Package Management — Design Document
 
 > **Version:** v0.1-draft
+> **Update:** the NeoDOS deployment bundle extension is `.nxb` (magic `NXB1`);
+> the historical filename keeps `msi` for link stability.
 > **Status:** Design (no implementation). Extends
 > `docs/design/system-configuration-time-network-security-update-design.md`.
 > **Target Release:** v0.59 (Installation & Bootstrap) for foundations; later for
@@ -18,6 +20,22 @@
 
 ---
 
+## Implementation status (update)
+
+The M1 foundations are implemented in userland (`libneopkg`, `neoget`,
+`nxpbuild`, NeoDev packaging): NXP1 v1.1 strict parser with SHA-256 + Ed25519
+signature block, NXI1 repository indexes, NXB1 bundles, Registry package DB
+(`\Registry\Machine\Software\NeoDOS\Security\Packages`), dependency/conflict
+resolution, transactions with backup/recovery, /VERIFY /REPAIR /REMOVE
+/UPGRADE /UPDATE /SEARCH /INFO /FILES /DEPENDS /REPO /TRUST /POLICY and NT-style
+CLI switches. Repositories and indexes are stored in the existing protected
+Registry subtree; no new ObType, syscall or hive is required. `.nxb` bundles are
+applied by `libneopkg`/`neoget`; `nxpkg` in NeoTools delegates to `libneopkg`.
+Remaining limits and the deferred `trust.bundle` (#914) / Ob namespace work are
+listed in `docs/userland/packages.md`.
+
+---
+
 ## 16.1 Repository audit
 
 ### 16.1.1 `.nxp` — package format
@@ -32,14 +50,14 @@
 | Runtime parser/installer | **Absent** | no `libneopkg`, no `neoget`; `nxverify.nxe` only checks the 4-byte magic and prints "CRC OK" **without computing CRC32** |
 | In-image packages | **Absent** | `neodev/src/image.rs` ships individual `.nxe`/`.nxl`, not `.nxp` |
 
-### 16.1.2 `.msi` — installer format
+### 16.1.2 `.nxb` — installer format
 
 | Aspect | State | Evidence |
 | --- | --- | --- |
-| NeoDOS `.msi` installer format | **Absent** | repo-wide grep for `.msi`/installer finds only **Message Signaled Interrupts** (`neodos-kernel/src/interrupts/msi.rs`, `idt`, `nvme`) |
-| Microsoft MSI compatibility | **Not defined anywhere** | no `.msi` binary format code, no Windows Installer semantics |
+| NeoDOS `.nxb` installer format | **Absent** | repo-wide grep for `.nxb`/installer finds only **Message Signaled Interrupts** (`neodos-kernel/src/interrupts/msi.rs`, `idt`, `nvme`) |
+| Microsoft Windows Installer compatibility | **Not defined anywhere** | no `.nxb` binary format code, no Windows Installer semantics |
 | OS installer | **Designed** | #103 `install.nxe`; `roadmap/improvements.md` INSTALL-*; not implemented |
-| Conclusion | `.msi` is a **greenfield proposal**; it must be defined by this design, not assumed | — |
+| Conclusion | `.nxb` is a **greenfield proposal**; it must be defined by this design, not assumed | — |
 
 ### 16.1.3 Deployment, layout, Registry
 
@@ -116,9 +134,9 @@ Deterministic path validation (mandatory):
   size, and nesting depth; refuse decompression bombs (ratio cap).
 - Normalize to a canonical relative path and re-verify after normalization.
 
-### 16.2.2 `.msi` — installation format and experience (recommended: bundle)
+### 16.2.2 `.nxb` — installation format and experience (recommended: bundle)
 
-The NeoDOS `.msi` is **not** Microsoft's MSI and has **no binary compatibility
+The NeoDOS `.nxb` is **not** Microsoft's MSI and has **no binary compatibility
 with it**. Recommended model (option 2, with a scriptable description):
 
 - An **installation bundle / install description** that references or embeds one
@@ -126,20 +144,20 @@ with it**. Recommended model (option 2, with a scriptable description):
 - It carries: a bundle manifest (identity, target, minimum OS), a list of
   embedded/referenced `.nxp` artifacts (with SHA-256 + signature), an install
   order/selection, optional configuration payloads, and a signature.
-- It contains **no installation engine**: `.msi` is applied by the package
+- It contains **no installation engine**: `.nxb` is applied by the package
   manager (`libneopkg`), so there is a single authoritative installer.
 
 Why both formats exist:
 
 - **`.nxp` = unit of software** (one component, published by developers).
-- **`.msi` = unit of deployment** (a product/ISO/vendor bundle that installs a
+- **`.nxb` = unit of deployment** (a product/ISO/vendor bundle that installs a
   set of components and seeds configuration), used by administrators and
   distribution images.
 
 Users/developers choose `.nxp` to install a component; administrators/vendors
-choose `.msi` to deploy a set of components or an offline bundle.
+choose `.nxb` to deploy a set of components or an offline bundle.
 
-Explicit compatibility statement: NeoDOS `.msi` is a **NeoDOS-specific** format.
+Explicit compatibility statement: NeoDOS `.nxb` is a **NeoDOS-specific** format.
 It MUST NOT be advertised as compatible with Microsoft Windows Installer.
 
 ---
@@ -178,8 +196,8 @@ future svc ───┘         │
 | Disk-space checks | `libneopkg` | pre-plan |
 | Offline install | `libneopkg` (`file://`) | no repo needed |
 | Repositories | `libneopkg` + `libhttp`/`libtls` | later |
-| CLI/frontend | `neoget` | `.nxp`; `.msi` via bundle subcommand |
-| Interactive OS install | `install.nxe` (#103) | distinct from `.msi` app bundles |
+| CLI/frontend | `neoget` | `.nxp`; `.nxb` via bundle subcommand |
+| Interactive OS install | `install.nxe` (#103) | distinct from `.nxb` app bundles |
 
 **Ob integration caveat (#411):** `package-manager-arch.md` proposes
 `ObType::Package=19/Repository=20/Transaction=21`, but the kernel already assigns
@@ -274,7 +292,7 @@ file ownership, or rollback logic.
 
 ### 16.7.1 Comparison
 
-| Dimension | `.nxp` (package) | `.msi` (installation bundle) |
+| Dimension | `.nxp` (package) | `.nxb` (installation bundle) |
 | --- | --- | --- |
 | Purpose | Unit of software (one component) | Unit of deployment (a set of components + config) |
 | Container structure | `NXP1` header + TLV manifest + file table + string pool + data + optional signature + footer | Bundle manifest (TLV/TOML) + embedded/referenced `.nxp` artifacts + install plan |
@@ -306,7 +324,7 @@ Before committing to the NXP TLV container, compare with existing formats:
 | Decision | Now or later |
 | --- | --- |
 | Keep NXP container, complete manifest tags + signature block | **Now** |
-| `.msi` = NeoDOS bundle referencing/embedding `.nxp`; not Microsoft MSI | **Now** |
+| `.nxb` = NeoDOS bundle referencing/embedding `.nxp`; not Microsoft Windows Installer | **Now** |
 | SHA-256 (not CRC32) for authenticity | **Now** |
 | Path-validation rules and limits | **Now** |
 | Scripts disabled by default; never elevated | **Now** |
@@ -314,7 +332,7 @@ Before committing to the NXP TLV container, compare with existing formats:
 | Compression (zstd) | Later (flag reserved) |
 | Repository protocol (`.nxi`) | Later |
 | SAT resolver, deltas, sandboxing | Later |
-| Exact `.msi` binary layout | Later (after `.nxp` contract frozen) |
+| Exact `.nxb` binary layout | Later (after `.nxp` contract frozen) |
 
 ---
 
@@ -335,7 +353,7 @@ Deterministic local fixtures + fault injection; no live remote repository.
 | Failed upgrade/uninstall | rollback restores previous files + Registry |
 | Concurrency | second transaction rejected while one is active |
 | Format compatibility | old-format packages rejected/accepted per policy |
-| `.msi` bundle | apply bundle → components installed via engine; unsigned bundle rejected |
+| `.nxb` bundle | apply bundle → components installed via engine; unsigned bundle rejected |
 
 Integration: offline `file://` install of a fixture `.nxp`; `neoget verify`
 detects a tampered installed file.
@@ -357,7 +375,7 @@ Candidate milestones (not mandatory ordering), with prerequisites:
    `FileReplace`; recovery records.
 5. **Installed inventory + uninstall** — Registry DB, file ownership, uninstall.
 6. **Dependency resolution + upgrades** — constraints, conflicts, anti-rollback.
-7. **`.msi` bundles** — define and implement after the `.nxp` and engine
+7. **`.nxb` bundles** — define and implement after the `.nxp` and engine
    contracts are frozen.
 8. **Repositories + `neoupdate`** — only after trust and recovery are satisfied;
    `neoupdate` delegates to `libneopkg`.
@@ -365,13 +383,13 @@ Candidate milestones (not mandatory ordering), with prerequisites:
 Master-design updates (applied in the master doc):
 
 - **Dependency graph edges:** `libneopkg → libcrypto, Registry, VFS`; `neoget →
-  libneopkg`; `neoupdate → libneopkg`; `.msi → libneopkg`; `libneopkg → libhttp/
+  libneopkg`; `neoupdate → libneopkg`; `.nxb → libneopkg`; `libneopkg → libhttp/
   libtls` (repositories, later).
 - **Test strategy:** add the package/fixture/fault-injection layer above.
 - **Risks:** custom-format maintenance; CRC32-as-security; path traversal;
   no atomicity; unsigned local packages; ObType collision.
-- **Decision log:** NXP retained and completed; `.msi` = NeoDOS bundle (not
-  Microsoft MSI); SHA-256 for authenticity; scripts disabled by default;
+- **Decision log:** NXP retained and completed; `.nxb` = NeoDOS bundle (not
+  Microsoft Windows Installer); SHA-256 for authenticity; scripts disabled by default;
   single installer engine.
 - **Proposed backlog:** see below.
 
@@ -385,7 +403,7 @@ Master-design updates (applied in the master doc):
 | --- | --- | --- |
 | #411 | [PKG] Package manager (libneopkg / neoget) — design exists, 0% implemented, ABI collision | Primary tracking issue; needs the ObType reconciliation |
 | #105 | INSTALL-PACKAGES: Despliegue de paquetes base | Base package deployment |
-| #103 | INSTALL-NXE: install.nxe | OS installer (distinct from `.msi` app bundles) |
+| #103 | INSTALL-NXE: install.nxe | OS installer (distinct from `.nxb` app bundles) |
 | #100 | TOOL-NXE: NXE tools completion | `nxpkg`/`nxverify` completion |
 | #147 | NXPKG: nxpkg tool | Closed (host tool) |
 | #149 | LIB-RES: libneodos Resource API | Closed |
@@ -402,7 +420,7 @@ Master-design updates (applied in the master doc):
 | PKG-4 | `[PKG] Registry package DB + file ownership + uninstall` | Inventory |
 | PKG-5 | `[PKG] Safe local/offline install transaction` | Depends on FileSync/FileReplace |
 | PKG-6 | `[PKG] Dependency resolver + conflicts + anti-rollback` | Upgrades |
-| PKG-7 | `[MSI] Define NeoDOS .msi bundle format (not Microsoft MSI)` | Greenfield |
+| PKG-7 | `[MSI] Define NeoDOS .nxb bundle format (not Microsoft Windows Installer)` | Greenfield |
 | PKG-8 | `[PKG] neoupdate delegates to libneopkg` | Single installer engine |
 | PKG-9 | `[PKG] Reconcile package ObType numbering (#411)` | ABI |
 | PKG-10 | `[TOOL] nxverify computes real CRC32/SHA-256` | Fix cosmetic verification |

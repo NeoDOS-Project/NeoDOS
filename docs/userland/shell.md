@@ -9,7 +9,7 @@ Ring 3 binary `neoshell.nxe` in `userbin/neoshell/`. Spawned by NeoInit (PID 1) 
 Two dispatch paths:
 
 - **Built-in commands**: CWD, SET, EXIT, CALL. Handled internally by neoshell without spawning a child process.
-- **PATH dispatch**: All other command names scanned against PATH directories. PATH is semicolon-delimited (`;`), read from Registry at startup. Default PATH:
+- **PATH dispatch**: All other command names scanned against PATH directories. PATH is semicolon-delimited (`;`), read from Registry at startup. For each PATH directory the shell checks the installed package layout `<dir>\\<cmd>\\<cmd>.nxe` before `<dir>\\<cmd>.nxe`, so an installed `.nxp` app (e.g. `datetime`) overrides the image copy without rebuilding the image. Default PATH:
 
   ```text
   \Programs;\System\Tools
@@ -151,7 +151,7 @@ RAM-only, así que los cambios desaparecen al reiniciar.
 | POWERCFG | `ob_query_info(PowerPlanInfo=54)` / `ob_set_info(PowerSetPlan=41, PowerSetPolicy=42)` — plans persisted under `SYSTEM\\Power` |
 | VER | `ob_open(\Global\Info\Version)` → `ob_query_info` → print version string |
 | VOL `<drive>` | `ob_query_info(VolumeLabel)` on volume object |
-| DATE | `ob_query_info(LocalDateTime)` → formatted local print; `/U` uses `DateTime` (UTC). `datetime /S <date> <time>` (or `date`/`time /S`) sets the authoritative UTC clock via `ob_set_info(DateTime)`; admin-only, formats `DD/MM/YY HH:MM[:SS]`. Local timezone/DST is configured in `Control\TimeZoneInformation` (see registry doc) |
+| DATE | `ob_query_info(LocalDateTime)` → formatted local print; `/U` uses `DateTime` (UTC). `datetime /S <date> <time>` (or `date`/`time /S`) sets the authoritative UTC clock via `ob_set_info(DateTime)`; admin-only, formats `DD/MM/YY HH:MM[:SS]`. Local time zone/DST uses `Control\TimeZoneInformation` + `libtimezone` (TZif under `C:\NeoDOS\System\Zoneinfo`); `datetime /TZ:<iana>` sets it (admin), `/TZ` shows it, `/ZONES` lists zones. `ntpd` (service, or `ntpd /ONCE`) updates UTC from Internet NTP servers |
 | TIME | Same as DATE |
 | NEOMEM | `ob_open(\Global\Info\Memory)` → `ob_query_info` → print memory stats |
 | DRIVES | `ob_open(\Global\Info\Drives)` → `ob_query_info` → list mounted drives |

@@ -199,19 +199,24 @@ pub fn ensure_boot_defaults() {
     let tz = crate::cm::cm_open_key(ctrl, "TimeZoneInformation")
         .or_else(|_| crate::cm::cm_create_key(ctrl, "TimeZoneInformation"));
     if let Ok(tz) = tz {
-        let defaults: [(&str, i32); 7] = [
+        let defaults: [(&str, i32); 9] = [
             ("UtcOffsetMinutes", 0),
             ("DaylightOffsetMinutes", 0),
             ("DaylightEnabled", 0),
             ("DaylightStartMonth", 3),
             ("DaylightStartDay", 1),
+            ("DaylightStartHour", 2),
             ("DaylightEndMonth", 10),
             ("DaylightEndDay", 1),
+            ("DaylightEndHour", 3),
         ];
         for (name, value) in defaults {
             if crate::cm::cm_query_value(tz, name).is_err() {
                 let _ = crate::cm::cm_set_value(tz, name, hive::REG_DWORD, &value.to_le_bytes());
             }
+        }
+        if crate::cm::cm_query_value(tz, "TimeZoneKeyName").is_err() {
+            let _ = crate::cm::cm_set_value(tz, "TimeZoneKeyName", hive::REG_SZ, b"");
         }
     }
 
