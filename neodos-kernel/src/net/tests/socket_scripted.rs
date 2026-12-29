@@ -503,4 +503,65 @@ pub fn register() {
         nic_unregister(nic_id);
     });
 
+    test_case!("net_tcp_retransmit_uses_post_ack_sequence_and_bytes", {
+        let our_mac = MacAddr::new([0x02, 0, 0, 0, 0x3a, 1]);
+        let peer_mac = MacAddr::new([0x02, 0, 0, 0, 0x3a, 2]);
+        let our_ip = Ipv4Addr::new([10, 7, 9, 1]);
+        let peer_ip = Ipv4Addr::new([10, 7, 9, 2]);
+        let (nic_id, sent, rx) = register_scripted_nic(
+            our_mac, our_ip, peer_ip, peer_mac,
+        );
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tid = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tid);
+        let local = SocketAddrV4::new(our_ip, 48840);
+        let remote = SocketAddrV4::new(peer_ip, 58840);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid).unwrap();
+            s.direction = SocketDirection::Connected;
+            s.local = local;
+            s.remote = remote;
+        }
+        test_true!(crate::net::socket::socket_set_nic(sid, nic_id));
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.state = TcpState::Established;
+            c.local = local;
+            c.remote = remote;
+            c.send_base = 100;
+            c.send_seq = 104;
+            c.recv_seq = 500;
+            c.window = 65535;
+            c.send_buf.extend(b"ABCD".iter().copied());
+        }
+        // Partial ACK drains 'AB', leaving 'CD' in flight at base 102.
+        rx.lock().push(tcp_frame(
+            peer_mac, our_mac, peer_ip.0, our_ip.0,
+            remote.port, local.port, 500, 102, TCP_FLAG_ACK, 65535, &[],
+        ));
+        super::super::network_poll_all();
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            test_eq!(c.send_base, 102);
+            test_true!(c.send_buf == b"CD".as_slice());
+            c.last_tx_tsc = 0;
+            c.retries = 0;
+        }
+        let before = sent.lock().len();
+        tcp_tick();
+        let frames = sent.lock();
+        test_true!(frames.len() > before);
+        let retrans = &frames[before];
+        test_true!(retrans.len() >= 56);
+        test_eq!(&retrans[38..42], &102u32.to_be_bytes());
+        test_eq!(&retrans[54..56], b"CD");
+        drop(frames);
+        tcp_free_connection(tid);
+        socket_free(sid);
+        nic_unregister(nic_id);
+    });
+
 }

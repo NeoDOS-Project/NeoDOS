@@ -714,6 +714,8 @@ pub fn register() {
         test_true!(TCP.lock().get_connection(tid).unwrap().send_buf.is_empty());
         test_true!(crate::net::tcp::tcp_failed(tid));
         test_eq!(tcp_recv(tid, &mut [0u8; 4]), Err(()));
+        test_true!(crate::net::socket::socket_failed(sid));
+        test_true!(socket_recv(sid, &mut [0u8; 4]).is_err());
         socket_free(sid);
         test_eq!(tcp_get_state(tid), None);
     });

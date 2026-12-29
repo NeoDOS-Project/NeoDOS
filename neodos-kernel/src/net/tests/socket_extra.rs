@@ -8,7 +8,8 @@ use super::super::types::{
 };
 use super::super::socket::{
     SOCKET_MANAGER, listener_has_pending, socket_accept_take, socket_alloc,
-    socket_bind, socket_connect, socket_free, socket_listen, socket_set_tcp_conn,
+    socket_bind, socket_connect, socket_free, socket_listen, socket_recv,
+    socket_set_tcp_conn,
 };
 use super::super::tcp::{
     TCP, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN, build_tcp_segment,
@@ -284,6 +285,8 @@ pub fn register() {
         loopback_pump();
         test_eq!(tcp_get_state(cli_tid), Some(TcpState::FinWait2));
         test_eq!(tcp_get_state(srv_tid), Some(TcpState::CloseWait));
+        // No data yet: SocketRecv reports would-block.
+        test_true!(socket_recv(cli_sid, &mut [0u8; 4]).is_err());
         test_eq!(tcp_send(srv_tid, b"after-fin"), Ok(9));
         let mut got_after_fin = false;
         for _ in 0..16 {
@@ -314,6 +317,9 @@ pub fn register() {
         }
         test_eq!(tcp_get_state(cli_tid), Some(TcpState::Closed));
         test_eq!(tcp_get_state(srv_tid), Some(TcpState::Closed));
+        // Graceful close remains EOF (not a failure/would-block) through the
+        // public socket API.
+        test_eq!(socket_recv(cli_sid, &mut [0u8; 4]), Ok(0));
         socket_free(cli_sid);
         socket_free(srv_sid);
         test_eq!(tcp_get_state(cli_tid), None);
@@ -383,6 +389,59 @@ pub fn register() {
         socket_free(cli_sock);
         socket_free(srv_conn);
         socket_free(srv_sock);
+        loopback_pump();
+    });
+
+    test_case!("tcp_closewait_backlog_dedups_syn_until_accepted", {
+        let listener = socket_alloc(SocketType::Tcp).unwrap();
+        let ltcp = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(listener, ltcp);
+        let local = SocketAddrV4::new(Ipv4Addr::new([10, 0, 89, 2]), 48220);
+        test_true!(socket_bind(listener, local));
+        test_true!(socket_listen(listener));
+        let peer = SocketAddrV4::new(Ipv4Addr::new([10, 0, 89, 1]), 59220);
+        let syn = build_tcp_segment(
+            peer.ip.0, local.ip.0, peer.port, local.port,
+            500, 0, TCP_FLAG_SYN, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(peer.ip, local.ip, &syn);
+        let child = SOCKET_MANAGER.lock().get_socket(listener)
+            .unwrap().accept_backlog[0];
+        let child_tcp = SOCKET_MANAGER.lock().get_socket(child)
+            .unwrap().tcp_conn_id.unwrap();
+        let server_seq = TCP.lock().get_connection(child_tcp).unwrap().send_seq;
+        // Complete handshake, then peer FIN before accept -> CloseWait child.
+        let ack = build_tcp_segment(
+            peer.ip.0, local.ip.0, peer.port, local.port,
+            501, server_seq, TCP_FLAG_ACK, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(peer.ip, local.ip, &ack);
+        let fin = build_tcp_segment(
+            peer.ip.0, local.ip.0, peer.port, local.port,
+            501, server_seq, TCP_FLAG_FIN, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(peer.ip, local.ip, &fin);
+        test_eq!(tcp_get_state(child_tcp), Some(TcpState::CloseWait));
+        // Retransmitted SYN while child still waits in backlog is absorbed.
+        crate::net::socket::tcp_dispatch(peer.ip, local.ip, &syn);
+        {
+            let mgr = SOCKET_MANAGER.lock();
+            let l = mgr.get_socket(listener).unwrap();
+            test_eq!(l.accept_backlog.len(), 1);
+            test_eq!(l.accept_backlog[0], child);
+        }
+        // After accept removes the child, a fresh SYN reusing the 4-tuple is a
+        // new connection and gets its own child.
+        test_eq!(socket_accept_take(listener), Some(child));
+        crate::net::socket::tcp_dispatch(peer.ip, local.ip, &syn);
+        {
+            let mgr = SOCKET_MANAGER.lock();
+            let l = mgr.get_socket(listener).unwrap();
+            test_eq!(l.accept_backlog.len(), 1);
+            test_true!(l.accept_backlog[0] != child);
+        }
+        socket_free(listener);
+        socket_free(child);
         loopback_pump();
     });
 

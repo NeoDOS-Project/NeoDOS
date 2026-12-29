@@ -688,6 +688,15 @@ pub fn socket_recv(id: u32, buf: &mut [u8]) -> Result<usize, ()> {
     Ok(available)
 }
 
+/// True when the socket's TCP connection failed permanently (retry
+/// exhaustion), so SocketRecv can report I/O error instead of would-block.
+pub fn socket_failed(id: u32) -> bool {
+    let tcp_id = SOCKET_MANAGER.lock()
+        .get_socket(id)
+        .and_then(|s| s.tcp_conn_id);
+    tcp_id.is_some_and(crate::net::tcp::tcp_failed)
+}
+
 pub fn socket_close(id: u32) {
     // Snapshot under lock, then act unlocked: tcp_close() may transmit a
     // FIN, whose send path must never run under SOCKET_MANAGER (#486).
@@ -799,6 +808,9 @@ pub fn socket_accept_incoming(
             return false;
         }
         // Reject/absorb duplicate 4-tuples before allocating a child.
+        let listener_backlog = mgr.get_socket(listener_id)
+            .map(|l| l.accept_backlog.clone())
+            .unwrap_or_default();
         let mut duplicate_seen = false;
         let mut duplicate_resend = None;
         for slot in mgr.sockets.iter() {
@@ -831,6 +843,13 @@ pub fn socket_accept_incoming(
                         s.nic_id.or(listener_nic),
                     ));
                 }
+                crate::net::types::TcpState::CloseWait
+                    if listener_backlog.contains(&s.id) =>
+                {
+                    // Half-closed child still waiting in accept backlog: a
+                    // retransmitted SYN is duplicate, not a new connection.
+                    duplicate_seen = true;
+                }
                 crate::net::types::TcpState::Established
                 | crate::net::types::TcpState::FinWait1
                 | crate::net::types::TcpState::FinWait2
@@ -838,8 +857,8 @@ pub fn socket_accept_incoming(
                 | crate::net::types::TcpState::LastAck => {
                     duplicate_seen = true;
                 }
-                // Closed/CloseWait/SynSent entries must not swallow a fresh
-                // SYN from a peer reusing the same source port.
+                // Closed/CloseWait(accepted)/SynSent entries must not swallow
+                // a fresh SYN from a peer reusing the same source port.
                 _ => {}
             }
             if duplicate_seen {

@@ -1003,7 +1003,7 @@ pub fn tcp_tick() {
         // Bound interface for this connection (#317).
         let nic = tcp_nic_for(job.id);
         if job.state == TcpState::TimeWait {
-            let _ = close_dead_if_unchanged(job.id, job.state, job.last_tx, job.retries);
+            let _ = close_quiet_if_unchanged(job.id, job.state, job.last_tx, job.retries);
             continue;
         }
         // SYN (re)transmit while unanswered.
@@ -1107,10 +1107,7 @@ pub fn tcp_tick() {
                 let _ = close_dead_if_unchanged(job.id, job.state, job.last_tx, job.retries);
                 continue;
             }
-            retransmit_oldest(
-                job.id, job.local, job.remote, job.base, job.next,
-                job.rack, job.rused, job.state, job.retries, now,
-            );
+            retransmit_oldest(job.id, job.retries, now);
         }
         // Pending ACK / window update: keep retrying until it is on the wire.
         // Losing it silently stalled bulk downloads (#721).
@@ -1279,6 +1276,7 @@ fn touch_tx(id: u32, now: u64, retries: u32) {
 fn mark_dead(
     id: u32,
     expected: Option<(TcpState, u64, u32)>,
+    failed: bool,
 ) -> bool {
     let mut tcp = TCP.lock();
     let Some(conn) = tcp.get_connection_mut(id) else { return false; };
@@ -1290,7 +1288,7 @@ fn mark_dead(
     // Retry exhaustion discards the dead stream; clear buffered data and align
     // sequence state so an orphan can be released/reaped.
     conn.state = TcpState::Closed;
-    conn.failed = true;
+    conn.failed = failed;
     conn.send_buf.clear();
     conn.send_base = conn.send_seq;
     conn.fin_pending = false;
@@ -1299,7 +1297,17 @@ fn mark_dead(
 }
 
 fn close_dead_if_unchanged(id: u32, state: TcpState, last_tx: u64, retries: u32) -> bool {
-    let marked = mark_dead(id, Some((state, last_tx, retries)));
+    let marked = mark_dead(id, Some((state, last_tx, retries)), true);
+    if marked {
+        close_dead_cleanup(id);
+    }
+    marked
+}
+
+/// Finish a gracefully completed TIME_WAIT connection without marking it as
+/// failed, so readers still observe clean EOF.
+fn close_quiet_if_unchanged(id: u32, state: TcpState, last_tx: u64, retries: u32) -> bool {
+    let marked = mark_dead(id, Some((state, last_tx, retries)), false);
     if marked {
         close_dead_cleanup(id);
     }
@@ -1354,69 +1362,68 @@ fn close_dead_cleanup(id: u32) {
 }
 
 /// Retransmit the oldest unacked span (payload tail and/or FIN).
-#[allow(clippy::too_many_arguments)]
-fn retransmit_oldest(
-    id: u32,
-    local: SocketAddrV4,
-    remote: SocketAddrV4,
-    base: u32,
-    next: u32,
-    rack: u32,
-    rused: usize,
-    state: TcpState,
-    retries: u32,
-    now: u64,
-) {
-    let span = next.wrapping_sub(base) as usize;
-    if span == 0 {
-        return;
+/// Reads sequence numbers and payload under one TCP lock so a concurrent
+/// partial ACK cannot leave new bytes paired with a stale sequence number.
+fn retransmit_oldest(id: u32, retries: u32, now: u64) {
+    struct Snap {
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        base: u32,
+        next: u32,
+        rack: u32,
+        rused: usize,
+        state: TcpState,
+        payload: Vec<u8>,
     }
-    let n = span.min(TCP_MSS);
-    let payload: Vec<u8> = {
+    let snap = {
         let tcp = TCP.lock();
-        match tcp.get_connection(id) {
-            Some(conn) => {
-                let take = n.min(conn.send_buf.len());
-                let (a, b) = conn.send_buf.as_slices();
-                let mut v = Vec::with_capacity(take);
-                v.extend_from_slice(&a[..take.min(a.len())]);
-                if v.len() < take {
-                    v.extend_from_slice(&b[..take - v.len()]);
-                }
-                v
-            }
-            None => return,
+        let Some(conn) = tcp.get_connection(id) else { return; };
+        let span = conn.send_seq.wrapping_sub(conn.send_base) as usize;
+        if span == 0 {
+            return;
+        }
+        let n = span.min(TCP_MSS).min(conn.send_buf.len());
+        let payload: Vec<u8> = conn.send_buf.iter().take(n).copied().collect();
+        Snap {
+            local: conn.local,
+            remote: conn.remote,
+            base: conn.send_base,
+            next: conn.send_seq,
+            rack: conn.recv_seq,
+            rused: conn.recv_buf.len(),
+            state: conn.state,
+            payload,
         }
     };
     // A FIN was transmitted iff we left a pre-FIN state; it occupies
     // [next - 1, next). CloseWait has not sent our FIN yet (only the peer's),
     // so retransmitting its data must never add FIN.
     let fin_here = !matches!(
-        state,
+        snap.state,
         TcpState::Established
             | TcpState::CloseWait
             | TcpState::SynSent
             | TcpState::SynReceived
             | TcpState::Listen
             | TcpState::Closed
-    ) && base.wrapping_add(n as u32) == next;
+    ) && snap.base.wrapping_add(snap.payload.len() as u32) == snap.next;
     let mut flags = TCP_FLAG_ACK;
-    if !payload.is_empty() {
+    if !snap.payload.is_empty() {
         flags |= TCP_FLAG_PSH;
     }
     if fin_here {
         flags |= TCP_FLAG_FIN;
     }
-    if payload.is_empty() && !fin_here {
+    if snap.payload.is_empty() && !fin_here {
         return;
     }
     let nic = tcp_nic_for(id);
-    let src_ip = resolve_src_ip(remote.ip, local.ip, nic);
+    let src_ip = resolve_src_ip(snap.remote.ip, snap.local.ip, nic);
     if src_ip.is_unspecified() {
         touch_tx(id, now, retries + 1);
         return;
     }
-    let dst_mac = match tcp_mac_for(remote.ip, nic) {
+    let dst_mac = match tcp_mac_for(snap.remote.ip, nic) {
         Some(m) => m,
         None => {
             touch_tx(id, now, retries + 1);
@@ -1424,10 +1431,10 @@ fn retransmit_oldest(
         }
     };
     let _ = send_tcp_segment(
-        dst_mac, src_ip.0, remote.ip.0,
-        local.port, remote.port, base, rack,
-        flags, adv_window(rused),
-        &payload, nic,
+        dst_mac, src_ip.0, snap.remote.ip.0,
+        snap.local.port, snap.remote.port, snap.base, snap.rack,
+        flags, adv_window(snap.rused),
+        &snap.payload, nic,
     );
     touch_tx(id, now, retries + 1);
 }

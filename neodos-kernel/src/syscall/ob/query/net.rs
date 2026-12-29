@@ -155,6 +155,9 @@ pub(super) fn dispatch(
                     }
                     n as u64
                 }
+                Err(_) if crate::net::socket::socket_failed(socket_id) => {
+                    err_to_u64(SyscallError::Io)
+                }
                 Err(_) => err_to_u64(SyscallError::Again),
             }
         }
