@@ -589,6 +589,11 @@ pub fn init(boot_info: &crate::BootInfo) {
         panic!("memory: firmware memory map exceeds clean-segment capacity");
     }
     normalize_clean_segments(&mut clean_segments, &mut clean_count);
+    // Recount usable frames after merging raw descriptors so duplicate or
+    // overlapping firmware entries cannot inflate memory statistics.
+    usable_frames = clean_segments[..clean_count].iter()
+        .map(|&(s, e)| (e - s) / PAGE_SIZE)
+        .sum();
 
     let fb_reserved = if boot_info.fb_info.is_valid() {
         let base = boot_info.fb_info.base_address;
