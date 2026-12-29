@@ -262,14 +262,20 @@ impl TcpControlBlock {
     }
 
     pub fn allocate_ephemeral_port(&mut self) -> u16 {
-        // Seed the sequence from the CSPRNG on first use, then advance so
-        // consecutive allocations in the same stack do not collide.
+        // Seed the sequence from the CSPRNG on first use, then advance and
+        // skip ports already held by a live TCB (listeners, handshakes or
+        // established connections) so a random start never self-collides.
         if self.next_ephemeral_port < 49152 {
             self.next_ephemeral_port = tcp_random_port();
         }
-        let port = self.next_ephemeral_port;
-        self.next_ephemeral_port = if port == 65535 { 49152 } else { port + 1 };
-        port
+        for _ in 0..16384u32 {
+            let port = self.next_ephemeral_port;
+            self.next_ephemeral_port = if port == 65535 { 49152 } else { port + 1 };
+            if !self.connections.iter().flatten().any(|c| c.local.port == port) {
+                return port;
+            }
+        }
+        self.next_ephemeral_port
     }
 
     pub fn next_ip_id(&mut self) -> u16 {

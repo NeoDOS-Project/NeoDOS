@@ -62,6 +62,26 @@ pub fn register_session_tests() {
         test_false!(mgr.allows_token(&token));
     });
 
+    test_case!("session_destroy_active_revokes_token", {
+        let mut mgr = SessionManager::new();
+        let id = mgr.register(None, 905, 0, 0).unwrap();
+        let entry = {
+            let db = SAM_DB.lock();
+            db.find_by_username("Administrator").unwrap().clone()
+        };
+        let token = mgr.bind(id, &entry).unwrap();
+        test_true!(mgr.allows_token(&token));
+        // Destroying an ACTIVE session (without logoff) must revoke its token
+        // and free the slot, not rely on a previous logoff generation bump.
+        test_true!(mgr.remove_by_ob(905));
+        test_false!(mgr.allows_token(&token));
+        test_true!(mgr.get(id).is_none());
+        let id2 = mgr.register(Some(id), 906, 0, 0).unwrap();
+        test_eq!(id2, id);
+        test_false!(mgr.allows_token(&token));
+        mgr.remove_by_ob(906);
+    });
+
     test_case!("session_logon_authenticates_sam", {
         let id = crate::security::SESSIONS
             .lock()
