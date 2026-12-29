@@ -469,9 +469,10 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
             // TCP socket without a connection object cannot handshake.
             return false;
         };
-        // Refuse connect on an already-active/established TCB or a concurrent
-        // connect claim before touching the socket fields.
-        if socket.connect_in_progress
+        // Refuse connect on an already-active/established TCB, a closed
+        // socket, or a concurrent connect claim before touching socket fields.
+        if socket.direction == SocketDirection::Closed
+            || socket.connect_in_progress
             || crate::net::tcp::tcp_get_state(tcp_id)
                 != Some(crate::net::types::TcpState::Closed)
         {
@@ -518,13 +519,17 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
     let published = {
         let mut mgr = SOCKET_MANAGER.lock();
         if let Some(s) = mgr.get_socket_mut(id) {
-            if s.remote == remote {
+            // socket_close() marks direction Closed without destroying the
+            // socket; never publish/resurrect a concurrently closed socket.
+            let live = s.direction == SocketDirection::Connecting
+                || (s.direction == SocketDirection::Connected && s.remote == remote);
+            if live && s.remote == remote {
                 if let Some(local) = final_local {
                     s.local = local;
                 }
             }
             s.connect_in_progress = false;
-            true
+            live
         } else {
             false
         }

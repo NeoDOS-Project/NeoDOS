@@ -1249,20 +1249,23 @@ fn retransmit_oldest(
     let nic = tcp_nic_for(id);
     let src_ip = resolve_src_ip(remote.ip, local.ip, nic);
     if src_ip.is_unspecified() {
+        touch_tx(id, now, retries + 1);
         return;
     }
     let dst_mac = match tcp_mac_for(remote.ip, nic) {
         Some(m) => m,
-        None => return,
+        None => {
+            touch_tx(id, now, retries + 1);
+            return;
+        }
     };
-    if send_tcp_segment(
+    let _ = send_tcp_segment(
         dst_mac, src_ip.0, remote.ip.0,
         local.port, remote.port, base, rack,
         flags, adv_window(rused),
         &payload, nic,
-    ) {
-        touch_tx(id, now, retries + 1);
-    }
+    );
+    touch_tx(id, now, retries + 1);
 }
 
 #[repr(C, packed)]
