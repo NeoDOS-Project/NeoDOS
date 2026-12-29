@@ -402,11 +402,28 @@ pub fn socket_bind(id: u32, local: SocketAddrV4) -> bool {
     } else {
         // Explicit bind rejects only the same protocol + exact local IP/port
         // (wildcard listeners and distinct specific addresses may coexist).
-        if mgr.sockets.iter().flatten().any(|s| {
-            s.id != id && !s.destroyed && s.socket_type == self_type
-                && s.local.port == local.port && s.local.ip == local.ip
-        }) || (self_type == SocketType::Tcp
-            && crate::net::tcp::tcp_local_in_use_except(local, self_tcp))
+        let socket_conflict = mgr.sockets.iter().flatten().any(|s| {
+            if s.id == id || s.destroyed || s.socket_type != self_type
+                || s.local.port != local.port
+            {
+                return false;
+            }
+            if s.local.ip == local.ip {
+                return true;
+            }
+            if self_type == SocketType::Tcp {
+                // A wildcard TCP endpoint that is no longer a listener (e.g.
+                // connecting with an ephemeral wildcard local address) cannot
+                // coexist with a specific bind on the same port.
+                (s.local.ip.is_unspecified() && s.direction != SocketDirection::Listening)
+                    || (local.ip.is_unspecified() && s.direction != SocketDirection::Listening)
+            } else {
+                false
+            }
+        });
+        if socket_conflict
+            || (self_type == SocketType::Tcp
+                && crate::net::tcp::tcp_local_in_use_except(local, self_tcp))
         {
             return false;
         }
