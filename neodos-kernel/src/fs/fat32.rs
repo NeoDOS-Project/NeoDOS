@@ -114,7 +114,7 @@ impl Fat32Driver {
         self.meta_cache[inode as usize % META_CACHE_LEN] = Some((inode, mode, size));
     }
 
-    fn cached_meta(&self, inode: u32) -> Option<(u16, u32)> {
+    pub(crate) fn cached_meta(&self, inode: u32) -> Option<(u16, u32)> {
         if inode == 0 {
             return None;
         }
@@ -145,7 +145,7 @@ impl Fat32Driver {
         if inode == 0 { self.boot_sector.root_cluster } else { inode }
     }
 
-    fn read_sectors(&self, lba: u32, count: u32, buf: &mut [u8]) -> Result<(), Fat32Error> {
+    pub(crate) fn read_sectors(&self, lba: u32, count: u32, buf: &mut [u8]) -> Result<(), Fat32Error> {
         self.io_stack.read_sectors(lba as u64, count as u64, buf).map_err(|_| Fat32Error::NotFound)
     }
 
@@ -558,25 +558,7 @@ impl From<Fat32Error> for VfsError {
 
 impl FileSystem for Fat32Driver {
     fn read(&self, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
-        crate::serial_println!("[FAT32_READ] alloc {} bytes", buf.len() + offset as usize);
-        let mut temp_buf = alloc::vec![0u8; buf.len() + offset as usize];
-        crate::serial_println!("[FAT32_READ] alloc OK, read_file_by_cluster inode={}", inode);
-        let mut read = self.read_file_by_cluster(inode, &mut temp_buf)?;
-        // The cluster chain is rounded up to whole clusters; never report or
-        // copy the padding beyond the directory entry's size (#974).
-        if let Some((_, size)) = self.cached_meta(inode) {
-            read = read.min(size as usize);
-        }
-
-        if offset as usize >= read {
-            return Ok(0);
-        }
-
-        let available = read - offset as usize;
-        let to_copy = available.min(buf.len());
-        buf[..to_copy].copy_from_slice(&temp_buf[offset as usize..offset as usize + to_copy]);
-
-        Ok(to_copy)
+        crate::fs::fat32_write::read_existing(self, inode, offset, buf)
     }
 
     fn write(&mut self, inode: u32, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {

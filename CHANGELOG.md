@@ -73,7 +73,18 @@
   for the ~5.5 MiB stripped kernel package. NeoDev strips DWARF from the image
   `kernel.elf` (~49 MB -> 5.5 MB) and builds both slots plus `slot.cfg`.
   Bootloader self-update and full ESP `neodos.fs` replacement remain explicit
-  out-of-scope items.
+  out-of-scope items. Validation fixes: NXP payload verification hashes
+  incrementally instead of copying the whole package (avoiding a second 8 MiB
+  heap block), TCP receive windows grow to 64 KiB with incremental window
+  updates and 16 KiB HTTP reads (bulk downloads no longer stall), RX
+  poll+dispatch passes are serialized across CPUs with a 64-descriptor e1000
+  RX ring (no out-of-order multi-segment downloads), FAT32 reads seek directly
+  to the requested range and writes batch 4 KiB sectors,
+  `init_heap_demand_paging` splits every 2 MiB page of the heap window, RAM
+  coverage checks span adjacent firmware descriptors, the bootstrap stack sits
+  below the firmware-reserved top of RAM, the ACPI absence test uses an
+  explicit tableless RSDP, and `/BASE` preflights the candidate kernel boot
+  ABI/ELF before staging.
 - **NeoCfg protected package:** `org.neodos/neocfg` is marked `core = true`
   (release counter kept monotonic), so `neoget /REMOVE org.neodos/neocfg` is
   rejected with `read-only resource` unless `/FORCE` is passed.

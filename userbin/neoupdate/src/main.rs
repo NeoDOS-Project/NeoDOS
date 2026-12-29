@@ -396,6 +396,7 @@ fn fs_read_all(path: &str, max: usize) -> Result<Vec<u8>, Error> {
 fn fs_write_existing(path: &str, data: &[u8]) -> Result<(), Error> {
     let fd = fs_open(path, syscall::ob_access::READ | syscall::ob_access::WRITE)?;
     let mut off = 0usize;
+    let mut next_report = 1024 * 1024;
     while off < data.len() {
         let end = (off + 32 * 1024).min(data.len());
         if syscall::sys_ob_set_info(fd, syscall::ObSetInfoClass::WriteContent, &data[off..end])
@@ -405,6 +406,10 @@ fn fs_write_existing(path: &str, data: &[u8]) -> Result<(), Error> {
             return Err(Error::Io);
         }
         off = end;
+        if data.len() > 1024 * 1024 && off >= next_report {
+            out_line(&format!("  written {} / {} bytes", off, data.len()));
+            next_report += 1024 * 1024;
+        }
     }
     let flush = syscall::ob_flush_file(fd);
     let _ = syscall::sys_close(fd);
@@ -470,6 +475,7 @@ fn stage_base_package(eng: &mut Engine<'_>) -> Result<(String, u8), Error> {
                 .then(a.release_counter.cmp(&b.release_counter))
         })
         .ok_or(Error::PackageNotFound)?;
+    out_line("Fetching base package...");
     let data = eng.fetch_verified_entry(&entry)?;
     out_line(&format!("Fetched base package ({} bytes).", data.len()));
     let parsed = nxp::parse(&data)?;
@@ -477,6 +483,16 @@ fn stage_base_package(eng: &mut Engine<'_>) -> Result<(String, u8), Error> {
         .files()
         .find(|f| f.path == "kernel.elf")
         .ok_or(Error::MissingField)?;
+    out_line("Checking kernel boot ABI...");
+    let marker = libboot_abi::validate_kernel_elf_marker(file.data)
+        .map_err(|_| Error::Incompatible)?;
+    if libboot_abi::KernelElf::parse(file.data).is_err() {
+        return Err(Error::Incompatible);
+    }
+    out_line(&format!(
+        "Boot ABI v{} (struct {} bytes) compatible.",
+        marker.abi_version, marker.struct_size
+    ));
     let state = read_slot_state();
     let target_slot = 1 - state.active.min(1);
     let rel = libboot_abi::slot::SlotState::path_for(target_slot);

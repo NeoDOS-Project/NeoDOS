@@ -344,7 +344,11 @@ fn t_acpi_fadt_valid_parses_s5() -> Result<(), &'static str> {
 
 fn t_acpi_fadt_absent_fallback_ports() -> Result<(), &'static str> {
     let old = unsafe { crate::timers::BOOT_RSDP_ADDR };
-    unsafe { crate::timers::BOOT_RSDP_ADDR = 0; }
+    // Use an explicit RSDP whose XSDT has no FADT entry. Pointing at address 0
+    // would fall back to scanning firmware low memory, which may legitimately
+    // contain a legacy RSDP copy on UEFI systems.
+    let rsdp = make_test_rsdp_xsdt(&[]);
+    unsafe { crate::timers::BOOT_RSDP_ADDR = rsdp as *const _ as u64; }
 
     let state = acpi_parse_fadt();
     test_true!(state.is_none());

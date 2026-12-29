@@ -3173,15 +3173,18 @@ pub fn is_heap_virtual_addr(virt: u64) -> bool {
 }
 
 /// Initialize the heap region for on-demand 4 KB paging:
-/// split all 2 MB huge pages covering the heap slots.
+/// split every 2 MB huge page covering the heap slots (a 12 MiB slot spans
+/// six huge pages, not just its first page).
 pub fn init_heap_demand_paging() {
-    for i in 0..MAX_HEAP_SLOTS {
-        let virt = PROCESS_HEAP_BASE + i as u64 * PROCESS_HEAP_SIZE;
+    let total = MAX_HEAP_SLOTS as u64 * PROCESS_HEAP_SIZE;
+    let pages = (total + HUGE_PAGE_SIZE - 1) / HUGE_PAGE_SIZE;
+    for i in 0..pages {
+        let virt = PROCESS_HEAP_BASE + i * HUGE_PAGE_SIZE;
         if split_2mb_page(virt).is_err() {
-            kerror!(crate::log::LogSubsys::Memory, "Split heap slot {} @ 0x{:x} FAILED", i, virt);
+            kerror!(crate::log::LogSubsys::Memory, "Split heap huge page {} @ 0x{:x} FAILED", i, virt);
         }
     }
-    kdebug!(crate::log::LogSubsys::Memory, "Heap {} slots split for 4 KB demand paging", MAX_HEAP_SLOTS);
+    kdebug!(crate::log::LogSubsys::Memory, "Heap {} huge pages split for 4 KB demand paging ({} slots)", pages, MAX_HEAP_SLOTS);
 }
 
 /// Allocate a physical 4 KB page and map it as USER_ACCESSIBLE at `virt`.

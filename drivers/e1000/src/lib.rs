@@ -178,7 +178,10 @@ const STATUS_LINK_UP: u32 = 0x00000002;
 const CTRL_SLU: u32 = 0x00000040;
 const EECD_EE_PRES: u32 = 0x00000010;
 
-const NUM_RX_DESC: usize = 32;
+// The TCP receive window can advertise up to 64 KiB (~45 full MSS segments).
+// The RX ring must be large enough to hold a whole window burst: a 32-entry
+// ring overflowed under large downloads, dropping packets and forcing RTOs.
+const NUM_RX_DESC: usize = 64;
 const NUM_TX_DESC: usize = 16;
 const RX_BUF_SIZE: usize = 2048;
 /// Upper bound (ms) on the link-up wait during `init_e1000_hw`. The wait

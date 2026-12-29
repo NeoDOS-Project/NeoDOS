@@ -435,8 +435,17 @@ pub fn net_handle_incoming_packet(nic_id: u32, packet: &[u8]) {
     }
 }
 
+/// Serializes whole poll+dispatch passes. Polling the NIC ring is already
+/// serialized by `NIC_REGISTRY`, but dispatch happens after releasing it so
+/// protocol handlers can send replies. Two CPUs (netpump and a syscall yield
+/// doing `network_poll_all`) used to build separate RX batches and dispatch
+/// them out of order, which dropped/reordered multi-segment TCP streams.
+static NET_POLL_LOCK: crate::scheduler::PreemptMutex<()> =
+    crate::scheduler::PreemptMutex::new(());
+
 pub fn network_poll_all() {
     if !net_is_initialized() { return; }
+    let _poll_guard = NET_POLL_LOCK.lock();
     // #376: NIC_REGISTRY is a non-IRQ-safe spin lock. If the polling thread is
     // descheduled while holding it, every other CPU that polls RX (e.g. dhcpd's
     // sys_yield -> network_poll_all) spins on it with interrupts disabled and

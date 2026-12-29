@@ -181,8 +181,10 @@ plus the fixed 64-byte `EFI\NeoDOS\slot.cfg` state
 (~5.5 MiB) while keeping `.neodos.boot`; the target ELF keeps symbols.
 
 `/BASE` downloads and verifies `org.neodos/base` (an NXP package with
-`kind = "base"`, populated from the stripped `kernel.elf`), overwrites the
-inactive slot through the FAT32 in-place writer, reads it back to verify
+`kind = "base"`, populated from the stripped `kernel.elf`), checks the
+candidate's `.neodos.boot` marker and ELF structure against the running
+`BOOT_ABI_VERSION`/`BOOTINFO_STRUCT_SIZE` before touching the ESP, overwrites
+the inactive slot through the FAT32 in-place writer, reads it back to verify
 byte-for-byte, and then sets `slot.cfg` to the new slot with `TRIES=3`.
 `/BASE /ROLLBACK` selects the other slot. Restart is required.
 

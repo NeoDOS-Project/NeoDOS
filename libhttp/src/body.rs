@@ -239,7 +239,8 @@ impl<R: Read> BodyReader<R> {
         // write is a syscall (and, for `neocurl -o`, an NE2 write that commits
         // metadata); reading a kilobyte at a time made large downloads
         // app-bound rather than network-bound.
-        let mut tmp = [0u8; 4096];
+        const READ_CHUNK: usize = 16 * 1024;
+        let mut tmp = [0u8; READ_CHUNK];
         let n = self.inner.read(&mut tmp, self.dl)?;
         if n == 0 {
             self.eof = true;

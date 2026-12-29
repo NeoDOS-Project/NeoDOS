@@ -67,14 +67,28 @@ pub fn is_ram_range(start: u64, size: u64) -> bool {
         None => return false,
     };
     let count = RAM_REGION_COUNT.load(Ordering::Acquire).min(MAX_RAM_REGIONS);
-    for i in 0..count {
-        let lo = RAM_REGION_START[i].load(Ordering::Relaxed);
-        let hi = RAM_REGION_END[i].load(Ordering::Acquire);
-        if start >= lo && end <= hi {
+    // Firmware maps often describe one contiguous RAM span as several
+    // adjacent descriptors (loader data, boot services, conventional...).
+    // Walk coverage across all recorded ranges instead of requiring one
+    // single descriptor to cover the whole request.
+    let mut covered = start;
+    loop {
+        if covered >= end {
             return true;
         }
+        let mut next = covered;
+        for i in 0..count {
+            let lo = RAM_REGION_START[i].load(Ordering::Relaxed);
+            let hi = RAM_REGION_END[i].load(Ordering::Acquire);
+            if lo <= covered && hi > next {
+                next = hi;
+            }
+        }
+        if next == covered {
+            return false;
+        }
+        covered = next;
     }
-    false
 }
 
 /// Highest physical end of any firmware-reported RAM range. Used by the

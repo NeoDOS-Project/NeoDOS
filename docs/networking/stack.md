@@ -14,7 +14,7 @@ Directory: `src/net/` (13 files, ~2700 lines). Modular protocol stack with socke
 | `ipv4.rs` | ~300 | IPv4 header (20 bytes), header checksum, packet building, classification (loopback/multicast/link-local) |
 | `icmp.rs` | ~100 | ICMP echo request/reply, checksum, `build_port_unreachable()` |
 | `udp.rs` | ~150 | UDP header (8 bytes), pseudo-header checksum, `build_udp_datagram()` |
-| `tcp.rs` | ~800 | TCP state machine (11 states), connection lifecycle, send/recv buffers (16 KB sliding window), segment building |
+| `tcp.rs` | ~800 | TCP state machine (11 states), connection lifecycle, send/recv buffers (64 KB sliding window), segment building |
 | `socket.rs` | ~700 | `SocketManager`, bind/connect/listen/send/recv/close, KWait wake, `udp_dispatch()`, `tcp_dispatch()` |
 | `nic.rs` | ~240 | `NetworkInterface` trait (9 methods), `NicRegistry` (4 slots), IP/next-hop/gateway, `Route` local-routing decision, vendor/device/description per NIC. NICs registered via NEM bridge |
 | `loopback.rs` | ~120 | Loopback interface (127.0.0.0/8, #484): TX queue, `LoopbackInterface`, `loopback_send/pump`, `\Device\Loopback` |
@@ -42,7 +42,7 @@ pub enum TcpState {
 }
 ```
 
-Connection lifecycle: `build_tcp_segment()`, `send_tcp_segment()`, `tcp_send_syn_ack()`, `tcp_handle_ack()`. Send/recv buffers use a 16 KB sliding window.
+Connection lifecycle: `build_tcp_segment()`, `send_tcp_segment()`, `tcp_send_syn_ack()`, `tcp_handle_ack()`. Send/recv buffers use a 64 KB sliding window (maximum unaugmented TCP window).
 
 Data path (#486): `tcp_send()` buffers; `tcp_tick()` (from `net_tick`) flushes
 up to MSS per connection, tracks `send_base`/`send_next`, advances the window
@@ -55,7 +55,10 @@ across protocol actions (nested locks deadlocked SYN handling).
 
 ### Bulk receive (#721)
 
-Three rules keep a download from stalling above one receive window:
+The kernel serializes whole poll+dispatch passes across CPUs (`NET_POLL_LOCK`)
+so concurrent netpump/syscall polling cannot dispatch one RX ring out of
+order, and the e1000 RX ring has 64 descriptors to hold a full 64 KiB TCP
+window burst. Three rules keep a download from stalling above one receive window:
 
 - **Window updates.** `tcp_recv()` records when the application has freed at
   least an MSS while the last advertised window was smaller than one. The ACK
