@@ -515,13 +515,27 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
     // local tuple so incoming SYN-ACK/data always matches, then release the
     // connect claim.
     let final_local = crate::net::tcp::tcp_local_addr(tcp_id);
-    if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
-        if s.remote == remote {
-            if let Some(local) = final_local {
-                s.local = local;
+    let published = {
+        let mut mgr = SOCKET_MANAGER.lock();
+        if let Some(s) = mgr.get_socket_mut(id) {
+            if s.remote == remote {
+                if let Some(local) = final_local {
+                    s.local = local;
+                }
             }
+            s.connect_in_progress = false;
+            true
+        } else {
+            false
         }
-        s.connect_in_progress = false;
+    };
+    if !published {
+        // Socket was destroyed concurrently while we released the manager
+        // lock. Tear down the TCB we just started so no SynSent/connected
+        // orphan leaks after the socket object is gone.
+        crate::net::tcp::tcp_close(tcp_id);
+        crate::net::tcp::tcp_release_connection(tcp_id);
+        return false;
     }
     true
 }

@@ -947,9 +947,8 @@ pub fn tcp_tick() {
                     close_dead(job.id);
                     continue;
                 }
-                if send_syn_segment(job.id, job.local, job.remote, job.base) {
-                    touch_tx(job.id, now, job.retries + 1);
-                }
+                let _ = send_syn_segment(job.id, job.local, job.remote, job.base);
+                touch_tx(job.id, now, job.retries + 1);
             }
             continue;
         }
@@ -962,9 +961,8 @@ pub fn tcp_tick() {
                     close_dead(job.id);
                     continue;
                 }
-                if send_synack_segment(job.local, job.remote, job.base, job.rack, nic) {
-                    touch_tx(job.id, now, job.retries + 1);
-                }
+                let _ = send_synack_segment(job.local, job.remote, job.base, job.rack, nic);
+                touch_tx(job.id, now, job.retries + 1);
             }
             continue;
         }

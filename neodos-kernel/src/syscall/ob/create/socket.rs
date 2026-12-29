@@ -41,9 +41,17 @@ pub(super) fn dispatch(
             if sock_type == crate::net::types::SocketType::Tcp {
                 if let Some(tcp_id) = crate::net::tcp::tcp_alloc_connection() {
                     crate::net::socket::socket_set_tcp_conn(socket_id, tcp_id);
-                    crate::net::tcp::tcp_bind(tcp_id, crate::net::types::SocketAddrV4::new(
+                    let local = crate::net::types::SocketAddrV4::new(
                         crate::net::types::Ipv4Addr::unspecified(), port,
-                    ));
+                    );
+                    if port != 0 {
+                        if !crate::net::socket::socket_bind(socket_id, local) {
+                            crate::net::socket::socket_free(socket_id);
+                            return err_to_u64(SyscallError::Inval);
+                        }
+                    } else {
+                        crate::net::tcp::tcp_bind(tcp_id, local);
+                    }
                 }
             }
 
