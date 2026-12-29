@@ -191,6 +191,7 @@ pub fn register() {
         for _ in 0..100 {
             udp_dispatch(
                 Ipv4Addr::new([10, 0, 0, 1]),
+                Ipv4Addr::new([10, 0, 0, 2]),
                 1234,
                 port,
                 &chunk,

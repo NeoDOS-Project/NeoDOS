@@ -361,7 +361,7 @@ pub fn net_handle_incoming_packet(nic_id: u32, packet: &[u8]) {
                 &*(payload.as_ptr() as *const crate::net::udp::UdpHeader)
             };
             let udp_data = &payload[core::mem::size_of::<crate::net::udp::UdpHeader>()..];
-            socket::udp_dispatch(ip_hdr.src_ip(), udp_hdr.src_port(), udp_hdr.dst_port(), udp_data);
+            socket::udp_dispatch(ip_hdr.src_ip(), ip_hdr.dst_ip(), udp_hdr.src_port(), udp_hdr.dst_port(), udp_data);
         } else if ip_hdr.protocol() == crate::net::ipv4::IPV4_PROTO_TCP {
             if payload.len() < 20 { return; }
             if !crate::net::tcp::tcp_checksum_valid(ip_hdr.src, ip_hdr.dst, payload) {

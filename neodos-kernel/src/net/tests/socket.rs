@@ -680,4 +680,22 @@ pub fn register() {
         test_eq!(tcp_get_state(tcp_id), Some(TcpState::Established));
         socket_free(sid);
     });
+
+    test_case!("udp_specific_bind_preferred_over_wildcard", {
+        let wild = socket_alloc(SocketType::Udp).unwrap();
+        let spec = socket_alloc(SocketType::Udp).unwrap();
+        test_true!(socket_bind(wild, SocketAddrV4::new(Ipv4Addr::unspecified(), 48500)));
+        test_true!(socket_bind(spec, SocketAddrV4::new(Ipv4Addr::new([10, 0, 86, 5]), 48500)));
+        crate::net::socket::udp_dispatch(
+            Ipv4Addr::new([10, 0, 86, 1]),
+            Ipv4Addr::new([10, 0, 86, 5]),
+            55000, 48500, b"abc",
+        );
+        let wild_len = SOCKET_MANAGER.lock().get_socket(wild).unwrap().recv_buf.len();
+        let spec_len = SOCKET_MANAGER.lock().get_socket(spec).unwrap().recv_buf.len();
+        test_eq!(wild_len, 0);
+        test_eq!(spec_len, 3);
+        socket_free(wild);
+        socket_free(spec);
+    });
 }

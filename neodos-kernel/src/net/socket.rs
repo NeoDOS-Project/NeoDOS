@@ -1231,40 +1231,39 @@ pub fn socket_send_udp_loopback(local: SocketAddrV4, remote: SocketAddrV4, data:
 }
 
 /// Dispatch a received UDP datagram to a bound socket.
-pub fn udp_dispatch(_src_ip: Ipv4Addr, src_port: u16, dst_port: u16, data: &[u8]) {
+pub fn udp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16, data: &[u8]) {
     let delivered_to = {
         let mut mgr = SOCKET_MANAGER.lock();
-        let mut delivered_to = None;
-        for i in 0..MAX_SOCKETS {
-            if i >= mgr.sockets.len() { break; }
-            let Some(ref mut socket) = mgr.sockets[i] else { continue };
-            if socket.socket_type != SocketType::Udp { continue; }
-            // Connected UDP socket: match the destination port (the socket's local
-            // port) and, when set, the remote port. Matching only on `remote.port`
-            // would let a stale/previous socket capture replies addressed to a
-            // different local port.
-            if socket.direction == SocketDirection::Connected
-                && socket.local.port != 0
-                && socket.local.port == dst_port
-                && (socket.remote.port == 0 || socket.remote.port == src_port)
-            {
-                let free = UDP_RECV_BUF.saturating_sub(socket.recv_buf.len());
-                socket.recv_buf.extend_from_slice(&data[..data.len().min(free)]);
-                delivered_to = Some(socket.id);
-                break;
-            }
-            // Bound UDP socket (not yet connected): deliver if dst_port matches local port
-            if socket.direction == SocketDirection::None
-                && socket.local.port != 0
-                && socket.local.port == dst_port
-            {
-                let free = UDP_RECV_BUF.saturating_sub(socket.recv_buf.len());
-                socket.recv_buf.extend_from_slice(&data[..data.len().min(free)]);
-                delivered_to = Some(socket.id);
-                break;
+        let mut best: Option<(u16, usize)> = None;
+        let limit = mgr.sockets.len().min(MAX_SOCKETS);
+        for i in 0..limit {
+            let Some(socket) = mgr.sockets[i].as_ref() else { continue };
+            if socket.destroyed || socket.socket_type != SocketType::Udp { continue; }
+            if socket.local.port == 0 || socket.local.port != dst_port { continue; }
+            let Some(local_score) = tcp_ip_score(socket.local.ip, dst_ip) else { continue };
+            let (score, connected) = match socket.direction {
+                SocketDirection::Connected => {
+                    if socket.remote.port != 0 && socket.remote.port != src_port {
+                        continue;
+                    }
+                    let Some(remote_score) = tcp_ip_score(socket.remote.ip, src_ip) else { continue };
+                    (((local_score as u16) * 3 + (remote_score as u16) + 1), 1u16)
+                }
+                SocketDirection::None => (((local_score as u16) * 3), 0u16),
+                _ => continue,
+            };
+            let key = score * 2 + connected;
+            if best.is_none_or(|(best_key, _)| key > best_key) {
+                best = Some((key, i));
             }
         }
-        delivered_to
+        if let Some((_, idx)) = best {
+            if let Some(socket) = mgr.sockets[idx].as_mut() {
+                let free = UDP_RECV_BUF.saturating_sub(socket.recv_buf.len());
+                socket.recv_buf.extend_from_slice(&data[..data.len().min(free)]);
+                Some(socket.id)
+            } else { None }
+        } else { None }
     };
     if let Some(sid) = delivered_to {
         wake_socket_waiters_kind(sid, SocketWake::Read);
