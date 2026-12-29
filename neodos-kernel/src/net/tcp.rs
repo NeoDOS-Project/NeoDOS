@@ -986,6 +986,7 @@ pub fn tcp_tick() {
                 | TcpState::SynSent
                 | TcpState::SynReceived
                 | TcpState::FinWait1
+                | TcpState::FinWait2
                 | TcpState::Closing
                 | TcpState::LastAck
                 | TcpState::TimeWait => {
@@ -1188,7 +1189,10 @@ pub fn tcp_tick() {
         if job.ack_pending
             && matches!(
                 job.state,
-                TcpState::Established | TcpState::CloseWait | TcpState::FinWait1
+                TcpState::Established
+                    | TcpState::CloseWait
+                    | TcpState::FinWait1
+                    | TcpState::FinWait2
             )
             && now.wrapping_sub(job.ack_retry) >= TCP_ACK_RETRY_US.saturating_mul(per_us)
         {

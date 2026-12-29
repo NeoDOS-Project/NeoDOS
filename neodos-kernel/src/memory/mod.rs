@@ -662,7 +662,7 @@ pub fn init(boot_info: &crate::BootInfo) {
         if matches!(desc.ty, MEM_CONVENTIONAL | MEM_BOOT_SERVICES_CODE | MEM_BOOT_SERVICES_DATA) {
             if let Some((usable_start, usable_end)) = clamp_usable_range(start, end) {
                 usable_max = usable_max.max(usable_end);
-                if !append_clean_segment(
+                if !add_merged_range(
                     &mut clean_segments,
                     &mut clean_count,
                     usable_start,
@@ -1274,6 +1274,16 @@ pub fn register_stress_tests() {
         normalize_clean_segments(&mut overlap, &mut oc);
         test_eq!(oc, 1);
         test_eq!(overlap[0], (0x100000, 0x400000));
+        // Many adjacent firmware descriptors must merge in place instead of
+        // overflowing the fixed capacity before normalization.
+        let mut adjacent = [(0u64, 0u64); MAX_CLEAN_SEGMENTS];
+        let mut ac = 0usize;
+        for i in 0..161u64 {
+            let s = 0x1000_0000 + i * 0x10_0000;
+            test_true!(add_merged_range(&mut adjacent, &mut ac, s, s + 0x10_0000));
+        }
+        test_eq!(ac, 1);
+        test_eq!(adjacent[0], (0x1000_0000, 0x1000_0000 + 161 * 0x10_0000));
         // Capacity exhaustion fails closed without mutating the array.
         let mut full = [(0x100000u64, 0x200000u64); MAX_CLEAN_SEGMENTS];
         let mut fc = MAX_CLEAN_SEGMENTS;

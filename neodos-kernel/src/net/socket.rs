@@ -883,6 +883,23 @@ pub fn socket_accept_incoming(
                 break;
             }
         }
+        if !duplicate_seen {
+            // A delayed original SYN can arrive while the previous accepted
+            // connection's orphan TCB is still in TIME_WAIT (no owning socket).
+            let tcp = crate::net::tcp::TCP.lock();
+            for c in tcp.connections.iter().flatten() {
+                if c.state == crate::net::types::TcpState::TimeWait
+                    && c.peer_isn == their_seq
+                    && tcp_tuple_score(
+                        c.local, c.remote,
+                        our_ip, our_port, peer_ip, peer_port,
+                    ).is_some()
+                {
+                    duplicate_seen = true;
+                    break;
+                }
+            }
+        }
         if duplicate_seen {
             drop(mgr);
             if let Some((loc, rem, seq, ack, nic)) = duplicate_resend {

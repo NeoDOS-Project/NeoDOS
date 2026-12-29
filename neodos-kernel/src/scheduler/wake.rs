@@ -143,6 +143,21 @@ impl Scheduler {
     fn reconcile_destroyed_waiters(&mut self) {
         for k in self.kthreads.iter_mut().flatten() {
             if !matches!(k.state, ThreadState::Blocked { .. }) {
+                // A normal wake already made this waiter Ready, but it has not
+                // returned to Ring 3 yet. If its target was destroyed and the
+                // abort ring overflowed, stage the error on the Ready thread.
+                if k.state == ThreadState::Ready {
+                    let magic = k.wait_wake_magic.load(core::sync::atomic::Ordering::Acquire);
+                    if magic != 0 {
+                        if let Some(result) = crate::object::wait_target_abort_result(magic) {
+                            if result != crate::scheduler::WAIT_RESULT_NONE {
+                                k.wait_wake_magic.store(0, core::sync::atomic::Ordering::Release);
+                                k.timed_out.store(true, core::sync::atomic::Ordering::Release);
+                                k.wait_timeout_result.store(result, core::sync::atomic::Ordering::Release);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let Some(magic) = k.waiting_for else { continue; };
