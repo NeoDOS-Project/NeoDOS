@@ -363,11 +363,13 @@ pub fn register() {
         crate::net::arp::ARP_CACHE.lock().remove(peer_ip);
     });
 
-    test_case!("socket_deferred_abort_overrides_queued_normal_wake", {
+    test_case!("socket_deferred_abort_overrides_normal_wake", {
         use crate::scheduler::ThreadState;
         let sid = socket_alloc(SocketType::Udp).unwrap();
         let magic = crate::kwait::WaitReason::SocketRead { socket_id: sid }.encode_magic();
-        let saved = crate::hal::without_interrupts(|| {
+        let sid2 = socket_alloc(SocketType::Udp).unwrap();
+        let magic2 = crate::kwait::WaitReason::SocketRead { socket_id: sid2 }.encode_magic();
+        crate::hal::without_interrupts(|| {
             let mut s = crate::scheduler::current_scheduler().lock();
             let saved_tid = s.current_tid;
             s.current_tid = crate::scheduler::BOOT_TID;
@@ -376,6 +378,7 @@ pub fn register() {
                 k.state, k.waiting_for, k.wait_generation,
                 k.timed_out.load(core::sync::atomic::Ordering::Relaxed),
                 k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed),
+                k.wait_wake_magic.load(core::sync::atomic::Ordering::Relaxed),
             );
             crate::scheduler::Scheduler::remove_from_run_queue(k);
             k.state = ThreadState::Blocked { waiting_for: magic };
@@ -394,15 +397,51 @@ pub fn register() {
                 k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed),
                 crate::kwait::WAIT_ABORT_RESULT_BAD_HANDLE
             );
+
+            // Scenario 2: normal wake already applied (thread Ready) before a
+            // destruction abort arrives; the abort must still stage the error
+            // on the Ready-but-not-yet-resumed thread.
+            let k = s.kthreads[0].as_mut().unwrap();
+            crate::scheduler::Scheduler::remove_from_run_queue(k);
+            k.wait_wake_magic.store(0, core::sync::atomic::Ordering::Relaxed);
+            k.timed_out.store(false, core::sync::atomic::Ordering::Relaxed);
+            k.wait_timeout_result.store(
+                crate::scheduler::WAIT_RESULT_NONE,
+                core::sync::atomic::Ordering::Relaxed,
+            );
+            k.state = ThreadState::Blocked { waiting_for: magic2 };
+            k.waiting_for = Some(magic2);
+            s.wake_blocked_on_magic(magic2);
+            {
+                let k = s.kthreads[0].as_ref().unwrap();
+                assert_eq!(k.state, ThreadState::Ready);
+                assert_eq!(
+                    k.wait_wake_magic.load(core::sync::atomic::Ordering::Relaxed),
+                    magic2
+                );
+            }
+            s.abort_blocked_on_magic(
+                magic2, crate::kwait::WAIT_ABORT_RESULT_BAD_HANDLE,
+            );
+            let k = s.kthreads[0].as_ref().unwrap();
+            assert_eq!(k.state, ThreadState::Ready);
+            assert!(k.timed_out.load(core::sync::atomic::Ordering::Relaxed));
+            assert_eq!(
+                k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed),
+                crate::kwait::WAIT_ABORT_RESULT_BAD_HANDLE
+            );
+
             let k = s.kthreads[0].as_mut().unwrap();
             k.state = saved.0;
             k.waiting_for = saved.1;
             k.wait_generation = saved.2;
             k.timed_out.store(saved.3, core::sync::atomic::Ordering::Relaxed);
             k.wait_timeout_result.store(saved.4, core::sync::atomic::Ordering::Relaxed);
+            k.wait_wake_magic.store(saved.5, core::sync::atomic::Ordering::Relaxed);
             crate::scheduler::Scheduler::remove_from_run_queue(k);
             s.current_tid = saved_tid;
         });
+        socket_free(sid2);
         crate::kwait::cancel_deadlines_for_tid(crate::scheduler::BOOT_TID);
     });
 
@@ -673,6 +712,13 @@ pub fn register() {
             501, 105, crate::net::tcp::TCP_FLAG_ACK, 65535, &[],
         );
         crate::net::socket::tcp_dispatch(remote.ip, local.ip, &ack);
+        // Simultaneous close enters TIME_WAIT (so a retransmitted FIN can be
+        // ACKed), then the bounded linger releases the orphan.
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::TimeWait));
+        if let Some(c) = TCP.lock().get_connection_mut(tcp_id) {
+            c.last_tx_tsc = 0;
+        }
+        crate::net::tcp::tcp_reap_orphans();
         test_eq!(tcp_get_state(tcp_id), None);
         super::super::loopback::loopback_pump();
     });

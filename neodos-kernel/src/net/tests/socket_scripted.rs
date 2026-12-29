@@ -231,6 +231,7 @@ pub fn register() {
             seen_ip: Arc<Mutex<Option<Ipv4Addr>>>,
             seen_default: Arc<Mutex<Option<u32>>>,
             seen_wait: Arc<Mutex<Option<bool>>>,
+            seen_preempt: Arc<Mutex<Option<bool>>>,
             unregister_self: bool,
         }
         impl NetworkInterface for CallbackMetaNic {
@@ -243,6 +244,7 @@ pub fn register() {
                     *self.seen_ip.lock() = crate::net::nic::nic_get_ip(id);
                     *self.seen_default.lock() = crate::net::nic::nic_default_id();
                     *self.seen_wait.lock() = Some(crate::net::nic::nic_wait_for_callbacks());
+                    *self.seen_preempt.lock() = Some(crate::scheduler::preempt_disabled());
                     if self.unregister_self {
                         crate::net::nic::nic_unregister(id);
                     }
@@ -265,6 +267,7 @@ pub fn register() {
             let seen_ip = Arc::new(Mutex::new(None));
             let seen_default = Arc::new(Mutex::new(None));
             let seen_wait = Arc::new(Mutex::new(None));
+            let seen_preempt = Arc::new(Mutex::new(None));
             let ip = if unregister_self {
                 Ipv4Addr::new([10, 7, 9, 2])
             } else {
@@ -279,6 +282,7 @@ pub fn register() {
                 seen_ip: seen_ip.clone(),
                 seen_default: seen_default.clone(),
                 seen_wait: seen_wait.clone(),
+                seen_preempt: seen_preempt.clone(),
                 unregister_self,
             })).expect("register callback metadata NIC");
             id.store(nic_id, Ordering::Release);
@@ -295,6 +299,9 @@ pub fn register() {
             test_eq!(*seen_ip.lock(), Some(ip));
             test_eq!(*seen_default.lock(), expected_default);
             test_eq!(*seen_wait.lock(), Some(false));
+            // TX callback runs pinned (preemption disabled) so NEM's per-CPU
+            // current-driver context cannot migrate mid-callback.
+            test_eq!(*seen_preempt.lock(), Some(true));
             test_true!(crate::net::nic::nic_wait_for_callbacks());
             if unregister_self {
                 test_eq!(crate::net::nic::nic_get_ip(nic_id), None);

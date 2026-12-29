@@ -1352,6 +1352,7 @@ impl Scheduler {
             waiting_for: None,
             wait_generation: 0,
             wait_event_ob: core::sync::atomic::AtomicU64::new(0),
+            wait_wake_magic: core::sync::atomic::AtomicU64::new(0),
             execution_stopped: false,
             priority,
             base_priority: priority,

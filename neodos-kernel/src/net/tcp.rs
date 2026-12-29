@@ -491,32 +491,38 @@ pub fn tcp_release_connection(id: u32) {
 /// Only connections explicitly released with pending data are candidates, so a
 /// connection between `tcp_alloc_connection` and `socket_set_tcp_conn` (still
 /// unowned, but active) is never touched.
-fn reap_orphans() {
-    let mut orphans: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
-    let now = crate::hal::rdtsc();
-    let per_us = tsc_per_us();
+fn orphan_reapable(c: &TcpConnection, now: u64, per_us: u64) -> bool {
+    if !c.reap_pending || !c.send_buf.is_empty() {
+        return false;
+    }
     let finwait2_linger = TCP_RTO_US
         .saturating_mul(TCP_MAX_RETRIES as u64 + 2)
         .saturating_mul(per_us);
     let timewait_linger = TCP_TIMEWAIT_LINGER_US.saturating_mul(per_us);
+    match c.state {
+        TcpState::Closed => true,
+        TcpState::TimeWait => {
+            !c.ack_pending
+                && now.wrapping_sub(c.last_tx_tsc) >= timewait_linger
+        }
+        TcpState::FinWait2 => {
+            now.wrapping_sub(c.last_tx_tsc) >= finwait2_linger
+        }
+        _ => false,
+    }
+}
+
+fn reap_orphans() {
+    let mut orphans: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    let per_us = tsc_per_us();
     {
         let tcp = TCP.lock();
+        // Read the clock AFTER acquiring TCP so last_tx_tsc updated by another
+        // CPU cannot appear in the future relative to `now` (which wrapping_sub
+        // would misread as an expired linger).
+        let now = crate::hal::rdtsc();
         for c in tcp.connections.iter().flatten() {
-            // Closed is final. FinWait2/TimeWait keep the orphan briefly so a
-            // lost final ACK or peer retransmitted FIN still receives an ACK,
-            // then reap on their bounded linger deadlines.
-            let reap_state = match c.state {
-                TcpState::Closed => true,
-                TcpState::TimeWait => {
-                    !c.ack_pending
-                        && now.wrapping_sub(c.last_tx_tsc) >= timewait_linger
-                }
-                TcpState::FinWait2 => {
-                    now.wrapping_sub(c.last_tx_tsc) >= finwait2_linger
-                }
-                _ => false,
-            };
-            if c.reap_pending && c.send_buf.is_empty() && reap_state {
+            if orphan_reapable(c, now, per_us) {
                 orphans.push(c.id);
             }
         }
@@ -531,8 +537,17 @@ fn reap_orphans() {
             .iter()
             .flatten()
             .any(|s| s.tcp_conn_id == Some(id));
-        if !owned {
-            TCP.lock().free_connection(id);
+        if owned {
+            continue;
+        }
+        // Revalidate under the canonical SOCKET_MANAGER -> TCP order: another
+        // CPU may have updated state/deadline after the scan.
+        let now = crate::hal::rdtsc();
+        let mut tcp = TCP.lock();
+        if let Some(c) = tcp.get_connection(id) {
+            if orphan_reapable(c, now, per_us) {
+                tcp.free_connection(id);
+            }
         }
     }
 }
@@ -1811,11 +1826,14 @@ fn apply_ack_state(
             conn.window = window;
             if conn.state == TcpState::FinWait1 && their_ack == conn.send_seq {
                 conn.state = TcpState::FinWait2;
-            } else if (conn.state == TcpState::LastAck || conn.state == TcpState::Closing)
-                && their_ack == conn.send_seq
-            {
+            } else if conn.state == TcpState::LastAck && their_ack == conn.send_seq {
                 conn.state = TcpState::Closed;
                 conn.ack_pending = false;
+            } else if conn.state == TcpState::Closing && their_ack == conn.send_seq {
+                // Simultaneous close: keep TIME_WAIT so a retransmitted peer
+                // FIN (if our ACK was lost) can still be answered.
+                conn.state = TcpState::TimeWait;
+                conn.last_tx_tsc = now;
             }
         }
         _ => {}

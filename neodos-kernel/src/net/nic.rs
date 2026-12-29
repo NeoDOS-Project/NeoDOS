@@ -27,6 +27,19 @@ fn current_cpu_id() -> u32 {
     unsafe { crate::arch::x64::cpu_local::this_cpu_id() }
 }
 
+struct PreemptPin;
+impl PreemptPin {
+    fn new() -> Self {
+        crate::scheduler::preempt_disable();
+        Self
+    }
+}
+impl Drop for PreemptPin {
+    fn drop(&mut self) {
+        crate::scheduler::preempt_enable();
+    }
+}
+
 struct NicSlot {
     interface: Option<Box<dyn NetworkInterface>>,
     /// True while a send/poll callback has temporarily removed `interface`
@@ -445,6 +458,10 @@ pub fn nic_default_link_up() -> bool {
 }
 
 pub fn nic_send_packet(nic_id: u32, packet: &[u8]) -> Result<(), ()> {
+    // Keep the CPU pinned across the driver callback: NEM publishes the
+    // per-CPU active driver id while send/poll runs, and callback ownership
+    // must not migrate to another thread/CPU mid-send.
+    let _preempt = PreemptPin::new();
     let mut nic = loop {
         let mut reg = nic_registry();
         if !reg.slot_present(nic_id) {

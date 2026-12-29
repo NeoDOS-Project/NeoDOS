@@ -63,6 +63,7 @@ impl Scheduler {
         for k in self.kthreads.iter_mut().flatten() {
             if k.waiting_for == Some(magic) && matches!(k.state, ThreadState::Blocked { .. }) {
                 k.waiting_for = None;
+                k.wait_wake_magic.store(magic, core::sync::atomic::Ordering::Release);
                 crate::kwait::clear_waiter_timeout(k, magic);
                 Self::make_thread_ready(k);
             }
@@ -77,10 +78,20 @@ impl Scheduler {
         for k in self.kthreads.iter_mut().flatten() {
             if k.waiting_for == Some(magic) && matches!(k.state, ThreadState::Blocked { .. }) {
                 k.waiting_for = None;
+                k.wait_wake_magic.store(0, core::sync::atomic::Ordering::Release);
                 crate::kwait::cancel_deadline_for_gen(magic, k.tid, k.wait_generation);
                 k.timed_out.store(true, core::sync::atomic::Ordering::Release);
                 k.wait_timeout_result.store(result, core::sync::atomic::Ordering::Release);
                 Self::make_thread_ready(k);
+            } else if k.state == ThreadState::Ready
+                && k.wait_wake_magic.load(core::sync::atomic::Ordering::Acquire) == magic
+            {
+                // A deferred abort raced after the normal wake was popped but
+                // before the woken thread returned to Ring 3: stage the error
+                // so the return hook replaces the success result.
+                k.wait_wake_magic.store(0, core::sync::atomic::Ordering::Release);
+                k.timed_out.store(true, core::sync::atomic::Ordering::Release);
+                k.wait_timeout_result.store(result, core::sync::atomic::Ordering::Release);
             }
         }
     }
@@ -189,6 +200,7 @@ impl Scheduler {
                 continue;
             }
             k.waiting_for = None;
+            k.wait_wake_magic.store(magic, core::sync::atomic::Ordering::Release);
             crate::kwait::clear_waiter_timeout(k, magic);
             Self::make_thread_ready(k);
         }

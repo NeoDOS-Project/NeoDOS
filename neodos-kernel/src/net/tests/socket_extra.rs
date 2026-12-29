@@ -698,16 +698,21 @@ pub fn register() {
         loopback_pump();
     });
 
-    test_case!("tcp_orphan_reap_clears_pending_ack_and_bounds_finwait2", {
-        // Closing -> Closed via peer ACK with a stale pending ACK flag must not
-        // leak the orphan TCB; FinWait2 linger must also reap despite it.
+    test_case!("tcp_orphan_closing_timewait_and_reap_bounds", {
+        use crate::net::nic::{nic_register, nic_registry, nic_unregister};
+        // Closing + peer ACK moves to TimeWait so a retransmitted FIN after a
+        // lost ACK is still answered; the orphan survives while ACK pending.
         let tid = tcp_alloc_connection().unwrap();
+        let our_ip = Ipv4Addr::new([10, 0, 91, 1]);
+        let peer_ip = Ipv4Addr::new([10, 0, 91, 2]);
+        let local = SocketAddrV4::new(our_ip, 48890);
+        let remote = SocketAddrV4::new(peer_ip, 58890);
         {
             let mut tcp = TCP.lock();
             let c = tcp.get_connection_mut(tid).unwrap();
             c.state = TcpState::Closing;
-            c.local = SocketAddrV4::new(Ipv4Addr::new([10, 0, 91, 1]), 48890);
-            c.remote = SocketAddrV4::new(Ipv4Addr::new([10, 0, 91, 2]), 58890);
+            c.local = local;
+            c.remote = remote;
             c.send_base = 100;
             c.send_seq = 101;
             c.recv_seq = 500;
@@ -716,16 +721,48 @@ pub fn register() {
             c.last_tx_tsc = 0;
         }
         crate::net::tcp::tcp_handle_ack_orphan(tid, 500, 101, 65535);
-        test_eq!(tcp_get_state(tid), Some(TcpState::Closed));
-        test_true!(!TCP.lock().get_connection(tid).unwrap().ack_pending);
+        test_eq!(tcp_get_state(tid), Some(TcpState::TimeWait));
+        test_true!(TCP.lock().get_connection(tid).unwrap().ack_pending);
         crate::net::tcp::tcp_reap_orphans();
+        test_eq!(tcp_get_state(tid), Some(TcpState::TimeWait));
+        let sent = alloc::sync::Arc::new(spin::Mutex::new(alloc::vec::Vec::new()));
+        let nic_id = nic_register(alloc::boxed::Box::new(super::CaptureNic {
+            mac: MacAddr::new([0x02, 0, 0, 0, 0x91, 1]),
+            ip: our_ip,
+            sent: sent.clone(),
+        })).expect("register capture NIC");
+        {
+            let mut reg = nic_registry();
+            reg.set_ip(nic_id, our_ip);
+            reg.set_mask(nic_id, Ipv4Addr::new([255, 255, 255, 0]));
+        }
+        crate::net::arp::arp_insert(peer_ip, MacAddr::new([0x02, 0, 0, 0, 0x91, 2]));
+        crate::net::tcp::tcp_set_nic(tid, Some(nic_id));
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.ack_retry_tsc = 0;
+        }
+        tcp_tick();
+        test_eq!(sent.lock().len(), 1);
+        test_eq!(tcp_get_state(tid), Some(TcpState::TimeWait));
+        crate::net::tcp::tcp_handle_fin(
+            tid, 500, peer_ip, our_ip, remote.port, local.port,
+        );
+        test_eq!(sent.lock().len(), 2);
+        if let Some(c) = TCP.lock().get_connection_mut(tid) {
+            c.last_tx_tsc = 0;
+        }
+        tcp_tick();
         test_eq!(tcp_get_state(tid), None);
+        nic_unregister(nic_id);
 
+        // LastAck -> Closed clears a stale pending ACK and does not leak.
         let tid2 = tcp_alloc_connection().unwrap();
         {
             let mut tcp = TCP.lock();
             let c = tcp.get_connection_mut(tid2).unwrap();
-            c.state = TcpState::FinWait2;
+            c.state = TcpState::LastAck;
             c.local = SocketAddrV4::new(Ipv4Addr::new([10, 0, 91, 1]), 48891);
             c.remote = SocketAddrV4::new(Ipv4Addr::new([10, 0, 91, 2]), 58891);
             c.send_base = 100;
@@ -735,8 +772,35 @@ pub fn register() {
             c.reap_pending = true;
             c.last_tx_tsc = 0;
         }
+        crate::net::tcp::tcp_handle_ack_orphan(tid2, 500, 101, 65535);
+        test_eq!(tcp_get_state(tid2), Some(TcpState::Closed));
+        test_true!(!TCP.lock().get_connection(tid2).unwrap().ack_pending);
         crate::net::tcp::tcp_reap_orphans();
         test_eq!(tcp_get_state(tid2), None);
+
+        // FinWait2 linger bounds cleanup even with a stale pending ACK flag;
+        // a recent timestamp is not reaped.
+        let tid3 = tcp_alloc_connection().unwrap();
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid3).unwrap();
+            c.state = TcpState::FinWait2;
+            c.local = SocketAddrV4::new(Ipv4Addr::new([10, 0, 91, 1]), 48892);
+            c.remote = SocketAddrV4::new(Ipv4Addr::new([10, 0, 91, 2]), 58892);
+            c.send_base = 100;
+            c.send_seq = 101;
+            c.recv_seq = 500;
+            c.ack_pending = true;
+            c.reap_pending = true;
+            c.last_tx_tsc = crate::net::tcp::tcp_now_tsc();
+        }
+        crate::net::tcp::tcp_reap_orphans();
+        test_eq!(tcp_get_state(tid3), Some(TcpState::FinWait2));
+        if let Some(c) = TCP.lock().get_connection_mut(tid3) {
+            c.last_tx_tsc = 0;
+        }
+        crate::net::tcp::tcp_reap_orphans();
+        test_eq!(tcp_get_state(tid3), None);
         loopback_pump();
     });
 
