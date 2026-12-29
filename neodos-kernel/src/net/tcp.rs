@@ -966,8 +966,9 @@ pub fn tcp_tick() {
                         chunk.extend_from_slice(&a[a_from..a_from + a_take]);
                         left -= a_take;
                         if left > 0 {
-                            let b_take = b.len().min(left);
-                            chunk.extend_from_slice(&b[..b_take]);
+                            let b_from = skip.saturating_sub(a.len()).min(b.len());
+                            let b_take = (b.len() - b_from).min(left);
+                            chunk.extend_from_slice(&b[b_from..b_from + b_take]);
                         }
                     }
                     jobs.push(Work {
@@ -1003,6 +1004,29 @@ pub fn tcp_tick() {
         // Bound interface for this connection (#317).
         let nic = tcp_nic_for(job.id);
         if job.state == TcpState::TimeWait {
+            if job.ack_pending {
+                // Do not close until the final ACK to the peer's FIN has been
+                // transmitted (or retries are exhausted).
+                if job.retries >= TCP_MAX_RETRIES {
+                    let _ = close_quiet_if_unchanged(
+                        job.id, job.state, job.last_tx, job.retries,
+                    );
+                    continue;
+                }
+                if now.wrapping_sub(job.ack_retry)
+                    >= TCP_ACK_RETRY_US.saturating_mul(per_us)
+                {
+                    if send_window_ack(job.id) {
+                        let _ = close_quiet_if_unchanged(
+                            job.id, job.state, job.last_tx, job.retries,
+                        );
+                    } else {
+                        touch_ack_retry(job.id, now);
+                        touch_tx(job.id, now, job.retries + 1);
+                    }
+                }
+                continue;
+            }
             let _ = close_quiet_if_unchanged(job.id, job.state, job.last_tx, job.retries);
             continue;
         }
@@ -1073,7 +1097,9 @@ pub fn tcp_tick() {
             );
             touch_tx(job.id, now, job.retries + 1);
         }
-        // FIN once all data is out.
+        // FIN once all data is out. Advance SND.NXT/state BEFORE transmitting
+        // so a synchronous loopback ACK is accepted, and let RTO retransmit
+        // the FIN if the initial transmission fails.
         if job.fin_pending && job.unsent_bytes == 0 {
             let next_state = if job.state == TcpState::Established {
                 Some(TcpState::FinWait1)
@@ -1082,22 +1108,13 @@ pub fn tcp_tick() {
             } else {
                 None
             };
-            // CloseWait is not in the snapshot set; Established only here,
-            // but keep the shape for the shared helper.
             if let Some(next_state) = next_state {
-                if send_fin_segment(
-                    job.local, job.remote, job.next, job.rack,
-                    adv_window(job.rused), nic,
+                if let Some((local, remote, seq, ack, window)) = begin_fin(
+                    job.id, job.state, job.next, next_state, now,
                 ) {
-                    let _ = commit_fin(
-                        job.id, job.state, job.next, next_state, now,
+                    let _ = send_fin_segment(
+                        local, remote, seq, ack, window, nic,
                     );
-                } else if expired {
-                    if job.retries >= TCP_MAX_RETRIES {
-                        let _ = close_dead_if_unchanged(job.id, job.state, job.last_tx, job.retries);
-                        continue;
-                    }
-                    touch_tx(job.id, now, job.retries + 1);
                 }
             }
         }
@@ -1139,34 +1156,41 @@ fn commit_sent(id: u32, expect_next: u32, len: u32, now: u64) {
     }
 }
 
-pub(crate) fn commit_fin(
+/// Atomically advance SND.NXT/state for a deferred FIN before transmitting it.
+/// Revalidates against concurrent FIN/close transitions; if the peer's FIN
+/// arrived after the snapshot, our FIN moves CloseWait to LastAck.
+pub(crate) fn begin_fin(
     id: u32,
     expected_state: TcpState,
     expected_next: u32,
     next_state: TcpState,
     now: u64,
-) -> bool {
+) -> Option<(SocketAddrV4, SocketAddrV4, u32, u32, u16)> {
     let mut tcp = TCP.lock();
-    let Some(conn) = tcp.get_connection_mut(id) else { return false; };
+    let conn = tcp.get_connection_mut(id)?;
     if !conn.fin_pending || conn.send_seq != expected_next {
-        return false;
+        return None;
     }
-    // Revalidate against concurrent FIN/RST/close transitions. If the peer's
-    // FIN arrived after our snapshot, our transmitted FIN must move CloseWait
-    // to LastAck, not overwrite it with FinWait1.
     let target = if conn.state == expected_state {
         next_state
     } else if expected_state == TcpState::Established && conn.state == TcpState::CloseWait {
         TcpState::LastAck
     } else {
-        return false;
+        return None;
     };
+    let coords = (
+        conn.local,
+        conn.remote,
+        conn.send_seq,
+        conn.recv_seq,
+        adv_window(conn.recv_buf.len()),
+    );
     conn.send_seq = conn.send_seq.wrapping_add(1);
     conn.state = target;
     conn.fin_pending = false;
     conn.last_tx_tsc = now;
     conn.retries = 0;
-    true
+    Some(coords)
 }
 
 /// Record the receive window carried by an ACK we just transmitted.
@@ -1209,7 +1233,11 @@ fn send_window_ack(id: u32) -> bool {
     // Nothing to advertise once the connection is gone or fully closed.
     if !matches!(
         state,
-        TcpState::Established | TcpState::CloseWait | TcpState::FinWait1 | TcpState::FinWait2
+        TcpState::Established
+            | TcpState::CloseWait
+            | TcpState::FinWait1
+            | TcpState::FinWait2
+            | TcpState::TimeWait
     ) {
         if let Some(conn) = TCP.lock().get_connection_mut(id) {
             conn.ack_pending = false;
@@ -1398,15 +1426,12 @@ fn retransmit_oldest(id: u32, retries: u32, now: u64) {
     // A FIN was transmitted iff we left a pre-FIN state; it occupies
     // [next - 1, next). CloseWait has not sent our FIN yet (only the peer's),
     // so retransmitting its data must never add FIN.
-    let fin_here = !matches!(
+    let fin_here = matches!(
         snap.state,
-        TcpState::Established
-            | TcpState::CloseWait
-            | TcpState::SynSent
-            | TcpState::SynReceived
-            | TcpState::Listen
-            | TcpState::Closed
-    ) && snap.base.wrapping_add(snap.payload.len() as u32) == snap.next;
+        TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
+    ) && snap.base
+        .wrapping_add(snap.payload.len() as u32)
+        .wrapping_add(1) == snap.next;
     let mut flags = TCP_FLAG_ACK;
     if !snap.payload.is_empty() {
         flags |= TCP_FLAG_PSH;
@@ -1988,7 +2013,11 @@ pub fn tcp_handle_fin(tcp_id: u32, seq: u32, src_ip: Ipv4Addr, dst_ip: Ipv4Addr,
             }
             // Duplicate FIN after we already consumed it: re-ACK so the peer
             // stops retransmitting.
-            TcpState::Closing | TcpState::CloseWait | TcpState::LastAck | TcpState::Closed => {
+            TcpState::Closing
+            | TcpState::CloseWait
+            | TcpState::LastAck
+            | TcpState::TimeWait
+            | TcpState::Closed => {
                 (conn.recv_seq, conn.send_seq, window)
             }
             _ => return,

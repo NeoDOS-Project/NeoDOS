@@ -48,7 +48,7 @@ fn loopback_tcp_frame(
 }
 
 pub fn register() {
-    test_case!("tcp_commit_fin_handles_concurrent_peer_fin", {
+    test_case!("tcp_begin_fin_handles_concurrent_peer_fin", {
         let tcp_id = tcp_alloc_connection().unwrap();
         {
             let mut tcp = TCP.lock();
@@ -61,18 +61,18 @@ pub fn register() {
             c.recv_seq = 500;
             c.fin_pending = true;
         }
-        // Peer FIN arrives after the tick snapshot but before commit_fin.
+        // Peer FIN arrives after the tick snapshot but before begin_fin.
         crate::net::tcp::tcp_handle_fin(
             tcp_id, 500,
             Ipv4Addr::localhost(), Ipv4Addr::localhost(), 50176, 40176,
         );
         test_eq!(tcp_get_state(tcp_id), Some(TcpState::CloseWait));
-        // The in-flight FIN commit must move CloseWait -> LastAck, not
+        // Advancing for the deferred FIN must move CloseWait -> LastAck, not
         // overwrite it with FinWait1, and must only advance once.
         let now = crate::net::tcp::tcp_now_tsc();
-        test_true!(crate::net::tcp::commit_fin(
+        test_true!(crate::net::tcp::begin_fin(
             tcp_id, TcpState::Established, 105, TcpState::FinWait1, now,
-        ));
+        ).is_some());
         {
             let tcp = TCP.lock();
             let c = tcp.get_connection(tcp_id).unwrap();
@@ -80,10 +80,10 @@ pub fn register() {
             test_eq!(c.send_seq, 106);
             test_true!(!c.fin_pending);
         }
-        // A stale duplicate commit must be rejected.
-        test_eq!(crate::net::tcp::commit_fin(
+        // A stale duplicate begin must be rejected.
+        test_eq!(crate::net::tcp::begin_fin(
             tcp_id, TcpState::CloseWait, 105, TcpState::LastAck, now,
-        ), false);
+        ), None);
         test_eq!(tcp_get_state(tcp_id), Some(TcpState::LastAck));
         tcp_free_connection(tcp_id);
         super::super::loopback::loopback_pump();
@@ -442,6 +442,89 @@ pub fn register() {
         }
         socket_free(listener);
         socket_free(child);
+        loopback_pump();
+    });
+
+    test_case!("tcp_loopback_deferred_fin_after_buffered_data_completes", {
+        let cli_sid = socket_alloc(SocketType::Tcp).unwrap();
+        let cli_tid = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(cli_sid, cli_tid);
+        let srv_sid = socket_alloc(SocketType::Tcp).unwrap();
+        let srv_tid = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(srv_sid, srv_tid);
+        let cli_local = SocketAddrV4::new(Ipv4Addr::localhost(), 49010);
+        let srv_local = SocketAddrV4::new(Ipv4Addr::localhost(), 59010);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let c = mgr.get_socket_mut(cli_sid).unwrap();
+            c.direction = SocketDirection::Connected;
+            c.local = cli_local;
+            c.remote = srv_local;
+            let s = mgr.get_socket_mut(srv_sid).unwrap();
+            s.direction = SocketDirection::Connected;
+            s.local = srv_local;
+            s.remote = cli_local;
+        }
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(cli_tid).unwrap();
+            c.state = TcpState::Established;
+            c.local = cli_local;
+            c.remote = srv_local;
+            c.send_base = 1000;
+            c.send_seq = 1000;
+            c.recv_seq = 2000;
+            let s = tcp.get_connection_mut(srv_tid).unwrap();
+            s.state = TcpState::Established;
+            s.local = srv_local;
+            s.remote = cli_local;
+            s.send_base = 2000;
+            s.send_seq = 2000;
+            s.recv_seq = 1000;
+        }
+        test_eq!(tcp_send(cli_tid, b"deferred"), Ok(8));
+        // close with unsent data parks FIN pending; the next ticks flush data
+        // then send FIN (with SND.NXT advanced before loopback delivery).
+        tcp_close(cli_tid);
+        let mut got_data = false;
+        for _ in 0..64 {
+            tcp_tick();
+            loopback_pump();
+            let mut buf = [0u8; 16];
+            if !got_data {
+                if let Ok(n) = tcp_recv(srv_tid, &mut buf) {
+                    test_eq!(n, 8);
+                    test_eq!(&buf[..n], b"deferred");
+                    got_data = true;
+                }
+            }
+            if tcp_get_state(cli_tid) == Some(TcpState::FinWait2)
+                && tcp_get_state(srv_tid) == Some(TcpState::CloseWait)
+            {
+                break;
+            }
+        }
+        test_true!(got_data);
+        test_eq!(tcp_get_state(cli_tid), Some(TcpState::FinWait2));
+        test_eq!(tcp_get_state(srv_tid), Some(TcpState::CloseWait));
+        tcp_close(srv_tid);
+        for _ in 0..32 {
+            tcp_tick();
+            loopback_pump();
+            if tcp_get_state(cli_tid) == Some(TcpState::Closed)
+                && tcp_get_state(srv_tid) == Some(TcpState::Closed)
+            {
+                break;
+            }
+        }
+        test_eq!(tcp_get_state(cli_tid), Some(TcpState::Closed));
+        test_eq!(tcp_get_state(srv_tid), Some(TcpState::Closed));
+        test_true!(!crate::net::tcp::tcp_failed(cli_tid));
+        test_true!(!crate::net::tcp::tcp_failed(srv_tid));
+        socket_free(cli_sid);
+        socket_free(srv_sid);
+        test_eq!(tcp_get_state(cli_tid), None);
+        test_eq!(tcp_get_state(srv_tid), None);
         loopback_pump();
     });
 

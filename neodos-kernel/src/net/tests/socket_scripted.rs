@@ -12,8 +12,8 @@ use spin::Mutex;
 
 use super::super::nic::{nic_register, nic_unregister, NetworkInterface, NIC_REGISTRY};
 use super::super::socket::{
-    socket_alloc, socket_bind, socket_free, socket_listen, socket_set_tcp_conn,
-    SOCKET_MANAGER, MAX_ACCEPT_BACKLOG,
+    socket_alloc, socket_bind, socket_close, socket_free, socket_listen,
+    socket_set_tcp_conn, SOCKET_MANAGER, MAX_ACCEPT_BACKLOG,
 };
 use super::super::tcp::{
     tcp_alloc_connection, tcp_free_connection, tcp_get_state, tcp_tick,
@@ -561,6 +561,188 @@ pub fn register() {
         drop(frames);
         tcp_free_connection(tid);
         socket_free(sid);
+        nic_unregister(nic_id);
+    });
+
+    test_case!("net_tcp_flush_skips_inflight_prefix_across_wrapped_deque", {
+        let our_mac = MacAddr::new([0x02, 0, 0, 0, 0x3b, 1]);
+        let peer_mac = MacAddr::new([0x02, 0, 0, 0, 0x3b, 2]);
+        let our_ip = Ipv4Addr::new([10, 7, 12, 1]);
+        let peer_ip = Ipv4Addr::new([10, 7, 12, 2]);
+        let (nic_id, sent, _rx) = register_scripted_nic(
+            our_mac, our_ip, peer_ip, peer_mac,
+        );
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tid = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tid);
+        let local = SocketAddrV4::new(our_ip, 48860);
+        let remote = SocketAddrV4::new(peer_ip, 58860);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid).unwrap();
+            s.direction = SocketDirection::Connected;
+            s.local = local;
+            s.remote = remote;
+        }
+        test_true!(crate::net::socket::socket_set_nic(sid, nic_id));
+        // Force VecDeque split: first slice len 1 ('A'), second 'B'..'H'.
+        let mut q = alloc::collections::VecDeque::with_capacity(8);
+        for _ in 0..8 { q.push_back(0u8); }
+        for _ in 0..7 { q.pop_front(); }
+        q[0] = b'A';
+        for b in b"BCDEFGH" { q.push_back(*b); }
+        let (a, b) = q.as_slices();
+        test_eq!(a.len(), 1);
+        test_eq!(b.len(), 7);
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.state = TcpState::Established;
+            c.local = local;
+            c.remote = remote;
+            c.send_base = 100;
+            c.send_seq = 103; // A,B,C in flight; D..H unsent
+            c.recv_seq = 500;
+            c.window = 65535;
+            c.send_buf = q;
+            c.last_tx_tsc = crate::net::tcp::tcp_now_tsc();
+        }
+        let before = sent.lock().len();
+        tcp_tick();
+        {
+            let frames = sent.lock();
+            test_eq!(frames.len(), before + 1);
+            let frame = &frames[before];
+            test_true!(frame.len() >= 59);
+            test_eq!(&frame[38..42], &103u32.to_be_bytes());
+            test_eq!(&frame[54..59], b"DEFGH");
+        }
+        tcp_free_connection(tid);
+        socket_free(sid);
+        nic_unregister(nic_id);
+    });
+
+    test_case!("net_tcp_timewait_ack_retry_and_fin_retransmit", {
+        let our_ip = Ipv4Addr::new([10, 7, 13, 1]);
+        let peer_ip = Ipv4Addr::new([10, 7, 13, 2]);
+        let local = SocketAddrV4::new(our_ip, 48870);
+        let remote = SocketAddrV4::new(peer_ip, 58870);
+        // No NIC/ARP yet: entering TimeWait cannot send the final ACK, so it
+        // must stay pending instead of closing silently.
+        let tid = tcp_alloc_connection().unwrap();
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.state = TcpState::FinWait2;
+            c.local = local;
+            c.remote = remote;
+            c.send_base = 100;
+            c.send_seq = 101;
+            c.recv_seq = 500;
+            c.last_tx_tsc = 0;
+            c.retries = 0;
+        }
+        crate::net::tcp::tcp_handle_fin(
+            tid, 500, peer_ip, our_ip, remote.port, local.port,
+        );
+        test_eq!(tcp_get_state(tid), Some(TcpState::TimeWait));
+        test_true!(TCP.lock().get_connection(tid).unwrap().ack_pending);
+        tcp_tick();
+        test_eq!(tcp_get_state(tid), Some(TcpState::TimeWait));
+        // Bring up the NIC and retry: pending ACK is sent, then the connection
+        // closes cleanly (not as a failure).
+        let our_mac = MacAddr::new([0x02, 0, 0, 0, 0x3c, 1]);
+        let peer_mac = MacAddr::new([0x02, 0, 0, 0, 0x3c, 2]);
+        let (nic_id, sent, rx) = register_scripted_nic(
+            our_mac, our_ip, peer_ip, peer_mac,
+        );
+        crate::net::tcp::tcp_set_nic(tid, Some(nic_id));
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.ack_retry_tsc = 0;
+        }
+        let before = sent.lock().len();
+        tcp_tick();
+        {
+            let frames = sent.lock();
+            test_eq!(frames.len(), before + 1);
+            let ack = &frames[before];
+            test_true!(ack.len() >= 54);
+            test_true!(ack[47] & TCP_FLAG_ACK != 0);
+            test_eq!(&ack[42..46], &501u32.to_be_bytes());
+        }
+        test_eq!(tcp_get_state(tid), Some(TcpState::Closed));
+        test_true!(!crate::net::tcp::tcp_failed(tid));
+
+        // A duplicate FIN in TimeWait still elicits an ACK.
+        let tid_dup = tcp_alloc_connection().unwrap();
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid_dup).unwrap();
+            c.state = TcpState::TimeWait;
+            c.local = SocketAddrV4::new(our_ip, 48871);
+            c.remote = SocketAddrV4::new(peer_ip, 58871);
+            c.send_base = 100;
+            c.send_seq = 101;
+            c.recv_seq = 500;
+            c.nic_id = Some(nic_id);
+        }
+        let before_dup = sent.lock().len();
+        crate::net::tcp::tcp_handle_fin(
+            tid_dup, 500, peer_ip, our_ip, 58871, 48871,
+        );
+        test_eq!(sent.lock().len(), before_dup + 1);
+        test_eq!(tcp_get_state(tid_dup), Some(TcpState::TimeWait));
+        tcp_free_connection(tid_dup);
+
+        // Lost FIN ACK: LastAck retransmits the FIN (off-by-one seq), then the
+        // peer ACK closes and socket_free releases the TCP slot.
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tid_fin = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tid_fin);
+        let local_fin = SocketAddrV4::new(our_ip, 48872);
+        let remote_fin = SocketAddrV4::new(peer_ip, 58872);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid).unwrap();
+            s.direction = SocketDirection::Connected;
+            s.local = local_fin;
+            s.remote = remote_fin;
+        }
+        test_true!(crate::net::socket::socket_set_nic(sid, nic_id));
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid_fin).unwrap();
+            c.state = TcpState::LastAck;
+            c.local = local_fin;
+            c.remote = remote_fin;
+            c.send_base = 100;
+            c.send_seq = 101;
+            c.recv_seq = 500;
+            c.last_tx_tsc = 0;
+            c.retries = 0;
+        }
+        let before_fin = sent.lock().len();
+        tcp_tick();
+        {
+            let frames = sent.lock();
+            test_true!(frames.len() > before_fin);
+            let fin = frames.last().unwrap();
+            test_true!(fin.len() >= 54);
+            test_true!(fin[47] & TCP_FLAG_ACK != 0);
+            test_true!(fin[47] & 0x01 != 0); // FIN
+            test_eq!(&fin[38..42], &100u32.to_be_bytes());
+        }
+        rx.lock().push(tcp_frame(
+            peer_mac, our_mac, peer_ip.0, our_ip.0,
+            remote_fin.port, local_fin.port, 500, 101, TCP_FLAG_ACK, 65535, &[],
+        ));
+        super::super::network_poll_all();
+        test_eq!(tcp_get_state(tid_fin), Some(TcpState::Closed));
+        socket_free(sid);
+        test_eq!(tcp_get_state(tid_fin), None);
+        tcp_free_connection(tid);
         nic_unregister(nic_id);
     });
 
