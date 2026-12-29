@@ -1191,8 +1191,9 @@ pub fn register_slot_tests() {
         crate::test_true!(!kernel_identity_range_mapped(USER_BASE, 0x1000));
         crate::test_true!(kernel_identity_range_mapped(0x1800_0000, 0x1000));
         // An identity-mapped address outside firmware RAM (MMIO/hole) is
-        // rejected by the authoritative RAM map.
-        crate::test_true!(!kernel_identity_range_mapped(0x1_0000_0000, 0x1000));
+        // rejected by the authoritative RAM map; 1 TiB is beyond the 68 GiB
+        // direct-map window even on machines with high RAM.
+        crate::test_true!(!kernel_identity_range_mapped(0x100_0000_0000, 0x1000));
         Ok(())
     });
 
@@ -2257,7 +2258,7 @@ pub fn kernel_identity_range_mapped(start: u64, size: u64) -> bool {
         Some(e) => e,
         None => return false,
     };
-    if start < 0x1000 || end > 0x1_0000_0000 {
+    if start < 0x1000 || end > crate::memory::layout::DIRECT_MAP_LIMIT {
         return false;
     }
     let root = crate::hal::read_cr3() & !(PAGE_4K - 1);
@@ -2306,7 +2307,7 @@ pub fn safe_read_u64(addr: u64) -> Option<u64> {
 /// diagnostics; reject private holes and out-of-window addresses first.
 fn identity_table_readable(phys: u64) -> bool {
     phys >= 0x1000
-        && phys < 0x1_0000_0000
+        && phys < crate::memory::layout::DIRECT_MAP_LIMIT
         && phys & (PAGE_4K - 1) == 0
         && !vmm::is_private_2mb_page(phys & !(HUGE_PAGE_SIZE - 1))
         && crate::memory::is_ram_frame(phys)
@@ -2485,7 +2486,7 @@ pub unsafe fn init_custom_page_tables() {
 // entries only when this registry says the frame is an owned table frame in
 // firmware RAM, preventing arbitrary RAM/heap frames from being interpreted as
 // page tables. Writes are atomic; readers need no lock or allocation.
-const PT_FRAME_MAX_PHYS: u64 = 0x1_0000_0000;
+const PT_FRAME_MAX_PHYS: u64 = crate::memory::layout::DIRECT_MAP_LIMIT;
 const PT_FRAME_WORDS: usize = (PT_FRAME_MAX_PHYS as usize / PAGE_4K as usize) / 64;
 static PAGE_TABLE_FRAMES: [core::sync::atomic::AtomicU64; PT_FRAME_WORDS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; PT_FRAME_WORDS];
