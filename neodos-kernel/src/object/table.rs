@@ -287,7 +287,11 @@ pub fn ob_create_object(
     flags: u32,
     ops: Option<&'static dyn ObOperations>,
 ) -> Result<ObId, ObError> {
-    let id = OB_TABLE.lock().create(obj_type, name, native_id, flags, ops)?;
+    let mut table = OB_TABLE.lock();
+    let id = table.create(obj_type, name, native_id, flags, ops)?;
+    // Register Event liveness while the table lock is still held so a
+    // concurrent destroy of another Event of the same type cannot observe
+    // this object as published but uncounted.
     if obj_type == ObType::Event {
         super::event_object_registered(native_id as u32);
     }

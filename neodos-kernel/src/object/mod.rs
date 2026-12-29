@@ -22,9 +22,10 @@ pub use enum_mod::ob_enum_directory;
 
 /// Determine whether a blocked wait on `magic` refers to a dispatcher object
 /// that no longer exists (or whose wait side was closed) and therefore must
-/// be aborted with the returned staged error result. Lock-free/callable with
-/// `SCHEDULER` held (lock order: SCHEDULER -> object manager locks). Returns
-/// `None` for live objects and for wait classes not owned by these managers.
+/// be aborted with the returned staged error result. Callable with
+/// `SCHEDULER` held (lock order: SCHEDULER -> object manager locks); the
+/// socket probe is lock-free and the Event registry takes a short lock.
+/// Returns `None` for live objects and for wait classes not owned here.
 static SOCKET_LIVENESS_HOOK: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
@@ -44,12 +45,12 @@ fn socket_public_alive(socket_id: u32) -> bool {
     probe(socket_id)
 }
 
-/// Lock-free-ish liveness registry for Event wait objects, keyed by event_type.
+/// Liveness registry for Event wait objects, keyed by event_type.
 /// `WaitReason::Event` only carries the type (ABI-frozen), so destroying the
 /// last live Event object of a type aborts waiters blocked on that magic.
-/// Creation/destruction use a short IfMutex + Vec so arbitrary numbers of
-/// distinct event types are tracked; the scheduler-held liveness probe only
-/// try_locks and conservatively reports alive when contended.
+/// Creation/destruction and the scheduler-held liveness probe use a short
+/// IfMutex + Vec (never held while taking SCHEDULER), tracking arbitrary
+/// numbers of distinct event types exactly.
 static EVENT_LIVE: crate::hal::x64::irql::IfMutex<alloc::vec::Vec<(u32, u32)>> =
     crate::hal::x64::irql::IfMutex::new(alloc::vec::Vec::new());
 
