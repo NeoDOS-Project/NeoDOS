@@ -226,7 +226,13 @@ pub fn load_nem_v3(data: &[u8]) -> Result<NemV3LoadResult, &'static str> {
 
     if isolated {
         let slot_base = base as u64;
-        if !isolation::set_driver_layout_at(slot_base, text_size, rodata_size, data_size, bss_size) {
+        let aligned_text = align_up(text_size as usize) as u64;
+        let aligned_rodata = align_up(rodata_size as usize) as u64;
+        let aligned_data = align_up(data_size as usize) as u64;
+        let aligned_bss = align_up(bss_size as usize) as u64;
+        if !isolation::set_driver_layout_at(
+            slot_base, aligned_text, aligned_rodata, aligned_data, aligned_bss,
+        ) {
             isolation::free_driver_slot_at(slot_base);
             return Err("Failed to bind isolated driver layout");
         }
