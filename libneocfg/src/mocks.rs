@@ -11,7 +11,7 @@ use crate::model::{Intent, View};
 use crate::platform::{
     AboutInfo, CertEntry, CertImport, CertOps, CfgError, CfgPlatform, CpuInfo, DriveInfo,
     LocaleOps, LocaleScope, LocaleSource, MemInfo, NtpStatus, PowerOps, PowerPlan, ServiceInfo,
-    TimeZoneOps, TimeZoneStatus, VersionInfo,
+    TimeZoneOps, TimeZoneStatus, UpdateOps, UpdateStatus, VersionInfo,
 };
 use crate::ui::CfgUi;
 
@@ -329,6 +329,41 @@ impl TimeZoneOps for MockTimeZone {
     }
 }
 
+/// Update-status double with scripted check result.
+pub struct MockUpdate {
+    pub status: RefCell<UpdateStatus>,
+    pub check_calls: Cell<u32>,
+    pub check_error: RefCell<Option<CfgError>>,
+}
+
+impl Default for MockUpdate {
+    fn default() -> Self {
+        MockUpdate {
+            status: RefCell::new(UpdateStatus::default()),
+            check_calls: Cell::new(0),
+            check_error: RefCell::new(None),
+        }
+    }
+}
+
+impl UpdateOps for MockUpdate {
+    fn status(&self) -> Result<UpdateStatus, CfgError> {
+        Ok(self.status.borrow().clone())
+    }
+
+    fn check_now(&self) -> Result<(), CfgError> {
+        self.check_calls.set(self.check_calls.get() + 1);
+        if let Some(err) = self.check_error.borrow().clone() {
+            return Err(err);
+        }
+        let mut s = self.status.borrow_mut();
+        s.result = String::from("UpToDate");
+        s.available = 0;
+        s.last_check = Some(1_767_000_000);
+        Ok(())
+    }
+}
+
 /// In-memory [`CfgPlatform`] with sensible defaults.
 pub struct MockPlatform {
     pub version: String,
@@ -344,6 +379,7 @@ pub struct MockPlatform {
     pub locale: Option<MockLocale>,
     pub timezone: Option<MockTimeZone>,
     pub certs: Option<MockCerts>,
+    pub updates: Option<MockUpdate>,
     /// When set, `version()` fails with this error (to exercise error paths).
     pub version_error: Option<CfgError>,
 }
@@ -390,6 +426,7 @@ impl Default for MockPlatform {
             locale: None,
             timezone: None,
             certs: None,
+            updates: None,
             version_error: None,
         }
     }
@@ -411,6 +448,12 @@ impl MockPlatform {
     pub fn with_certs(certs: MockCerts) -> Self {
         let mut p = Self::default();
         p.certs = Some(certs);
+        p
+    }
+
+    pub fn with_updates(updates: MockUpdate) -> Self {
+        let mut p = Self::default();
+        p.updates = Some(updates);
         p
     }
 }
@@ -476,6 +519,10 @@ impl CfgPlatform for MockPlatform {
 
     fn certificates(&self) -> Option<&dyn CertOps> {
         self.certs.as_ref().map(|c| c as &dyn CertOps)
+    }
+
+    fn update(&self) -> Option<&dyn UpdateOps> {
+        self.updates.as_ref().map(|u| u as &dyn UpdateOps)
     }
 }
 

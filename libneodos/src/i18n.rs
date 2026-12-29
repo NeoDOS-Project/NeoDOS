@@ -23,14 +23,13 @@ use crate::{res, syscall};
 const MAX_TABLES: usize = 8;
 /// Maximum raw `.nlt` file size (payload + optional region/signature blocks).
 ///
-/// Kept modest on purpose (#576): the table pool and the four load/format
-/// buffers are all `MAX_FILE`-sized, so the static footprint is
-/// `(MAX_TABLES + 4) * MAX_FILE`. The largest shipped decoded table is ~3.4 KiB
-/// (`neocfg`), so 4 KiB leaves headroom while keeping the per-binary `.bss`
-/// around 48 KiB. The ELF loader maps file segments plus `.bss` inside the
-/// 1 MiB `MAX_BIN_SIZE` code region; an oversized `.bss` makes large userland
-/// binaries (`neoget`) fail process creation before they can launch.
-const MAX_FILE: usize = 4096;
+/// Sized to the 8 KiB catalog budget (#576, `docs/design/i18n-nxl-design.md`):
+/// the table pool and the four load/format buffers are all `MAX_FILE`-sized,
+/// so the static footprint is `(MAX_TABLES + 4) * MAX_FILE`. The largest
+/// shipped decoded table is ~5 KiB (`neocfg`), so 8 KiB leaves headroom; the
+/// per-binary `.bss` grows to ~96 KiB, still comfortably inside the 1 MiB
+/// `MAX_BIN_SIZE` code region for the largest NXEs (`neoget`).
+const MAX_FILE: usize = 8192;
 const MAX_APP_NAME: usize = 32;
 const MAX_LANG: usize = 16;
 

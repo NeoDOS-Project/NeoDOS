@@ -20,6 +20,7 @@ pub enum ModuleId {
     About,
     TimeZone,
     Clock,
+    Update,
 }
 
 /// What a [`ModuleSession::update`] wants to happen next.

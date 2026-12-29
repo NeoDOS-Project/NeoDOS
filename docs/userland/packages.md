@@ -138,11 +138,48 @@ pin a specific Ed25519 public key.
 
 ---
 
+## NeoDOS Update (`neoupdate`)
+
+> **Binary:** `userbin/neoupdate` → `C:\NeoDOS\System\Tools\neoupdate.nxe`
+> **Package:** `org.neodos/neoupdate` (`core = true`, depends on `nxl-fs`/`nxl-i18n`/`nxl-net`)
+> **Status:** `\Registry\Machine\Software\NeoDOS\Security\Packages\.Config`
+> (`UpdateLastCheck`, `UpdateResult`, `UpdateAvailable`, `UpdateLastTransaction`,
+> `UpdateLastUpgraded`, `UpdateRebootRequired`, `UpdateDetails`,
+> `UpdateInstalled`, `UpdateRepositories`)
+
+NeoDOS Update is the system-level front-end over `libneopkg`; it does not
+duplicate package resolution, signature checks or transactions. It exposes
+NT-style switches:
+
+```text
+neoupdate /CHECK       Sync repositories and list available updates
+neoupdate /INSTALL     Sync and upgrade all installed packages
+neoupdate /ROLLBACK    Restore the previous upgrade transaction
+neoupdate /STATUS      Show the persisted update status (no network)
+neoupdate /RECOVER     Roll back interrupted transactions
+neoupdate /HISTORY     Show transaction history [/LIMIT:<n>]
+neoupdate /VERSION     Show app and NeoDOS versions
+neoupdate /?           Help
+```
+
+`/CHECK` and `/INSTALL` require Administrator, synchronize every enabled
+repository, and persist the result for NeoCfg. `/INSTALL` runs one `upgrade`
+transaction through the engine. Upgrade transactions keep their previous
+files and package records in `C:\System\Recovery\` for `neoupdate /ROLLBACK`;
+only the most recent upgrade snapshot is retained. Updated NXL libraries need
+a restart to take effect, which sets `UpdateRebootRequired`.
+
+The NeoCfg **Updates** module reads that status (result, last check, available
+count, last transaction/upgrade, reboot flag and details) and Enter runs
+`neoupdate /CHECK`. Kernel, bootloader and driver replacement are intentionally
+out of scope until a verified boot recovery path exists.
+
 ## Tests
 
 - Host: `cargo test --manifest-path libneopkg/Cargo.toml --lib`
   (format, signatures, SHA-256, paths, resolver, index, bundle, engine
-  transactions/rollback/recovery, repository sync using Registry-index store).
+  transactions/rollback/recovery, repository sync using Registry-index store,
+  update check/status and retained upgrade rollback).
 - Guest: `NXPTEST` (`userbin/nxptest`) runs self-contained build/parse/verify/
   tamper/path-traversal/install/rollback tests plus a >64 KiB VFS round-trip,
   and `NXPTEST /E2E` installs the `nxl-fs`/`nxl-i18n` dependencies and

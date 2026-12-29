@@ -638,6 +638,7 @@ impl<'a> Engine<'a> {
             action: action.to_string(),
             name: new_names.join(","),
             version: versions.join(","),
+            retain_backup: action == "upgrade",
         };
         let outcome = transaction::apply(self.store, self.fs, &req)?;
         Ok(InstallReport {
@@ -691,6 +692,7 @@ impl<'a> Engine<'a> {
             action: "remove".to_string(),
             name: rec.name.clone(),
             version: rec.version.to_string(),
+            retain_backup: false,
         };
         let outcome = transaction::apply(self.store, self.fs, &req)?;
         Ok(RemoveReport {

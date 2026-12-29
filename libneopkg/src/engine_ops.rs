@@ -20,7 +20,66 @@ use crate::store::{HistoryRecord, PackageRecord};
 use crate::transaction;
 use crate::version::{Version, VersionReq};
 
+/// One installed package with a newer repository candidate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingUpgrade {
+    pub name: String,
+    pub installed: Version,
+    pub available: Version,
+    pub release_counter: u64,
+    pub kind: PackageKind,
+}
+
+/// Result of rolling back the last retained upgrade transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollbackReport {
+    pub transaction: u64,
+    pub files_restored: usize,
+    pub packages_restored: usize,
+}
+
+fn pending_upgrades(
+    available: &[crate::index::IndexEntry],
+    records: &[PackageRecord],
+) -> Vec<PendingUpgrade> {
+    let mut out = Vec::new();
+    for rec in records {
+        let Some(entry) = available
+            .iter()
+            .filter(|e| e.name == rec.name)
+            .max_by(|a, b| {
+                a.version
+                    .cmp(&b.version)
+                    .then(a.release_counter.cmp(&b.release_counter))
+            })
+        else {
+            continue;
+        };
+        let newer = entry.version > rec.version
+            || (entry.version == rec.version && entry.release_counter > rec.release_counter);
+        if newer {
+            out.push(PendingUpgrade {
+                name: rec.name.clone(),
+                installed: rec.version.clone(),
+                available: entry.version.clone(),
+                release_counter: entry.release_counter,
+                kind: entry.kind,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
 impl<'a> Engine<'a> {
+    /// Installed packages that have a newer candidate in cached indexes.
+    /// Does not access the network and does not modify the system.
+    pub fn check_upgrades(&mut self) -> Result<Vec<PendingUpgrade>, Error> {
+        let available = self.available_entries()?;
+        let records = self.store.list_packages()?;
+        Ok(pending_upgrades(&available, &records))
+    }
+
     pub fn upgrade_all(&mut self, opts: InstallOptions) -> Result<UpgradeReport, Error> {
         self.ensure_admin()?;
         let available = self.available_entries()?;
@@ -28,22 +87,11 @@ impl<'a> Engine<'a> {
         let installed = self.installed_views()?;
         let mut requests = Vec::new();
         let mut expected: Vec<(String, Version)> = Vec::new();
-        for rec in &records {
-            let Some(entry) = available
-                .iter()
-                .filter(|e| e.name == rec.name)
-                .max_by(|a, b| a.version.cmp(&b.version))
-            else {
-                continue;
-            };
-            let newer = entry.version > rec.version
-                || (entry.version == rec.version && entry.release_counter > rec.release_counter);
-            if newer {
-                let req =
-                    VersionReq::parse(&format!("={}", entry.version)).ok_or(Error::BadVersion)?;
-                requests.push(ResolveRequest::new(&rec.name, req));
-                expected.push((rec.name.clone(), rec.version.clone()));
-            }
+        for pending in pending_upgrades(&available, &records) {
+            let req = VersionReq::parse(&format!("={}", pending.available))
+                .ok_or(Error::BadVersion)?;
+            requests.push(ResolveRequest::new(&pending.name, req));
+            expected.push((pending.name, pending.installed));
         }
         if requests.is_empty() {
             return Ok(UpgradeReport::default());
@@ -69,6 +117,30 @@ impl<'a> Engine<'a> {
             files_written: report.files_written,
             files_removed: report.files_removed,
         })
+    }
+
+    /// Restore files and package records from the most recent upgrade backup.
+    pub fn rollback_last_upgrade(&mut self) -> Result<RollbackReport, Error> {
+        self.ensure_admin()?;
+        let history = self.store.list_history(1000)?;
+        for rec in history {
+            if rec.action != "upgrade" || rec.status != "completed" || rec.backup_path.is_empty() {
+                continue;
+            }
+            let committed = format!("{}\\committed", rec.backup_path);
+            let records = format!("{}\\records.bin", rec.backup_path);
+            if !self.fs.exists(&committed) || !self.fs.exists(&records) {
+                continue;
+            }
+            let (files_restored, packages_restored) =
+                transaction::rollback_committed(self.store, self.fs, &rec.backup_path)?;
+            return Ok(RollbackReport {
+                transaction: rec.id,
+                files_restored,
+                packages_restored,
+            });
+        }
+        Err(Error::InvalidState)
     }
 
     pub fn verify_package(&mut self, name: &str) -> Result<PackageVerifyReport, Error> {

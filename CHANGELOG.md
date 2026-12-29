@@ -41,11 +41,27 @@
 - **Recommended app packages:** `neopkg.toml` manifests for `neocfg`,
   `neotop`, `neocurl`, `nxlocale`, `certctl`, `powercfg`, `ipconfig`, `ping`,
   `nslookup`, `nxverify` and `nxres`; signed `data/packages/<app>.nxp` builds
-  and repository index published (15 packages total including `datetime`,
-  `neoget`, `neoedit`, `tzdata`).
+  and repository index published (21 packages total including `datetime`,
+  `neoget`, `neoedit`, `tzdata`, `neoupdate`, `neocfg` and the NXL libraries).
 - **NeoCfg version in About (0.8.0):** the About screen now shows the running
   NeoCfg version (`neocfg_version` in `AboutInfo`), making package updates
   visible after restart.
+- **NeoDOS Update (`neoupdate` 0.1.1):** new Ring 3 CLI over `libneopkg`
+  (`userbin/neoupdate`, packaged as `org.neodos/neoupdate`) with `/CHECK`,
+  `/INSTALL`, `/ROLLBACK`, `/STATUS`, `/RECOVER`, `/HISTORY` and `/VERSION`.
+  `/CHECK`/`/INSTALL` sync repositories and delegate resolution and
+  transactions to the package engine; `/ROLLBACK` restores the previous
+  upgrade transaction from a retained recovery snapshot (files and package
+  records); NXL upgrades set the restart-required flag. Status fields are
+  persisted in the package store config for other tools.
+- **NeoCfg Updates panel (0.9.1):** `libneocfg 0.8.0` adds the read-only
+  Updates module showing update result, last check, available count, last
+  transaction/upgrade, installed packages, repositories, restart flag and
+  details; Enter launches `neoupdate /CHECK`. `libneopkg 0.3.0` adds
+  `check_upgrades`, `UpdateStatus` persistence and retained upgrade rollback.
+  `neoget 0.2.3` shares the retained-snapshot-safe recovery path. Runtime NLT
+  tables now allow 8 KiB per catalog (the expanded `neocfg` catalog is ~5 KiB),
+  fixing NeoCfg placeholder ids in packaged builds.
 - **NeoCfg protected package:** `org.neodos/neocfg` is marked `core = true`
   (release counter kept monotonic), so `neoget /REMOVE org.neodos/neocfg` is
   rejected with `read-only resource` unless `/FORCE` is passed.
