@@ -1161,22 +1161,30 @@ struct TlbStressGuard {
 
 impl Drop for TlbStressGuard {
     fn drop(&mut self) {
+        let mut restored = self.remote_cpu == 0 || self.root == 0;
         if self.remote_cpu > 0 && self.root != 0 {
             x86_64::instructions::interrupts::enable();
-            let _ = call_function_all(
+            restored = call_function_all(
                 tlb_stress_restore_root,
                 0,
                 1u64 << self.remote_cpu,
-            );
+            ).is_ok();
         }
         crate::scheduler::SCHED_TEST_MODE.store(false, core::sync::atomic::Ordering::Relaxed);
         x86_64::instructions::interrupts::disable();
-        if self.root != 0 {
-            let _ = crate::arch::x64::paging::destroy_address_space(self.root);
-        }
-        for i in 0..self.acquired {
-            if !self.pages[i].is_null() {
-                crate::hal::free_page(self.pages[i]);
+        let destroyed = if self.root != 0 {
+            crate::arch::x64::paging::destroy_address_space(self.root)
+        } else {
+            true
+        };
+        // Never free test frames while a remote CPU may still have the test
+        // root installed or destroy_address_space failed to reclaim them.
+        if restored && destroyed {
+            for i in 0..self.acquired {
+                if !self.pages[i].is_null() {
+                    crate::hal::free_page(self.pages[i]);
+                    self.pages[i] = core::ptr::null_mut();
+                }
             }
         }
     }

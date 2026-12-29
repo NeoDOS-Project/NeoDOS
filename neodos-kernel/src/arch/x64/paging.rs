@@ -286,7 +286,20 @@ pub fn create_address_space() -> Option<u64> {
         vmm::write_raw(pd0, 0, vmm::make_entry(low_pt, low_pde_flags));
     }
 
-    vmm::register_root_locked(&mut *roots, root);
+    if !vmm::register_root_locked(&mut *roots, root) {
+        // OOM growing the registry: tear down all just-built private tables
+        // while still holding the roots lock (no CPU can observe this root).
+        unsafe {
+            let pde0 = vmm::read_raw(pd0, 0);
+            if vmm::entry_present(pde0) && pde0 & vmm::PTE_HUGE == 0 {
+                vmm::free_table(vmm::entry_addr(pde0));
+            }
+        }
+        vmm::free_table(pd1); vmm::free_table(pd0); vmm::free_table(pdpt);
+        drop(roots);
+        vmm::free_table(root);
+        return None;
+    }
     Some(root)
 }
 
@@ -376,6 +389,15 @@ pub fn release_owned_pages_in_root(root: u64, start: u64, end: u64) -> u32 {
                     && raw & PTE_SW_OWNED != 0
                     && raw & PTE_SW_SHARED == 0
                 {
+                    if cleared.try_reserve(1).is_err() {
+                        // OOM in recovery: stop clearing further PTEs so the
+                        // remaining owned frames stay mapped/leaked, never
+                        // silently lost or double-freed.
+                        kwarn!(crate::log::LogSubsys::Memory,
+                            "release_owned_pages_in_root: OOM recording page 0x{:x}; stopping",
+                            page);
+                        break;
+                    }
                     entry.set_unused();
                     cleared.push((page, vmm::entry_addr(raw)));
                 }
@@ -640,8 +662,11 @@ fn retry_pending_frees() {
     }
     if !keep.is_empty() {
         let mut guard = PENDING_FREES.lock();
-        let extra = guard.len().saturating_add(keep.len()).saturating_sub(guard.capacity());
-        if guard.try_reserve(extra).is_ok() {
+        // try_reserve(additional) requires room for len + additional, so ask
+        // for all pending entries; the old capacity-based delta under-reserved
+        // when spare capacity existed and could make extend() allocate
+        // infallibly in this OOM-recovery path.
+        if guard.try_reserve(keep.len()).is_ok() {
             guard.extend(keep);
         } else {
             // Keep whatever fits without panicking; leak the rest fail-closed.
@@ -1325,8 +1350,15 @@ pub fn register_slot_tests() {
                     core::ptr::write_volatile(low_ptr, old_pde);
                     vmm::propagate_kernel_pde(low_va, old_pde);
                     drop(_ptl);
-                    vmm::free_table(pt_phys);
                     crate::hal::flush_tlb(low_va);
+                    let mask = build_tlb_target_mask();
+                    if mask == 0 || crate::arch::x64::ipi::tlb_shootdown(
+                        low_va, low_va + HUGE_PAGE_SIZE, mask,
+                    ).is_ok() {
+                        vmm::free_table(pt_phys);
+                    } else {
+                        defer_free_table(low_va, low_va + HUGE_PAGE_SIZE, pt_phys);
+                    }
                 }
             }
         }
@@ -1373,13 +1405,25 @@ pub fn register_slot_tests() {
                     core::ptr::write_volatile(low_ptr, old_pde);
                     vmm::propagate_kernel_pde(low_va, old_pde);
                     drop(_ptl);
-                    vmm::free_table(pt_phys);
                     crate::hal::flush_tlb(low_va);
+                    let mask = build_tlb_target_mask();
+                    if mask == 0 || crate::arch::x64::ipi::tlb_shootdown(
+                        low_va, low_va + HUGE_PAGE_SIZE, mask,
+                    ).is_ok() {
+                        vmm::free_table(pt_phys);
+                    } else {
+                        defer_free_table(low_va, low_va + HUGE_PAGE_SIZE, pt_phys);
+                    }
                 } else {
                     let _ptl = vmm::PAGE_TABLE_LOCK.lock();
                     core::ptr::write_volatile(low_ptr, old_pde);
+                    vmm::propagate_kernel_pde(low_va, old_pde);
                     drop(_ptl);
                     crate::hal::flush_tlb(low_va);
+                    let mask = build_tlb_target_mask();
+                    let _ = crate::arch::x64::ipi::tlb_shootdown(
+                        low_va, low_va + HUGE_PAGE_SIZE, mask,
+                    );
                 }
             }
         }
@@ -3030,11 +3074,16 @@ fn split_kernel_2mb_page(addr2m: u64) -> Result<(), ()> {
                     "split_kernel_2mb_page shootdown timeout @ 0x{:x}; rolled back (pt_quarantined={})",
                     addr2m, !rollback_ok);
             } else {
-                // Concurrent modification won the race: leave the current
-                // entry untouched and quarantine our orphaned PT frame.
-                defer_free_table(addr2m, addr2m + HUGE_PAGE_SIZE, pt);
-                kwarn!(crate::log::LogSubsys::Memory,
-                    "split_kernel_2mb_page rollback conflict @ 0x{:x}; PT quarantined", addr2m);
+                // Concurrent modification won the race. Never quarantine/free
+                // the PT if any live root still references it.
+                if vmm::table_referenced_by_any_root(addr2m, pt) {
+                    kwarn!(crate::log::LogSubsys::Memory,
+                        "split_kernel_2mb_page rollback conflict @ 0x{:x}; PT still referenced, kept", addr2m);
+                } else {
+                    defer_free_table(addr2m, addr2m + HUGE_PAGE_SIZE, pt);
+                    kwarn!(crate::log::LogSubsys::Memory,
+                        "split_kernel_2mb_page rollback conflict @ 0x{:x}; PT quarantined", addr2m);
+                }
             }
             return Err(());
         }
@@ -3688,10 +3737,28 @@ pub fn register_paging_tests() {
             )
         };
         let mask = build_tlb_target_mask();
-        let _ = crate::arch::x64::ipi::tlb_shootdown(a1, a1 + HUGE_PAGE_SIZE, mask);
-        let _ = crate::arch::x64::ipi::tlb_shootdown(a2, a2 + HUGE_PAGE_SIZE, mask);
-        if pt1 != 0 { vmm::free_table(pt1); }
-        if pt2 != 0 { vmm::free_table(pt2); }
+        let ok1 = mask == 0 || crate::arch::x64::ipi::tlb_shootdown(
+            a1, a1 + HUGE_PAGE_SIZE, mask,
+        ).is_ok();
+        let ok2 = mask == 0 || crate::arch::x64::ipi::tlb_shootdown(
+            a2, a2 + HUGE_PAGE_SIZE, mask,
+        ).is_ok();
+        if pt1 != 0 {
+            if ok1 {
+                vmm::free_table(pt1);
+            } else {
+                defer_free_table(a1, a1 + HUGE_PAGE_SIZE, pt1);
+                test_true!(false);
+            }
+        }
+        if pt2 != 0 {
+            if ok2 {
+                vmm::free_table(pt2);
+            } else {
+                defer_free_table(a2, a2 + HUGE_PAGE_SIZE, pt2);
+                test_true!(false);
+            }
+        }
         test_true!(bsp_ok);
         test_true!(wait_ok);
         test_true!(remote_ok);
@@ -3762,12 +3829,17 @@ pub fn register_paging_tests() {
             let e = crate::hal::walk_ptes_4k(va).expect("leaf");
             e.set_unused();
         }
-        test_true!(shootdown_range_with_mask(va, va + PAGE_4K, 0));
+        let ok = shootdown_range_with_mask(va, va + PAGE_4K, 0);
+        test_true!(ok);
         let after = crate::hal::safe::with_user_access(|| {
             crate::arch::x64::probe::probe_read_u8(va)
         });
         test_true!(after.is_none());
-        crate::hal::free_page(phys as *mut u8);
+        if ok {
+            crate::hal::free_page(phys as *mut u8);
+        } else {
+            defer_free_frame(va, va + PAGE_4K, phys);
+        }
     });
 
     test_case!("page_table_frame_ownership_registry", {

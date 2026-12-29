@@ -241,11 +241,35 @@ pub fn lock_roots() -> crate::hal::x64::irql::IfMutexGuard<'static, Vec<u64>> {
     ROOTS.lock()
 }
 
-pub fn register_root_locked(roots: &mut Vec<u64>, root: u64) {
+pub fn register_root_locked(roots: &mut Vec<u64>, root: u64) -> bool {
     let root = root & PTE_ADDR_MASK;
-    if !roots.contains(&root) {
-        roots.push(root);
+    if roots.contains(&root) {
+        return true;
     }
+    if roots.try_reserve(1).is_err() {
+        return false;
+    }
+    roots.push(root);
+    true
+}
+
+/// True when the kernel root or a registered process root still links `pt`
+/// in the PDE covering `addr2m`.
+pub fn table_referenced_by_any_root(addr2m: u64, pt: u64) -> bool {
+    let check = |root: u64| -> bool {
+        unsafe {
+            let pml4e = read_raw(root, ((addr2m >> 39) & 0x1ff) as usize);
+            if !entry_present(pml4e) || pml4e & PTE_HUGE != 0 { return false; }
+            let pdpte = read_raw(entry_addr(pml4e), ((addr2m >> 30) & 0x1ff) as usize);
+            if !entry_present(pdpte) || pdpte & PTE_HUGE != 0 { return false; }
+            let pde = read_raw(entry_addr(pdpte), ((addr2m >> 21) & 0x1ff) as usize);
+            entry_present(pde) && pde & PTE_HUGE == 0 && entry_addr(pde) == pt
+        }
+    };
+    let kroot = crate::arch::x64::paging::kernel_pml4();
+    if kroot != 0 && check(kroot) { return true; }
+    let roots = ROOTS.lock();
+    roots.iter().any(|&r| r != kroot && check(r))
 }
 
 pub fn unregister_root(root: u64) {
