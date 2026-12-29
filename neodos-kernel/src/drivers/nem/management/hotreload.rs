@@ -97,12 +97,11 @@ impl ResourceRegistry {
 
 pub struct HotReloadRegistry {
     entries: Vec<HotReloadEntry>,
-    dropped: u64,
 }
 
 impl HotReloadRegistry {
     pub const fn new() -> Self {
-        HotReloadRegistry { entries: Vec::new(), dropped: 0 }
+        HotReloadRegistry { entries: Vec::new() }
     }
 
     /// Register (or replace) a load result. The registry is unbounded in
@@ -124,11 +123,6 @@ impl HotReloadRegistry {
         true
     }
 
-    /// Number of load results rejected because the registry was full.
-    pub fn dropped(&self) -> u64 {
-        self.dropped
-    }
-
     pub fn unregister(&mut self, driver_id: DriverId) {
         self.entries.retain(|e| e.driver_id != driver_id);
     }
@@ -137,12 +131,6 @@ impl HotReloadRegistry {
         self.entries.iter().find(|e| e.driver_id == driver_id)
     }
 
-    pub fn get_by_name(&self, name: &str) -> Option<&HotReloadEntry> {
-        self.entries.iter().find(|e| {
-            let ename = core::str::from_utf8(&e.name).unwrap_or("");
-            ename.eq_ignore_ascii_case(name)
-        })
-    }
 }
 
 // ── Global singletons ──
@@ -198,11 +186,6 @@ pub fn register_load_result(driver_id: DriverId, result: &NemV3LoadResult) {
     let _ = HOT_RELOAD_REGISTRY.lock().register(driver_id, result);
     ktrace!(LogSubsys::Hotreload, "Registered load result for driver {} ({})", driver_id,
         core::str::from_utf8(&result.name).unwrap_or("?"));
-}
-
-/// Number of load results the hot reload registry rejected because it was full.
-pub fn hotreload_dropped_count() -> u64 {
-    HOT_RELOAD_REGISTRY.lock().dropped()
 }
 
 /// Register the unload ack handler with the event bus.
