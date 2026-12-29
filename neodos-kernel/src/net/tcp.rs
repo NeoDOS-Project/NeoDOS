@@ -477,6 +477,19 @@ pub fn tcp_prepare_local_port(id: u32) -> Option<SocketAddrV4> {
     Some(conn.local)
 }
 
+/// Release a port reserved by `tcp_prepare_local_port` after a failed connect.
+/// Only clears the TCB local port while the connection is still Closed and
+/// still holds exactly the prepared tuple; never disturbs a handshake won by
+/// another thread.
+pub fn tcp_cancel_prepared_port(id: u32, prepared: SocketAddrV4) {
+    let mut tcp = TCP.lock();
+    if let Some(conn) = tcp.get_connection_mut(id) {
+        if conn.state == TcpState::Closed && conn.local == prepared {
+            conn.local.port = 0;
+        }
+    }
+}
+
 pub fn tcp_connect(id: u32, remote: SocketAddrV4) -> bool {
     let (local, syn_seq) = {
         let mut tcp = TCP.lock();

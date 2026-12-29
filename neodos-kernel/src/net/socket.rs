@@ -402,13 +402,14 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
     // Snapshot under lock, then act without holding SOCKET_MANAGER:
     // tcp_connect() transmits the SYN, whose dispatch path takes this lock
     // again (#486).
-    let (old_remote, old_direction, tcp_id) = {
+    let (old_remote, old_local, old_direction, tcp_id) = {
         let mut mgr = SOCKET_MANAGER.lock();
         let socket = match mgr.get_socket_mut(id) {
             Some(s) => s,
             None => return false,
         };
         let old_remote = socket.remote;
+        let old_local = socket.local;
         let old_direction = socket.direction;
         socket.remote = remote;
         socket.direction = SocketDirection::Connecting;
@@ -416,7 +417,7 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
             return true;
         }
         match socket.tcp_conn_id {
-            Some(tcp_id) => (old_remote, old_direction, tcp_id),
+            Some(tcp_id) => (old_remote, old_local, old_direction, tcp_id),
             None => {
                 // TCP socket without a connection object cannot handshake.
                 socket.direction = old_direction;
@@ -425,30 +426,36 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
             }
         }
     };
+    // Roll back only if this call still owns the Connecting attempt; a
+    // concurrent connect() on a duplicated handle may have already succeeded.
+    let rollback_connect = |local_to_restore: Option<SocketAddrV4>| {
+        if crate::net::tcp::tcp_get_state(tcp_id) != Some(crate::net::types::TcpState::Closed) {
+            return;
+        }
+        if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
+            if s.direction == SocketDirection::Connecting && s.remote == remote {
+                s.direction = old_direction;
+                s.remote = old_remote;
+                if let Some(local) = local_to_restore {
+                    s.local = local;
+                }
+            }
+        }
+    };
     // Reserve and publish the local ephemeral port before tcp_connect sends
     // SYN: loopback delivery is synchronous and needs the full tuple ready.
     let Some(prepared) = crate::net::tcp::tcp_prepare_local_port(tcp_id) else {
-        if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
-            if s.direction == SocketDirection::Connecting {
-                s.direction = old_direction;
-                s.remote = old_remote;
-            }
-        }
+        rollback_connect(None);
         return false;
     };
     if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
-        if s.direction == SocketDirection::Connecting {
+        if s.direction == SocketDirection::Connecting && s.remote == remote {
             s.local = prepared;
         }
     }
     if !crate::net::tcp::tcp_connect(tcp_id, remote) {
-        if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
-            // Only revert if no other transition happened while unlocked.
-            if s.direction == SocketDirection::Connecting {
-                s.direction = old_direction;
-                s.remote = old_remote;
-            }
-        }
+        crate::net::tcp::tcp_cancel_prepared_port(tcp_id, prepared);
+        rollback_connect(Some(old_local));
         return false;
     }
     // tcp_connect may resolve the local source address; publish the final
