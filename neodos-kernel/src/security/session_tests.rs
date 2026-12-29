@@ -57,6 +57,9 @@ pub fn register_session_tests() {
 
         test_true!(mgr.remove_by_ob(900));
         test_true!(mgr.get(id).is_none());
+        // Closing/destroying the Session object after logoff must never
+        // revive tokens that were already handed out (#969).
+        test_false!(mgr.allows_token(&token));
     });
 
     test_case!("session_logon_authenticates_sam", {
