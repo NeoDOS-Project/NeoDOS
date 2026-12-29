@@ -168,9 +168,11 @@ impl Scheduler {
         // HLT otherwise sleeps until its next timer, and the woken thread
         // (e.g. a child activated by ObWait) never runs (#902).
         let current = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
-        if k.cpu != current
-            && crate::arch::x64::cpu_local::cpu_is_online(k.cpu as usize)
-        {
+        if k.cpu == current {
+            // A local wake/enqueue must also request rescheduling; otherwise
+            // the ready thread waits for the next tick or slice expiry.
+            crate::scheduler::request_resched();
+        } else if crate::arch::x64::cpu_local::cpu_is_online(k.cpu as usize) {
             if let Some(apic) = crate::arch::x64::cpu_local::apic_id(k.cpu as usize) {
                 unsafe {
                     let _ = crate::arch::x64::ipi::send_ipi(
