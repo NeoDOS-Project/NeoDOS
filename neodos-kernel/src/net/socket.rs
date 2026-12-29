@@ -502,10 +502,20 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
         rollback_connect(None);
         return false;
     };
-    if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
-        if s.direction == SocketDirection::Connecting && s.remote == remote {
-            s.local = prepared;
+    let prepared_published = {
+        let mut mgr = SOCKET_MANAGER.lock();
+        match mgr.get_socket_mut(id) {
+            Some(s) if s.direction == SocketDirection::Connecting && s.remote == remote => {
+                s.local = prepared;
+                true
+            }
+            _ => false,
         }
+    };
+    if !prepared_published {
+        crate::net::tcp::tcp_cancel_prepared_port(tcp_id, prepared);
+        rollback_connect(None);
+        return false;
     }
     if !crate::net::tcp::tcp_connect(tcp_id, remote) {
         crate::net::tcp::tcp_cancel_prepared_port(tcp_id, prepared);
@@ -595,9 +605,11 @@ pub fn socket_send(id: u32, data: &[u8]) -> Result<usize, SendError> {
                     // Only a full buffer on an established connection is
                     // retryable; a closed/failed connection is an I/O error.
                     Err(())
-                        if crate::net::tcp::tcp_get_state(tcp_id)
-                            == Some(crate::net::types::TcpState::Established)
-                            && crate::net::tcp::tcp_send_space(tcp_id) == 0 =>
+                        if matches!(
+                            crate::net::tcp::tcp_get_state(tcp_id),
+                            Some(crate::net::types::TcpState::Established)
+                                | Some(crate::net::types::TcpState::CloseWait)
+                        ) && crate::net::tcp::tcp_send_space(tcp_id) == 0 =>
                     {
                         Err(SendError::Full)
                     }
@@ -1076,7 +1088,7 @@ pub fn socket_write_wait_reason(socket_id: u32) -> Result<Option<crate::kwait::W
             _ => Ok(None),
         },
         SocketDirection::Connected => match crate::net::tcp::tcp_get_state(tcp_id) {
-            Some(TcpState::Established) => {
+            Some(TcpState::Established) | Some(TcpState::CloseWait) => {
                 if crate::net::tcp::tcp_send_space(tcp_id) > 0 {
                     Ok(None)
                 } else {
@@ -1260,18 +1272,20 @@ pub fn udp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port:
             if socket.destroyed || socket.socket_type != SocketType::Udp { continue; }
             if socket.local.port == 0 || socket.local.port != dst_port { continue; }
             let Some(local_score) = tcp_ip_score(socket.local.ip, dst_ip) else { continue };
-            let (score, connected) = match socket.direction {
+            let (connected, remote_score) = match socket.direction {
                 SocketDirection::Connected => {
                     if socket.remote.port != 0 && socket.remote.port != src_port {
                         continue;
                     }
                     let Some(remote_score) = tcp_ip_score(socket.remote.ip, src_ip) else { continue };
-                    (((local_score as u16) * 3 + (remote_score as u16) + 1), 1u16)
+                    (1u16, remote_score as u16)
                 }
-                SocketDirection::None => (((local_score as u16) * 3), 0u16),
+                SocketDirection::None => (0u16, 0u16),
                 _ => continue,
             };
-            let key = score * 2 + connected;
+            // Local exact IP dominates wildcard+connected; within equal local
+            // specificity prefer connected sockets with exact remote IP.
+            let key = ((local_score as u16) << 8) | (connected << 4) | remote_score;
             if best.is_none_or(|(best_key, _)| key > best_key) {
                 best = Some((key, i));
             }

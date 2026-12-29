@@ -637,7 +637,7 @@ pub fn send_synack_segment(local: SocketAddrV4, remote: SocketAddrV4, seq: u32, 
 pub fn tcp_send(id: u32, data: &[u8]) -> Result<usize, ()> {
     let mut tcp = TCP.lock();
     let conn = tcp.get_connection_mut(id).ok_or(())?;
-    if conn.state != TcpState::Established {
+    if !matches!(conn.state, TcpState::Established | TcpState::CloseWait) {
         return Err(());
     }
     let available = TCP_SEND_BUF.saturating_sub(conn.send_buf.len());
@@ -969,19 +969,26 @@ pub fn tcp_tick() {
         // Fresh data flush.
         if !chunk.is_empty() {
             let src_ip = resolve_src_ip(job.remote.ip, job.local.ip, nic);
-            if !src_ip.is_unspecified() {
+            let sent = if !src_ip.is_unspecified() {
                 if let Some(dst_mac) = tcp_mac_for(job.remote.ip, nic) {
                     let win = adv_window(job.rused);
-                    if send_tcp_segment(
+                    send_tcp_segment(
                         dst_mac, src_ip.0, job.remote.ip.0,
                         job.local.port, job.remote.port,
                         job.next, job.rack,
                         TCP_FLAG_PSH | TCP_FLAG_ACK, win,
                         chunk, nic,
-                    ) {
-                        commit_sent(job.id, job.next, chunk.len() as u32, now);
-                    }
+                    )
+                } else { false }
+            } else { false };
+            if sent {
+                commit_sent(job.id, job.next, chunk.len() as u32, now);
+            } else if expired {
+                if job.retries >= TCP_MAX_RETRIES {
+                    close_dead(job.id);
+                    continue;
                 }
+                touch_tx(job.id, now, job.retries + 1);
             }
         }
         // FIN once all data is out.
@@ -1001,6 +1008,12 @@ pub fn tcp_tick() {
                     adv_window(job.rused), nic,
                 ) {
                     commit_fin(job.id, next_state, now);
+                } else if expired {
+                    if job.retries >= TCP_MAX_RETRIES {
+                        close_dead(job.id);
+                        continue;
+                    }
+                    touch_tx(job.id, now, job.retries + 1);
                 }
             }
         }
