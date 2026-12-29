@@ -78,7 +78,10 @@ impl NetworkInterface for NemNetworkDevice {
         let len = packet.len().min(2048) as u32;
         crate::net::counters::COUNTERS.tx_packets.fetch_add(1, Ordering::Relaxed);
         crate::net::counters::COUNTERS.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        let prev = crate::drivers::nem::driver::current_driver_id();
+        unsafe { crate::drivers::nem::driver::set_current_driver(self.driver_id); }
         let rc = unsafe { (self.send_fn)(self.device_id, packet.as_ptr(), len) };
+        unsafe { crate::drivers::nem::driver::set_current_driver(prev); }
         if rc == 0 { Ok(()) } else { Err(()) }
     }
 
@@ -87,7 +90,10 @@ impl NetworkInterface for NemNetworkDevice {
             return None;
         }
         let mut len: u32 = buf.len() as u32;
+        let prev = crate::drivers::nem::driver::current_driver_id();
+        unsafe { crate::drivers::nem::driver::set_current_driver(self.driver_id); }
         let rc = unsafe { (self.poll_fn)(self.device_id, buf.as_mut_ptr(), &mut len as *mut u32) };
+        unsafe { crate::drivers::nem::driver::set_current_driver(prev); }
         if rc == 0 { poll_len_within(buf.len(), len) } else { None }
     }
 }
@@ -191,15 +197,23 @@ pub unsafe extern "C" fn hst_register_network_device(
 pub unsafe extern "C" fn hst_unregister_network_device(nic_id: i32) -> i32 {
     if !check_net_cap() { return -1; }
     if nic_id < 0 { return -1; }
-    NEM_NIC_LINK_UP.store(false, Ordering::Release);
     let driver_id = crate::drivers::nem::driver::current_driver_id();
     if driver_id != 0 {
+        let owned = crate::drivers::hotreload::RESOURCE_REGISTRY.lock()
+            .resources_for(driver_id)
+            .iter()
+            .any(|r| r.resource_type == crate::drivers::hotreload::ResourceType::NetworkDevice
+                && r.resource_id == nic_id as u32);
+        if !owned {
+            return -1;
+        }
         crate::drivers::hotreload::untrack_resource(
             driver_id,
             crate::drivers::hotreload::ResourceType::NetworkDevice,
             nic_id as u32,
         );
     }
+    NEM_NIC_LINK_UP.store(false, Ordering::Release);
     nic_unregister(nic_id as u32);
     kinfo!(LogSubsys::Net, "Unregistered NEM NIC id={}", nic_id);
     0
@@ -215,5 +229,15 @@ pub unsafe extern "C" fn hst_unregister_network_device(nic_id: i32) -> i32 {
 #[no_mangle]
 pub extern "C" fn hst_set_network_link_state(link_up: u32) {
     if !check_net_cap() { return; }
+    let driver_id = crate::drivers::nem::driver::current_driver_id();
+    if driver_id != 0 {
+        let owns_nic = crate::drivers::hotreload::RESOURCE_REGISTRY.lock()
+            .resources_for(driver_id)
+            .iter()
+            .any(|r| r.resource_type == crate::drivers::hotreload::ResourceType::NetworkDevice);
+        if !owns_nic {
+            return;
+        }
+    }
     NEM_NIC_LINK_UP.store(link_up != 0, Ordering::Release);
 }
