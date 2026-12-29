@@ -233,7 +233,12 @@ Each `hst_*` export function calls `check_cap()` before executing.
 ## X4 Driver Isolation
 
 Source: `src/drivers/nem/management/isolation.rs`. Dedicated 16 MB region at
-`DRIVER_ISO_BASE` (0x30000000) with 16 slots of 1 MB each.
+`DRIVER_ISO_BASE` (0x30000000) with 16 slots of 1 MB each. All unassigned
+leaves are unmapped at init (including identity leaves; reserved physical
+frames are not freed) and protected pages are updated through the
+locked/shootdown-safe kernel mapping path. Isolated sections get page-aligned
+bases and W^X roles (text RX, rodata R/NX, data/bss RW/NX); failed unmap/TLB
+invalidation quarantines the slot instead of freeing a possibly-live frame.
 
 ### Isolation Modes
 

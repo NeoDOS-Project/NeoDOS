@@ -1,6 +1,6 @@
 # NeoDOS — AI Agent Context
 
-**Version:** v0.57.0 | **Tests:** 1499 (kernel) | **ABI:** v8 | **SSDT:** RAX 0-99 (37 assigned) | **Dev Server:** [neodos-dev-server](https://github.com/NeoDOS-Project/neodos-dev-server) | **NeoTools:** [NeoTools](https://github.com/NeoDOS-Project/NeoTools)
+**Version:** v0.57.0 | **Tests:** 1560 (kernel) | **ABI:** v8 | **SSDT:** RAX 0-99 (37 assigned) | **Dev Server:** [neodos-dev-server](https://github.com/NeoDOS-Project/neodos-dev-server) | **NeoTools:** [NeoTools](https://github.com/NeoDOS-Project/NeoTools)
 
 ## Permanent Rules (MUST always follow)
 
@@ -60,6 +60,11 @@
     kernel logic there. Kernel internals are allowed in kernel tests and in the
     kernel itself; a new kernel operation is exposed as an `sys_ob_*` syscall
     (rule 6), never by linking userland to kernel code.
+19. **Code files stay at or below 800 lines.** Every code file (kernel,
+    bootloader, userland, libraries, tools, and inline test modules included)
+    MUST contain at most 800 lines. If a change would push a code file over
+    the limit, refactor/split it first (or in the same task) before committing;
+    never suppress the limit by adding exemptions.
 
 ## Quick Reference
 

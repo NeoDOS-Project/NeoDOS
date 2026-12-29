@@ -102,13 +102,19 @@ on overlap detection. `init_default()` defines the canonical layout:
 any two reserved regions, all regions fit within detected physical memory, and
 critical regions (kernel_image, kernel_heap) are non-overlapping.
 
-The `driver_iso` virtual window (`0x30000000..0x31000000`) is also reserved in
-the buddy bitmap during `memory::init()`. The NEM isolation layer remaps that
-virtual range to per-driver 4 KB frames in the shared kernel page tables, so a
-physical frame from the same numeric range must never be allocated as user or
-page-table memory: kernel identity-alias accesses (ELF loading, page-table
-walks) would otherwise read/write the driver mapping instead of the allocated
-frame. Regression: `memory_driver_iso_window_reserved`.
+The `driver_iso` virtual window (`0x30000000..0x31000000`), fixed alias/heap
+windows, and the crash-dump range are subtracted from the clean usable segments
+before bitmap placement and are also reserved in the buddy bitmap during
+`memory::init()`. Usable firmware descriptors are validated for page alignment
+and overflow, sorted/merged, and tracked with enough segment capacity for
+fragmented maps; capacity exhaustion or invalid reservation ranges fail closed
+with a diagnostic instead of exposing reserved frames. The NEM isolation layer
+remaps `0x30000000..0x31000000` to per-driver 4 KB frames in the shared kernel
+page tables, so physical frames from that numeric range must never be allocated
+as user or page-table memory. Regressions:
+`memory_driver_iso_window_reserved`,
+`memory_bitmap_clean_segments_split_around_windows`,
+`memory_clean_segments_fragmented_and_capacity`.
 
 ### Ventana de usuario 4–36 MB (#761) y raíces por proceso
 

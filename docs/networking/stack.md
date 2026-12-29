@@ -95,14 +95,27 @@ verified, and TCP/UDP checksums are verified (`tcp_checksum_valid`,
 `udp_checksum_valid`; a zero UDP checksum means "not computed" and is
 accepted). Invalid frames are counted as RX errors and dropped.
 
+### Demultiplexing and accept backlog
+
+`tcp_dispatch` matches listeners and active connections by the full 4-tuple
+(local IP/port, remote IP/port), preferring exact addresses over `0.0.0.0`
+wildcards. Listener SYNs are deduplicated per 4-tuple before allocating a
+child, and listener backlog capacity is checked and published under a single
+`SOCKET_MANAGER` critical section. Connections accepted in `CloseWait` remain
+deliverable so a peer FIN before `accept` does not strand a backlog slot.
+RSTs are validated against the connection's state/sequence window, and SYN-SENT
+only completes on SYN|ACK.
+
 ### Connection teardown
 
 `socket_free` calls `tcp_release_connection`: a connection that still has
 buffered/unacknowledged data is not freed immediately — it is marked
 `reap_pending` and `tcp_tick` transmits the remaining payload and FIN before
-reaping it once Closed. Freed immediately only when already drained. This
-prevents losing the last write when an application closes right after `send`.
-There is no TIME_WAIT / delayed-ACK handling yet.
+reaping it once Closed. Orphan connections in FinWait2 are kept for a bounded
+linger so a following peer FIN is still ACKed, then reaped on timeout. Freed
+immediately only when already drained. This prevents losing the last write
+when an application closes right after `send`. There is no TIME_WAIT /
+delayed-ACK handling yet.
 
 ### Socket wait (Ring 3)
 
