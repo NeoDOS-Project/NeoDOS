@@ -363,7 +363,9 @@ pub(crate) fn normalize_dos_path(path: &str) -> String {
     result
 }
 
-pub(crate) fn copy_handle_entry_for_child(entry: &crate::handle::HandleEntry) -> crate::handle::HandleEntry {
+pub(crate) fn copy_handle_entry_for_child(
+    entry: &crate::handle::HandleEntry,
+) -> Option<crate::handle::HandleEntry> {
     // The child owns its own reference: closing the parent's fd must not
     // destroy the pipe/file still in use by the child (#815).
     entry.duplicate()

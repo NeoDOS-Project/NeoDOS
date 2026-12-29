@@ -295,7 +295,9 @@ pub(super) fn handler_dup2(regs: super::Registers) -> u64 {
 
     // Each fd owns its own reference; close the destination's references and
     // give the duplicate a fresh one (#815).
-    let dup = src_entry.duplicate();
+    let Some(dup) = src_entry.duplicate() else {
+        return err_to_u64(SyscallError::NoMem);
+    };
     let mut dst_entry = current_handle_entry(new_fd);
     if dst_entry.is_open() {
         dst_entry.close();

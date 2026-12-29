@@ -5,7 +5,7 @@
 //! restricted to an administrator or to the session's own identity.
 
 use crate::object::types::ObSetInfoClass;
-use crate::security::session::{self};
+use crate::security::session;
 use crate::syscall::ob::types::ObSessionCredentials;
 use crate::syscall::{copy_from_user, err_to_u64, SyscallError};
 

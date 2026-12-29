@@ -42,8 +42,8 @@ struct PipeInner {
     write_closed: bool,
     read_closed: bool,
     in_use: bool,
-    read_refs: u8,
-    write_refs: u8,
+    read_refs: u32,
+    write_refs: u32,
 }
 
 impl PipeInner {
@@ -207,40 +207,47 @@ impl PipeManager {
     }
 
     pub fn alloc(&self) -> Result<u16, ObError> {
-        let public_id = next_public_pipe_id().ok_or(ObError::TableFull)?;
-        let index = {
+        let (index, public_id) = {
             let mut pipes = self.pipes.lock();
+            // Locate a reusable detached slot before touching the monotonic
+            // public-id allocator. Exhaustion must not consume an id.
             let mut reusable = None;
             for (i, entry) in pipes.iter() {
-                let mut pipe = entry.inner.lock();
+                let pipe = entry.inner.lock();
                 if !pipe.in_use {
-                    pipe.in_use = true;
-                    pipe.reset();
                     reusable = Some(i);
                     break;
                 }
             }
-            match reusable {
+            if reusable.is_none() && pipes.used() >= MAX_PIPES {
+                return Err(ObError::TableFull);
+            }
+            let public_id = next_public_pipe_id().ok_or(ObError::TableFull)?;
+            let index = match reusable {
                 Some(i) => {
                     if let Some(entry) = pipes.get_mut(i) {
                         entry.owner_ob_id = None;
                         entry.public_id = public_id;
+                        entry.inner.lock().in_use = true;
+                        entry.inner.lock().reset();
                     }
                     i
                 }
                 None => {
                     let mut inner = PipeInner::new_unused();
                     inner.in_use = true;
-                    pipes
-                        .alloc(PipeEntry {
-                            inner: IfMutex::new(inner),
-                            kobj_id: None,
-                            owner_ob_id: None,
-                            public_id,
-                        })
-                        .map_err(|_| ObError::TableFull)?
+                    match pipes.alloc(PipeEntry {
+                        inner: IfMutex::new(inner),
+                        kobj_id: None,
+                        owner_ob_id: None,
+                        public_id,
+                    }) {
+                        Ok(i) => i,
+                        Err(_) => return Err(ObError::TableFull),
+                    }
                 }
-            }
+            };
+            (index, public_id)
         };
 
         let name = alloc::format!("pipe/{}", public_id);
@@ -250,15 +257,46 @@ impl PipeManager {
         Ok(public_id)
     }
 
-    pub fn inc_read_ref(&self, pipe_id: u16) {
+    /// Reserve one read endpoint reference. Returns false if the pipe is gone
+    /// or the reference count would overflow (never silently saturates).
+    pub fn inc_read_ref(&self, pipe_id: u16) -> bool {
+        let mut ok = false;
         let _ = self.with_active_pipe(pipe_id, |pipe| {
-            pipe.read_refs = pipe.read_refs.saturating_add(1);
+            if !pipe.read_closed {
+                if let Some(next) = pipe.read_refs.checked_add(1) {
+                    pipe.read_refs = next;
+                    ok = true;
+                }
+            }
+        });
+        ok
+    }
+
+    /// Reserve one write endpoint reference. Returns false on overflow.
+    pub fn inc_write_ref(&self, pipe_id: u16) -> bool {
+        let mut ok = false;
+        let _ = self.with_active_pipe(pipe_id, |pipe| {
+            if !pipe.write_closed {
+                if let Some(next) = pipe.write_refs.checked_add(1) {
+                    pipe.write_refs = next;
+                    ok = true;
+                }
+            }
+        });
+        ok
+    }
+
+    /// Undo a reference increment that never produced a published handle.
+    /// Quiet: does not mark the endpoint closed or wake waiters.
+    pub(crate) fn rollback_read_ref(&self, pipe_id: u16) {
+        let _ = self.with_active_pipe(pipe_id, |pipe| {
+            pipe.read_refs = pipe.read_refs.saturating_sub(1);
         });
     }
 
-    pub fn inc_write_ref(&self, pipe_id: u16) {
+    pub(crate) fn rollback_write_ref(&self, pipe_id: u16) {
         let _ = self.with_active_pipe(pipe_id, |pipe| {
-            pipe.write_refs = pipe.write_refs.saturating_add(1);
+            pipe.write_refs = pipe.write_refs.saturating_sub(1);
         });
     }
 
@@ -439,7 +477,7 @@ pub fn pipe_peek_read_closed(pipe_id: u16) -> Option<bool> {
 }
 
 /// Current reference counts `(read_refs, write_refs)` for diagnostics.
-pub fn pipe_refcounts(pipe_id: u16) -> Option<(u8, u8)> {
+pub fn pipe_refcounts(pipe_id: u16) -> Option<(u32, u32)> {
     PIPE_MANAGER.with_pipe(pipe_id, |pipe| (pipe.read_refs, pipe.write_refs))
 }
 
@@ -641,6 +679,94 @@ pub fn register_tests() {
         let result = PIPE_MANAGER.write(pid, b"test");
         test_eq!(result, Err(PipeWriteError::Closed));
         PIPE_MANAGER.dec_write_ref(pid);
+    });
+
+    test_case!("pipe_refcount_over_255_roundtrip_and_overflow", {
+        let pid = PIPE_MANAGER.alloc().unwrap();
+        test_true!(PIPE_MANAGER.inc_read_ref(pid));
+        test_true!(PIPE_MANAGER.inc_write_ref(pid));
+        for _ in 0..300 {
+            test_true!(PIPE_MANAGER.inc_write_ref(pid));
+        }
+        test_eq!(pipe_refcounts(pid), Some((1, 301)));
+        for _ in 0..300 {
+            PIPE_MANAGER.dec_write_ref(pid);
+        }
+        test_eq!(pipe_refcounts(pid), Some((1, 1)));
+        test_eq!(pipe_peek_write_closed(pid), Some(false));
+        PIPE_MANAGER.write(pid, b"x").unwrap();
+        PIPE_MANAGER.dec_write_ref(pid);
+        test_eq!(pipe_peek_write_closed(pid), Some(true));
+        // Explicit overflow rejection without wrapping/saturating.
+        let _ = PIPE_MANAGER.with_active_pipe(pid, |pipe| {
+            pipe.read_refs = u32::MAX;
+        });
+        test_eq!(PIPE_MANAGER.inc_read_ref(pid), false);
+        test_eq!(pipe_refcounts(pid), Some((u32::MAX, 0)));
+        let _ = PIPE_MANAGER.with_active_pipe(pid, |pipe| {
+            pipe.read_refs = 1;
+        });
+        PIPE_MANAGER.dec_read_ref(pid);
+        test_eq!(pipe_peek_read_closed(pid), Some(true));
+    });
+
+    test_case!("pipe_handle_endpoint_refs_ignore_generic_obopen", {
+        use crate::handle::HandleEntry;
+        let pid = PIPE_MANAGER.alloc().unwrap();
+        let ob = crate::object::ob_create_object(
+            crate::object::ObType::Pipe, "PIPE_HANDLE_TEST", pid as u64, 0,
+            Some(&crate::object::pipe::PIPE_OPS),
+        ).unwrap();
+        PIPE_MANAGER.bind_object(pid, ob);
+        test_true!(PIPE_MANAGER.inc_read_ref(pid));
+        test_true!(PIPE_MANAGER.inc_write_ref(pid));
+        assert!(crate::object::ob_reference(ob).is_ok()); // read handle ref
+        assert!(crate::object::ob_reference(ob).is_ok()); // write handle ref
+        assert!(crate::object::ob_reference(ob).is_ok()); // generic ObOpen ref
+        let read = HandleEntry { object_id: ob, offset: 0, access: 1, pipe_end: 1 };
+        let write = HandleEntry { object_id: ob, offset: 1, access: 2, pipe_end: 2 };
+        test_true!(read.is_pipe_read());
+        test_true!(write.is_pipe_write());
+        let mut generic = HandleEntry::ob_object(ob, u32::MAX);
+        test_eq!(generic.is_pipe_read(), false);
+        test_eq!(generic.is_pipe_write(), false);
+        generic.close();
+        test_eq!(pipe_refcounts(pid), Some((1, 1)));
+        let mut dup = read.duplicate().expect("duplicate read endpoint");
+        test_eq!(pipe_refcounts(pid), Some((2, 1)));
+        dup.close();
+        test_eq!(pipe_refcounts(pid), Some((1, 1)));
+        let mut r = read;
+        let mut w = write;
+        r.close();
+        test_eq!(pipe_refcounts(pid), Some((0, 1)));
+        test_eq!(PIPE_MANAGER.inc_read_ref(pid), false);
+        w.close();
+        test_eq!(pipe_refcounts(pid), Some((0, 0)));
+        let _ = crate::object::ob_close_object(ob); // creation ref
+    });
+
+    test_case!("pipe_failed_alloc_does_not_consume_ids", {
+        let mut pipes = alloc::vec::Vec::new();
+        while let Ok(pid) = PIPE_MANAGER.alloc() {
+            pipes.push(pid);
+        }
+        test_eq!(pipes.len(), MAX_PIPES);
+        let next_before = NEXT_PUBLIC_PIPE_ID.load(Ordering::Acquire);
+        for _ in 0..16 {
+            test_eq!(PIPE_MANAGER.alloc(), Err(ObError::TableFull));
+        }
+        test_eq!(NEXT_PUBLIC_PIPE_ID.load(Ordering::Acquire), next_before);
+        // Free one slot and verify the next successful pipe gets the exact
+        // next monotonic id (failed allocations did not burn identifiers).
+        let freed = pipes.pop().unwrap();
+        PIPE_MANAGER.free_pipe(freed);
+        let new_pid = PIPE_MANAGER.alloc().unwrap();
+        test_eq!(new_pid as u32, next_before);
+        pipes.push(new_pid);
+        for pid in pipes {
+            PIPE_MANAGER.free_pipe(pid);
+        }
     });
 
     test_case!("pipe_alloc_max", {

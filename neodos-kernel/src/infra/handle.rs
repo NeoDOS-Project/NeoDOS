@@ -20,23 +20,27 @@ pub struct HandleEntry {
     pub offset: u64,
     /// Access mask granted by `ObOpen` (NT READ/WRITE/EXECUTE/DELETE bits).
     pub access: u32,
+    /// Explicit pipe endpoint ownership: 0 = not a pipe endpoint handle,
+    /// 1 = read end (owns one read ref), 2 = write end (owns one write ref).
+    /// Generic handles opened with ObOpen on a pipe path are NOT endpoints.
+    pub pipe_end: u8,
 }
 
 impl HandleEntry {
     pub const fn closed() -> Self {
-        HandleEntry { object_id: HANDLE_CLOSED, offset: 0, access: 0 }
+        HandleEntry { object_id: HANDLE_CLOSED, offset: 0, access: 0, pipe_end: 0 }
     }
 
     pub const fn stdin() -> Self {
-        HandleEntry { object_id: HANDLE_STDIN, offset: 0, access: u32::MAX }
+        HandleEntry { object_id: HANDLE_STDIN, offset: 0, access: u32::MAX, pipe_end: 0 }
     }
 
     pub const fn stdout() -> Self {
-        HandleEntry { object_id: HANDLE_STDOUT, offset: 0, access: u32::MAX }
+        HandleEntry { object_id: HANDLE_STDOUT, offset: 0, access: u32::MAX, pipe_end: 0 }
     }
 
     pub const fn stderr() -> Self {
-        HandleEntry { object_id: HANDLE_STDERR, offset: 0, access: u32::MAX }
+        HandleEntry { object_id: HANDLE_STDERR, offset: 0, access: u32::MAX, pipe_end: 0 }
     }
 
     /// Create a pipe read handle, registered in the Object Manager.
@@ -47,7 +51,7 @@ impl HandleEntry {
             core::str::from_utf8(&[b'P', b'I', b'P', b'E', b'_', b'R', pipe_id + b'0']).unwrap_or("PIPE_R"),
             pipe_id as u64, 0, None,
         ).unwrap_or(0);
-        HandleEntry { object_id: ob_id, offset: 0, access: 1 }
+        HandleEntry { object_id: ob_id, offset: 0, access: 1, pipe_end: 1 }
     }
 
     /// Create a pipe write handle, registered in the Object Manager.
@@ -58,7 +62,7 @@ impl HandleEntry {
             core::str::from_utf8(&[b'P', b'I', b'P', b'E', b'_', b'W', pipe_id + b'0']).unwrap_or("PIPE_W"),
             pipe_id as u64, 0, None,
         ).unwrap_or(0);
-        HandleEntry { object_id: ob_id, offset: 1, access: 2 }
+        HandleEntry { object_id: ob_id, offset: 1, access: 2, pipe_end: 2 }
     }
 
     /// Create a file handle, registered in the Object Manager.
@@ -67,7 +71,7 @@ impl HandleEntry {
         let ob_id = ob_create_object(
             ObType::Filesystem, "FILE", inode as u64, drive as u32, None,
         ).unwrap_or(0);
-        HandleEntry { object_id: ob_id, offset: 0, access: u32::MAX }
+        HandleEntry { object_id: ob_id, offset: 0, access: u32::MAX, pipe_end: 0 }
     }
 
     /// Create a device handle.
@@ -75,7 +79,7 @@ impl HandleEntry {
         let ob_id = ob_create_object(
             ObType::Device, "DEVICE", device_id as u64, 0, None,
         ).unwrap_or(0);
-        HandleEntry { object_id: ob_id, offset: 0, access: u32::MAX }
+        HandleEntry { object_id: ob_id, offset: 0, access: u32::MAX, pipe_end: 0 }
     }
 
     /// Create an event handle.
@@ -83,7 +87,7 @@ impl HandleEntry {
         let ob_id = ob_create_object(
             ObType::Event, "EVENT", event_type as u64, 0, None,
         ).unwrap_or(0);
-        HandleEntry { object_id: ob_id, offset: 0, access: u32::MAX }
+        HandleEntry { object_id: ob_id, offset: 0, access: u32::MAX, pipe_end: 0 }
     }
 
     /// Create a directory handle.
@@ -92,30 +96,40 @@ impl HandleEntry {
         let ob_id = ob_create_object(
             ObType::Directory, "DIR", inode as u64, drive as u32, None,
         ).unwrap_or(0);
-        HandleEntry { object_id: ob_id, offset: 0, access: u32::MAX }
+        HandleEntry { object_id: ob_id, offset: 0, access: u32::MAX, pipe_end: 0 }
     }
 
     /// Create an Object Manager handle (backed by an existing ObObject).
     /// Used by ObOpen (RAX=60) to reference kernel objects via the namespace.
     pub fn ob_object(object_id: ObId, _access_mask: u32) -> Self {
-        HandleEntry { object_id, offset: 0, access: _access_mask }
+        HandleEntry { object_id, offset: 0, access: _access_mask, pipe_end: 0 }
     }
 
     /// Duplicate this handle, acquiring the same references the original
     /// owns (Ob object + pipe end). Used by dup2 and child stdio inheritance
     /// so closing one copy cannot destroy the resource for the other (#815).
-    pub fn duplicate(&self) -> Self {
-        if self.is_pipe_read() {
-            crate::object::pipe::PIPE_MANAGER
-                .inc_read_ref(self.native_id().unwrap_or(0) as u16);
-        } else if self.is_pipe_write() {
-            crate::object::pipe::PIPE_MANAGER
-                .inc_write_ref(self.native_id().unwrap_or(0) as u16);
+    pub fn duplicate(&self) -> Option<Self> {
+        let pipe_read = self.is_pipe_read();
+        let pipe_write = self.is_pipe_write();
+        let pipe_id = self.native_id().unwrap_or(0) as u16;
+        if pipe_read {
+            if !crate::object::pipe::PIPE_MANAGER.inc_read_ref(pipe_id) {
+                return None;
+            }
+        } else if pipe_write {
+            if !crate::object::pipe::PIPE_MANAGER.inc_write_ref(pipe_id) {
+                return None;
+            }
         }
-        if self.has_ob_object() {
-            let _ = crate::object::ob_reference(self.object_id);
+        if self.has_ob_object() && crate::object::ob_reference(self.object_id).is_err() {
+            if pipe_read {
+                crate::object::pipe::PIPE_MANAGER.rollback_read_ref(pipe_id);
+            } else if pipe_write {
+                crate::object::pipe::PIPE_MANAGER.rollback_write_ref(pipe_id);
+            }
+            return None;
         }
-        *self
+        Some(*self)
     }
 
     /// Close this handle: release the pipe end and/or the Ob reference.
@@ -175,14 +189,14 @@ impl HandleEntry {
         self.is_open() && self.is_valid()
     }
 
-    /// True if this handle is a pipe read end (offset=0).
+    /// True if this handle explicitly owns a pipe read endpoint.
     pub fn is_pipe_read(&self) -> bool {
-        self.obj_type() == Some(ObType::Pipe) && self.offset == 0
+        self.pipe_end == 1 && self.obj_type() == Some(ObType::Pipe)
     }
 
-    /// True if this handle is a pipe write end (offset=1).
+    /// True if this handle explicitly owns a pipe write endpoint.
     pub fn is_pipe_write(&self) -> bool {
-        self.obj_type() == Some(ObType::Pipe) && self.offset == 1
+        self.pipe_end == 2 && self.obj_type() == Some(ObType::Pipe)
     }
 
     /// Look up the associated ObObject, if any.
@@ -354,6 +368,64 @@ impl HandleTable {
             _ => None,
         }
     }
+
+    /// Reserve capacity for two handles and call `reserve` before publishing
+    /// either entry. Returns None without mutating the table if capacity or
+    /// reference reservation fails, so no thread can observe a partial handle.
+    pub fn alloc_two_handles_with(
+        &mut self,
+        e1: HandleEntry,
+        e2: HandleEntry,
+        reserve: impl FnOnce() -> bool,
+    ) -> Option<(u8, u8)> {
+        let mut first: Option<u8> = None;
+        let mut second: Option<u8> = None;
+        let len = self.entries.len();
+        for i in 3..len {
+            if !self.entries[i].is_open() {
+                if first.is_none() {
+                    first = Some(i as u8);
+                } else if second.is_none() {
+                    second = Some(i as u8);
+                    break;
+                }
+            }
+        }
+        enum Plan { Reuse(u8, u8), GrowOne(u8), GrowTwo }
+        let plan = match (first, second) {
+            (Some(a), Some(b)) => Plan::Reuse(a, b),
+            (Some(a), None) => {
+                if len > 255 { return None; }
+                Plan::GrowOne(a)
+            }
+            (None, None) => {
+                if len > 254 { return None; }
+                Plan::GrowTwo
+            }
+            _ => return None,
+        };
+        if !reserve() {
+            return None;
+        }
+        match plan {
+            Plan::Reuse(a, b) => {
+                self.entries[a as usize] = e1;
+                self.entries[b as usize] = e2;
+                Some((a, b))
+            }
+            Plan::GrowOne(a) => {
+                self.entries[a as usize] = e1;
+                self.entries.push(e2);
+                Some((a, len as u8))
+            }
+            Plan::GrowTwo => {
+                self.entries.push(e1);
+                self.entries.push(e2);
+                Some((len as u8, (len + 1) as u8))
+            }
+        }
+    }
+
 }
 
 impl Index<usize> for HandleTable {
@@ -410,6 +482,21 @@ pub fn register_tests() {
             let nid = entry.native_id().unwrap_or(0xFFFFFFFF);
             test_eq!(nid, i as u64);
         }
+    });
+
+    test_case!("alloc_two_handles_with_is_transactional", {
+        let mut ht = HandleTable::with_defaults();
+        let before = ht.len();
+        let e1 = HandleEntry::ob_object(0xAAAA, 1);
+        let e2 = HandleEntry::ob_object(0xAAAB, 1);
+        test_true!(ht.alloc_two_handles_with(e1, e2, || false).is_none());
+        test_eq!(ht.len(), before);
+        test_eq!(ht.get(3).is_open(), false);
+        test_eq!(ht.get(4).is_open(), false);
+        let (r, w) = ht.alloc_two_handles_with(e1, e2, || true).expect("publish");
+        test_eq!((r, w), (3, 4));
+        test_eq!(ht.get(r).object_id, 0xAAAA);
+        test_eq!(ht.get(w).object_id, 0xAAAB);
     });
 
     test_case!("alloc_two_handles_grows_fresh_table", {
@@ -540,7 +627,7 @@ pub fn register_tests() {
     test_case!("handle_duplicate_keeps_object_alive", {
         let entry = HandleEntry::file(0, 500);
         let obj_id = entry.object_id;
-        let dup = entry.duplicate();
+        let dup = entry.duplicate().expect("duplicate file handle");
 
         let mut first = entry;
         first.close();
