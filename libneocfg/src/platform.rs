@@ -267,6 +267,32 @@ pub trait CertOps {
     fn remove(&self, fingerprint: &str) -> Result<(), CfgError>;
 }
 
+/// Published summary of the last NeoDOS Update check/install.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateStatus {
+    /// Unix timestamp of the last check, when it ran.
+    pub last_check: Option<i64>,
+    /// `UpToDate`, `UpdatesAvailable`, `Updated`, `RolledBack`, `Failed` or empty.
+    pub result: String,
+    pub available: u32,
+    pub last_upgraded: u32,
+    pub last_transaction: u64,
+    pub reboot_required: bool,
+    pub installed_packages: u32,
+    pub repositories: u32,
+    pub details: String,
+}
+
+/// Optional NeoDOS Update operations. `None` while the updater is absent.
+pub trait UpdateOps {
+    fn status(&self) -> Result<UpdateStatus, CfgError>;
+
+    /// Run `neoupdate /CHECK` and refresh the published status.
+    fn check_now(&self) -> Result<(), CfgError> {
+        Err(CfgError::ModuleUnavailable)
+    }
+}
+
 /// Everything NeoCfg needs from the host system.
 pub trait CfgPlatform {
     fn version(&self) -> Result<VersionInfo, CfgError>;
@@ -295,6 +321,10 @@ pub trait CfgPlatform {
     }
     /// Trust store operations, or `None` when the trust store is absent.
     fn certificates(&self) -> Option<&dyn CertOps> {
+        None
+    }
+    /// NeoDOS Update status operations, or `None` when unavailable.
+    fn update(&self) -> Option<&dyn UpdateOps> {
         None
     }
 }

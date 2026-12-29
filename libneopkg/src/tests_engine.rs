@@ -6,6 +6,7 @@ use crate::fsio::{FileSystem, MemoryDownloader, MemoryFs, TRUST_BUNDLE};
 use crate::index;
 use crate::meta::{DepEntry, PackageKind};
 use crate::store::{HistoryRecord, MemoryStore, PackageStore};
+use crate::update::{UpdateResult, UpdateStatus};
 use crate::tests::{build_pkg, engine, sample_pkg, test_index_entry, SEED};
 use crate::transaction;
 use crate::trust::TrustStore;
@@ -392,4 +393,90 @@ fn trust_bundle_package_install_and_reject_unsigned() {
             .unwrap();
     }
     assert_eq!(fs.read(TRUST_BUNDLE).unwrap(), b"NDTB\x01\x00\x00\x00");
+}
+
+#[test]
+fn update_status_roundtrips_through_store_config() {
+    let mut store = MemoryStore::new();
+    let status = UpdateStatus {
+        last_check: 1_767_000_000,
+        result: Some(UpdateResult::UpdatesAvailable),
+        available: 3,
+        last_transaction: 7,
+        last_upgraded: 2,
+        reboot_required: true,
+        details: "org.neodos/neocfg 0.8.0 -> 0.9.0".into(),
+        installed_packages: 5,
+        repositories: 1,
+    };
+    status.save(&mut store).unwrap();
+    assert_eq!(UpdateStatus::load(&store).unwrap(), status);
+    assert_eq!(UpdateStatus::load(&MemoryStore::new()).unwrap(), UpdateStatus::default());
+}
+
+#[test]
+fn engine_check_upgrade_rollback_restores_previous_version_and_files() {
+    let mut store = MemoryStore::new();
+    let mut fs = MemoryFs::new();
+    let mut dl = MemoryDownloader::default();
+    store.put_key(public_from_seed(&SEED).unwrap()).unwrap();
+    let v1 = build_pkg(
+        "org.neodos/Demo",
+        "1.0.0",
+        PackageKind::App,
+        &[("demo.nxe", b"binary-1", 1), ("old-only.txt", b"old", 1)],
+        &[],
+        1,
+        Some(SEED),
+    );
+    let v2 = build_pkg(
+        "org.neodos/Demo",
+        "2.0.0",
+        PackageKind::App,
+        &[("demo.nxe", b"binary-2", 1), ("new-only.txt", b"new", 1)],
+        &[],
+        2,
+        Some(SEED),
+    );
+    let e2 = test_index_entry("org.neodos/Demo", "2.0.0", &v2, "demo-2.nxp");
+    let mut ibuf = vec![0u8; 64 * 1024];
+    let n = index::build_into(&mut ibuf, 20, &[e2], Some(SEED)).unwrap();
+    dl.responses.insert("https://repo.test/index.nxi".into(), ibuf[..n].to_vec());
+    dl.responses.insert("https://repo.test/demo-2.nxp".into(), v2);
+    {
+        let mut eng = engine(&mut store, &mut fs, &mut dl);
+        eng.install_local(&v1, InstallOptions::default()).unwrap();
+        eng.add_repo("test", "https://repo.test", None, Some(50)).unwrap();
+        eng.sync_repo("test").unwrap();
+        let pending = eng.check_upgrades().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].name, "org.neodos/Demo");
+        assert_eq!(pending[0].installed, Version::parse("1.0.0").unwrap());
+        assert_eq!(pending[0].available, Version::parse("2.0.0").unwrap());
+        let report = eng.upgrade_all(InstallOptions::default()).unwrap();
+        assert_eq!(report.upgraded.len(), 1);
+        assert_eq!(report.upgraded[0].0, "org.neodos/Demo");
+        assert_eq!(eng.check_upgrades().unwrap().len(), 0);
+    }
+    assert_eq!(fs.read("C:\\Programs\\Demo\\demo.nxe").unwrap(), b"binary-2");
+    assert!(fs.exists("C:\\Programs\\Demo\\new-only.txt"));
+    assert!(!fs.exists("C:\\Programs\\Demo\\old-only.txt"));
+    {
+        let mut eng = engine(&mut store, &mut fs, &mut dl);
+        assert_eq!(eng.verify_package("Demo").unwrap().ok, true);
+        // A later run's automatic recovery must keep the retained snapshot.
+        assert_eq!(eng.recover().unwrap(), 0);
+        let rb = eng.rollback_last_upgrade().unwrap();
+        assert_eq!(rb.files_restored, 2);
+        assert_eq!(rb.packages_restored, 1);
+        assert_eq!(eng.rollback_last_upgrade().unwrap_err(), Error::InvalidState);
+    }
+    assert_eq!(fs.read("C:\\Programs\\Demo\\demo.nxe").unwrap(), b"binary-1");
+    assert_eq!(fs.read("C:\\Programs\\Demo\\old-only.txt").unwrap(), b"old");
+    assert!(!fs.exists("C:\\Programs\\Demo\\new-only.txt"));
+    let rec = store.get_package("org.neodos/Demo").unwrap().unwrap();
+    assert_eq!(rec.version, Version::parse("1.0.0").unwrap());
+    assert!(!store.get_package("org.neodos/Demo").unwrap().unwrap().files.is_empty());
+    let hist = store.list_history(10).unwrap();
+    assert!(hist.iter().any(|h| h.action == "upgrade" && h.status == "rolled_back"));
 }

@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "libneopkg"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libclock",
  "libcrypto",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "neoget"
-version = "0.2.1"
+version = "0.2.3"
 dependencies = [
  "libneodos",
  "libneopkg",

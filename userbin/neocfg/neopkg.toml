@@ -1,10 +1,10 @@
 name = "org.neodos/neocfg"
-version = "0.8.0"
+version = "0.9.1"
 description = "NeoCfg control panel for system configuration"
 author = "NeoDOS Team"
 license = "MIT"
 kind = "app"
-release = 3
+release = 5
 core = true
 min_os = "0.56.0"
 deps = ["org.neodos/nxl-fs:^8.0.0", "org.neodos/nxl-i18n:^1.0.0", "org.neodos/nxl-console:^3.0.0"]

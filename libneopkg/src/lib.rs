@@ -30,6 +30,7 @@ pub mod store;
 pub mod tlv;
 pub mod transaction;
 pub mod trust;
+pub mod update;
 pub mod version;
 
 #[cfg(feature = "guest")]
@@ -49,6 +50,7 @@ pub use engine::{
     cache_package_path, cache_path_for, Diagnostic, Engine, FileCheck, FileStatus, InstallOptions,
     InstallReport, PackageInspection, PackageVerifyReport, RemoveReport, UpgradeReport,
 };
+pub use engine_ops::{PendingUpgrade, RollbackReport};
 pub use error::Error;
 pub use fsio::{Downloader, FileSystem, MemoryDownloader, MemoryFs, CACHE_DIR};
 pub use index::{IndexEntry, RepositoryIndex};
@@ -63,4 +65,5 @@ pub use store::{
     FileRecord, HistoryRecord, MemoryStore, PackageRecord, PackageStore, RepoRecord, REGISTRY_ROOT,
 };
 pub use trust::TrustStore;
+pub use update::{UpdateResult, UpdateStatus};
 pub use version::{Comparator, Op, Version, VersionReq};

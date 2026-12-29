@@ -1,0 +1,24 @@
+[package]
+name = "neoupdate"
+version = "0.1.1"
+edition = "2021"
+
+[[bin]]
+name = "neoupdate"
+path = "src/main.rs"
+
+[dependencies]
+libneodos = { path = "../../libneodos" }
+libneopkg = { path = "../../libneopkg", features = ["guest"] }
+libneoutil = { path = "../../libneoutil" }
+libntargs = { path = "../../libntargs" }
+libntp = { path = "../../libntp" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+debug = false
