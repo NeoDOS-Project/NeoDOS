@@ -64,7 +64,7 @@ impl SocketManager {
 
     /// Allocate an ephemeral port in the IANA dynamic range 49152–65535,
     /// skipping ports currently held by live sockets.
-    pub fn allocate_ephemeral_port(&mut self) -> u16 {
+    pub fn allocate_ephemeral_port(&mut self) -> Option<u16> {
         if self.next_ephemeral_port < crate::net::tcp::SOCKET_EPHEMERAL_PORT_START
             || self.next_ephemeral_port > crate::net::tcp::SOCKET_EPHEMERAL_PORT_END
         {
@@ -80,10 +80,10 @@ impl SocketManager {
             if !self.sockets.iter().flatten().any(|s| s.local.port == port)
                 && !crate::net::tcp::tcp_port_in_use(port)
             {
-                return port;
+                return Some(port);
             }
         }
-        self.next_ephemeral_port
+        None
     }
 
     pub fn alloc_socket(&mut self, socket_type: SocketType) -> Option<u32> {
@@ -355,6 +355,9 @@ pub fn socket_free(id: u32) {
         (tree, close_ids)
     };
     for tcp_id in close_ids {
+        // Mark first so loopback FIN/ACK handling sees the connection as an
+        // orphan while the socket is already hidden from the manager.
+        crate::net::tcp::tcp_mark_reap_pending(tcp_id);
         crate::net::tcp::tcp_close(tcp_id);
     }
     let freed = {
@@ -379,7 +382,12 @@ pub fn socket_bind(id: u32, local: SocketAddrV4) -> bool {
     let default_nic = nic_default_id();
     let mut mgr = SOCKET_MANAGER.lock();
     let needs_port = local.port == 0;
-    let port = if needs_port { Some(mgr.allocate_ephemeral_port()) } else { None };
+    let port = if needs_port {
+        match mgr.allocate_ephemeral_port() {
+            Some(p) => Some(p),
+            None => return false,
+        }
+    } else { None };
     let socket = match mgr.get_socket_mut(id) {
         Some(s) => s,
         None => return false,

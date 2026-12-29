@@ -490,8 +490,8 @@ pub fn register() {
 
     test_case!("tcp_random_ephemeral_ports_stay_in_range", {
         let mut mgr = SocketManager::new();
-        let p1 = mgr.allocate_ephemeral_port();
-        let p2 = mgr.allocate_ephemeral_port();
+        let p1 = mgr.allocate_ephemeral_port().unwrap();
+        let p2 = mgr.allocate_ephemeral_port().unwrap();
         test_true!(p1 >= 49152 && p1 <= 57343);
         test_true!(p2 >= 49152 && p2 <= 57343);
         test_eq!(p2, if p1 == 57343 { 49152 } else { p1 + 1 });

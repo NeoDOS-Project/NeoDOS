@@ -27,9 +27,9 @@ pub fn register() {
     test_case!("socket_auto_port_assign", {
         // Test 1: SocketManager's ephemeral port allocator (direct unit test)
         let mut mgr = SocketManager::new();
-        let port1 = mgr.allocate_ephemeral_port();
+        let port1 = mgr.allocate_ephemeral_port().unwrap();
         test_true!(port1 >= 49152);
-        let port2 = mgr.allocate_ephemeral_port();
+        let port2 = mgr.allocate_ephemeral_port().unwrap();
         test_true!(port2 >= 49152);
         // Sequential allocator gives unique values
         test_true!(port2 != port1 || port1 == 65535);

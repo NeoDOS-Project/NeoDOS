@@ -348,7 +348,16 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
             }
         }
         crate::kwait::WaitReason::Event { event_type } => {
-            if let Some(result) = crate::object::wait_target_abort_result(reason.encode_magic()) {
+            // Destroying and recreating an Event of the same type must not let
+            // this waiter (bound to the old Ob incarnation) survive the ABA.
+            if crate::object::ob_lookup(obj.id).is_none() {
+                crate::scheduler::abort_or_defer_wait(
+                    reason.encode_magic(),
+                    crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND,
+                );
+            } else if let Some(result) =
+                crate::object::wait_target_abort_result(reason.encode_magic())
+            {
                 crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
             } else if event_type == crate::eventbus::EVENT_NET_CONFIG_CHANGED
                 && event_cfg_gen.is_some_and(|g| crate::net::config_changed_gen() != g)

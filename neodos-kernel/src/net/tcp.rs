@@ -275,7 +275,7 @@ impl TcpControlBlock {
         }
     }
 
-    pub fn allocate_ephemeral_port(&mut self) -> u16 {
+    pub fn allocate_ephemeral_port(&mut self) -> Option<u16> {
         // Seed the sequence from the CSPRNG on first use, then advance and
         // skip ports already held by a live TCB (listeners, handshakes or
         // established connections) so a random start never self-collides.
@@ -292,10 +292,10 @@ impl TcpControlBlock {
                 port + 1
             };
             if !self.connections.iter().flatten().any(|c| c.local.port == port) {
-                return port;
+                return Some(port);
             }
         }
-        self.next_ephemeral_port
+        None
     }
 
     pub fn next_ip_id(&mut self) -> u16 {
@@ -420,6 +420,15 @@ pub fn tcp_free_connection(id: u32) {
 /// otherwise leave it for `tcp_tick` so the still-buffered payload and the FIN
 /// are transmitted. Freeing unconditionally silently dropped the last write
 /// when an application closed right after `send`.
+/// Mark a TCB as owner-destroyed before sending the closing FIN, so a
+/// synchronous loopback ACK arriving while the socket is already hidden is
+/// still accepted by the orphan path.
+pub fn tcp_mark_reap_pending(id: u32) {
+    if let Some(c) = TCP.lock().get_connection_mut(id) {
+        c.reap_pending = true;
+    }
+}
+
 pub fn tcp_release_connection(id: u32) {
     let mut tcp = TCP.lock();
     let done = match tcp.get_connection(id) {
@@ -516,7 +525,7 @@ pub fn tcp_prepare_local_port(id: u32) -> Option<SocketAddrV4> {
         }
         conn.local.port == 0
     };
-    let port = if needs_port { Some(tcp.allocate_ephemeral_port()) } else { None };
+    let port = if needs_port { Some(tcp.allocate_ephemeral_port()?) } else { None };
     let conn = tcp.get_connection_mut(id)?;
     if let Some(p) = port {
         conn.local.port = p;
@@ -541,11 +550,17 @@ pub fn tcp_connect(id: u32, remote: SocketAddrV4) -> bool {
     let (local, syn_seq) = {
         let mut tcp = TCP.lock();
         let needs_port = {
-            if let Some(conn) = tcp.get_connection(id) {
-                conn.local.port == 0
-            } else { false }
+            match tcp.get_connection(id) {
+                Some(conn) if conn.state == TcpState::Closed => conn.local.port == 0,
+                _ => return false,
+            }
         };
-        let port = if needs_port { Some(tcp.allocate_ephemeral_port()) } else { None };
+        let port = if needs_port {
+            match tcp.allocate_ephemeral_port() {
+                Some(p) => Some(p),
+                None => return false,
+            }
+        } else { None };
         if let Some(conn) = tcp.get_connection_mut(id) {
             if conn.state != TcpState::Closed { return false; }
             conn.remote = remote;
