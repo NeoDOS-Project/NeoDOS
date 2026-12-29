@@ -20,6 +20,9 @@ pub const TCP_RTO_US: u64 = 200_000;
 pub const TCP_MAX_RETRIES: u32 = 8;
 /// Retry interval for an ACK that could not be transmitted (no next-hop MAC).
 pub const TCP_ACK_RETRY_US: u64 = 100_000;
+/// Orphan TIME_WAIT retention: enough for a peer to retransmit its FIN after
+/// the final ACK was lost in transit, while keeping cleanup bounded.
+pub const TCP_TIMEWAIT_LINGER_US: u64 = TCP_RTO_US * (TCP_MAX_RETRIES as u64 + 2);
 
 /// Cryptographically random u32 for TCP ISNs. Fails closed when the CSPRNG
 /// has no hardware-seeded entropy (never uses a predictable TSC fallback).
@@ -50,6 +53,22 @@ pub fn tcp_random_bind_port() -> Option<u16> {
         SOCKET_EPHEMERAL_PORT_START
             + (r % (SOCKET_EPHEMERAL_PORT_END - SOCKET_EPHEMERAL_PORT_START + 1) as u32) as u16
     })
+}
+
+/// UDP bind(0) fallback: normal CSPRNG selection when hardware entropy is
+/// available, otherwise the kernel DRBG's non-cryptographic TSC-seeded output
+/// so DHCP/DNS/UDP services keep working on CPUs without RDRAND/RDSEED.
+pub fn tcp_random_udp_bind_port() -> Option<u16> {
+    if let Some(port) = tcp_random_bind_port() {
+        return Some(port);
+    }
+    let mut bytes = [0u8; 2];
+    crate::random::fill(&mut bytes).ok()?;
+    let r = u16::from_le_bytes(bytes) as u32;
+    Some(
+        SOCKET_EPHEMERAL_PORT_START
+            + (r % (SOCKET_EPHEMERAL_PORT_END - SOCKET_EPHEMERAL_PORT_START + 1) as u32) as u16
+    )
 }
 
 #[repr(C, packed)]
@@ -479,17 +498,25 @@ fn reap_orphans() {
     let finwait2_linger = TCP_RTO_US
         .saturating_mul(TCP_MAX_RETRIES as u64 + 2)
         .saturating_mul(per_us);
+    let timewait_linger = TCP_TIMEWAIT_LINGER_US.saturating_mul(per_us);
     {
         let tcp = TCP.lock();
         for c in tcp.connections.iter().flatten() {
-            // FinWait2 means our FIN was ACKed and send_buf is drained. Keep
-            // the orphan briefly so a following peer FIN can be ACKed; reap on
-            // a bounded timeout if the peer never closes its side.
-            let reap_state = c.state == TcpState::Closed
-                || c.state == TcpState::TimeWait
-                || (c.state == TcpState::FinWait2
-                    && now.wrapping_sub(c.last_tx_tsc) >= finwait2_linger);
-            if c.reap_pending && c.send_buf.is_empty() && !c.ack_pending && reap_state {
+            // Closed is final. FinWait2/TimeWait keep the orphan briefly so a
+            // lost final ACK or peer retransmitted FIN still receives an ACK,
+            // then reap on their bounded linger deadlines.
+            let reap_state = match c.state {
+                TcpState::Closed => true,
+                TcpState::TimeWait => {
+                    !c.ack_pending
+                        && now.wrapping_sub(c.last_tx_tsc) >= timewait_linger
+                }
+                TcpState::FinWait2 => {
+                    now.wrapping_sub(c.last_tx_tsc) >= finwait2_linger
+                }
+                _ => false,
+            };
+            if c.reap_pending && c.send_buf.is_empty() && reap_state {
                 orphans.push(c.id);
             }
         }
@@ -1008,8 +1035,7 @@ pub fn tcp_tick() {
         let nic = tcp_nic_for(job.id);
         if job.state == TcpState::TimeWait {
             if job.ack_pending {
-                // Do not close until the final ACK to the peer's FIN has been
-                // transmitted (or retries are exhausted).
+                // Retry the final ACK to the peer's FIN within a bounded budget.
                 if job.retries >= TCP_MAX_RETRIES {
                     let _ = close_quiet_if_unchanged(
                         job.id, job.state, job.last_tx, job.retries,
@@ -1020,9 +1046,8 @@ pub fn tcp_tick() {
                     >= TCP_ACK_RETRY_US.saturating_mul(per_us)
                 {
                     if send_window_ack(job.id) {
-                        let _ = close_quiet_if_unchanged(
-                            job.id, job.state, job.last_tx, job.retries,
-                        );
+                        // Start the TIME_WAIT linger after the ACK is sent.
+                        touch_tx(job.id, now, 0);
                     } else {
                         touch_ack_retry(job.id, now);
                         touch_tx(job.id, now, job.retries + 1);
@@ -1030,7 +1055,13 @@ pub fn tcp_tick() {
                 }
                 continue;
             }
-            let _ = close_quiet_if_unchanged(job.id, job.state, job.last_tx, job.retries);
+            if now.wrapping_sub(job.last_tx)
+                >= TCP_TIMEWAIT_LINGER_US.saturating_mul(per_us)
+            {
+                let _ = close_quiet_if_unchanged(
+                    job.id, job.state, job.last_tx, job.retries,
+                );
+            }
             continue;
         }
         // SYN (re)transmit while unanswered.
@@ -1784,6 +1815,7 @@ fn apply_ack_state(
                 && their_ack == conn.send_seq
             {
                 conn.state = TcpState::Closed;
+                conn.ack_pending = false;
             }
         }
         _ => {}
@@ -2038,6 +2070,7 @@ pub fn tcp_handle_fin(tcp_id: u32, seq: u32, src_ip: Ipv4Addr, dst_ip: Ipv4Addr,
                             conn.send_buf.clear();
                             conn.send_base = conn.send_seq;
                             conn.fin_pending = false;
+                            conn.last_tx_tsc = crate::hal::rdtsc();
                         }
                         _ => conn.state = TcpState::CloseWait,
                     }
@@ -2116,6 +2149,7 @@ pub fn tcp_handle_reset_checked(
 
 fn mark_reset_locked(conn: &mut TcpConnection) {
     conn.state = TcpState::Closed;
+    conn.failed = true;
     conn.send_buf.clear();
     conn.recv_buf.clear();
     conn.send_base = conn.send_seq;

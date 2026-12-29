@@ -711,11 +711,20 @@ pub fn register() {
         for _ in 0..500 {
             tcp_tick();
             loopback_pump();
-            if tcp_get_state(cli_tcp) == Some(TcpState::Closed)
-                && tcp_get_state(srv_tcp) == Some(TcpState::Closed)
+            if matches!(
+                tcp_get_state(cli_tcp),
+                Some(TcpState::TimeWait) | Some(TcpState::Closed)
+            ) && tcp_get_state(srv_tcp) == Some(TcpState::Closed)
             {
                 break;
             }
+        }
+        if tcp_get_state(cli_tcp) == Some(TcpState::TimeWait) {
+            if let Some(c) = super::super::tcp::TCP.lock().get_connection_mut(cli_tcp) {
+                c.last_tx_tsc = 0;
+            }
+            tcp_tick();
+            loopback_pump();
         }
         test_eq!(tcp_get_state(cli_tcp), Some(TcpState::Closed));
         test_eq!(tcp_get_state(srv_tcp), Some(TcpState::Closed));

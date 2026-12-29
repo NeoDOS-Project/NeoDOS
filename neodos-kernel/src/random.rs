@@ -288,7 +288,7 @@ pub fn init() {
     }
 }
 
-fn reset_for_test() {
+pub(crate) fn reset_for_test() {
     *DRBG.lock() = Drbg::new();
 }
 

@@ -259,8 +259,10 @@ Indefinite waits (`timeout = 0`) block until readiness or error.
 returns `EAGAIN` (16 KiB per connection): wait for space with
 `ob_wait(wait_type = 2)` and retry. Any other send failure is `EIO`.
 `SocketRecv` returns the bytes copied; **`0` means EOF** (the peer's FIN was
-consumed or the socket was closed) and `EAGAIN` means no data is buffered yet.
-The connection state (`TcpStatus`) remains the authoritative diagnostic.
+consumed or the socket was closed cleanly), `EAGAIN` means no data is buffered
+yet, and `EIO` means a terminal TCP failure (peer reset or retransmission
+exhaustion). The connection state (`TcpStatus`) remains the authoritative
+diagnostic.
 Zero-length sends/recvs are rejected as `EINVAL`.
 
 `sys_poll`'s `POLLOUT` now means "TCP send buffer has space" (it previously

@@ -235,6 +235,9 @@ pub fn register() {
             501, 101, TCP_FLAG_RST, 65535, &[],
         );
         test_eq!(tcp_get_state(tid), Some(TcpState::Closed));
+        test_true!(crate::net::tcp::tcp_failed(tid));
+        test_true!(crate::net::socket::socket_failed(sid));
+        test_true!(socket_recv(sid, &mut [0u8; 4]).is_err());
         tcp_free_connection(tid);
         tcp_free_connection(tid2);
         socket_free(sid);
@@ -309,11 +312,20 @@ pub fn register() {
         for _ in 0..32 {
             tcp_tick();
             loopback_pump();
-            if tcp_get_state(cli_tid) == Some(TcpState::Closed)
-                && tcp_get_state(srv_tid) == Some(TcpState::Closed)
+            if matches!(
+                tcp_get_state(cli_tid),
+                Some(TcpState::TimeWait) | Some(TcpState::Closed)
+            ) && tcp_get_state(srv_tid) == Some(TcpState::Closed)
             {
                 break;
             }
+        }
+        if tcp_get_state(cli_tid) == Some(TcpState::TimeWait) {
+            if let Some(c) = TCP.lock().get_connection_mut(cli_tid) {
+                c.last_tx_tsc = 0;
+            }
+            tcp_tick();
+            loopback_pump();
         }
         test_eq!(tcp_get_state(cli_tid), Some(TcpState::Closed));
         test_eq!(tcp_get_state(srv_tid), Some(TcpState::Closed));
@@ -522,11 +534,20 @@ pub fn register() {
         for _ in 0..32 {
             tcp_tick();
             loopback_pump();
-            if tcp_get_state(cli_tid) == Some(TcpState::Closed)
-                && tcp_get_state(srv_tid) == Some(TcpState::Closed)
+            if matches!(
+                tcp_get_state(cli_tid),
+                Some(TcpState::TimeWait) | Some(TcpState::Closed)
+            ) && tcp_get_state(srv_tid) == Some(TcpState::Closed)
             {
                 break;
             }
+        }
+        if tcp_get_state(cli_tid) == Some(TcpState::TimeWait) {
+            if let Some(c) = TCP.lock().get_connection_mut(cli_tid) {
+                c.last_tx_tsc = 0;
+            }
+            tcp_tick();
+            loopback_pump();
         }
         test_eq!(tcp_get_state(cli_tid), Some(TcpState::Closed));
         test_eq!(tcp_get_state(srv_tid), Some(TcpState::Closed));
@@ -659,9 +680,91 @@ pub fn register() {
             test_true!(ack[47] & TCP_FLAG_ACK != 0);
             test_eq!(&ack[42..46], &501u32.to_be_bytes());
         }
+        // ACK sent but potentially lost in transit: TCB stays in TimeWait so
+        // a retransmitted FIN is still answered.
+        test_eq!(tcp_get_state(tid), Some(TcpState::TimeWait));
+        crate::net::tcp::tcp_handle_fin(
+            tid, 500, peer_ip, our_ip, remote.port, local.port,
+        );
+        test_eq!(sent.lock().len(), 2);
+        test_eq!(tcp_get_state(tid), Some(TcpState::TimeWait));
+        // After the bounded linger the orphan slot is released.
+        if let Some(c) = TCP.lock().get_connection_mut(tid) {
+            c.last_tx_tsc = 0;
+        }
+        tcp_tick();
         test_eq!(tcp_get_state(tid), None);
         nic_unregister(nic_id);
         loopback_pump();
+    });
+
+    test_case!("tcp_orphan_reap_clears_pending_ack_and_bounds_finwait2", {
+        // Closing -> Closed via peer ACK with a stale pending ACK flag must not
+        // leak the orphan TCB; FinWait2 linger must also reap despite it.
+        let tid = tcp_alloc_connection().unwrap();
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.state = TcpState::Closing;
+            c.local = SocketAddrV4::new(Ipv4Addr::new([10, 0, 91, 1]), 48890);
+            c.remote = SocketAddrV4::new(Ipv4Addr::new([10, 0, 91, 2]), 58890);
+            c.send_base = 100;
+            c.send_seq = 101;
+            c.recv_seq = 500;
+            c.ack_pending = true;
+            c.reap_pending = true;
+            c.last_tx_tsc = 0;
+        }
+        crate::net::tcp::tcp_handle_ack_orphan(tid, 500, 101, 65535);
+        test_eq!(tcp_get_state(tid), Some(TcpState::Closed));
+        test_true!(!TCP.lock().get_connection(tid).unwrap().ack_pending);
+        crate::net::tcp::tcp_reap_orphans();
+        test_eq!(tcp_get_state(tid), None);
+
+        let tid2 = tcp_alloc_connection().unwrap();
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid2).unwrap();
+            c.state = TcpState::FinWait2;
+            c.local = SocketAddrV4::new(Ipv4Addr::new([10, 0, 91, 1]), 48891);
+            c.remote = SocketAddrV4::new(Ipv4Addr::new([10, 0, 91, 2]), 58891);
+            c.send_base = 100;
+            c.send_seq = 101;
+            c.recv_seq = 500;
+            c.ack_pending = true;
+            c.reap_pending = true;
+            c.last_tx_tsc = 0;
+        }
+        crate::net::tcp::tcp_reap_orphans();
+        test_eq!(tcp_get_state(tid2), None);
+        loopback_pump();
+    });
+
+    test_case!("udp_bind_zero_falls_back_without_hardware_entropy", {
+        struct HwRestore;
+        impl Drop for HwRestore {
+            fn drop(&mut self) {
+                crate::random::set_hw_failure_for_test(false);
+                crate::random::reset_for_test();
+            }
+        }
+        let _restore = HwRestore;
+        crate::random::set_hw_failure_for_test(true);
+        crate::random::reset_for_test();
+        // UDP bind(0) must still work (DNS/DHCP/ntpd) with a non-crypto
+        // fallback port source, while TCP bind(0) remains fail-closed.
+        let udp = socket_alloc(SocketType::Udp).unwrap();
+        test_true!(socket_bind(
+            udp, SocketAddrV4::new(Ipv4Addr::unspecified(), 0),
+        ));
+        let port = SOCKET_MANAGER.lock().get_socket(udp).unwrap().local.port;
+        test_true!(port >= 49152 && port <= 57343);
+        socket_free(udp);
+        let tcp = socket_alloc(SocketType::Tcp).unwrap();
+        test_true!(!socket_bind(
+            tcp, SocketAddrV4::new(Ipv4Addr::unspecified(), 0),
+        ));
+        socket_free(tcp);
     });
 
 }

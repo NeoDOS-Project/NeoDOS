@@ -448,7 +448,7 @@ NETSRV                   (sin args) ejecuta selftest
   no hay código de retorno distinto para el timeout).
 - Para escritura, `sys_ob_wait_write_timeout` (`wait_type = 2`) espera a que el
   buffer de envío TCP (16 KiB) tenga espacio cuando `SocketSend` devuelve
-  `EAGAIN`. `SocketRecv` devuelve `0` en EOF.
+  `EAGAIN`. `SocketRecv` devuelve `0` en EOF y `EIO` tras un fallo terminal de TCP (reset o agotamiento de reintentos).
 - Empaquetado por el flujo normal de imagen en `C:\System\Tools\`.
 
 ### 3.1 ipconfig.nxe

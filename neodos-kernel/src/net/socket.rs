@@ -64,10 +64,14 @@ impl SocketManager {
 
     /// Allocate an ephemeral port in the IANA dynamic range 49152–65535,
     /// skipping ports currently held by live sockets.
-    pub fn allocate_ephemeral_port(&mut self) -> Option<u16> {
+    fn allocate_ephemeral_port_mode(&mut self, udp_fallback: bool) -> Option<u16> {
         let last = self.next_ephemeral_port;
         for _ in 0..8192u32 {
-            let Some(port) = crate::net::tcp::tcp_random_bind_port() else { return None; };
+            let port = if udp_fallback {
+                crate::net::tcp::tcp_random_udp_bind_port()
+            } else {
+                crate::net::tcp::tcp_random_bind_port()
+            }?;
             if port == last {
                 continue;
             }
@@ -79,6 +83,14 @@ impl SocketManager {
             }
         }
         None
+    }
+
+    pub fn allocate_ephemeral_port(&mut self) -> Option<u16> {
+        self.allocate_ephemeral_port_mode(false)
+    }
+
+    pub fn allocate_ephemeral_port_udp(&mut self) -> Option<u16> {
+        self.allocate_ephemeral_port_mode(true)
     }
 
     pub fn alloc_socket(&mut self, socket_type: SocketType) -> Option<u32> {
@@ -394,7 +406,12 @@ pub fn socket_bind(id: u32, local: SocketAddrV4) -> bool {
         .unwrap_or((SocketType::Raw, None));
     let needs_port = local.port == 0;
     let port = if needs_port {
-        match mgr.allocate_ephemeral_port() {
+        let allocated = if self_type == SocketType::Udp {
+            mgr.allocate_ephemeral_port_udp()
+        } else {
+            mgr.allocate_ephemeral_port()
+        };
+        match allocated {
             Some(p) => Some(p),
             None => return false,
         }

@@ -588,6 +588,13 @@ pub fn register() {
             500, fin_seq, crate::net::tcp::TCP_FLAG_FIN, 65535, &[],
         );
         crate::net::socket::tcp_dispatch(remote.ip, local.ip, &fin);
+        // Retained in TIME_WAIT for the bounded linger so a retransmitted FIN
+        // can still be ACKed, then reaped.
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::TimeWait));
+        if let Some(c) = TCP.lock().get_connection_mut(tcp_id) {
+            c.last_tx_tsc = 0;
+        }
+        crate::net::tcp::tcp_reap_orphans();
         test_eq!(tcp_get_state(tcp_id), None);
         super::super::loopback::loopback_pump();
     });
@@ -626,6 +633,11 @@ pub fn register() {
             65535, b"x",
         );
         crate::net::socket::tcp_dispatch(remote.ip, local.ip, &seg);
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::TimeWait));
+        if let Some(c) = TCP.lock().get_connection_mut(tcp_id) {
+            c.last_tx_tsc = 0;
+        }
+        crate::net::tcp::tcp_reap_orphans();
         test_eq!(tcp_get_state(tcp_id), None);
         super::super::loopback::loopback_pump();
     });

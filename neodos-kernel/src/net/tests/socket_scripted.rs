@@ -672,8 +672,13 @@ pub fn register() {
             test_true!(ack[47] & TCP_FLAG_ACK != 0);
             test_eq!(&ack[42..46], &501u32.to_be_bytes());
         }
-        test_eq!(tcp_get_state(tid), Some(TcpState::Closed));
+        test_eq!(tcp_get_state(tid), Some(TcpState::TimeWait));
         test_true!(!crate::net::tcp::tcp_failed(tid));
+        if let Some(c) = TCP.lock().get_connection_mut(tid) {
+            c.last_tx_tsc = 0;
+        }
+        tcp_tick();
+        test_eq!(tcp_get_state(tid), Some(TcpState::Closed));
 
         // A duplicate FIN in TimeWait still elicits an ACK.
         let tid_dup = tcp_alloc_connection().unwrap();
