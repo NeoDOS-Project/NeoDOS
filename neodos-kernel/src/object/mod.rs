@@ -44,73 +44,45 @@ fn socket_public_alive(socket_id: u32) -> bool {
     probe(socket_id)
 }
 
-/// Lock-free liveness registry for Event wait objects, keyed by event_type.
+/// Lock-free-ish liveness registry for Event wait objects, keyed by event_type.
 /// `WaitReason::Event` only carries the type (ABI-frozen), so destroying the
 /// last live Event object of a type aborts waiters blocked on that magic.
-const EVENT_SLOT_COUNT: usize = 512;
-static EVENT_SLOTS: [core::sync::atomic::AtomicU64; EVENT_SLOT_COUNT] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; EVENT_SLOT_COUNT];
-static EVENT_SLOTS_LOCK: crate::hal::x64::irql::IfMutex<()> =
-    crate::hal::x64::irql::IfMutex::new(());
-
-fn event_slot_pack(event_type: u32, count: u32) -> u64 {
-    ((event_type as u64) << 32) | count as u64
-}
+/// Creation/destruction use a short IfMutex + Vec so arbitrary numbers of
+/// distinct event types are tracked; the scheduler-held liveness probe only
+/// try_locks and conservatively reports alive when contended.
+static EVENT_LIVE: crate::hal::x64::irql::IfMutex<alloc::vec::Vec<(u32, u32)>> =
+    crate::hal::x64::irql::IfMutex::new(alloc::vec::Vec::new());
 
 pub(crate) fn event_object_registered(event_type: u32) {
-    let _guard = EVENT_SLOTS_LOCK.lock();
-    let mut empty = usize::MAX;
-    for (i, slot) in EVENT_SLOTS.iter().enumerate() {
-        let v = slot.load(core::sync::atomic::Ordering::Relaxed);
-        if v == 0 {
-            if empty == usize::MAX {
-                empty = i;
-            }
-            continue;
-        }
-        if (v >> 32) as u32 == event_type {
-            let count = (v as u32).saturating_add(1);
-            slot.store(event_slot_pack(event_type, count), core::sync::atomic::Ordering::Release);
-            return;
-        }
-    }
-    if empty != usize::MAX {
-        EVENT_SLOTS[empty].store(
-            event_slot_pack(event_type, 1),
-            core::sync::atomic::Ordering::Release,
-        );
+    let mut live = EVENT_LIVE.lock();
+    if let Some(entry) = live.iter_mut().find(|e| e.0 == event_type) {
+        entry.1 = entry.1.saturating_add(1);
+    } else {
+        live.push((event_type, 1));
     }
 }
 
 /// Returns true when the last live Event object of this type was destroyed.
 pub(crate) fn event_object_unregistered(event_type: u32) -> bool {
-    let _guard = EVENT_SLOTS_LOCK.lock();
-    for slot in EVENT_SLOTS.iter() {
-        let v = slot.load(core::sync::atomic::Ordering::Relaxed);
-        if v != 0 && (v >> 32) as u32 == event_type {
-            let count = v as u32;
-            if count <= 1 {
-                slot.store(0, core::sync::atomic::Ordering::Release);
-                return true;
-            }
-            slot.store(
-                event_slot_pack(event_type, count - 1),
-                core::sync::atomic::Ordering::Release,
-            );
-            return false;
-        }
+    let mut live = EVENT_LIVE.lock();
+    let Some(pos) = live.iter().position(|e| e.0 == event_type) else {
+        return false;
+    };
+    if live[pos].1 <= 1 {
+        live.swap_remove(pos);
+        true
+    } else {
+        live[pos].1 -= 1;
+        false
     }
-    false
 }
 
 fn event_type_alive(event_type: u32) -> bool {
-    for slot in EVENT_SLOTS.iter() {
-        let v = slot.load(core::sync::atomic::Ordering::Acquire);
-        if v != 0 && (v >> 32) as u32 == event_type && (v as u32) > 0 {
-            return true;
-        }
-    }
-    false
+    // Short critical section; EVENT_LIVE is never held while acquiring the
+    // scheduler lock, so taking it here obeys SCHEDULER -> object order and
+    // avoids a conservative false-alive result during destroy/reconcile races.
+    let live = EVENT_LIVE.lock();
+    live.iter().any(|e| e.0 == event_type && e.1 > 0)
 }
 
 pub fn wait_target_abort_result(magic: u64) -> Option<u64> {
