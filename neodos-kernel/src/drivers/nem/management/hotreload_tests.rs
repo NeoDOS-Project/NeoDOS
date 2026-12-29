@@ -160,9 +160,11 @@ pub fn register_hotreload_tests() {
         rt.try_transition(id, DriverState::Bound).unwrap();
         rt.try_transition(id, DriverState::Active).unwrap();
         test_eq!(rt.get(id).unwrap().state, DriverState::Active);
-        // Active → Unloading (new transition)
+        // Active → Unloading (new transition) is an exclusive claim: a
+        // second concurrent unload must be rejected.
         test_true!(rt.try_transition(id, DriverState::Unloading).is_ok());
         test_eq!(rt.get(id).unwrap().state, DriverState::Unloading);
+        test_true!(rt.try_transition(id, DriverState::Unloading).is_err());
         // Unloading → Unloaded (new transition)
         test_true!(rt.try_transition(id, DriverState::Unloaded).is_ok());
         test_eq!(rt.get(id).unwrap().state, DriverState::Unloaded);

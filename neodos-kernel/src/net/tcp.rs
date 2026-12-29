@@ -186,6 +186,9 @@ pub struct TcpConnection {
     /// NIC this connection is bound to (survives socket destruction so an
     /// orphan still flushes data/FIN on the right interface, #960).
     pub nic_id: Option<u32>,
+    /// Set when retry exhaustion aborts the connection so readers observe an
+    /// error instead of a clean EOF (#960).
+    pub failed: bool,
     /// Owner socket destroyed while data was still draining: `tcp_tick` may
     /// free this connection once it reaches `Closed`. Never set for a
     /// connection that is merely unreferenced during allocation.
@@ -234,7 +237,7 @@ impl TcpControlBlock {
                     recv_buf: VecDeque::new(),
                     window: TCP_DEFAULT_WINDOW,
                     retransmit_count: 0,
-                    ob_id: 0, nic_id: None, reap_pending: false,
+                    ob_id: 0, nic_id: None, failed: false, reap_pending: false,
                     last_adv_window: TCP_WINDOW_MAX,
                     ack_pending: false, ack_retry_tsc: 0,
                 });
@@ -252,7 +255,7 @@ impl TcpControlBlock {
                 recv_buf: VecDeque::new(),
                 window: TCP_DEFAULT_WINDOW,
                 retransmit_count: 0,
-                ob_id: 0, nic_id: None, reap_pending: false,
+                ob_id: 0, nic_id: None, failed: false, reap_pending: false,
                 last_adv_window: TCP_WINDOW_MAX,
                 ack_pending: false, ack_retry_tsc: 0,
             }));
@@ -612,18 +615,34 @@ fn send_syn_segment(id: u32, local: SocketAddrV4, remote: SocketAddrV4, seq: u32
     if src_ip.is_unspecified() {
         return false;
     }
+    // Publish the resolved source IP before ARP/MAC resolution: even if the
+    // first SYN waits for ARP, the owning socket must match this local IP.
+    let mut local = local;
+    local.ip = src_ip;
+    let changed = {
+        let mut tcp = TCP.lock();
+        if let Some(conn) = tcp.get_connection_mut(id) {
+            let changed = conn.local.ip != src_ip;
+            conn.local.ip = src_ip;
+            changed
+        } else {
+            false
+        }
+    };
+    if changed {
+        let mut mgr = crate::net::socket::SOCKET_MANAGER.lock();
+        if let Some(s) = mgr.sockets.iter_mut().flatten()
+            .find(|s| s.tcp_conn_id == Some(id))
+        {
+            if s.local.port == 0 || s.local.port == local.port {
+                s.local.ip = src_ip;
+            }
+        }
+    }
     let dst_mac = match tcp_mac_for(remote.ip, nic) {
         Some(m) => m,
         None => return false,
     };
-    let mut local = local;
-    local.ip = src_ip;
-    {
-        let mut tcp = TCP.lock();
-        if let Some(conn) = tcp.get_connection_mut(id) {
-            conn.local.ip = src_ip;
-        }
-    }
     send_tcp_segment(
         dst_mac, src_ip.0, remote.ip.0,
         local.port, remote.port, seq, 0,
@@ -669,8 +688,11 @@ pub fn tcp_recv(id: u32, buf: &mut [u8]) -> Result<usize, ()> {
     let conn = tcp.get_connection_mut(id).ok_or(())?;
     let available = conn.recv_buf.len().min(buf.len());
     if available == 0 {
-        // No buffered data: either the peer closed the read side (EOF, `Ok(0)`)
-        // or nothing has arrived yet (`EAGAIN`).
+        // No buffered data: a failed connection reports an error, a peer FIN
+        // is EOF (`Ok(0)`), and otherwise nothing has arrived yet (`EAGAIN`).
+        if conn.failed {
+            return Err(());
+        }
         return if read_side_closed(conn.state) { Ok(0) } else { Err(()) };
     }
     for item in buf.iter_mut().take(available) {
@@ -754,6 +776,12 @@ pub fn tcp_recv_pending(id: u32) -> bool {
         .get_connection(id)
         .map(|c| !c.recv_buf.is_empty())
         .unwrap_or(false)
+}
+
+/// True when retry exhaustion aborted the connection (readers get an error,
+/// not a clean EOF).
+pub fn tcp_failed(id: u32) -> bool {
+    TCP.lock().get_connection(id).is_some_and(|c| c.failed)
 }
 
 pub fn tcp_close(id: u32) {
@@ -1028,7 +1056,11 @@ pub fn tcp_tick() {
                 }
                 touch_tx(job.id, now, job.retries + 1);
             }
-        } else if job.unsent_bytes > 0 && job.window == 0 && expired {
+        } else if job.unsent_bytes > 0
+            && job.window == 0
+            && job.unacked_span == 0
+            && expired
+        {
             // Zero-window peer: probe once per RTO to elicit a window update,
             // with the same bounded retry budget as data retransmission.
             if job.retries >= TCP_MAX_RETRIES {
@@ -1205,6 +1237,14 @@ fn send_window_ack(id: u32) -> bool {
     }
 }
 
+/// Retransmit a pure ACK for the current connection state (e.g. answer a
+/// retransmitted SYN-ACK after the client already entered Established).
+pub fn tcp_resend_ack(id: u32) {
+    if !send_window_ack(id) {
+        mark_ack_pending(id);
+    }
+}
+
 /// Send a zero-window probe (one duplicate byte at SND.NXT-1) so the peer
 /// re-announces its window instead of silently stalling pending data.
 fn send_zero_window_probe(
@@ -1250,6 +1290,7 @@ fn mark_dead(
     // Retry exhaustion discards the dead stream; clear buffered data and align
     // sequence state so an orphan can be released/reaped.
     conn.state = TcpState::Closed;
+    conn.failed = true;
     conn.send_buf.clear();
     conn.send_base = conn.send_seq;
     conn.fin_pending = false;

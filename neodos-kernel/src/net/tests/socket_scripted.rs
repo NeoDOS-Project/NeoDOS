@@ -405,18 +405,27 @@ pub fn register() {
             c.state = TcpState::Established;
             c.local = local;
             c.remote = remote;
-            c.send_base = 100;
+            // 'A' is already in flight (unacked), 'B' is still unsent, so
+            // the zero-window probe must duplicate 'A' rather than inventing
+            // a zero byte at SND.NXT-1.
+            c.send_base = 99;
             c.send_seq = 100;
             c.recv_seq = 500;
             c.window = 0;
-            c.send_buf.extend(b"abc".iter().copied());
+            c.send_buf.extend(b"AB".iter().copied());
             c.retries = 0;
             c.last_tx_tsc = 0;
         }
         let before = sent.lock().len();
         tcp_tick();
         test_eq!(sent.lock().len(), before + 1);
-        // Peer reopens its window with a pure ACK; pending data must flush.
+        {
+            let frames = sent.lock();
+            let probe = &frames[before];
+            test_true!(probe.len() > 54);
+            test_eq!(probe[54], b'A');
+        }
+        // Peer ACKs the in-flight byte and reopens its window; B must flush.
         rx.lock().push(tcp_frame(
             peer_mac, our_mac, peer_ip.0, our_ip.0,
             remote.port, local.port, 500, 100, TCP_FLAG_ACK, 65535, &[],
@@ -425,10 +434,69 @@ pub fn register() {
         tcp_tick();
         test_true!(sent.lock().len() >= before + 2);
         {
+            let frames = sent.lock();
+            let data = &frames[before + 1];
+            test_true!(data.len() > 54);
+            test_eq!(data[54], b'B');
+        }
+        {
             let tcp = TCP.lock();
             let c = tcp.get_connection(tid).unwrap();
             test_eq!(c.window, 65535);
-            test_eq!(c.send_seq, 103);
+            test_eq!(c.send_seq, 101);
+        }
+        tcp_free_connection(tid);
+        socket_free(sid);
+        nic_unregister(nic_id);
+    });
+
+    test_case!("net_tcp_established_reacks_retransmitted_synack", {
+        let our_mac = MacAddr::new([0x02, 0, 0, 0, 0x39, 1]);
+        let peer_mac = MacAddr::new([0x02, 0, 0, 0, 0x39, 2]);
+        let our_ip = Ipv4Addr::new([10, 7, 8, 1]);
+        let peer_ip = Ipv4Addr::new([10, 7, 8, 2]);
+        let (nic_id, sent, rx) = register_scripted_nic(
+            our_mac, our_ip, peer_ip, peer_mac,
+        );
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tid = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tid);
+        let local = SocketAddrV4::new(our_ip, 48830);
+        let remote = SocketAddrV4::new(peer_ip, 58830);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid).unwrap();
+            s.direction = SocketDirection::Connected;
+            s.local = local;
+            s.remote = remote;
+        }
+        test_true!(crate::net::socket::socket_set_nic(sid, nic_id));
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.state = TcpState::Established;
+            c.local = local;
+            c.remote = remote;
+            c.send_base = 100;
+            c.send_seq = 101;
+            c.recv_seq = 500;
+        }
+        let before = sent.lock().len();
+        rx.lock().push(tcp_frame(
+            peer_mac, our_mac, peer_ip.0, our_ip.0,
+            remote.port, local.port, 700, 101,
+            TCP_FLAG_SYN | TCP_FLAG_ACK, 65535, &[],
+        ));
+        super::super::network_poll_all();
+        test_eq!(tcp_get_state(tid), Some(TcpState::Established));
+        {
+            let frames = sent.lock();
+            test_eq!(frames.len(), before + 1);
+            let ack = &frames[before];
+            // Ethernet(14)+IPv4(20) -> TCP flags at offset 47/ack at 42.
+            test_true!(ack.len() >= 54);
+            test_eq!(ack[47] & TCP_FLAG_SYN, 0);
+            test_true!(ack[47] & TCP_FLAG_ACK != 0);
         }
         tcp_free_connection(tid);
         socket_free(sid);

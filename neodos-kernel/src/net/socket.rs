@@ -668,7 +668,8 @@ pub fn socket_recv(id: u32, buf: &mut [u8]) -> Result<usize, ()> {
             return match crate::net::tcp::tcp_recv(tcp_id, buf) {
                 // The connection object may already be reaped by the time the
                 // application drains a closed socket: that is still EOF.
-                Err(()) if closed => Ok(0),
+                // A failed connection reports an error instead (#960).
+                Err(()) if closed && !crate::net::tcp::tcp_failed(tcp_id) => Ok(0),
                 other => other,
             };
         }
@@ -1521,6 +1522,15 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
         && flags & (crate::net::tcp::TCP_FLAG_SYN | crate::net::tcp::TCP_FLAG_ACK)
             != (crate::net::tcp::TCP_FLAG_SYN | crate::net::tcp::TCP_FLAG_ACK)
     {
+        return;
+    }
+    // A server may retransmit SYN-ACK because our final ACK was lost. Once
+    // Established, answer it again instead of leaving the server to time out.
+    if state == Some(TcpState::Established)
+        && flags & (crate::net::tcp::TCP_FLAG_SYN | crate::net::tcp::TCP_FLAG_ACK)
+            == (crate::net::tcp::TCP_FLAG_SYN | crate::net::tcp::TCP_FLAG_ACK)
+    {
+        crate::net::tcp::tcp_resend_ack(hit.tcp_id);
         return;
     }
     if flags & crate::net::tcp::TCP_FLAG_ACK != 0 {

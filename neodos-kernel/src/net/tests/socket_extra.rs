@@ -285,6 +285,7 @@ pub fn register() {
         test_eq!(tcp_get_state(cli_tid), Some(TcpState::FinWait2));
         test_eq!(tcp_get_state(srv_tid), Some(TcpState::CloseWait));
         test_eq!(tcp_send(srv_tid, b"after-fin"), Ok(9));
+        let mut got_after_fin = false;
         for _ in 0..16 {
             tcp_tick();
             loopback_pump();
@@ -292,9 +293,11 @@ pub fn register() {
             if let Ok(n) = tcp_recv(cli_tid, &mut buf) {
                 test_eq!(n, 9);
                 test_eq!(&buf[..n], b"after-fin");
+                got_after_fin = true;
                 break;
             }
         }
+        test_true!(got_after_fin);
         test_eq!(TCP.lock().get_connection(cli_tid).unwrap().recv_buf.len(), 0);
         test_eq!(tcp_get_state(cli_tid), Some(TcpState::FinWait2));
         // Server closes too; client completes TIME_WAIT/Closed and both slots
@@ -317,4 +320,70 @@ pub fn register() {
         test_eq!(tcp_get_state(srv_tid), None);
         loopback_pump();
     });
+    test_case!("tcp_resolved_local_ip_rejects_wrong_destination", {
+        use super::super::socket::{socket_connect, socket_listen};
+        // Listener on 127.0.0.1:59060.
+        let srv_sock = socket_alloc(SocketType::Tcp).unwrap();
+        let srv_listen_tcp = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(srv_sock, srv_listen_tcp);
+        test_true!(socket_bind(
+            srv_sock,
+            SocketAddrV4::new(Ipv4Addr::localhost(), 59060),
+        ));
+        test_true!(socket_listen(srv_sock));
+        // Client binds wildcard port 0; local IP is resolved during SYN/ARP.
+        let cli_sock = socket_alloc(SocketType::Tcp).unwrap();
+        let cli_tcp = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(cli_sock, cli_tcp);
+        test_true!(socket_bind(
+            cli_sock,
+            SocketAddrV4::new(Ipv4Addr::unspecified(), 0),
+        ));
+        test_true!(socket_connect(
+            cli_sock,
+            SocketAddrV4::new(Ipv4Addr::localhost(), 59060),
+        ));
+        for _ in 0..64 {
+            tcp_tick();
+            loopback_pump();
+            if tcp_get_state(cli_tcp) == Some(TcpState::Established)
+                && listener_has_pending(srv_sock)
+            {
+                break;
+            }
+        }
+        let cli_local = SOCKET_MANAGER.lock().get_socket(cli_sock).unwrap().local;
+        test_eq!(cli_local.ip, Ipv4Addr::localhost());
+        test_eq!(tcp_get_state(cli_tcp), Some(TcpState::Established));
+        let srv_conn = socket_accept_take(srv_sock).expect("accept");
+        let srv_tcp = SOCKET_MANAGER.lock().get_socket(srv_conn).unwrap().tcp_conn_id.unwrap();
+        let (recv_seq, send_seq) = {
+            let tcp = TCP.lock();
+            let c = tcp.get_connection(cli_tcp).unwrap();
+            (c.recv_seq, c.send_seq)
+        };
+        // A precise RST aimed at another local IP on the same port must not
+        // match the resolved 127.0.0.1 socket.
+        loopback_tcp_frame(
+            [127, 0, 0, 1], [127, 0, 0, 2],
+            59060, cli_local.port, recv_seq, send_seq,
+            TCP_FLAG_RST | TCP_FLAG_ACK, 65535, &[],
+        );
+        test_eq!(tcp_get_state(cli_tcp), Some(TcpState::Established));
+        // The same RST addressed to the resolved local IP closes it.
+        loopback_tcp_frame(
+            [127, 0, 0, 1], [127, 0, 0, 1],
+            59060, cli_local.port, recv_seq, send_seq,
+            TCP_FLAG_RST | TCP_FLAG_ACK, 65535, &[],
+        );
+        test_eq!(tcp_get_state(cli_tcp), Some(TcpState::Closed));
+        tcp_free_connection(cli_tcp);
+        tcp_free_connection(srv_tcp);
+        tcp_free_connection(srv_listen_tcp);
+        socket_free(cli_sock);
+        socket_free(srv_conn);
+        socket_free(srv_sock);
+        loopback_pump();
+    });
+
 }
