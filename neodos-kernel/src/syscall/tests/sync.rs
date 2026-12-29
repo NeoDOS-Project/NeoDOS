@@ -280,9 +280,9 @@ pub fn register_sync_tests() {
         test_eq!(probe_read_u8(&x as *const u8 as u64), Some(0x5A));
         test_true!(!probe_armed());
         // A ring-0 access to an unmapped address faults and is recovered — it
-        // returns None instead of bugchecking (no silent access). 0x1_0000_0000
-        // is beyond the 4 GiB identity map.
-        test_true!(probe_read_u8(0x1_0000_0000).is_none());
+        // returns None instead of bugchecking (no silent access). 1 TiB lies
+        // beyond both the low 4 GiB and the high-RAM identity map (<=68 GiB).
+        test_true!(probe_read_u8(0x100_0000_0000).is_none());
         test_true!(!probe_armed());
     });
     // ── NEODOS-09 (#639): SMEP blocks Ring-0 execution of user pages ─────────

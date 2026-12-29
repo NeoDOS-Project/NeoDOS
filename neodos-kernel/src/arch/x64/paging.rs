@@ -2416,7 +2416,40 @@ pub unsafe fn init_custom_page_tables() {
     }
 
 
-    // Framebuffer attributes and >4 GiB mapping are applied by boot through
+    // 3b. Identity-map physical RAM above 4 GiB with supervisor-only 2 MB
+    // huge pages into the static PD_HIGH tables. Without this, frames that
+    // the buddy allocator reports above 4 GiB fault as soon as the kernel
+    // dereferences them after switching to these tables (5 GiB machines).
+    let ram_end = crate::memory::max_ram_end();
+    if ram_end > 0x1_0000_0000 {
+        let capped_end = ram_end
+            .saturating_add(HUGE_PAGE_SIZE - 1)
+            .min(HIGH_PHYS_LIMIT)
+            & !(HUGE_PAGE_SIZE - 1);
+        if capped_end > 0x1_0000_0000 {
+            let last_pdpt = ((capped_end - 1) >> 30) as usize;
+            for pdpt_idx in HIGH_PDPT_BASE..=last_pdpt.min(HIGH_PDPT_BASE + HIGH_PDPT_ENTRIES - 1) {
+                let hi = pdpt_idx - HIGH_PDPT_BASE;
+                let pd_addr = unsafe { &PD_HIGH[hi] as *const _ as u64 };
+                PDPT.0[pdpt_idx].set_addr(
+                    PhysAddr::new(pd_addr),
+                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+                );
+                for j in 0..512usize {
+                    let addr = (pdpt_idx as u64) * (1u64 << 30) + j as u64 * HUGE_PAGE_SIZE;
+                    if addr >= capped_end {
+                        break;
+                    }
+                    let entry_flags = kernel_flags | PageTableFlags::HUGE_PAGE;
+                    unsafe {
+                        PD_HIGH[hi].0[j].set_addr(PhysAddr::new(addr), entry_flags);
+                    }
+                }
+            }
+        }
+    }
+
+    // Framebuffer attributes are applied by boot through
     // `configure_framebuffer` (arch must not depend on graphics).
 
     // 5. Load our PML4 into CR3.

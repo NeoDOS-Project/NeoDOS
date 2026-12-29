@@ -65,7 +65,10 @@ memory map, not hard-coded. Initialization sequence:
    range mapped **read-only** by firmware W^X. The kernel still runs on the UEFI
    tables until `init_custom_page_tables()`, so reusing those frames would fault
    on write or corrupt paging (#714)
-5. Supports physical RAM above 4 GiB natively
+5. Supports physical RAM above 4 GiB natively: `init_custom_page_tables`
+   identity-maps firmware RAM up to the 68 GiB `PD_HIGH` window with supervisor
+   2 MiB pages, while the buddy bitmap itself is always placed below 4 GiB in
+   the base identity map (5 GiB machines allocate from high RAM safely).
 
 Reservations made after `init_from_regions` (firmware page tables, kernel heap,
 crash-dump area) flip bitmap bits and then rebuild the order free lists, so the
