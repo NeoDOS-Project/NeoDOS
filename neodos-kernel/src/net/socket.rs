@@ -1528,7 +1528,14 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
     }
     // Pure ACKs (no payload) must not trigger data ACKs: that would
     // answer every ACK with another ACK.
-    if !payload.is_empty() && state == Some(TcpState::Established) {
+    if !payload.is_empty()
+        && matches!(
+            state,
+            Some(TcpState::Established)
+                | Some(TcpState::FinWait1)
+                | Some(TcpState::FinWait2)
+        )
+    {
         crate::net::tcp::tcp_handle_data(
             hit.tcp_id, seq, payload,
             src_ip, dst_ip, src_port, dst_port,

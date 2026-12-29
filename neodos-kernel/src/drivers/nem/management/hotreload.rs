@@ -321,10 +321,16 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
     if removed_handlers > 0 {
         kinfo!(LogSubsys::Hotreload, "Removed {} v3 event handler(s) for driver {}", removed_handlers, id);
     }
+    let mut free_failed = false;
     if let Some(ref entry) = entry {
         if entry.isolated {
-            crate::drivers::isolation::free_driver_slot_at(entry.isolated_base);
-            kinfo!(LogSubsys::Hotreload, "Freed isolated memory for driver {}", id);
+            if crate::drivers::isolation::free_driver_slot_at(entry.isolated_base) {
+                kinfo!(LogSubsys::Hotreload, "Freed isolated memory for driver {}", id);
+            } else {
+                kerror!(LogSubsys::Hotreload,
+                    "Failed to free isolated memory for driver {} (slot quarantined)", id);
+                free_failed = true;
+            }
         } else {
             // Heap-backed driver: release the image too.
             let dummy = v3loader::NemV3LoadResult {
@@ -356,6 +362,9 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
     // Step 8: Remove from hot reload registry
     HOT_RELOAD_REGISTRY.lock().unregister(id);
 
+    if free_failed {
+        return Err("Failed to release isolated driver memory; slot quarantined");
+    }
     let msg = alloc::format!("Driver '{}' (id={}) unloaded successfully{}", name, id,
         if force { " (forced)" } else { "" });
     kinfo!(LogSubsys::Hotreload, "{}", msg);

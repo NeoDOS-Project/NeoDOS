@@ -729,7 +729,14 @@ fn read_side_closed(state: TcpState) -> bool {
     // Only the peer's FIN (CloseWait) or a dead connection ends the read side.
     // FinWait1/FinWait2 mean *we* sent FIN; the peer may still send data, and a
     // closed socket reports EOF at the socket layer anyway.
-    matches!(state, TcpState::CloseWait | TcpState::Closed | TcpState::LastAck)
+    matches!(
+        state,
+        TcpState::CloseWait
+            | TcpState::Closing
+            | TcpState::LastAck
+            | TcpState::TimeWait
+            | TcpState::Closed
+    )
 }
 
 /// Free space in the send buffer for `id` (0 when the connection is unknown).
@@ -1022,12 +1029,16 @@ pub fn tcp_tick() {
                 touch_tx(job.id, now, job.retries + 1);
             }
         } else if job.unsent_bytes > 0 && job.window == 0 && expired {
-            // Zero-window peer: count bounded probes/retries so pending data
-            // cannot strand the connection forever.
+            // Zero-window peer: probe once per RTO to elicit a window update,
+            // with the same bounded retry budget as data retransmission.
             if job.retries >= TCP_MAX_RETRIES {
                 let _ = close_dead_if_unchanged(job.id, job.state, job.last_tx, job.retries);
                 continue;
             }
+            let _ = send_zero_window_probe(
+                job.local, job.remote, job.next, job.rack,
+                adv_window(job.rused), nic,
+            );
             touch_tx(job.id, now, job.retries + 1);
         }
         // FIN once all data is out.
@@ -1192,6 +1203,28 @@ fn send_window_ack(id: u32) -> bool {
     } else {
         false
     }
+}
+
+/// Send a zero-window probe (one duplicate byte at SND.NXT-1) so the peer
+/// re-announces its window instead of silently stalling pending data.
+fn send_zero_window_probe(
+    local: SocketAddrV4,
+    remote: SocketAddrV4,
+    seq: u32,
+    ack: u32,
+    window: u16,
+    nic: Option<u32>,
+) -> bool {
+    let src_ip = resolve_src_ip(remote.ip, local.ip, nic);
+    if src_ip.is_unspecified() {
+        return false;
+    }
+    let Some(dst_mac) = tcp_mac_for(remote.ip, nic) else { return false; };
+    send_tcp_segment(
+        dst_mac, src_ip.0, remote.ip.0,
+        local.port, remote.port, seq.wrapping_sub(1), ack,
+        TCP_FLAG_ACK, window, b"\0", nic,
+    )
 }
 
 fn touch_tx(id: u32, now: u64, retries: u32) {
@@ -1802,7 +1835,12 @@ pub fn tcp_handle_data(
             Some(c) => c,
             None => return false,
         };
-        if conn.state != crate::net::types::TcpState::Established {
+        if !matches!(
+            conn.state,
+            crate::net::types::TcpState::Established
+                | crate::net::types::TcpState::FinWait1
+                | crate::net::types::TcpState::FinWait2
+        ) {
             return false;
         }
         let mut accepted = false;
@@ -1940,47 +1978,56 @@ pub fn tcp_handle_reset_checked(
     ack: u32,
     has_ack: bool,
 ) -> bool {
-    let valid = {
-        let tcp = TCP.lock();
-        match tcp.get_connection(tcp_id) {
-            Some(c) => match c.state {
-                TcpState::SynSent => has_ack && ack == c.send_seq,
-                TcpState::SynReceived => seq == c.recv_seq,
-                TcpState::Established
-                | TcpState::CloseWait
-                | TcpState::FinWait1
-                | TcpState::FinWait2
-                | TcpState::Closing
-                | TcpState::LastAck
-                | TcpState::TimeWait => seq == c.recv_seq,
-                TcpState::Listen | TcpState::Closed => false,
-            },
-            None => false,
+    // Validate and tear down under one TCP lock acquisition so a concurrent
+    // receive cannot advance recv_seq between validation and reset.
+    {
+        let mut tcp = TCP.lock();
+        let Some(conn) = tcp.get_connection_mut(tcp_id) else { return false; };
+        let valid = match conn.state {
+            TcpState::SynSent => has_ack && ack == conn.send_seq,
+            TcpState::SynReceived => seq == conn.recv_seq,
+            TcpState::Established
+            | TcpState::CloseWait
+            | TcpState::FinWait1
+            | TcpState::FinWait2
+            | TcpState::Closing
+            | TcpState::LastAck
+            | TcpState::TimeWait => seq == conn.recv_seq,
+            TcpState::Listen | TcpState::Closed => false,
+        };
+        if !valid {
+            return false;
         }
-    };
-    if !valid {
-        return false;
+        mark_reset_locked(conn);
     }
-    tcp_handle_reset(tcp_id);
+    tcp_handle_reset_cleanup(tcp_id);
     true
+}
+
+fn mark_reset_locked(conn: &mut TcpConnection) {
+    conn.state = TcpState::Closed;
+    conn.send_buf.clear();
+    conn.recv_buf.clear();
+    conn.send_base = conn.send_seq;
+    conn.fin_pending = false;
+    conn.ack_pending = false;
 }
 
 /// Peer reset: the connection is dead. Buffered state is dropped and every
 /// waiter is woken so `connect`/`read`/`write` fail instead of hanging until
 /// their timeout.
 pub fn tcp_handle_reset(tcp_id: u32) {
-    let socket_id = socket_id_for_tcp(tcp_id);
     {
         let mut tcp = TCP.lock();
         if let Some(conn) = tcp.get_connection_mut(tcp_id) {
-            conn.state = TcpState::Closed;
-            conn.send_buf.clear();
-            conn.recv_buf.clear();
-            conn.send_base = conn.send_seq;
-            conn.fin_pending = false;
-            conn.ack_pending = false;
+            mark_reset_locked(conn);
         }
     }
+    tcp_handle_reset_cleanup(tcp_id);
+}
+
+fn tcp_handle_reset_cleanup(tcp_id: u32) {
+    let socket_id = socket_id_for_tcp(tcp_id);
     let Some(socket_id) = socket_id else { return };
     // A connection still sitting in its listener's backlog was never handed
     // to userland: remove and free it so aborted SYNs cannot fill the backlog.

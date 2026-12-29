@@ -1,0 +1,320 @@
+#![allow(unused_imports)]
+use crate::test_case;
+use crate::test_eq;
+use crate::test_true;
+use alloc::vec;
+use super::super::types::{
+    Ipv4Addr, MacAddr, SocketAddrV4, SocketDirection, SocketType, TcpState,
+};
+use super::super::socket::{
+    SOCKET_MANAGER, listener_has_pending, socket_accept_take, socket_alloc,
+    socket_bind, socket_connect, socket_free, socket_listen, socket_set_tcp_conn,
+};
+use super::super::tcp::{
+    TCP, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN, build_tcp_segment,
+    send_tcp_segment, tcp_alloc_connection, tcp_close, tcp_free_connection,
+    tcp_get_state, tcp_handle_reset_checked, tcp_recv, tcp_send, tcp_tick,
+};
+use super::super::loopback::{loopback_pump, loopback_send};
+
+fn loopback_tcp_frame(
+    src_ip: [u8; 4], dst_ip: [u8; 4],
+    src_port: u16, dst_port: u16,
+    seq: u32, ack: u32, flags: u8, window: u16, payload: &[u8],
+) {
+    let segment = build_tcp_segment(
+        src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, payload,
+    );
+    let ip_hdr = super::super::ipv4::build_ipv4_header(
+        Ipv4Addr(src_ip), Ipv4Addr(dst_ip),
+        super::super::ipv4::IPV4_PROTO_TCP, segment.len(), 0,
+    );
+    let ip_bytes = unsafe {
+        core::slice::from_raw_parts(
+            &ip_hdr as *const super::super::ipv4::Ipv4Header as *const u8,
+            super::super::ipv4::IPV4_HDR_MIN_LEN,
+        )
+    };
+    let mut ip_pkt = alloc::vec::Vec::with_capacity(ip_bytes.len() + segment.len());
+    ip_pkt.extend_from_slice(ip_bytes);
+    ip_pkt.extend_from_slice(&segment);
+    let frame = super::super::ethernet::build_ethernet_frame(
+        MacAddr::loopback(), MacAddr::loopback(),
+        super::super::ethernet::ETH_TYPE_IPV4, &ip_pkt,
+    );
+    loopback_send(&frame).expect("queue loopback TCP frame");
+    loopback_pump();
+}
+
+pub fn register() {
+    test_case!("tcp_commit_fin_handles_concurrent_peer_fin", {
+        let tcp_id = tcp_alloc_connection().unwrap();
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::Established;
+            c.local = SocketAddrV4::new(Ipv4Addr::localhost(), 40176);
+            c.remote = SocketAddrV4::new(Ipv4Addr::localhost(), 50176);
+            c.send_base = 100;
+            c.send_seq = 105;
+            c.recv_seq = 500;
+            c.fin_pending = true;
+        }
+        // Peer FIN arrives after the tick snapshot but before commit_fin.
+        crate::net::tcp::tcp_handle_fin(
+            tcp_id, 500,
+            Ipv4Addr::localhost(), Ipv4Addr::localhost(), 50176, 40176,
+        );
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::CloseWait));
+        // The in-flight FIN commit must move CloseWait -> LastAck, not
+        // overwrite it with FinWait1, and must only advance once.
+        let now = crate::net::tcp::tcp_now_tsc();
+        test_true!(crate::net::tcp::commit_fin(
+            tcp_id, TcpState::Established, 105, TcpState::FinWait1, now,
+        ));
+        {
+            let tcp = TCP.lock();
+            let c = tcp.get_connection(tcp_id).unwrap();
+            test_eq!(c.state, TcpState::LastAck);
+            test_eq!(c.send_seq, 106);
+            test_true!(!c.fin_pending);
+        }
+        // A stale duplicate commit must be rejected.
+        test_eq!(crate::net::tcp::commit_fin(
+            tcp_id, TcpState::CloseWait, 105, TcpState::LastAck, now,
+        ), false);
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::LastAck));
+        tcp_free_connection(tcp_id);
+        super::super::loopback::loopback_pump();
+    });
+
+    test_case!("tcp_close_synreceived_releases_tcp_slot_immediately", {
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tcp_id = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tcp_id);
+        let local = SocketAddrV4::new(Ipv4Addr::localhost(), 40176);
+        let remote = SocketAddrV4::new(Ipv4Addr::localhost(), 50176);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid).unwrap();
+            s.direction = SocketDirection::Connecting;
+            s.local = local;
+            s.remote = remote;
+        }
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::SynReceived;
+            c.local = local;
+            c.remote = remote;
+            c.recv_seq = 500;
+            c.send_base = 2000;
+            c.send_seq = 2001;
+        }
+        socket_free(sid);
+        test_eq!(tcp_get_state(tcp_id), None);
+        super::super::loopback::loopback_pump();
+    });
+
+    test_case!("tcp_connect_on_active_socket_preserves_state", {
+        let old_remote = SocketAddrV4::new(Ipv4Addr::new([10, 0, 80, 2]), 8080);
+        let new_remote = SocketAddrV4::new(Ipv4Addr::new([10, 0, 80, 3]), 9090);
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tcp_id = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tcp_id);
+        let old_local = SocketAddrV4::new(Ipv4Addr::new([10, 0, 80, 1]), 40000);
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.local = old_local;
+            c.remote = old_remote;
+            c.state = TcpState::Established;
+        }
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let sock = mgr.get_socket_mut(sid).unwrap();
+            sock.local = old_local;
+            sock.remote = old_remote;
+            sock.direction = SocketDirection::Connected;
+        }
+        test_eq!(socket_connect(sid, new_remote), false);
+        {
+            let mgr = SOCKET_MANAGER.lock();
+            let sock = mgr.get_socket(sid).unwrap();
+            test_eq!(sock.local, old_local);
+            test_eq!(sock.remote, old_remote);
+            test_eq!(sock.direction, SocketDirection::Connected);
+        }
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::Established));
+        socket_free(sid);
+    });
+
+
+    test_case!("tcp_loopback_rst_negative_and_forged_ack", {
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tid = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tid);
+        let local = SocketAddrV4::new(Ipv4Addr::localhost(), 48900);
+        let remote = SocketAddrV4::new(Ipv4Addr::localhost(), 58900);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid).unwrap();
+            s.direction = SocketDirection::Connected;
+            s.local = local;
+            s.remote = remote;
+        }
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.state = TcpState::Established;
+            c.local = local;
+            c.remote = remote;
+            c.recv_seq = 500;
+            c.send_base = 100;
+            c.send_seq = 101;
+        }
+        // Out-of-sequence RST via the loopback RX path must not close it.
+        loopback_tcp_frame(
+            remote.ip.0, local.ip.0, remote.port, local.port,
+            505, 101, TCP_FLAG_RST, 65535, &[],
+        );
+        test_eq!(tcp_get_state(tid), Some(TcpState::Established));
+        // Correct sequence from the wrong source IP is also ignored.
+        loopback_tcp_frame(
+            [127, 0, 0, 2], local.ip.0, remote.port, local.port,
+            500, 101, TCP_FLAG_RST, 65535, &[],
+        );
+        test_eq!(tcp_get_state(tid), Some(TcpState::Established));
+        // A forged ACK in SynSent must not complete the handshake.
+        let sid2 = socket_alloc(SocketType::Tcp).unwrap();
+        let tid2 = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid2, tid2);
+        let local2 = SocketAddrV4::new(Ipv4Addr::localhost(), 48901);
+        let remote2 = SocketAddrV4::new(Ipv4Addr::localhost(), 58901);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid2).unwrap();
+            s.direction = SocketDirection::Connecting;
+            s.local = local2;
+            s.remote = remote2;
+        }
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid2).unwrap();
+            c.state = TcpState::SynSent;
+            c.local = local2;
+            c.remote = remote2;
+            c.send_base = 1000;
+            c.send_seq = 1001;
+        }
+        loopback_tcp_frame(
+            remote2.ip.0, local2.ip.0, remote2.port, local2.port,
+            123, 1001, TCP_FLAG_ACK, 65535, &[],
+        );
+        test_eq!(tcp_get_state(tid2), Some(TcpState::SynSent));
+        loopback_tcp_frame(
+            remote2.ip.0, local2.ip.0, remote2.port, local2.port,
+            5000, 1001, TCP_FLAG_SYN | TCP_FLAG_ACK, 65535, &[],
+        );
+        test_eq!(tcp_get_state(tid2), Some(TcpState::Established));
+        // In-order data advances recv_seq to 501. A RST carrying the stale
+        // pre-advance sequence 500 must still be rejected; only 501 closes.
+        loopback_tcp_frame(
+            remote.ip.0, local.ip.0, remote.port, local.port,
+            500, 101, TCP_FLAG_ACK | 0x08, 65535, b"x",
+        );
+        test_eq!(TCP.lock().get_connection(tid).unwrap().recv_seq, 501);
+        loopback_tcp_frame(
+            remote.ip.0, local.ip.0, remote.port, local.port,
+            500, 101, TCP_FLAG_RST, 65535, &[],
+        );
+        test_eq!(tcp_get_state(tid), Some(TcpState::Established));
+        loopback_tcp_frame(
+            remote.ip.0, local.ip.0, remote.port, local.port,
+            501, 101, TCP_FLAG_RST, 65535, &[],
+        );
+        test_eq!(tcp_get_state(tid), Some(TcpState::Closed));
+        tcp_free_connection(tid);
+        tcp_free_connection(tid2);
+        socket_free(sid);
+        socket_free(sid2);
+        loopback_pump();
+    });
+
+    test_case!("tcp_loopback_half_close_delivers_data_and_fin", {
+        let cli_sid = socket_alloc(SocketType::Tcp).unwrap();
+        let cli_tid = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(cli_sid, cli_tid);
+        let srv_sid = socket_alloc(SocketType::Tcp).unwrap();
+        let srv_tid = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(srv_sid, srv_tid);
+        let cli_local = SocketAddrV4::new(Ipv4Addr::localhost(), 49000);
+        let srv_local = SocketAddrV4::new(Ipv4Addr::localhost(), 59000);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let c = mgr.get_socket_mut(cli_sid).unwrap();
+            c.direction = SocketDirection::Connected;
+            c.local = cli_local;
+            c.remote = srv_local;
+            let s = mgr.get_socket_mut(srv_sid).unwrap();
+            s.direction = SocketDirection::Connected;
+            s.local = srv_local;
+            s.remote = cli_local;
+        }
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(cli_tid).unwrap();
+            c.state = TcpState::Established;
+            c.local = cli_local;
+            c.remote = srv_local;
+            c.send_base = 1000;
+            c.send_seq = 1000;
+            c.recv_seq = 2000;
+            let s = tcp.get_connection_mut(srv_tid).unwrap();
+            s.state = TcpState::Established;
+            s.local = srv_local;
+            s.remote = cli_local;
+            s.send_base = 2000;
+            s.send_seq = 2000;
+            s.recv_seq = 1000;
+        }
+        // Client half-closes: its FIN reaches the server; the server remains
+        // in CloseWait and sends data back while the client is FinWait2.
+        tcp_close(cli_tid);
+        loopback_pump();
+        test_eq!(tcp_get_state(cli_tid), Some(TcpState::FinWait2));
+        test_eq!(tcp_get_state(srv_tid), Some(TcpState::CloseWait));
+        test_eq!(tcp_send(srv_tid, b"after-fin"), Ok(9));
+        for _ in 0..16 {
+            tcp_tick();
+            loopback_pump();
+            let mut buf = [0u8; 16];
+            if let Ok(n) = tcp_recv(cli_tid, &mut buf) {
+                test_eq!(n, 9);
+                test_eq!(&buf[..n], b"after-fin");
+                break;
+            }
+        }
+        test_eq!(TCP.lock().get_connection(cli_tid).unwrap().recv_buf.len(), 0);
+        test_eq!(tcp_get_state(cli_tid), Some(TcpState::FinWait2));
+        // Server closes too; client completes TIME_WAIT/Closed and both slots
+        // are released by their owning sockets.
+        tcp_close(srv_tid);
+        for _ in 0..32 {
+            tcp_tick();
+            loopback_pump();
+            if tcp_get_state(cli_tid) == Some(TcpState::Closed)
+                && tcp_get_state(srv_tid) == Some(TcpState::Closed)
+            {
+                break;
+            }
+        }
+        test_eq!(tcp_get_state(cli_tid), Some(TcpState::Closed));
+        test_eq!(tcp_get_state(srv_tid), Some(TcpState::Closed));
+        socket_free(cli_sid);
+        socket_free(srv_sid);
+        test_eq!(tcp_get_state(cli_tid), None);
+        test_eq!(tcp_get_state(srv_tid), None);
+        loopback_pump();
+    });
+}

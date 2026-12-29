@@ -117,7 +117,8 @@ ports are drawn from the kernel CSPRNG (`tcp_random_u32`/`tcp_random_port`).
 If the CSPRNG was seeded only from the non-cryptographic TSC fallback (no
 RDRAND/RDSEED), ISN/port generation fails closed instead of emitting
 predictable values. Consecutive ephemeral allocations also avoid immediate
-collisions.
+collisions. A zero advertised window makes `tcp_tick` send bounded one-byte
+probes until the peer re-announces window space.
 
 ### Connection teardown
 

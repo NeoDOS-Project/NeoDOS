@@ -378,4 +378,61 @@ pub fn register() {
         super::super::loopback::loopback_pump();
     });
 
+    test_case!("net_tcp_zero_window_probe_reopens_on_ack", {
+        let our_mac = MacAddr::new([0x02, 0, 0, 0, 0x38, 1]);
+        let peer_mac = MacAddr::new([0x02, 0, 0, 0, 0x38, 2]);
+        let our_ip = Ipv4Addr::new([10, 7, 6, 1]);
+        let peer_ip = Ipv4Addr::new([10, 7, 6, 2]);
+        let (nic_id, sent, rx) = register_scripted_nic(
+            our_mac, our_ip, peer_ip, peer_mac,
+        );
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tid = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tid);
+        let local = SocketAddrV4::new(our_ip, 48820);
+        let remote = SocketAddrV4::new(peer_ip, 58820);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid).unwrap();
+            s.direction = SocketDirection::Connected;
+            s.local = local;
+            s.remote = remote;
+        }
+        test_true!(crate::net::socket::socket_set_nic(sid, nic_id));
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.state = TcpState::Established;
+            c.local = local;
+            c.remote = remote;
+            c.send_base = 100;
+            c.send_seq = 100;
+            c.recv_seq = 500;
+            c.window = 0;
+            c.send_buf.extend(b"abc".iter().copied());
+            c.retries = 0;
+            c.last_tx_tsc = 0;
+        }
+        let before = sent.lock().len();
+        tcp_tick();
+        test_eq!(sent.lock().len(), before + 1);
+        // Peer reopens its window with a pure ACK; pending data must flush.
+        rx.lock().push(tcp_frame(
+            peer_mac, our_mac, peer_ip.0, our_ip.0,
+            remote.port, local.port, 500, 100, TCP_FLAG_ACK, 65535, &[],
+        ));
+        super::super::network_poll_all();
+        tcp_tick();
+        test_true!(sent.lock().len() >= before + 2);
+        {
+            let tcp = TCP.lock();
+            let c = tcp.get_connection(tid).unwrap();
+            test_eq!(c.window, 65535);
+            test_eq!(c.send_seq, 103);
+        }
+        tcp_free_connection(tid);
+        socket_free(sid);
+        nic_unregister(nic_id);
+    });
+
 }
