@@ -313,7 +313,7 @@ and boot continues.
 | Kernel .rodata | 0x00100000 | ~1 MB | Kernel (read-only) |
 | Kernel heap | 0x02400000 | 16 MB | Slab allocator (global) |
 | User window | 0x400000 | 36 MB | User processes (code+stack) |
-| User heap | 0x10000000 | 32 MB | Per-process (demand paged) |
+| User heap | 0x10000000 | 128 MB | Per-process 8 MB (demand paged) |
 | NXL region | 0x1E000000 | 2 MB | Shared libraries |
 | mmap region | 0x20000000 | 32 MB | Lower 16 MB per-process VMAs; upper 16 MB section views |
 | Driver isolation | 0x30000000 | 16 MB | NEM drivers (per-slot) |
@@ -675,11 +675,11 @@ DEMAND MUST NOT escalate.
 **Rule 8.5.3**: `validate_driver_ptr` accepts only:
 
 - Driver's own isolated slot
-- User heap (`0x10000000..0x12000000`)
+- User heap (`0x10000000..0x18000000`)
 - mmap region (`0x20000000..0x22000000`)
 - Kernel `.rodata`/`.text` (`0x00100000..0x00400000`)
 - Kernel heap (`0x02400000..0x03400000`, relocated after the expanded 36 MB user window)
-- Kernel identity-mapped memory (`0x03400000..0x10000000` and `0x12000000..0x20000000`)
+- Kernel identity-mapped memory (`0x03400000..0x10000000` and `0x18000000..0x20000000`)
 
 All other addresses are rejected.
 **Rule 8.5.4**: Isolation mode `Sandbox` (DEMAND drivers) marks the driver `FAULTED` on any

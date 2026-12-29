@@ -119,6 +119,9 @@ as `packages/tzdata`, whose `Zoneinfo/` becomes the payload of
 `NEODOS_PACKAGE_KEY_FILE`) is present, builds the signed
 `data/packages/index.nxi`, and packs `*.nxp`/`*.nxi` into `C:\Temp\Packages`.
 Package binaries are generated artifacts and are not committed to Git.
+`neopkg.toml` also supports `deps = ["org.neodos/nxl-...:^..."]` (passed to
+`nxpbuild --dep`) and, for `packages/` projects, `artifact`/`file` to package a
+built NXL from the repo root (used by `packages/nxl-*`).
 
 Repo index verification uses the Registry keyring; repository fingerprints
 pin a specific Ed25519 public key.
@@ -129,7 +132,7 @@ pin a specific Ed25519 public key.
 |------|--------------|
 | `app` | `C:\Programs\<short name>\` |
 | `locale` | `C:\NeoDOS\System\Globalization\` |
-| `lib` | `C:\NeoDOS\Libraries\` |
+| `lib` | `C:\NeoDOS\Libraries\` (versioned NXL packages: `nxl-fs 8.0.0`, `nxl-console 3.0.0`, `nxl-i18n 1.0.0`, `nxl-net 1.0.0`, `nxl-math 4.0.0`; `neocfg` and the other apps declare matching `deps`) |
 | `data` | `C:\ProgramData\<short name>\` (`org.neodos/tzdata` installs to `C:\ProgramData\tzdata\Zoneinfo\` and overrides the image's timezone database) |
 | `trust.bundle` | signed trust-bundle payload (see #914; guest apply is planned) |
 
@@ -142,9 +145,10 @@ pin a specific Ed25519 public key.
   transactions/rollback/recovery, repository sync using Registry-index store).
 - Guest: `NXPTEST` (`userbin/nxptest`) runs self-contained build/parse/verify/
   tamper/path-traversal/install/rollback tests plus a >64 KiB VFS round-trip,
-  and `NXPTEST /E2E` installs `neoedit.nxp` from `C:\Temp\Packages`, checks its
-  package resources, removes it, then syncs the local `file://` repository and
-  installs/removes `neoedit` from it.
+  and `NXPTEST /E2E` installs the `nxl-fs`/`nxl-i18n` dependencies and
+  `neoedit.nxp` from `C:\Temp\Packages`, checks its package resources, removes
+  it, then syncs the local `file://` repository and installs/removes `neoedit`
+  from it.
 
 ## Limitations
 

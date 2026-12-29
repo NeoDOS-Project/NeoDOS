@@ -48,6 +48,10 @@ impl ModuleSession for AboutSession {
 
         let mut fields: Vec<Field> = Vec::new();
         fields.push(field(
+            k::ABOUT_NEOCFG,
+            Text::Owned(format!("v{}", info.neocfg_version)),
+        ));
+        fields.push(field(
             k::ABOUT_NEODOS,
             Text::Owned(info.neodos_version),
         ));

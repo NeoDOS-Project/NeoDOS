@@ -10,8 +10,8 @@ use crate::i18n::Translator;
 use crate::model::{Intent, View};
 use crate::platform::{
     AboutInfo, CertEntry, CertImport, CertOps, CfgError, CfgPlatform, CpuInfo, DriveInfo,
-    LocaleOps, LocaleScope, LocaleSource, MemInfo, PowerOps, PowerPlan, ServiceInfo, TimeZoneOps,
-    TimeZoneStatus, VersionInfo,
+    LocaleOps, LocaleScope, LocaleSource, MemInfo, NtpStatus, PowerOps, PowerPlan, ServiceInfo,
+    TimeZoneOps, TimeZoneStatus, VersionInfo,
 };
 use crate::ui::CfgUi;
 
@@ -266,6 +266,10 @@ pub struct MockTimeZone {
     pub active: RefCell<String>,
     available: Vec<String>,
     pub writes: RefCell<Vec<String>>,
+    pub ntp: RefCell<NtpStatus>,
+    pub sync_calls: Cell<u32>,
+    pub sync_error: RefCell<Option<CfgError>>,
+    pub tzdata_version: Option<String>,
 }
 
 impl MockTimeZone {
@@ -274,6 +278,15 @@ impl MockTimeZone {
             active: RefCell::new(active.to_owned()),
             available: available.iter().map(|s| String::from(*s)).collect(),
             writes: RefCell::new(Vec::new()),
+            ntp: RefCell::new(NtpStatus {
+                state: String::from("Synced"),
+                server: None,
+                last_sync: None,
+                last_error: None,
+            }),
+            sync_calls: Cell::new(0),
+            sync_error: RefCell::new(None),
+            tzdata_version: None,
         }
     }
 }
@@ -296,6 +309,23 @@ impl TimeZoneOps for MockTimeZone {
         *self.active.borrow_mut() = iana.to_owned();
         self.writes.borrow_mut().push(iana.to_owned());
         Ok(())
+    }
+
+    fn ntp_status(&self) -> Result<NtpStatus, CfgError> {
+        Ok(self.ntp.borrow().clone())
+    }
+
+    fn sync_now(&self) -> Result<(), CfgError> {
+        self.sync_calls.set(self.sync_calls.get() + 1);
+        if let Some(err) = self.sync_error.borrow().clone() {
+            return Err(err);
+        }
+        self.ntp.borrow_mut().state = String::from("Synced");
+        Ok(())
+    }
+
+    fn tzdata_version(&self) -> Option<String> {
+        self.tzdata_version.clone()
     }
 }
 
@@ -329,6 +359,7 @@ impl Default for MockPlatform {
                 neofs: "NE2 v2".to_owned(),
                 libneodos_abi: 7,
                 build_date: None,
+                neocfg_version: "0.0.0-mock".to_owned(),
             },
             mem: MemInfo {
                 total_kib: 1024 * 1024,

@@ -8,11 +8,12 @@ use core::mem::size_of;
 
 use libneocfg::{
     AboutInfo, CertEntry, CertImport, CertOps, CertRejection, CfgError, CfgPlatform, CpuInfo,
-    DriveInfo, LocaleOps, LocaleScope, LocaleSource, MemInfo, PowerOps, PowerPlan, ServiceInfo,
-    TimeZoneOps, TimeZoneStatus, VersionInfo,
+    DriveInfo, LocaleOps, LocaleScope, LocaleSource, MemInfo, NtpStatus, PowerOps, PowerPlan,
+    ServiceInfo, TimeZoneOps, TimeZoneStatus, VersionInfo,
 };
 use libneodos::i18n;
 use libneodos::keyboard;
+use libneodos::registry::RegistryKey;
 use libneodos::syscall::{
     self, ob_access, MemInfo as SysMemInfo, ObEnumEntry, ObInfoClass, ObSetInfoClass,
     SysTimeZoneConfig,
@@ -97,6 +98,7 @@ impl CfgPlatform for NeodosPlatform {
             // The kernel does not expose a build date through the Ob namespace;
             // the row is omitted until one exists.
             build_date: None,
+            neocfg_version: String::from(env!("CARGO_PKG_VERSION")),
         })
     }
 
@@ -459,6 +461,57 @@ impl TimeZoneOps for NeodosTimeZone {
         cfg.key_name[..iana.len()].copy_from_slice(iana.as_bytes());
         syscall::ob_set_timezone(&cfg).map_err(power_error)
     }
+
+    fn ntp_status(&self) -> Result<NtpStatus, CfgError> {
+        const STATUS_KEY: &str =
+            "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Ntpd\\Status";
+        let key = RegistryKey::open(STATUS_KEY).map_err(|_| CfgError::ModuleUnavailable)?;
+        let state = reg_string(&key, "State").unwrap_or_else(|| String::from("Unknown"));
+        let server = reg_string(&key, "Server").filter(|s| !s.is_empty());
+        let last_sync = key.query_dword("LastSync").filter(|v| *v != 0).map(|v| v as i64);
+        let last_error = reg_string(&key, "LastError").filter(|s| !s.is_empty());
+        Ok(NtpStatus {
+            state,
+            server,
+            last_sync,
+            last_error,
+        })
+    }
+
+    fn sync_now(&self) -> Result<(), CfgError> {
+        const NTPD_PROCESS: &str =
+            "\\Global\\FileSystem\\C:\\NeoDOS\\System\\Tools\\ntpd.nxe";
+        libneodos::args::write_args(b"/ONCE");
+        let attrs = 0xFFu64 | (0xFFu64 << 8) | (0xFFu64 << 16);
+        let fd = syscall::sys_ob_create(
+            NTPD_PROCESS,
+            syscall::ob_type::PROCESS,
+            None,
+            attrs,
+        )
+        .map_err(power_error)?;
+        let wait = syscall::sys_ob_wait(fd);
+        let _ = syscall::sys_close(fd);
+        wait.map_err(power_error)?;
+        match self.ntp_status() {
+            Ok(status) if status.state.eq_ignore_ascii_case("Synced") => Ok(()),
+            Ok(_) => Err(CfgError::Io(-1)),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn tzdata_version(&self) -> Option<String> {
+        ZoneSource::tzdata_version(&NeodosTimeZone)
+    }
+}
+
+fn reg_string(key: &RegistryKey, name: &str) -> Option<String> {
+    let mut buf = [0u8; 128];
+    let n = key.query_string(name, &mut buf);
+    if n == 0 {
+        return None;
+    }
+    core::str::from_utf8(&buf[..n]).ok().map(String::from)
 }
 
 /// Locale operations over the runtime i18n subsystem.

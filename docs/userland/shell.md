@@ -224,7 +224,7 @@ Each slot layout:
 
 ## User Heap
 
-Address range `0x10000000..0x12000000` (32 MB total). Divided into 16 slots of 2 MB each. Demand-paged at 4 KB granularity via `sys_mmap`/`sys_munmap`.
+Address range `0x10000000..0x18000000` (128 MB total). Divided into 16 slots of 8 MB each. Demand-paged at 4 KB granularity via `sys_mmap`/`sys_munmap`.
 
 Heap managed by user-mode brk/sbrk:
 

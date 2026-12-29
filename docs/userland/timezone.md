@@ -69,6 +69,12 @@ After installing the package, `neoshell` resolves `<PATH>/<cmd>/<cmd>.nxe`
 before `<PATH>/<cmd>.nxe`, so the package copy runs side-by-side until the
 next image rebuild.
 
+NeoCfg includes a **Date and time** panel (`ClockModule`) that displays the
+current IANA zone, UTC offset/DST, active tzdata version, and the `ntpd`
+publication (`State`, `Server`, `LastSync`, `LastError`). Pressing Enter runs
+`ntpd /ONCE` and reports success/failure; the **Time zone** panel remains the
+zone selector.
+
 ## Maintaining tzdata
 
 `packages/tzdata` is the single source for both the image baseline and the

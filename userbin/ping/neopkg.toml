@@ -1,0 +1,9 @@
+name = "org.neodos/ping"
+version = "0.1.2"
+description = "ICMP echo client"
+author = "NeoDOS Team"
+license = "MIT"
+kind = "app"
+release = 1
+min_os = "0.56.0"
+deps = ["org.neodos/nxl-fs:^8.0.0", "org.neodos/nxl-i18n:^1.0.0", "org.neodos/nxl-net:^1.0.0"]

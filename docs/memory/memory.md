@@ -96,7 +96,7 @@ on overlap detection. `init_default()` defines the canonical layout:
 | user_window  | 0x400000  | 32 MB    | Ring 3 code + stack slots       |
 | kernel_heap  | 0x2400000 | 16 MB    | Kernel linked-list heap         |
 | crash_dump   | 0xF000000 | 16 MB    | Panic-time crash dump region    |
-| user_heap    | 0x10000000| 32 MB    | Per-process heap (2 MB x16)     |
+| user_heap    | 0x10000000| 128 MB   | Per-process heap (8 MB x16)     |
 | nxl_region   | 0x1E000000| 2 MB     | NXL user libraries              |
 | mmap_region  | 0x20000000| 32 MB    | 16 MB mmap + 16 MB section views |
 | driver_iso   | 0x30000000| 16 MB    | Isolated NEM driver slots       |
@@ -265,7 +265,7 @@ present.
 
 ### Heap Page Management
 
-Every Ring 3 process gets a 2 MB heap at `PROCESS_HEAP_BASE + slot_idx *
+Every Ring 3 process gets an 8 MB heap at `PROCESS_HEAP_BASE + slot_idx *
 PROCESS_HEAP_SIZE`. The heap region's huge pages are split at process creation.
 On first write to any 4 KB-aligned heap address, the page fault handler allocates
 a physical frame and maps it as USER_ACCESSIBLE.
