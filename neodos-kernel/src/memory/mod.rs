@@ -305,6 +305,21 @@ fn overlaps_window(start: u64, size: u64) -> bool {
 /// silently dropping free memory or exposing a reserved range.
 const MAX_CLEAN_SEGMENTS: usize = 160;
 
+/// Clamp a firmware usable range to the kernel direct-map boundary so the
+/// buddy allocator never returns frames the kernel cannot dereference.
+fn clamp_usable_range(start: u64, end: u64) -> Option<(u64, u64)> {
+    let limit = crate::memory::layout::DIRECT_MAP_LIMIT;
+    if start >= limit || end <= start {
+        return None;
+    }
+    let clamped_end = end.min(limit);
+    if clamped_end > start && clamped_end - start >= PAGE_SIZE {
+        Some((start, clamped_end))
+    } else {
+        None
+    }
+}
+
 #[inline]
 fn valid_page_range(start: u64, end: u64) -> bool {
     start < end && start & (PAGE_SIZE - 1) == 0 && end & (PAGE_SIZE - 1) == 0
@@ -645,10 +660,16 @@ pub fn init(boot_info: &crate::BootInfo) {
             record_ram_region(start, end);
         }
         if matches!(desc.ty, MEM_CONVENTIONAL | MEM_BOOT_SERVICES_CODE | MEM_BOOT_SERVICES_DATA) {
-            usable_frames = usable_frames.saturating_add(total_for_this);
-            usable_max = usable_max.max(end);
-            if !append_clean_segment(&mut clean_segments, &mut clean_count, start, end) {
-                clean_overflow = true;
+            if let Some((usable_start, usable_end)) = clamp_usable_range(start, end) {
+                usable_max = usable_max.max(usable_end);
+                if !append_clean_segment(
+                    &mut clean_segments,
+                    &mut clean_count,
+                    usable_start,
+                    usable_end,
+                ) {
+                    clean_overflow = true;
+                }
             }
         }
     }
@@ -1263,6 +1284,12 @@ pub fn register_stress_tests() {
         // Misaligned/empty descriptors are rejected.
         test_eq!(append_clean_segment(&mut seg, &mut count, 0x1001, 0x2000), false);
         test_eq!(append_clean_segment(&mut seg, &mut count, 0x2000, 0x2000), false);
+        // Usable ranges above the 68 GiB direct-map limit are never exposed.
+        let limit = crate::memory::layout::DIRECT_MAP_LIMIT;
+        test_eq!(clamp_usable_range(limit, limit + 0x10_0000), None);
+        let straddle = clamp_usable_range(limit - 0x20_0000, limit + 0x20_0000);
+        test_eq!(straddle, Some((limit - 0x20_0000, limit)));
+        test_eq!(clamp_usable_range(0x1000_0000, 0x2000_0000), Some((0x1000_0000, 0x2000_0000)));
     });
 
     // Regression for #939: the mmap window is identity-mapped with

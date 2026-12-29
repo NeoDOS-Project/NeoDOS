@@ -741,7 +741,7 @@ pub fn paging_final() -> bool {
 // physical address is also its virtual identity address (#1025).
 pub const HIGH_PDPT_BASE: usize = 4;
 pub const HIGH_PDPT_ENTRIES: usize = 64;
-pub const HIGH_PHYS_LIMIT: u64 = (HIGH_PDPT_BASE + HIGH_PDPT_ENTRIES) as u64 * (1u64 << 30);
+pub const HIGH_PHYS_LIMIT: u64 = crate::memory::layout::DIRECT_MAP_LIMIT;
 static mut PD_HIGH: [AlignedPageTable; HIGH_PDPT_ENTRIES] = [
     AlignedPageTable(PageTable::new()),
     AlignedPageTable(PageTable::new()),

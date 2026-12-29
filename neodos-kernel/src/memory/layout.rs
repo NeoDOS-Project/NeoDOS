@@ -1,6 +1,12 @@
 use spin::Mutex;
 use lazy_static::lazy_static;
 
+/// Highest physical address reachable through the kernel direct/identity map
+/// (0..4 GiB via PD[0..4], 4..68 GiB via PD_HIGH). The buddy allocator must
+/// never hand out frames above this boundary because the kernel dereferences
+/// allocated frames directly as virtual addresses.
+pub const DIRECT_MAP_LIMIT: u64 = 0x11_0000_0000;
+
 const MAX_REGIONS: usize = 32;
 const REGION_NAME_LEN: usize = 24;
 
