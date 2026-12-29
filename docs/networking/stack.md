@@ -104,7 +104,9 @@ child, and listener backlog capacity is checked and published under a single
 `SOCKET_MANAGER` critical section. Connections accepted in `CloseWait` remain
 deliverable so a peer FIN before `accept` does not strand a backlog slot.
 RSTs are validated against the connection's state/sequence window, and SYN-SENT
-only completes on SYN|ACK.
+only completes on SYN|ACK. Initial sequence numbers and the first ephemeral
+port are drawn from the kernel CSPRNG (`tcp_random_u32`/`tcp_random_port`),
+then consecutive ephemeral allocations advance to avoid immediate collisions.
 
 ### Connection teardown
 
