@@ -128,8 +128,11 @@ buffered/unacknowledged data is not freed immediately — it is marked
 reaping it once Closed. Orphan connections in FinWait2 are kept for a bounded
 linger so a following peer FIN is still ACKed, then reaped on timeout. Freed
 immediately only when already drained. This prevents losing the last write
-when an application closes right after `send`. There is no TIME_WAIT /
-delayed-ACK handling yet.
+when an application closes right after `send`. Deferred FINs advance
+`SND.NXT` before transmission so loopback ACKs are accepted, and orphan cleanup
+keeps a `TimeWait`/`FinWait2` TCB while a final ACK is still pending or within
+the bounded linger; pending final ACKs are retried before cleanup and duplicate
+FINs are re-ACKed.
 
 ### Socket wait (Ring 3)
 

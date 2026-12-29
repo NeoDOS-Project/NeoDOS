@@ -430,10 +430,21 @@ pub fn register() {
             test_eq!(l.accept_backlog.len(), 1);
             test_eq!(l.accept_backlog[0], child);
         }
-        // After accept removes the child, a fresh SYN reusing the 4-tuple is a
-        // new connection and gets its own child.
+        // After accept removes the child (still CloseWait), the same original
+        // SYN/ISN is still a duplicate and must not create another child.
         test_eq!(socket_accept_take(listener), Some(child));
         crate::net::socket::tcp_dispatch(peer.ip, local.ip, &syn);
+        test_eq!(
+            SOCKET_MANAGER.lock().get_socket(listener).unwrap().accept_backlog.len(),
+            0
+        );
+        // A fresh SYN with a new ISN on the recycled 4-tuple is a new
+        // connection and gets its own child.
+        let syn_new = build_tcp_segment(
+            peer.ip.0, local.ip.0, peer.port, local.port,
+            900, 0, TCP_FLAG_SYN, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(peer.ip, local.ip, &syn_new);
         {
             let mgr = SOCKET_MANAGER.lock();
             let l = mgr.get_socket(listener).unwrap();
@@ -525,6 +536,131 @@ pub fn register() {
         socket_free(srv_sid);
         test_eq!(tcp_get_state(cli_tid), None);
         test_eq!(tcp_get_state(srv_tid), None);
+        loopback_pump();
+    });
+
+    test_case!("tcp_loopback_single_block_acked_without_rto_retransmit", {
+        let cli_sid = socket_alloc(SocketType::Tcp).unwrap();
+        let cli_tid = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(cli_sid, cli_tid);
+        let srv_sid = socket_alloc(SocketType::Tcp).unwrap();
+        let srv_tid = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(srv_sid, srv_tid);
+        let cli_local = SocketAddrV4::new(Ipv4Addr::localhost(), 49020);
+        let srv_local = SocketAddrV4::new(Ipv4Addr::localhost(), 59020);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let c = mgr.get_socket_mut(cli_sid).unwrap();
+            c.direction = SocketDirection::Connected;
+            c.local = cli_local;
+            c.remote = srv_local;
+            let sv = mgr.get_socket_mut(srv_sid).unwrap();
+            sv.direction = SocketDirection::Connected;
+            sv.local = srv_local;
+            sv.remote = cli_local;
+        }
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(cli_tid).unwrap();
+            c.state = TcpState::Established;
+            c.local = cli_local;
+            c.remote = srv_local;
+            c.send_base = 1000;
+            c.send_seq = 1000;
+            c.recv_seq = 2000;
+            c.window = 65535;
+            let s = tcp.get_connection_mut(srv_tid).unwrap();
+            s.state = TcpState::Established;
+            s.local = srv_local;
+            s.remote = cli_local;
+            s.send_base = 2000;
+            s.send_seq = 2000;
+            s.recv_seq = 1000;
+            s.window = 65535;
+        }
+        test_eq!(tcp_send(cli_tid, b"once"), Ok(4));
+        // The first tick's synchronous loopback ACK must be accepted before
+        // commit; the block is acknowledged immediately, not left for RTO.
+        tcp_tick();
+        loopback_pump();
+        {
+            let tcp = TCP.lock();
+            let c = tcp.get_connection(cli_tid).unwrap();
+            test_true!(c.send_buf.is_empty());
+            test_eq!(c.send_base, 1004);
+            test_eq!(c.send_seq, 1004);
+            test_eq!(tcp.get_connection(srv_tid).unwrap().recv_buf.len(), 4);
+        }
+        // A second tick must not re-deliver the block.
+        tcp_tick();
+        loopback_pump();
+        test_eq!(TCP.lock().get_connection(srv_tid).unwrap().recv_buf.len(), 4);
+        tcp_free_connection(cli_tid);
+        tcp_free_connection(srv_tid);
+        socket_free(cli_sid);
+        socket_free(srv_sid);
+    });
+
+    test_case!("tcp_orphan_timewait_keeps_pending_ack_until_retry", {
+        use crate::net::nic::{nic_register, nic_registry, nic_unregister};
+        let tid = tcp_alloc_connection().unwrap();
+        let our_ip = Ipv4Addr::new([10, 0, 90, 1]);
+        let peer_ip = Ipv4Addr::new([10, 0, 90, 2]);
+        let peer_mac = MacAddr::new([0x02, 0, 0, 0, 0x90, 2]);
+        let local = SocketAddrV4::new(our_ip, 48880);
+        let remote = SocketAddrV4::new(peer_ip, 58880);
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.state = TcpState::FinWait2;
+            c.local = local;
+            c.remote = remote;
+            c.send_base = 100;
+            c.send_seq = 101;
+            c.recv_seq = 500;
+            c.reap_pending = true;
+            c.last_tx_tsc = 0;
+        }
+        // No NIC: entering TimeWait cannot send the final ACK, and orphan
+        // reaping must keep the TCB while ack_pending is set.
+        crate::net::tcp::tcp_handle_fin(
+            tid, 500, peer_ip, our_ip, remote.port, local.port,
+        );
+        test_eq!(tcp_get_state(tid), Some(TcpState::TimeWait));
+        test_true!(TCP.lock().get_connection(tid).unwrap().ack_pending);
+        crate::net::tcp::tcp_reap_orphans();
+        test_eq!(tcp_get_state(tid), Some(TcpState::TimeWait));
+        // Bring up a NIC; tick retries the pending ACK, closes cleanly, and
+        // finally reaps the orphan TCB.
+        let sent = alloc::sync::Arc::new(spin::Mutex::new(alloc::vec::Vec::new()));
+        let nic_id = nic_register(alloc::boxed::Box::new(super::CaptureNic {
+            mac: MacAddr::new([0x02, 0, 0, 0, 0x90, 1]),
+            ip: our_ip,
+            sent: sent.clone(),
+        })).expect("register capture NIC");
+        {
+            let mut reg = nic_registry();
+            reg.set_ip(nic_id, our_ip);
+            reg.set_mask(nic_id, Ipv4Addr::new([255, 255, 255, 0]));
+        }
+        crate::net::arp::arp_insert(peer_ip, peer_mac);
+        crate::net::tcp::tcp_set_nic(tid, Some(nic_id));
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.ack_retry_tsc = 0;
+        }
+        tcp_tick();
+        test_eq!(sent.lock().len(), 1);
+        {
+            let frames = sent.lock();
+            let ack = &frames[0];
+            test_true!(ack.len() >= 54);
+            test_true!(ack[47] & TCP_FLAG_ACK != 0);
+            test_eq!(&ack[42..46], &501u32.to_be_bytes());
+        }
+        test_eq!(tcp_get_state(tid), None);
+        nic_unregister(nic_id);
         loopback_pump();
     });
 

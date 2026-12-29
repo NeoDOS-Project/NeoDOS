@@ -844,10 +844,11 @@ pub fn socket_accept_incoming(
                     ));
                 }
                 crate::net::types::TcpState::CloseWait
-                    if listener_backlog.contains(&s.id) =>
+                    if listener_backlog.contains(&s.id) || c.peer_isn == their_seq =>
                 {
-                    // Half-closed child still waiting in accept backlog: a
-                    // retransmitted SYN is duplicate, not a new connection.
+                    // Half-closed child still waiting in accept backlog, or an
+                    // accepted child whose original SYN/ISN is retransmitted:
+                    // duplicate, not a new connection.
                     duplicate_seen = true;
                 }
                 crate::net::types::TcpState::Established
@@ -903,6 +904,7 @@ pub fn socket_accept_incoming(
             c.send_base = srv_iss;
             c.send_seq = srv_iss.wrapping_add(1);
             c.retries = 0;
+            c.peer_isn = their_seq;
             c.nic_id = listener_nic;
             c.last_tx_tsc = crate::net::tcp::tcp_now_tsc();
         }

@@ -189,6 +189,9 @@ pub struct TcpConnection {
     /// Set when retry exhaustion aborts the connection so readers observe an
     /// error instead of a clean EOF (#960).
     pub failed: bool,
+    /// Peer ISN from the original SYN/SYN-ACK, used to distinguish a
+    /// retransmitted SYN from a new connection reusing the same 4-tuple.
+    pub peer_isn: u32,
     /// Owner socket destroyed while data was still draining: `tcp_tick` may
     /// free this connection once it reaches `Closed`. Never set for a
     /// connection that is merely unreferenced during allocation.
@@ -237,7 +240,7 @@ impl TcpControlBlock {
                     recv_buf: VecDeque::new(),
                     window: TCP_DEFAULT_WINDOW,
                     retransmit_count: 0,
-                    ob_id: 0, nic_id: None, failed: false, reap_pending: false,
+                    ob_id: 0, nic_id: None, failed: false, peer_isn: 0, reap_pending: false,
                     last_adv_window: TCP_WINDOW_MAX,
                     ack_pending: false, ack_retry_tsc: 0,
                 });
@@ -255,7 +258,7 @@ impl TcpControlBlock {
                 recv_buf: VecDeque::new(),
                 window: TCP_DEFAULT_WINDOW,
                 retransmit_count: 0,
-                ob_id: 0, nic_id: None, failed: false, reap_pending: false,
+                ob_id: 0, nic_id: None, failed: false, peer_isn: 0, reap_pending: false,
                 last_adv_window: TCP_WINDOW_MAX,
                 ack_pending: false, ack_retry_tsc: 0,
             }));
@@ -486,7 +489,7 @@ fn reap_orphans() {
                 || c.state == TcpState::TimeWait
                 || (c.state == TcpState::FinWait2
                     && now.wrapping_sub(c.last_tx_tsc) >= finwait2_linger);
-            if c.reap_pending && c.send_buf.is_empty() && reap_state {
+            if c.reap_pending && c.send_buf.is_empty() && !c.ack_pending && reap_state {
                 orphans.push(c.id);
             }
         }
@@ -1062,18 +1065,26 @@ pub fn tcp_tick() {
             let sent = if !src_ip.is_unspecified() {
                 if let Some(dst_mac) = tcp_mac_for(job.remote.ip, nic) {
                     let win = adv_window(job.rused);
-                    send_tcp_segment(
-                        dst_mac, src_ip.0, job.remote.ip.0,
-                        job.local.port, job.remote.port,
-                        job.next, job.rack,
-                        TCP_FLAG_PSH | TCP_FLAG_ACK, win,
-                        chunk, nic,
-                    )
+                    let len = chunk.len() as u32;
+                    let after = job.next.wrapping_add(len);
+                    if begin_sent(job.id, job.next, len) {
+                        let ok = send_tcp_segment(
+                            dst_mac, src_ip.0, job.remote.ip.0,
+                            job.local.port, job.remote.port,
+                            job.next, job.rack,
+                            TCP_FLAG_PSH | TCP_FLAG_ACK, win,
+                            chunk, nic,
+                        );
+                        if ok {
+                            confirm_sent(job.id, after, now);
+                        } else {
+                            rollback_sent(job.id, after, job.next);
+                        }
+                        ok
+                    } else { false }
                 } else { false }
             } else { false };
-            if sent {
-                commit_sent(job.id, job.next, chunk.len() as u32, now);
-            } else if expired {
+            if !sent && expired {
                 if job.retries >= TCP_MAX_RETRIES {
                     let _ = close_dead_if_unchanged(job.id, job.state, job.last_tx, job.retries);
                     continue;
@@ -1145,13 +1156,33 @@ pub fn tcp_tick() {
 }
 
 /// Snapshot helpers: brief TCP critical sections (FLUSH_LOCK already held).
-fn commit_sent(id: u32, expect_next: u32, len: u32, now: u64) {
+/// Advance SND.NXT for a data segment before transmitting it so a synchronous
+/// loopback ACK observes the correct in-flight range.
+fn begin_sent(id: u32, expect_next: u32, len: u32) -> bool {
+    let mut tcp = TCP.lock();
+    let Some(conn) = tcp.get_connection_mut(id) else { return false; };
+    if conn.send_seq != expect_next {
+        return false;
+    }
+    conn.send_seq = conn.send_seq.wrapping_add(len);
+    true
+}
+
+fn confirm_sent(id: u32, expected_after: u32, now: u64) {
     let mut tcp = TCP.lock();
     if let Some(conn) = tcp.get_connection_mut(id) {
-        if conn.send_seq == expect_next {
-            conn.send_seq = conn.send_seq.wrapping_add(len);
+        if conn.send_seq == expected_after {
             conn.last_tx_tsc = now;
             conn.retries = 0;
+        }
+    }
+}
+
+fn rollback_sent(id: u32, expected_after: u32, expected_before: u32) {
+    let mut tcp = TCP.lock();
+    if let Some(conn) = tcp.get_connection_mut(id) {
+        if conn.send_seq == expected_after {
+            conn.send_seq = expected_before;
         }
     }
 }
@@ -1670,6 +1701,7 @@ pub fn tcp_send_syn_ack(socket_id: usize, src_port: u16, dst_port: u16, their_se
             // is our (server) port, dst_port the peer's.
             conn.local.port = src_port;
             conn.remote.port = dst_port;
+            conn.peer_isn = their_seq;
             conn.recv_seq = their_seq.wrapping_add(1);
             conn.send_base = my_seq;
             conn.send_seq = my_seq.wrapping_add(1);
@@ -1707,6 +1739,7 @@ fn apply_ack_state(
             // Our SYN consumed send_base; expect its ACK.
             if their_ack == conn.send_seq {
                 conn.send_base = their_ack;
+                conn.peer_isn = their_seq;
                 conn.recv_seq = their_seq.wrapping_add(1);
                 conn.window = window;
                 conn.state = TcpState::Established;
