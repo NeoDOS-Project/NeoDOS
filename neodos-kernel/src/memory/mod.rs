@@ -236,7 +236,7 @@ unsafe fn reserve_firmware_paging_frames() {
 const USER_WINDOW: (u64, u64) = (0x0040_0000, 0x0240_0000);
 
 /// Per-process heap virtual range (mirror of
-/// `arch::x64::paging::PROCESS_HEAP_BASE` + 16 slots of 8 MiB).
+/// `arch::x64::paging::PROCESS_HEAP_BASE` + 16 slots of 12 MiB).
 ///
 /// `init_heap_demand_paging` splits these 2 MiB pages and marks the leaves
 /// USER_ACCESSIBLE, while `heap_alloc_page` maps arbitrary frames at those

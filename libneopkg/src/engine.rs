@@ -223,6 +223,7 @@ impl<'a> Engine<'a> {
             PackageKind::Library => Ok(LIBRARIES_DIR.to_string()),
             PackageKind::Data => Ok(format!("{}\\{}", PROGRAM_DATA, meta.short_name())),
             PackageKind::TrustBundle => Ok("C:\\NeoDOS\\System\\config".to_string()),
+            PackageKind::Base => Err(Error::Unsupported),
         }
     }
 

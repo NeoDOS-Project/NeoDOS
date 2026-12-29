@@ -22,7 +22,7 @@ fn usage() {
     eprintln!("  nxpbuild extract <file.nxp> <dir>");
     eprintln!();
     eprintln!("Package options:");
-    eprintln!("  --kind app|locale|lib|data|trust.bundle");
+    eprintln!("  --kind app|locale|lib|data|trust.bundle|base");
     eprintln!("  --desc <text> --author <text> --license <text>");
     eprintln!("  --release <u64> --min-os <version>");
     eprintln!("  --dep <name:req> --optional-dep <name:req>");

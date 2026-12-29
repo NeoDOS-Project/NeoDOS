@@ -1,6 +1,7 @@
 pub mod async_io;
 pub mod crc32;
 pub mod fat32;
+pub(crate) mod fat32_write;
 pub mod fsck;
 pub mod neofs;
 pub mod notify;

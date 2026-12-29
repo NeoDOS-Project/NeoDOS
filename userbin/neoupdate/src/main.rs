@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use libneodos::syscall;
 use libneopkg::guest::{os_version, GuestDownloader, GuestFs, RegistryStore};
 use libneopkg::{
-    Engine, Error, InstallOptions, PendingUpgrade, UpdateResult, UpdateStatus,
+    nxp, Engine, Error, InstallOptions, PackageKind, PendingUpgrade, UpdateResult, UpdateStatus,
 };
 
 /// Recycling sbrk allocator (mirrors `neoget`; large package buffers are
@@ -153,7 +153,9 @@ fn usage() {
     out_line("");
     out_line("Commands:");
     out_line("  /CHECK            Sync repositories and list available updates");
-    out_line("  /INSTALL          Sync repositories and install all updates");
+    out_line("  /INSTALL          Sync repositories and install all package updates");
+    out_line("  /BASE             Stage the signed kernel base into the inactive A/B slot");
+    out_line("  /BASE /ROLLBACK   Switch back to the other A/B kernel slot");
     out_line("  /ROLLBACK         Restore the previous upgrade transaction");
     out_line("  /STATUS           Show the last update status (no network)");
     out_line("  /RECOVER          Roll back interrupted transactions");
@@ -162,8 +164,9 @@ fn usage() {
     out_line("  /?                Show this help");
     out_line("");
     out_line("Options: /LIMIT:<n>");
-    out_line("Run as Administrator. Kernel/bootloader updates are not supported yet;");
-    out_line("updated NXL libraries take effect after restarting NeoDOS.");
+    out_line("Run as Administrator. /BASE updates the kernel with A/B recovery; the");
+    out_line("bootloader falls back automatically if the new slot fails validation.");
+    out_line("Bootloader self-update stays with the image. Restart after NXL/base updates.");
 }
 
 fn switch_name(tok: &[u8]) -> &[u8] {
@@ -358,6 +361,196 @@ fn cmd_rollback(eng: &mut Engine<'_>) -> ! {
     }
 }
 
+const SLOT_CFG_PATH: &str = "A:\\EFI\\NeoDOS\\slot.cfg";
+
+fn fs_open(path: &str, access: u32) -> Result<u8, Error> {
+    let mut buf = [0u8; 512];
+    let ob = libneoutil::to_ob_path(path, &mut buf);
+    syscall::sys_ob_open(ob, access).map_err(|_| Error::Io)
+}
+
+fn fs_read_all(path: &str, max: usize) -> Result<Vec<u8>, Error> {
+    let fd = fs_open(path, syscall::ob_access::READ)?;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        match syscall::sys_ob_query_info(fd, syscall::ObInfoClass::ReadContent, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) if n <= chunk.len() => {
+                if out.len() + n > max {
+                    let _ = syscall::sys_close(fd);
+                    return Err(Error::TooLarge);
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            _ => {
+                let _ = syscall::sys_close(fd);
+                return Err(Error::Io);
+            }
+        }
+    }
+    let _ = syscall::sys_close(fd);
+    Ok(out)
+}
+
+fn fs_write_existing(path: &str, data: &[u8]) -> Result<(), Error> {
+    let fd = fs_open(path, syscall::ob_access::READ | syscall::ob_access::WRITE)?;
+    let mut off = 0usize;
+    while off < data.len() {
+        let end = (off + 32 * 1024).min(data.len());
+        if syscall::sys_ob_set_info(fd, syscall::ObSetInfoClass::WriteContent, &data[off..end])
+            .is_err()
+        {
+            let _ = syscall::sys_close(fd);
+            return Err(Error::Io);
+        }
+        off = end;
+    }
+    let flush = syscall::ob_flush_file(fd);
+    let _ = syscall::sys_close(fd);
+    flush.map_err(|_| Error::Io)
+}
+
+fn fs_verify_exact(path: &str, expected: &[u8]) -> Result<(), Error> {
+    let fd = fs_open(path, syscall::ob_access::READ)?;
+    let mut chunk = [0u8; 32 * 1024];
+    let mut pos = 0usize;
+    loop {
+        match syscall::sys_ob_query_info(fd, syscall::ObInfoClass::ReadContent, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) if n <= chunk.len() => {
+                if pos + n > expected.len() || &chunk[..n] != &expected[pos..pos + n] {
+                    let _ = syscall::sys_close(fd);
+                    return Err(Error::BadHash);
+                }
+                pos += n;
+            }
+            _ => {
+                let _ = syscall::sys_close(fd);
+                return Err(Error::Io);
+            }
+        }
+    }
+    let _ = syscall::sys_close(fd);
+    if pos != expected.len() {
+        return Err(Error::BadHash);
+    }
+    Ok(())
+}
+
+fn read_slot_state() -> libboot_abi::slot::SlotState {
+    match fs_read_all(SLOT_CFG_PATH, libboot_abi::slot::SLOT_STATE_SIZE) {
+        Ok(bytes) => libboot_abi::slot::SlotState::parse(&bytes)
+            .unwrap_or_default(),
+        Err(_) => libboot_abi::slot::SlotState::default(),
+    }
+}
+
+fn write_slot_state(
+    state: &libboot_abi::slot::SlotState,
+) -> Result<(), Error> {
+    let encoded = state.encode();
+    fs_write_existing(SLOT_CFG_PATH, &encoded)?;
+    let back = fs_read_all(SLOT_CFG_PATH, libboot_abi::slot::SLOT_STATE_SIZE)?;
+    let parsed = libboot_abi::slot::SlotState::parse(&back).ok_or(Error::InvalidState)?;
+    if parsed != *state {
+        return Err(Error::InvalidState);
+    }
+    Ok(())
+}
+
+fn stage_base_package(eng: &mut Engine<'_>) -> Result<(String, u8), Error> {
+    let entry = eng
+        .available_entries()?
+        .into_iter()
+        .filter(|e| e.name == "org.neodos/base" && e.kind == PackageKind::Base)
+        .max_by(|a, b| {
+            a.version
+                .cmp(&b.version)
+                .then(a.release_counter.cmp(&b.release_counter))
+        })
+        .ok_or(Error::PackageNotFound)?;
+    let data = eng.fetch_verified_entry(&entry)?;
+    out_line(&format!("Fetched base package ({} bytes).", data.len()));
+    let parsed = nxp::parse(&data)?;
+    let file = parsed
+        .files()
+        .find(|f| f.path == "kernel.elf")
+        .ok_or(Error::MissingField)?;
+    let state = read_slot_state();
+    let target_slot = 1 - state.active.min(1);
+    let rel = libboot_abi::slot::SlotState::path_for(target_slot);
+    let mut path = String::from("A:\\");
+    path.push_str(rel);
+    out_line(&format!(
+        "Writing kernel payload ({} bytes) to A:{} ...",
+        file.data.len(), rel
+    ));
+    fs_write_existing(&path, file.data)?;
+    out_line("Verifying kernel slot...");
+    fs_verify_exact(&path, file.data)?;
+    out_line("Updating boot slot state...");
+    let next = libboot_abi::slot::SlotState {
+        active: target_slot,
+        tries: libboot_abi::slot::SLOT_TRIES_MAX,
+    };
+    write_slot_state(&next)?;
+    Ok((entry.version.to_string(), target_slot))
+}
+
+fn cmd_base(eng: &mut Engine<'_>, tokens: &[&[u8]]) -> ! {
+    let rollback = tokens.iter().any(|t| eq_sw(t, b"/ROLLBACK"));
+    if rollback {
+        let state = read_slot_state();
+        let target = 1 - state.active.min(1);
+        let next = libboot_abi::slot::SlotState {
+            active: target,
+            tries: libboot_abi::slot::SLOT_TRIES_MAX,
+        };
+        if let Err(e) = write_slot_state(&next) {
+            fail_err(e);
+        }
+        let mut status = UpdateStatus::load(eng.store).unwrap_or_default();
+        status.result = Some(UpdateResult::RolledBack);
+        status.available = 0;
+        status.reboot_required = true;
+        status.details = format!(
+            "base boot slot {} selected",
+            if target == libboot_abi::slot::SLOT_A { "A" } else { "B" }
+        );
+        persist(eng, &mut status);
+        out_line(&format!(
+            "Base rollback scheduled: slot {} (restart required).",
+            if target == libboot_abi::slot::SLOT_A { "A" } else { "B" }
+        ));
+        syscall::sys_exit(0);
+    }
+    let mut status = UpdateStatus::load(eng.store).unwrap_or_default();
+    status.last_check = eng.fs.now_unix();
+    let result = eng.update_all().and_then(|list| {
+        for (name, count) in list {
+            out_line(&format!("Synced {} ({} package(s))", name, count));
+        }
+        stage_base_package(eng)
+    });
+    match result {
+        Ok((version, slot)) => {
+            let label = if slot == libboot_abi::slot::SLOT_A { "A" } else { "B" };
+            status.result = Some(UpdateResult::Updated);
+            status.available = 0;
+            status.reboot_required = true;
+            status.details = format!("base org.neodos/base {} -> slot {}", version, label);
+            persist(eng, &mut status);
+            out_line(&format!(
+                "Base update staged: org.neodos/base {} -> slot {} (restart required).",
+                version, label
+            ));
+            syscall::sys_exit(0);
+        }
+        Err(e) => record_failure(eng, &mut status, e),
+    }
+}
+
 fn cmd_status(eng: &mut Engine<'_>) -> ! {
     let status = UpdateStatus::load(&*eng.store).unwrap_or_default();
     out_line("NeoDOS Update status");
@@ -374,6 +567,12 @@ fn cmd_status(eng: &mut Engine<'_>) -> ! {
     out_line(&format!(
         "  Reboot required:   {}",
         if status.reboot_required { "yes" } else { "no" }
+    ));
+    let slot = read_slot_state();
+    out_line(&format!(
+        "  Base boot slot:    {} (tries {})",
+        if slot.active == libboot_abi::slot::SLOT_A { "A" } else { "B" },
+        slot.tries
     ));
     if !status.details.is_empty() {
         out_line(&format!("  Details:           {}", status.details));
@@ -442,6 +641,8 @@ pub extern "C" fn _start() -> ! {
         cmd_install(&mut eng);
     } else if eq_sw(first, b"/ROLLBACK") {
         cmd_rollback(&mut eng);
+    } else if eq_sw(first, b"/BASE") {
+        cmd_base(&mut eng, &tokens);
     } else if eq_sw(first, b"/STATUS") {
         cmd_status(&mut eng);
     } else if eq_sw(first, b"/RECOVER") {

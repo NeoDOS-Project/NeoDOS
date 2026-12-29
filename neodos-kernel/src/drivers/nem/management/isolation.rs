@@ -191,7 +191,11 @@ pub fn validate_driver_ptr(
 
     // Allow pointers to kernel identity-mapped memory between user heap end and mmap base.
     // Covers the boot stack at ~0x1FFFF000 and any other kernel data.
-    if addr >= 0x1800_0000 && end <= 0x2000_0000 {
+    if addr >= crate::arch::x64::paging::PROCESS_HEAP_BASE
+        + (crate::arch::x64::paging::MAX_HEAP_SLOTS as u64)
+            * crate::arch::x64::paging::PROCESS_HEAP_SIZE
+        && end <= crate::arch::x64::paging::MMAP_BASE
+    {
         return Ok(());
     }
 

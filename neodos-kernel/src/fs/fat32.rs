@@ -77,8 +77,8 @@ const META_CACHE_LEN: usize = 512;
 
 pub struct Fat32Driver {
     pub boot_sector: BootSector,
-    io_stack: IoStack,
-    meta_cache: [Option<(u32, u16, u32)>; META_CACHE_LEN],
+    pub(crate) io_stack: IoStack,
+    pub(crate) meta_cache: [Option<(u32, u16, u32)>; META_CACHE_LEN],
 }
 
 impl Fat32Driver {
@@ -107,7 +107,7 @@ impl Fat32Driver {
         Err(Fat32Error::NotFat32)
     }
 
-    fn cache_meta(&mut self, inode: u32, mode: u16, size: u32) {
+    pub(crate) fn cache_meta(&mut self, inode: u32, mode: u16, size: u32) {
         if inode == 0 {
             return;
         }
@@ -128,7 +128,7 @@ impl Fat32Driver {
     }
 
     /// Number of addressable data clusters (cluster numbers start at 2).
-    fn data_clusters(&self) -> u32 {
+    pub(crate) fn data_clusters(&self) -> u32 {
         let data_start = self.boot_sector.data_start();
         let sectors = self.boot_sector.total_sectors_32.saturating_sub(data_start);
         let spc = self.boot_sector.sectors_per_cluster as u32;
@@ -136,12 +136,12 @@ impl Fat32Driver {
     }
 
     /// Data cluster numbers are `2..2+data_clusters()`.
-    fn is_valid_cluster(&self, cluster: u32) -> bool {
+    pub(crate) fn is_valid_cluster(&self, cluster: u32) -> bool {
         cluster >= 2 && (cluster - 2) < self.data_clusters()
     }
 
     /// Inode 0 is the VFS root; map it to the FAT32 `root_cluster`.
-    fn inode_to_cluster(&self, inode: u32) -> u32 {
+    pub(crate) fn inode_to_cluster(&self, inode: u32) -> u32 {
         if inode == 0 { self.boot_sector.root_cluster } else { inode }
     }
 
@@ -579,8 +579,12 @@ impl FileSystem for Fat32Driver {
         Ok(to_copy)
     }
 
-    fn write(&mut self, _inode: u32, _offset: u64, _buf: &[u8]) -> Result<usize, VfsError> {
-        Err(VfsError::PermissionDenied)
+    fn write(&mut self, inode: u32, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
+        crate::fs::fat32_write::write_existing(self, inode, offset, buf)
+    }
+
+    fn flush(&mut self, _inode: u32) -> Result<(), VfsError> {
+        self.io_stack.flush().map_err(|_| VfsError::IOError)
     }
 
     fn lookup(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {

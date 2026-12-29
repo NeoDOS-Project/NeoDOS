@@ -23,7 +23,15 @@ UEFI firmware (OVMF for QEMU) parses the GPT, finds the ESP (FAT32), and loads
    (which panics on invalid firmware discriminants in `uefi` 0.37); the
    transparent cast is guarded by compile-time size/alignment assertions.
    With no usable GOP the bootloader continues with `NO_GOP_FALLBACK`
-3. **Load kernel ELF** — read `\EFI\NeoDOS\kernel.elf` from ESP via
+3. **Select A/B kernel slot and load kernel ELF** — read the fixed 64-byte
+   `\EFI\NeoDOS\slot.cfg` (`ACTIVE=A|B`, `TRIES=0..3`, default A/3). If
+   `TRIES=0` switch slots first; decrement `TRIES` and persist it before
+   jumping. Slot A is `\EFI\NeoDOS\kernel.elf`; slot B is the preallocated
+   16 MiB `\EFI\NeoDOS\kernelb.elf` (8.3 name for the FAT32 driver). If the
+   selected slot is missing or fails the `.neodos.boot`/ELF validation, the
+   bootloader immediately switches to the other slot and persists the recovery
+   state; the kernel resets `TRIES=3` once boot completes (see below). Read the
+   selected ELF from ESP via
    `SimpleFileSystem` (regular files only; bounded/fallible allocation). Validate
    the kernel's `.neodos.boot` boot ABI marker (`magic`, `BOOT_ABI_VERSION`,
    `BOOTINFO_STRUCT_SIZE`) from the ELF64 section table and reject an
@@ -103,6 +111,21 @@ pub struct BootInfo {                 // 120 bytes, align 8
 
 `libboot-abi` enforces sizes, alignments and field offsets with compile-time
 assertions and host tests (`cargo test --manifest-path libboot-abi/Cargo.toml`).
+
+### A/B kernel recovery
+
+- `slot.cfg` is written by the bootloader/kernel via UEFI/VFS and by
+  `neoupdate /BASE`; it is a fixed 64-byte file so FAT32 can overwrite it in
+  place without cluster allocation.
+- Boot attempts are counted down (`3 -> 2 -> 1 -> 0`). A completed kernel boot
+  confirms the slot by rewriting `TRIES=3` while preserving `ACTIVE`.
+- An invalid or missing selected kernel falls back to the other slot
+  immediately. A crashing/hanging kernel that never reaches confirmation
+  exhausts the attempts and falls back on the next reset.
+- `neoupdate /BASE` stages a signed `kind = "base"` kernel package into the
+  inactive slot, verifies readback byte-for-byte, then switches `ACTIVE` with a
+  fresh attempt budget. `/BASE /ROLLBACK` switches back. Bootloader
+  self-update and full `neodos.fs` replacement remain outside this mechanism.
 
 ## Graphical Boot Splash Lifecycle
 

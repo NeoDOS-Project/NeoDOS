@@ -62,6 +62,18 @@
   `neoget 0.2.3` shares the retained-snapshot-safe recovery path. Runtime NLT
   tables now allow 8 KiB per catalog (the expanded `neocfg` catalog is ~5 KiB),
   fixing NeoCfg placeholder ids in packaged builds.
+- **Kernel A/B base updates (`neoupdate 0.2.0`):** `neoupdate /BASE` stages
+  the signed `org.neodos/base` (`kind = "base"`) kernel into the inactive
+  preallocated 16 MiB ESP slot (`kernelb.elf`/`kernel.elf`) and verifies
+  readback before switching `slot.cfg`; `/BASE /ROLLBACK` selects the other
+  slot. The UEFI bootloader consumes attempts (`TRIES=3..0`), validates the
+  slot marker/ELF and falls back automatically on invalid/missing kernels;
+  the kernel confirms successful boot (`TRIES=3`). FAT32 gains an in-place
+  overwrite path for preallocated slot/state files; kernel heaps grow to 12 MiB
+  for the ~5.5 MiB stripped kernel package. NeoDev strips DWARF from the image
+  `kernel.elf` (~49 MB -> 5.5 MB) and builds both slots plus `slot.cfg`.
+  Bootloader self-update and full ESP `neodos.fs` replacement remain explicit
+  out-of-scope items.
 - **NeoCfg protected package:** `org.neodos/neocfg` is marked `core = true`
   (release counter kept monotonic), so `neoget /REMOVE org.neodos/neocfg` is
   rejected with `read-only resource` unless `/FORCE` is passed.
