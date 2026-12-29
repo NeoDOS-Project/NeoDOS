@@ -435,6 +435,17 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
         }
         return false;
     }
+    // tcp_connect may allocate the ephemeral local port and resolve the local
+    // source address; publish it on the socket so incoming SYN-ACK/data matches
+    // the tuple even when the caller did not bind first.
+    if let Some(local) = crate::net::tcp::tcp_local_addr(tcp_id) {
+        if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
+            s.local = local;
+            if s.remote == remote {
+                s.remote = remote;
+            }
+        }
+    }
     true
 }
 
@@ -590,7 +601,7 @@ pub fn listener_has_pending(listener_id: u32) -> bool {
     };
     ids.into_iter().any(|sid| {
         match SOCKET_MANAGER.lock().get_socket(sid).and_then(|s| s.tcp_conn_id) {
-            Some(t) => crate::net::tcp::tcp_get_state(t) == Some(crate::net::types::TcpState::Established),
+            Some(t) => tcp_accept_ready(t),
             None => false,
         }
     })
@@ -615,8 +626,7 @@ pub fn socket_accept_take(listener_id: u32) -> Option<u32> {
     let chosen = ids.into_iter().find(|sid| {
         mgr.get_socket(*sid)
             .and_then(|s| s.tcp_conn_id)
-            .and_then(crate::net::tcp::tcp_get_state)
-            == Some(crate::net::types::TcpState::Established)
+            .is_some_and(tcp_accept_ready)
     })?;
     if let Some(l) = mgr.get_socket_mut(listener_id) {
         l.accept_backlog.retain(|&x| x != chosen);
@@ -638,74 +648,113 @@ pub fn socket_accept_incoming(
     peer_port: u16,
     their_seq: u32,
 ) -> bool {
-    let nic = {
-        let mgr = SOCKET_MANAGER.lock();
-        match mgr.get_socket(listener_id) {
-            Some(s) if s.direction == SocketDirection::Listening => s.nic_id,
-            _ => return false,
+    const SRV_ISS: u32 = 2000;
+    let local = SocketAddrV4::new(our_ip, our_port);
+    let remote = SocketAddrV4::new(peer_ip, peer_port);
+
+    // One critical section checks listener + tuple + backlog capacity and
+    // publishes the child only after all resources exist, so concurrent SYNs
+    // can never overfill the backlog or duplicate the same 4-tuple.
+    let result = {
+        let mut mgr = SOCKET_MANAGER.lock();
+        let (listener_nic, listener_ok) = match mgr.get_socket(listener_id) {
+            Some(l) if l.direction == SocketDirection::Listening
+                && l.local.port == our_port
+                && tcp_ip_match(l.local.ip, our_ip) => (l.nic_id, true),
+            _ => (None, false),
+        };
+        if !listener_ok {
+            return false;
         }
-    };
-    // Backlog bound: refuse (drop) beyond the cap rather than grow unbounded.
-    {
-        let mgr = SOCKET_MANAGER.lock();
-        if mgr.get_socket(listener_id).map(|s| s.accept_backlog.len()).unwrap_or(0)
-            >= MAX_ACCEPT_BACKLOG
+        // Reject/absorb duplicate 4-tuples before allocating a child.
+        let mut duplicate_seen = false;
+        let mut duplicate_resend = None;
+        for slot in mgr.sockets.iter() {
+            let s = match slot {
+                Some(s) if !s.destroyed => s,
+                _ => continue,
+            };
+            if s.id == listener_id || s.socket_type != SocketType::Tcp {
+                continue;
+            }
+            if s.direction == SocketDirection::Listening
+                || s.direction == SocketDirection::None
+            {
+                continue;
+            }
+            if tcp_tuple_score(
+                s.local, s.remote,
+                our_ip, our_port, peer_ip, peer_port,
+            ).is_none() {
+                continue;
+            }
+            let Some(tcp_id) = s.tcp_conn_id else { continue };
+            duplicate_seen = true;
+            let mut tcp = crate::net::tcp::TCP.lock();
+            if let Some(c) = tcp.get_connection(tcp_id) {
+                if c.state == crate::net::types::TcpState::SynReceived {
+                    duplicate_resend = Some((
+                        c.local, c.remote, c.send_base, c.recv_seq,
+                        s.nic_id.or(listener_nic),
+                    ));
+                }
+            }
+            break;
+        }
+        if duplicate_seen {
+            drop(mgr);
+            if let Some((loc, rem, seq, ack, nic)) = duplicate_resend {
+                let _ = crate::net::tcp::send_synack_segment(loc, rem, seq, ack, nic);
+            }
+            return true;
+        }
+        if mgr.get_socket(listener_id)
+            .is_some_and(|l| l.accept_backlog.len() >= MAX_ACCEPT_BACKLOG)
         {
             return false;
         }
-    }
-    let new_id = match SOCKET_MANAGER.lock().alloc_socket(SocketType::Tcp) {
-        Some(id) => id,
-        None => return false,
-    };
-    let tcp_id = match crate::net::tcp::tcp_alloc_connection() {
-        Some(id) => id,
-        None => {
-            socket_free(new_id);
+        let Some(new_id) = mgr.alloc_socket(SocketType::Tcp) else {
             return false;
-        }
-    };
-    const SRV_ISS: u32 = 2000;
-    {
-        let mut tcp = crate::net::tcp::TCP.lock();
-        if let Some(c) = tcp.get_connection_mut(tcp_id) {
+        };
+        let tcp_id = match crate::net::tcp::tcp_alloc_connection() {
+            Some(id) => id,
+            None => {
+                let mut freed = alloc::vec::Vec::new();
+                mgr.free_socket_collect(new_id, &mut freed);
+                return false;
+            }
+        };
+        {
+            let mut tcp = crate::net::tcp::TCP.lock();
+            let Some(c) = tcp.get_connection_mut(tcp_id) else {
+                drop(tcp);
+                let mut freed = alloc::vec::Vec::new();
+                mgr.free_socket_collect(new_id, &mut freed);
+                return false;
+            };
             c.state = crate::net::types::TcpState::SynReceived;
-            c.local = SocketAddrV4::new(our_ip, our_port);
-            c.remote = SocketAddrV4::new(peer_ip, peer_port);
+            c.local = local;
+            c.remote = remote;
             c.recv_seq = their_seq.wrapping_add(1);
             c.send_base = SRV_ISS;
             c.send_seq = SRV_ISS.wrapping_add(1);
             c.retries = 0;
             c.last_tx_tsc = crate::net::tcp::tcp_now_tsc();
         }
-    }
-    let attached = {
-        let mut mgr = SOCKET_MANAGER.lock();
         if let Some(s) = mgr.get_socket_mut(new_id) {
             s.direction = SocketDirection::Connecting;
-            s.local = SocketAddrV4::new(our_ip, our_port);
-            s.remote = SocketAddrV4::new(peer_ip, peer_port);
+            s.local = local;
+            s.remote = remote;
             s.tcp_conn_id = Some(tcp_id);
-            s.nic_id = nic;
+            s.nic_id = listener_nic;
             s.listener_id = Some(listener_id);
         }
-        let listening = mgr.get_socket(listener_id)
-            .is_some_and(|l| l.direction == SocketDirection::Listening);
-        if listening {
-            if let Some(l) = mgr.get_socket_mut(listener_id) {
-                l.accept_backlog.push(new_id);
-            }
+        if let Some(l) = mgr.get_socket_mut(listener_id) {
+            l.accept_backlog.push(new_id);
         }
-        listening
+        (new_id, listener_nic)
     };
-    if !attached {
-        // Listener was destroyed concurrently: close/release the child and
-        // its half-open TCP connection instead of orphaning them.
-        socket_free(new_id);
-        return false;
-    }
-    let local = SocketAddrV4::new(our_ip, our_port);
-    let remote = SocketAddrV4::new(peer_ip, peer_port);
+    let (new_id, nic) = result;
     let _ = crate::net::tcp::send_synack_segment(
         local, remote, SRV_ISS, their_seq.wrapping_add(1), nic,
     );
@@ -1136,6 +1185,46 @@ pub fn udp_dispatch(_src_ip: Ipv4Addr, src_port: u16, dst_port: u16, data: &[u8]
     }
 }
 
+/// Match a bound IPv4 address against an incoming packet address, honouring
+/// the wildcard `0.0.0.0` binding.
+fn tcp_ip_match(bound: Ipv4Addr, actual: Ipv4Addr) -> bool {
+    bound.is_unspecified() || bound == actual
+}
+
+fn tcp_ip_score(bound: Ipv4Addr, actual: Ipv4Addr) -> Option<u8> {
+    if bound == actual {
+        Some(2)
+    } else if bound.is_unspecified() {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// Score a full TCP 4-tuple match; higher scores prefer exact addresses over
+/// wildcard bindings. `None` means no match.
+fn tcp_tuple_score(
+    locale: SocketAddrV4,
+    remote: SocketAddrV4,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    src_ip: Ipv4Addr,
+    src_port: u16,
+) -> Option<u8> {
+    if locale.port != dst_port || remote.port != src_port {
+        return None;
+    }
+    Some(tcp_ip_score(locale.ip, dst_ip)? + tcp_ip_score(remote.ip, src_ip)?)
+}
+
+fn tcp_accept_ready(tcp_id: u32) -> bool {
+    matches!(
+        crate::net::tcp::tcp_get_state(tcp_id),
+        Some(crate::net::types::TcpState::Established)
+            | Some(crate::net::types::TcpState::CloseWait)
+    )
+}
+
 /// Dispatch a received TCP segment to the matching connection.
 ///
 /// Locking: the socket table is only held to LOCATE the socket. All protocol
@@ -1156,33 +1245,50 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
     }
     let hit = {
         let mgr = SOCKET_MANAGER.lock();
-        let mut out = None;
+        let mut out: Option<(u8, Hit)> = None;
         for slot in mgr.sockets.iter() {
             let socket = match slot {
                 Some(s) if !s.destroyed => s,
                 _ => continue,
             };
-            if socket.socket_type != SocketType::Tcp || socket.local.port != dst_port {
+            if socket.socket_type != SocketType::Tcp {
                 continue;
             }
-            // A SYN is answered by the listener only; data/ACK/FIN match an
-            // established (non-listening) connection by peer port.
-            let matched = if is_pure_syn {
-                socket.direction == SocketDirection::Listening
+            let score = if is_pure_syn {
+                // Listener match: local port + local address (wildcard allowed).
+                if socket.direction != SocketDirection::Listening {
+                    continue;
+                }
+                if socket.local.port != dst_port {
+                    continue;
+                }
+                match tcp_ip_score(socket.local.ip, dst_ip) {
+                    Some(v) => v,
+                    None => continue,
+                }
             } else {
-                socket.direction != SocketDirection::None
-                    && socket.direction != SocketDirection::Listening
-                    && socket.remote.port == src_port
+                // Established/connecting match: full 4-tuple with wildcard
+                // address semantics; listeners never catch non-SYN traffic.
+                if socket.direction == SocketDirection::None
+                    || socket.direction == SocketDirection::Listening
+                {
+                    continue;
+                }
+                match tcp_tuple_score(
+                    socket.local, socket.remote,
+                    dst_ip, dst_port, src_ip, src_port,
+                ) {
+                    Some(v) => v,
+                    None => continue,
+                }
             };
-            if !matched {
-                continue;
-            }
             if let Some(tcp_id) = socket.tcp_conn_id {
-                out = Some(Hit { socket_id: socket.id, tcp_id });
-                break;
+                if out.as_ref().is_none_or(|(best, _)| score > *best) {
+                    out = Some((score, Hit { socket_id: socket.id, tcp_id }));
+                }
             }
         }
-        out
+        out.map(|(_, hit)| hit)
     };
     let Some(hit) = hit else {
         // Socket already destroyed: still deliver ACK/FIN/RST to its orphan
@@ -1192,19 +1298,27 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
         }
         let orphan_tcp = {
             let tcp = crate::net::tcp::TCP.lock();
-            tcp.connections.iter().flatten()
-                .find(|c| {
-                    c.reap_pending
-                        && c.local.port == dst_port
-                        && c.remote.port == src_port
-                        && c.remote.ip == src_ip
-                        && (c.local.ip == dst_ip || c.local.ip.is_unspecified())
-                })
-                .map(|c| c.id)
+            let mut best: Option<(u8, u32)> = None;
+            for c in tcp.connections.iter().flatten() {
+                if !c.reap_pending {
+                    continue;
+                }
+                if let Some(score) = tcp_tuple_score(
+                    c.local, c.remote, dst_ip, dst_port, src_ip, src_port,
+                ) {
+                    if best.is_none_or(|(bs, _)| score > bs) {
+                        best = Some((score, c.id));
+                    }
+                }
+            }
+            best.map(|(_, id)| id)
         };
         let Some(tcp_id) = orphan_tcp else { return };
         if flags & crate::net::tcp::TCP_FLAG_RST != 0 {
-            crate::net::tcp::tcp_handle_reset(tcp_id);
+            let _ = crate::net::tcp::tcp_handle_reset_checked(
+                tcp_id, seq, ack,
+                flags & crate::net::tcp::TCP_FLAG_ACK != 0,
+            );
             crate::net::tcp::tcp_reap_orphans();
             return;
         }
@@ -1234,10 +1348,21 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
     // A reset tears the connection down immediately; its sequence/ack fields
     // must not be mistaken for a handshake completion or data.
     if flags & crate::net::tcp::TCP_FLAG_RST != 0 {
-        crate::net::tcp::tcp_handle_reset(hit.tcp_id);
+        crate::net::tcp::tcp_handle_reset_checked(
+            hit.tcp_id, seq, ack,
+            flags & crate::net::tcp::TCP_FLAG_ACK != 0,
+        );
         return;
     }
     let state = crate::net::tcp::tcp_get_state(hit.tcp_id);
+    // SYN-SENT only accepts a real SYN|ACK completion; plain forged ACKs
+    // must not establish the connection.
+    if state == Some(TcpState::SynSent)
+        && flags & (crate::net::tcp::TCP_FLAG_SYN | crate::net::tcp::TCP_FLAG_ACK)
+            != (crate::net::tcp::TCP_FLAG_SYN | crate::net::tcp::TCP_FLAG_ACK)
+    {
+        return;
+    }
     if flags & crate::net::tcp::TCP_FLAG_ACK != 0 {
         crate::net::tcp::tcp_handle_ack(hit.socket_id, hit.tcp_id, seq, ack, window);
     }

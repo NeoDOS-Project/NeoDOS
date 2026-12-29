@@ -7,7 +7,8 @@ use alloc::vec;
 use super::super::types::{TcpState, MacAddr, Ipv4Addr, SocketType, SocketDirection, SocketAddrV4};
 use super::super::arp::ArpCache;
 use super::super::socket::{
-    SocketManager, SOCKET_MANAGER, SendError, socket_alloc, socket_bind, socket_close, socket_connect,
+    SocketManager, SOCKET_MANAGER, SendError, MAX_ACCEPT_BACKLOG,
+    socket_accept_take, socket_alloc, socket_bind, socket_close, socket_connect,
     socket_free, socket_listen, socket_poll_writable, socket_recv, socket_send,
     socket_set_tcp_conn, socket_write_wait_reason,
 };
@@ -492,7 +493,7 @@ pub fn register() {
         socket_free(listener);
     });
 
-    test_case!("tcp_orphan_ack_reaps_finwait2_immediately", {
+    test_case!("tcp_orphan_ack_keeps_finwait2_for_peer_fin", {
         let sid = socket_alloc(SocketType::Tcp).unwrap();
         let tcp_id = tcp_alloc_connection().unwrap();
         socket_set_tcp_conn(sid, tcp_id);
@@ -529,6 +530,14 @@ pub fn register() {
             500, fin_seq, crate::net::tcp::TCP_FLAG_ACK, 65535, &[],
         );
         crate::net::socket::tcp_dispatch(remote.ip, local.ip, &ack);
+        // Pure ACK of our FIN moves to FinWait2; keep it briefly so a later
+        // peer FIN can still be ACKed instead of retransmitting forever.
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::FinWait2));
+        let fin = crate::net::tcp::build_tcp_segment(
+            remote.ip.0, local.ip.0, remote.port, local.port,
+            500, fin_seq, crate::net::tcp::TCP_FLAG_FIN, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(remote.ip, local.ip, &fin);
         test_eq!(tcp_get_state(tcp_id), None);
         super::super::loopback::loopback_pump();
     });
@@ -621,6 +630,169 @@ pub fn register() {
         }
         socket_free(sid);
         test_eq!(tcp_get_state(tcp_id), None);
+        super::super::loopback::loopback_pump();
+    });
+
+    test_case!("tcp_full_4tuple_isolates_peers_with_same_source_port", {
+        let local = SocketAddrV4::new(Ipv4Addr::new([10, 0, 80, 1]), 48000);
+        let peer1 = SocketAddrV4::new(Ipv4Addr::new([10, 0, 80, 2]), 58000);
+        let peer2 = SocketAddrV4::new(Ipv4Addr::new([10, 0, 80, 3]), 58000);
+        let mut made = alloc::vec::Vec::new();
+        for remote in [peer1, peer2] {
+            let sid = socket_alloc(SocketType::Tcp).unwrap();
+            let tcp_id = tcp_alloc_connection().unwrap();
+            socket_set_tcp_conn(sid, tcp_id);
+            {
+                let mut mgr = SOCKET_MANAGER.lock();
+                let s = mgr.get_socket_mut(sid).unwrap();
+                s.direction = SocketDirection::Connected;
+                s.local = local;
+                s.remote = remote;
+            }
+            {
+                let mut tcp = TCP.lock();
+                let c = tcp.get_connection_mut(tcp_id).unwrap();
+                c.state = TcpState::Established;
+                c.local = local;
+                c.remote = remote;
+                c.send_base = 100;
+                c.send_seq = 105;
+                c.send_buf.extend(b"hello".iter().copied());
+            }
+            made.push((sid, tcp_id));
+        }
+        let ack = crate::net::tcp::build_tcp_segment(
+            peer1.ip.0, local.ip.0, peer1.port, local.port,
+            1, 105, crate::net::tcp::TCP_FLAG_ACK, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(peer1.ip, local.ip, &ack);
+        {
+            let tcp = TCP.lock();
+            let c1 = tcp.get_connection(made[0].1).unwrap();
+            let c2 = tcp.get_connection(made[1].1).unwrap();
+            test_eq!(c1.send_base, 105);
+            test_eq!(c1.send_buf.len(), 0);
+            test_eq!(c2.send_base, 100);
+            test_eq!(c2.send_buf.len(), 5);
+        }
+        // Wrong peer IP with same source port must not reset conn 1.
+        let other = SocketAddrV4::new(Ipv4Addr::new([10, 0, 80, 9]), 58000);
+        let rst_bad = crate::net::tcp::build_tcp_segment(
+            other.ip.0, local.ip.0, other.port, local.port,
+            1, 105, crate::net::tcp::TCP_FLAG_RST, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(other.ip, local.ip, &rst_bad);
+        test_eq!(tcp_get_state(made[0].1), Some(TcpState::Established));
+        // Correct peer reset closes only conn 2.
+        let rst2 = crate::net::tcp::build_tcp_segment(
+            peer2.ip.0, local.ip.0, peer2.port, local.port,
+            1, 105, crate::net::tcp::TCP_FLAG_RST, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(peer2.ip, local.ip, &rst2);
+        test_eq!(tcp_get_state(made[0].1), Some(TcpState::Established));
+        test_eq!(tcp_get_state(made[1].1), Some(TcpState::Closed));
+        for (sid, _) in made { socket_free(sid); }
+    });
+
+    test_case!("tcp_wildcard_listener_priority_dedup_and_backlog_cap", {
+        let wildcard = socket_alloc(SocketType::Tcp).unwrap();
+        let wild_tcp = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(wildcard, wild_tcp);
+        test_true!(socket_bind(wildcard, SocketAddrV4::new(Ipv4Addr::unspecified(), 48100)));
+        test_true!(socket_listen(wildcard));
+        let specific = socket_alloc(SocketType::Tcp).unwrap();
+        let spec_tcp = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(specific, spec_tcp);
+        test_true!(socket_bind(specific, SocketAddrV4::new(Ipv4Addr::new([10, 0, 81, 2]), 48100)));
+        test_true!(socket_listen(specific));
+
+        // SYN to the specific local IP must prefer the specific listener.
+        let syn = crate::net::tcp::build_tcp_segment(
+            [10, 0, 81, 1], [10, 0, 81, 2], 59000, 48100,
+            1, 0, crate::net::tcp::TCP_FLAG_SYN, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(
+            Ipv4Addr::new([10, 0, 81, 1]), Ipv4Addr::new([10, 0, 81, 2]), &syn,
+        );
+        {
+            let mgr = SOCKET_MANAGER.lock();
+            test_eq!(mgr.get_socket(wildcard).unwrap().accept_backlog.len(), 0);
+            test_eq!(mgr.get_socket(specific).unwrap().accept_backlog.len(), 1);
+        }
+        // Duplicate SYN (same 4-tuple) does not consume another backlog slot.
+        crate::net::socket::tcp_dispatch(
+            Ipv4Addr::new([10, 0, 81, 1]), Ipv4Addr::new([10, 0, 81, 2]), &syn,
+        );
+        test_eq!(SOCKET_MANAGER.lock().get_socket(specific).unwrap().accept_backlog.len(), 1);
+        // Different peer ports up to cap are accepted; extra SYNs are dropped.
+        for p in 0..(MAX_ACCEPT_BACKLOG + 3) as u16 {
+            let src_port = 60000 + p;
+            let s = crate::net::tcp::build_tcp_segment(
+                [10, 0, 81, 1], [10, 0, 81, 2], src_port, 48100,
+                1, 0, crate::net::tcp::TCP_FLAG_SYN, 65535, &[],
+            );
+            crate::net::socket::tcp_dispatch(
+                Ipv4Addr::new([10, 0, 81, 1]), Ipv4Addr::new([10, 0, 81, 2]), &s,
+            );
+        }
+        test_eq!(
+            SOCKET_MANAGER.lock().get_socket(specific).unwrap().accept_backlog.len(),
+            MAX_ACCEPT_BACKLOG
+        );
+        socket_free(specific);
+        socket_free(wildcard);
+    });
+
+    test_case!("tcp_fin_before_accept_still_delivered", {
+        let listener = socket_alloc(SocketType::Tcp).unwrap();
+        let listen_tcp = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(listener, listen_tcp);
+        let local = SocketAddrV4::new(Ipv4Addr::localhost(), 48200);
+        let peer = SocketAddrV4::new(Ipv4Addr::localhost(), 59200);
+        test_true!(socket_bind(listener, local));
+        test_true!(socket_listen(listener));
+        let syn = crate::net::tcp::build_tcp_segment(
+            peer.ip.0, local.ip.0, peer.port, local.port,
+            500, 0, crate::net::tcp::TCP_FLAG_SYN, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(peer.ip, local.ip, &syn);
+        let child = {
+            let mgr = SOCKET_MANAGER.lock();
+            let l = mgr.get_socket(listener).unwrap();
+            l.accept_backlog[0]
+        };
+        // Complete handshake then send FIN before accept.
+        let ack = crate::net::tcp::build_tcp_segment(
+            peer.ip.0, local.ip.0, peer.port, local.port,
+            501, 2001, crate::net::tcp::TCP_FLAG_ACK, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(peer.ip, local.ip, &ack);
+        let fin = crate::net::tcp::build_tcp_segment(
+            peer.ip.0, local.ip.0, peer.port, local.port,
+            501, 2001, crate::net::tcp::TCP_FLAG_FIN, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(peer.ip, local.ip, &fin);
+        test_eq!(socket_accept_take(listener), Some(child));
+        socket_free(child);
+        socket_free(listener);
+        super::super::loopback::loopback_pump();
+    });
+
+    test_case!("tcp_connect_without_bind_publishes_local_port", {
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tcp_id = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tcp_id);
+        let remote = SocketAddrV4::new(Ipv4Addr::localhost(), 59999);
+        test_true!(socket_connect(sid, remote));
+        let (local, state) = {
+            let mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket(sid).unwrap();
+            (s.local, crate::net::tcp::tcp_get_state(tcp_id))
+        };
+        test_true!(local.port != 0);
+        test_eq!(local.ip, Ipv4Addr::localhost());
+        test_eq!(state, Some(TcpState::SynSent));
+        socket_free(sid);
         super::super::loopback::loopback_pump();
     });
 

@@ -387,7 +387,10 @@ pub fn tcp_release_connection(id: u32) {
         tcp.free_connection(id);
     } else if let Some(c) = tcp.get_connection_mut(id) {
         // Still draining: let tcp_tick finish transmitting the payload/FIN and
-        // reap the connection once it reaches Closed.
+        // reap the connection once it reaches Closed. No application socket
+        // can read recv_buf anymore; clear it so orphan ACKs advertise a full
+        // receive window instead of a permanently closed one.
+        c.recv_buf.clear();
         c.reap_pending = true;
     }
 }
@@ -398,15 +401,21 @@ pub fn tcp_release_connection(id: u32) {
 /// unowned, but active) is never touched.
 fn reap_orphans() {
     let mut orphans: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    let now = crate::hal::rdtsc();
+    let per_us = tsc_per_us();
+    let finwait2_linger = TCP_RTO_US
+        .saturating_mul(TCP_MAX_RETRIES as u64 + 2)
+        .saturating_mul(per_us);
     {
         let tcp = TCP.lock();
         for c in tcp.connections.iter().flatten() {
-            // FinWait2 means our FIN was ACKed and send_buf is already drained;
-            // an orphan has no local reader to wait for the peer's FIN.
-            if c.reap_pending
-                && c.send_buf.is_empty()
-                && matches!(c.state, TcpState::Closed | TcpState::FinWait2)
-            {
+            // FinWait2 means our FIN was ACKed and send_buf is drained. Keep
+            // the orphan briefly so a following peer FIN can be ACKed; reap on
+            // a bounded timeout if the peer never closes its side.
+            let reap_state = c.state == TcpState::Closed
+                || (c.state == TcpState::FinWait2
+                    && now.wrapping_sub(c.last_tx_tsc) >= finwait2_linger);
+            if c.reap_pending && c.send_buf.is_empty() && reap_state {
                 orphans.push(c.id);
             }
         }
@@ -567,6 +576,12 @@ pub fn tcp_recv(id: u32, buf: &mut [u8]) -> Result<usize, ()> {
         conn.ack_pending = true;
     }
     Ok(available)
+}
+
+/// Current local address/port of a TCP connection (port may have been
+/// allocated by tcp_connect or resolved during SYN transmission).
+pub fn tcp_local_addr(id: u32) -> Option<SocketAddrV4> {
+    TCP.lock().get_connection(id).map(|c| c.local)
 }
 
 pub fn tcp_get_state(id: u32) -> Option<TcpState> {
@@ -890,7 +905,10 @@ pub fn tcp_tick() {
         // Pending ACK / window update: keep retrying until it is on the wire.
         // Losing it silently stalled bulk downloads (#721).
         if job.ack_pending
-            && matches!(job.state, TcpState::Established | TcpState::FinWait1)
+            && matches!(
+                job.state,
+                TcpState::Established | TcpState::CloseWait | TcpState::FinWait1
+            )
             && now.wrapping_sub(job.ack_retry) >= TCP_ACK_RETRY_US.saturating_mul(per_us)
         {
             if !send_window_ack(job.id) {
@@ -1702,6 +1720,42 @@ pub fn tcp_handle_fin(tcp_id: u32, seq: u32, src_ip: Ipv4Addr, dst_ip: Ipv4Addr,
         mgr.wake_socket_readers(socket_id);
         mgr.wake_socket_writers(socket_id);
     }
+}
+
+/// Validate an incoming RST against the connection state/sequence per RFC
+/// 5961 before tearing it down. Returns false for out-of-window/forged resets.
+pub fn tcp_handle_reset_checked(
+    tcp_id: u32,
+    seq: u32,
+    ack: u32,
+    has_ack: bool,
+) -> bool {
+    let valid = {
+        let tcp = TCP.lock();
+        match tcp.get_connection(tcp_id) {
+            Some(c) => match c.state {
+                TcpState::SynSent => has_ack && ack == c.send_seq,
+                TcpState::SynReceived => seq == c.recv_seq,
+                TcpState::Established
+                | TcpState::CloseWait
+                | TcpState::FinWait1
+                | TcpState::FinWait2
+                | TcpState::Closing
+                | TcpState::LastAck
+                | TcpState::TimeWait => {
+                    let window = (c.window as u32).max(1);
+                    seq.wrapping_sub(c.recv_seq) < window
+                }
+                TcpState::Listen | TcpState::Closed => false,
+            },
+            None => false,
+        }
+    };
+    if !valid {
+        return false;
+    }
+    tcp_handle_reset(tcp_id);
+    true
 }
 
 /// Peer reset: the connection is dead. Buffered state is dropped and every
