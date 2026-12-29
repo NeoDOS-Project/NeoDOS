@@ -291,6 +291,17 @@ pub unsafe fn send_ipi(dest_apic_id: u32, vector: u8) -> Result<(), IpiSendError
     )
 }
 
+/// Send a fixed self-IPI using shorthand=01 through the serialized ICR path.
+pub unsafe fn send_ipi_self(vector: u8) -> Result<(), IpiSendError> {
+    send_icr_raw(
+        (1u64 << 18)
+            | (vector as u64)
+            | ICR_DEST_FIXED as u64
+            | ICR_TRIGGER_EDGE as u64
+            | ICR_LEVEL_ASSERT as u64,
+    )
+}
+
 /// Send an IPI to all CPUs (including self).
 pub unsafe fn send_ipi_all(vector: u8) -> Result<(), IpiSendError> {
     send_icr_raw(
