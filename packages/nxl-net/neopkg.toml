@@ -1,0 +1,11 @@
+name = "org.neodos/nxl-net"
+version = "1.0.0"
+description = "Networking NXL (ABI 1)"
+author = "NeoDOS Team"
+license = "MIT"
+kind = "lib"
+release = 1
+min_os = "0.56.0"
+core = true
+artifact = "../../net.nxl"
+file = "net.nxl"

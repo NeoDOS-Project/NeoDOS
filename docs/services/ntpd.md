@@ -90,8 +90,8 @@ Authentication is off by default (no `Key`), so an unconfigured system behaves
 exactly as before.
 
 The Registry is the **single source of truth**. `ntpd` never writes
-configuration; a future `neocfg` NTP module (see ADM-5 #30 / TOOL-NEOCFG #98)
-edits these values.
+configuration; the NeoCfg **Date and time** panel shows `Status` and can run
+`ntpd /ONCE` for an immediate synchronization.
 
 If the `Parameters` key is absent, `ntpd` falls back to the built-in defaults
 above and keeps running, so a missing hive entry never disables time sync

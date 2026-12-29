@@ -24,6 +24,10 @@
   installed package binaries (`<PATH>/<cmd>/<cmd>.nxe`) before the image copy,
   enabling side-by-side updates from the repository without regenerating the
   image.
+- **NeoCfg clock panel:** new Date and time module (`ClockModule`,
+  `ModuleId::Clock`) showing IANA zone, UTC offset/DST, active tzdata version
+  and `ntpd` status (`State`, `Server`, `LastSync`, `LastError`); Enter runs
+  `ntpd /ONCE`. `libneocfg 0.6.0`, `neocfg 0.7.0`.
 - **Updatable tzdata:** `packages/tzdata` builds the signed `data` package
   `org.neodos/tzdata` (`Zoneinfo/` tree, `zones.txt` catalog and
   `tzdata.version`, tzdata 2026f -> package 2026.6.0). It installs to
@@ -33,6 +37,24 @@
   now prints the active tzdata version.
 
 ## Unreleased — NeoGet roadmap (#910)
+
+- **Recommended app packages:** `neopkg.toml` manifests for `neocfg`,
+  `neotop`, `neocurl`, `nxlocale`, `certctl`, `powercfg`, `ipconfig`, `ping`,
+  `nslookup`, `nxverify` and `nxres`; signed `data/packages/<app>.nxp` builds
+  and repository index published (15 packages total including `datetime`,
+  `neoget`, `neoedit`, `tzdata`).
+- **NeoCfg version in About (0.8.0):** the About screen now shows the running
+  NeoCfg version (`neocfg_version` in `AboutInfo`), making package updates
+  visible after restart.
+- **NeoCfg protected package:** `org.neodos/neocfg` is marked `core = true`
+  (release counter kept monotonic), so `neoget /REMOVE org.neodos/neocfg` is
+  rejected with `read-only resource` unless `/FORCE` is passed.
+- **NXL versioning and dependencies:** `packages/nxl-{fs,console,i18n,net,math}`
+  ship `kind = "lib"` packages versioned by ABI major (`8.0.0`, `3.0.0`,
+  `1.0.0`, `1.0.0`, `4.0.0`) and installed under `C:\NeoDOS\Libraries`.
+  Application manifests declare `deps = ["org.neodos/nxl-...:^..."]`; NeoDev
+  resolves `artifact`/`file` and `deps` from `neopkg.toml`, so NeoGet installs
+  the matching NXL set with `neocfg` and the other packaged apps.
 
 - **Package format:** NXP1 v1.1 footer, SHA-256 per file/payload, Ed25519
   signature block, formal manifest tags (`KIND`, `CORE`, `BOOT`, `NOKR`,
@@ -54,6 +76,13 @@
 - **Network/DHCP fix (needed for the VBox update test):** connected UDP
   sockets bound to the broadcast address now accept the server's unicast reply
   source (DHCP OFFER/ACK from VirtualBox NAT or LAN).
+- **Per-process heap for self-updates:** raised `PROCESS_HEAP_SIZE` from
+  2 MB to 8 MB (16 slots, `0x10000000..0x18000000`) so `neoget` can read,
+  stage and verify ~1 MB packages such as its own side-by-side self-update.
+- **Large-package memory reuse:** `neoget` allocator now recycles power-of-two
+  blocks up to 8 MB (was 32 KB), avoiding repeated `sbrk` growth while
+  reading/staging ~1 MB packages; `neoget 0.2.1` also builds with
+  `opt-level = "z"` so its `.nxe` stays comfortably inside the 1 MiB slot.
 - **Package directory ACL fix:** directories created by `mkdir`/package
   installs under image-owned parents now grant Everyone read+execute (matching
   the default VFS descriptor), so data installed by an administrator (such as

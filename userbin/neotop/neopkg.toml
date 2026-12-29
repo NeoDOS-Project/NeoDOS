@@ -1,0 +1,9 @@
+name = "org.neodos/neotop"
+version = "0.1.2"
+description = "System process and thread monitor"
+author = "NeoDOS Team"
+license = "MIT"
+kind = "app"
+release = 1
+min_os = "0.56.0"
+deps = ["org.neodos/nxl-fs:^8.0.0", "org.neodos/nxl-i18n:^1.0.0", "org.neodos/nxl-math:^4.0.0"]

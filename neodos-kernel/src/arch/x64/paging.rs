@@ -927,10 +927,12 @@ static SLOT_OWNER: [core::sync::atomic::AtomicU32; USER_SLOT_COUNT as usize] =
 static SLOT_ALLOCATED: [core::sync::atomic::AtomicBool; USER_SLOT_COUNT as usize] =
     [const { core::sync::atomic::AtomicBool::new(false) }; USER_SLOT_COUNT as usize];
 
-/// Per-process heap region: each Ring 3 process gets a 2 MB heap.
-/// Region starts at 256 MB to stay clear of kernel heap and image.
+/// Per-process heap region: each Ring 3 process gets an 8 MB heap.
+/// 8 MB accommodates package manager self-updates (~1 MB `.nxp` plus its
+/// transaction staging copy). Region starts at 256 MB to stay clear of the
+/// kernel heap and image.
 pub const PROCESS_HEAP_BASE: u64 = 0x1000_0000;   // 256 MB
-pub const PROCESS_HEAP_SIZE: u64 = 0x20_0000;     // 2 MB per process
+pub const PROCESS_HEAP_SIZE: u64 = 0x80_0000;     // 8 MB per process
 pub const MAX_HEAP_SLOTS: usize = 16;
 
 static HEAP_SLOT_USED: [core::sync::atomic::AtomicBool; MAX_HEAP_SLOTS] =
@@ -2653,7 +2655,7 @@ pub const PAGE_4K: u64 = 4096;
 // mmap region (file-backed + anonymous lazy mapping)
 // ─────────────────────────────────────────────────────────
 // Region: 0x2000_0000 .. 0x2200_0000 (32 MB)
-// Above heap (0x1000_0000..0x1200_0000), within identity-mapped 4 GiB.
+// Above heap (0x1000_0000..0x1800_0000), within identity-mapped 4 GiB.
 
 pub const MMAP_BASE: u64 = 0x2000_0000;
 pub const MMAP_TOTAL_SIZE: u64 = 0x200_0000; // 32 MB

@@ -1,0 +1,11 @@
+name = "org.neodos/nxl-math"
+version = "4.0.0"
+description = "Math and units NXL (ABI 4)"
+author = "NeoDOS Team"
+license = "MIT"
+kind = "lib"
+release = 1
+min_os = "0.56.0"
+core = true
+artifact = "../../libmath.nxl"
+file = "math.nxl"

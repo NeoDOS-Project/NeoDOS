@@ -16,7 +16,7 @@ fn message_body(ui: &MockUi, index: usize) -> &[Text] {
 #[test]
 fn registry_lists_the_modules_in_order() {
     let ids: Vec<_> = MODULES.iter().map(|m| m.id()).collect();
-    assert_eq!(ids.len(), 7);
+    assert_eq!(ids.len(), 8);
     assert_eq!(ids[0], crate::ModuleId::System);
     assert_eq!(ids[1], crate::ModuleId::Power);
     assert_eq!(ids[2], crate::ModuleId::Locale);
@@ -24,6 +24,7 @@ fn registry_lists_the_modules_in_order() {
     assert_eq!(ids[4], crate::ModuleId::Certificates);
     assert_eq!(ids[5], crate::ModuleId::About);
     assert_eq!(ids[6], crate::ModuleId::TimeZone);
+    assert_eq!(ids[7], crate::ModuleId::Clock);
 }
 
 #[test]
@@ -35,7 +36,7 @@ fn main_menu_renders_all_modules() {
         View::Menu {
             items, selected, ..
         } => {
-            assert_eq!(items.len(), 7);
+            assert_eq!(items.len(), 8);
             assert_eq!(selected, 0);
             assert!(items.iter().all(|i| i.enabled));
         }
@@ -234,6 +235,7 @@ fn about_shows_version_arch_and_neofs() {
             .unwrap_or_else(|| panic!("missing field {key}"))
     };
 
+    assert_eq!(text_of(k::ABOUT_NEOCFG), "v0.0.0-mock");
     assert!(text_of(k::ABOUT_NEODOS).contains("v0."));
     assert_eq!(text_of(k::ABOUT_ARCH), "x86_64");
     assert!(text_of(k::ABOUT_NEOFS).contains("NE2"));

@@ -539,7 +539,21 @@ fn e2e_tests(failures: &mut u32) {
     let mut dl = FileDownloader;
     let mut eng = Engine::new(&mut store, &mut fs, &mut dl, libneopkg::guest::os_version());
     let _ = eng.recover();
-    let installed = eng.install_target(path, InstallOptions::default());
+    let mut dep_error = None;
+    for dep in [
+        "C:\\Temp\\Packages\\nxl-fs.nxp",
+        "C:\\Temp\\Packages\\nxl-i18n.nxp",
+    ] {
+        if let Err(e) = eng.install_target(dep, InstallOptions::default()) {
+            dep_error = Some(e);
+            break;
+        }
+    }
+    let installed = if let Some(e) = dep_error {
+        Err(e)
+    } else {
+        eng.install_target(path, InstallOptions::default())
+    };
     match installed {
         Ok(report) => {
             let verify = eng.verify_package("neoedit").map(|r| r.ok).unwrap_or(false);

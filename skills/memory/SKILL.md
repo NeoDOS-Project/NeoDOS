@@ -48,7 +48,7 @@ detected physical memory.
    - **Physical init / regions**: `src/memory/mod.rs`, `src/memory/layout.rs`.
    - **Slab**: `src/memory/slab.rs` (9 size classes, per-CPU hot cache).
    - **Page tables / demand paging**: `src/arch/x64/paging.rs`.
-   - **Heap**: user heap at `0x10000000..0x12000000`.
+   - **Heap**: user heap at `0x10000000..0x18000000` (8 MB per process).
    - **Mmap**: `0x20000000..0x22000000`.
 
 2. **Read `docs/memory/memory.md`** — buddy invariants, slab hot-cache policy,

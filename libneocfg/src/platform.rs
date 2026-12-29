@@ -80,6 +80,8 @@ pub struct AboutInfo {
     pub libneodos_abi: u32,
     /// Build date, when the platform exposes one.
     pub build_date: Option<String>,
+    /// NeoCfg application version (to verify package updates).
+    pub neocfg_version: String,
 }
 
 /// Power plan (mirrors the Power Manager's plan index).
@@ -172,11 +174,39 @@ pub struct TimeZoneStatus {
     pub dst_active: bool,
 }
 
-/// Optional timezone operations. `None` while the subsystem is absent.
+/// Last published status of the `ntpd` service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NtpStatus {
+    /// `Synced`, `WaitingNetwork`, `Error`, `Disabled`, `Stopped` or `Unknown`.
+    pub state: String,
+    /// Server that produced the status, when known.
+    pub server: Option<String>,
+    /// Unix timestamp (UTC) of the last successful synchronization.
+    pub last_sync: Option<i64>,
+    /// Last error reported by `ntpd`, when present.
+    pub last_error: Option<String>,
+}
+
+/// Optional timezone/clock operations. `None` while the subsystem is absent.
 pub trait TimeZoneOps {
     fn current(&self) -> Result<TimeZoneStatus, CfgError>;
     fn available(&self) -> Result<Vec<String>, CfgError>;
     fn set_zone(&self, iana: &str) -> Result<(), CfgError>;
+
+    /// Published NTP daemon status. Default: unavailable.
+    fn ntp_status(&self) -> Result<NtpStatus, CfgError> {
+        Err(CfgError::ModuleUnavailable)
+    }
+
+    /// Run one immediate NTP synchronization. Default: unavailable.
+    fn sync_now(&self) -> Result<(), CfgError> {
+        Err(CfgError::ModuleUnavailable)
+    }
+
+    /// Active tzdata release, when the source exposes one.
+    fn tzdata_version(&self) -> Option<String> {
+        None
+    }
 }
 
 /// One trust anchor as the UI shows it.
