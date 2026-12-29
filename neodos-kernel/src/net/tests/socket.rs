@@ -465,8 +465,10 @@ pub fn register() {
             let mut tcp = TCP.lock();
             let c = tcp.get_connection_mut(tcp_b).unwrap();
             c.state = TcpState::SynSent;
-            c.send_base = 200;
-            c.send_seq = 201;
+            // Deliberately mirror A's sequence numbers: if A's stale ACK (101)
+            // were misrouted to the recycled slot it would complete B.
+            c.send_base = 100;
+            c.send_seq = 101;
             c.send_buf.extend(b"B".iter().copied());
         }
         // The recycled slot must not direct A's ACK (old public id or old TCB
@@ -477,11 +479,11 @@ pub fn register() {
         {
             let tcp = TCP.lock();
             let b = tcp.get_connection(tcp_b).unwrap();
-            test_eq!(b.send_base, 200);
+            test_eq!(b.send_base, 100);
             test_eq!(b.send_buf, b"B");
         }
         // B's own exact pair completes its handshake normally.
-        crate::net::tcp::tcp_handle_ack(sock_b, tcp_b, 0, 201, 65535);
+        crate::net::tcp::tcp_handle_ack(sock_b, tcp_b, 0, 101, 65535);
         test_eq!(tcp_get_state(tcp_b), Some(TcpState::Established));
         tcp_free_connection(tcp_a);
         tcp_free_connection(tcp_b);
@@ -660,6 +662,47 @@ pub fn register() {
         );
         crate::net::socket::tcp_dispatch(remote.ip, local.ip, &ack);
         test_eq!(tcp_get_state(tcp_id), None);
+        super::super::loopback::loopback_pump();
+    });
+
+    test_case!("tcp_commit_fin_handles_concurrent_peer_fin", {
+        let tcp_id = tcp_alloc_connection().unwrap();
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::Established;
+            c.local = SocketAddrV4::new(Ipv4Addr::localhost(), 40176);
+            c.remote = SocketAddrV4::new(Ipv4Addr::localhost(), 50176);
+            c.send_base = 100;
+            c.send_seq = 105;
+            c.recv_seq = 500;
+            c.fin_pending = true;
+        }
+        // Peer FIN arrives after the tick snapshot but before commit_fin.
+        crate::net::tcp::tcp_handle_fin(
+            tcp_id, 500,
+            Ipv4Addr::localhost(), Ipv4Addr::localhost(), 50176, 40176,
+        );
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::CloseWait));
+        // The in-flight FIN commit must move CloseWait -> LastAck, not
+        // overwrite it with FinWait1, and must only advance once.
+        let now = crate::net::tcp::tcp_now_tsc();
+        test_true!(crate::net::tcp::commit_fin(
+            tcp_id, TcpState::Established, 105, TcpState::FinWait1, now,
+        ));
+        {
+            let tcp = TCP.lock();
+            let c = tcp.get_connection(tcp_id).unwrap();
+            test_eq!(c.state, TcpState::LastAck);
+            test_eq!(c.send_seq, 106);
+            test_true!(!c.fin_pending);
+        }
+        // A stale duplicate commit must be rejected.
+        test_eq!(crate::net::tcp::commit_fin(
+            tcp_id, TcpState::CloseWait, 105, TcpState::LastAck, now,
+        ), false);
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::LastAck));
+        tcp_free_connection(tcp_id);
         super::super::loopback::loopback_pump();
     });
 

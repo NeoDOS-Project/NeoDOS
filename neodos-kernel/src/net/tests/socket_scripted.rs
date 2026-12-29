@@ -16,8 +16,8 @@ use super::super::socket::{
     SOCKET_MANAGER, MAX_ACCEPT_BACKLOG,
 };
 use super::super::tcp::{
-    tcp_alloc_connection, tcp_get_state, tcp_tick, TCP_FLAG_ACK, TCP_FLAG_RST,
-    TCP_FLAG_SYN, TCP,
+    tcp_alloc_connection, tcp_free_connection, tcp_get_state, tcp_tick,
+    TCP_FLAG_ACK, TCP_FLAG_RST, TCP_FLAG_SYN, TCP,
 };
 use super::super::types::{
     Ipv4Addr, MacAddr, SocketAddrV4, SocketDirection, SocketType, TcpState,
@@ -230,6 +230,7 @@ pub fn register() {
             dropped: Arc<AtomicUsize>,
             seen_ip: Arc<Mutex<Option<Ipv4Addr>>>,
             seen_default: Arc<Mutex<Option<u32>>>,
+            seen_wait: Arc<Mutex<Option<bool>>>,
             unregister_self: bool,
         }
         impl NetworkInterface for CallbackMetaNic {
@@ -241,6 +242,7 @@ pub fn register() {
                 if id != u32::MAX {
                     *self.seen_ip.lock() = crate::net::nic::nic_get_ip(id);
                     *self.seen_default.lock() = crate::net::nic::nic_default_id();
+                    *self.seen_wait.lock() = Some(crate::net::nic::nic_wait_for_callbacks());
                     if self.unregister_self {
                         crate::net::nic::nic_unregister(id);
                     }
@@ -262,6 +264,7 @@ pub fn register() {
             let dropped = Arc::new(AtomicUsize::new(0));
             let seen_ip = Arc::new(Mutex::new(None));
             let seen_default = Arc::new(Mutex::new(None));
+            let seen_wait = Arc::new(Mutex::new(None));
             let ip = if unregister_self {
                 Ipv4Addr::new([10, 7, 9, 2])
             } else {
@@ -275,6 +278,7 @@ pub fn register() {
                 dropped: dropped.clone(),
                 seen_ip: seen_ip.clone(),
                 seen_default: seen_default.clone(),
+                seen_wait: seen_wait.clone(),
                 unregister_self,
             })).expect("register callback metadata NIC");
             id.store(nic_id, Ordering::Release);
@@ -290,6 +294,8 @@ pub fn register() {
             test_true!(crate::net::nic::nic_send_packet(nic_id, &[0xAA]).is_ok());
             test_eq!(*seen_ip.lock(), Some(ip));
             test_eq!(*seen_default.lock(), expected_default);
+            test_eq!(*seen_wait.lock(), Some(false));
+            test_true!(crate::net::nic::nic_wait_for_callbacks());
             if unregister_self {
                 test_eq!(crate::net::nic::nic_get_ip(nic_id), None);
                 test_eq!(dropped.load(Ordering::Acquire), 1);
@@ -305,6 +311,71 @@ pub fn register() {
                 test_eq!(dropped.load(Ordering::Acquire), 1);
             }
         }
+    });
+
+    test_case!("net_tcp_orphan_flush_keeps_bound_nic_across_close", {
+        let our_mac_a = MacAddr::new([0x02, 0, 0, 0, 0x36, 1]);
+        let peer_mac_a = MacAddr::new([0x02, 0, 0, 0, 0x36, 2]);
+        let our_ip_a = Ipv4Addr::new([10, 7, 4, 1]);
+        let peer_ip_a = Ipv4Addr::new([10, 7, 4, 2]);
+        let (nic_a, sent_a, _rx_a) = register_scripted_nic(
+            our_mac_a, our_ip_a, peer_ip_a, peer_mac_a,
+        );
+        let our_mac_b = MacAddr::new([0x02, 0, 0, 0, 0x37, 1]);
+        let peer_mac_b = MacAddr::new([0x02, 0, 0, 0, 0x37, 2]);
+        let our_ip_b = Ipv4Addr::new([10, 7, 5, 1]);
+        let peer_ip_b = Ipv4Addr::new([10, 7, 5, 2]);
+        let (nic_b, sent_b, _rx_b) = register_scripted_nic(
+            our_mac_b, our_ip_b, peer_ip_b, peer_mac_b,
+        );
+        test_eq!(crate::net::nic::nic_default_id(), Some(nic_b));
+
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tid = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tid);
+        let local = SocketAddrV4::new(our_ip_a, 48810);
+        let remote = SocketAddrV4::new(peer_ip_a, 58810);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid).unwrap();
+            s.direction = SocketDirection::Connected;
+            s.local = local;
+            s.remote = remote;
+        }
+        test_true!(crate::net::socket::socket_set_nic(sid, nic_a));
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.state = TcpState::Established;
+            c.local = local;
+            c.remote = remote;
+            c.send_base = 100;
+            c.send_seq = 100;
+            c.recv_seq = 500;
+            c.window = 65535;
+            c.send_buf.extend(b"hi".iter().copied());
+            c.nic_id = Some(nic_a);
+        }
+        let before_a = sent_a.lock().len();
+        let before_b = sent_b.lock().len();
+        socket_free(sid);
+        tcp_tick();
+        test_eq!(sent_a.lock().len(), before_a + 1);
+        test_eq!(sent_b.lock().len(), before_b);
+        // Simulate peer ACK of the data so the orphan emits its deferred FIN.
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.send_buf.clear();
+            c.send_base = c.send_seq;
+        }
+        tcp_tick();
+        test_eq!(sent_a.lock().len(), before_a + 2);
+        test_eq!(sent_b.lock().len(), before_b);
+        tcp_free_connection(tid);
+        nic_unregister(nic_a);
+        nic_unregister(nic_b);
+        super::super::loopback::loopback_pump();
     });
 
 }

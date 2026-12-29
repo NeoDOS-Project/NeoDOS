@@ -372,49 +372,98 @@ pub fn register_sync_tests() {
     });
 
     test_case!("rax4_seh_registration_contract_and_clear", {
+        use crate::arch::x64::{paging, vmm};
         use crate::exception::{ExceptionFrame, Teb};
-        use crate::syscall::{syscall_dispatch, err_to_u64, SyscallError};
+        use crate::syscall::{copy_from_user, copy_to_user, syscall_dispatch, err_to_u64, SyscallError};
         extern "C" fn dummy(_: u32, _: u64, _: u64) -> u32 { 1 }
-        struct TebGuard { tid: u32, saved: u64 }
-        impl Drop for TebGuard {
+        static MARKER: ExceptionFrame = ExceptionFrame {
+            prev_frame: None,
+            handler_fn: None,
+            exception_type: 0,
+        };
+        struct Fixture {
+            root: u64,
+            tid: u32,
+            saved_teb: u64,
+            saved_root: (u64, Option<u8>, u64, u64),
+        }
+        impl Drop for Fixture {
             fn drop(&mut self) {
+                vmm::install_root(paging::kernel_pml4());
                 crate::hal::without_interrupts(|| {
                     let s = crate::scheduler::current_scheduler();
                     let mut lock = s.lock();
+                    if let Some(ep) = lock.find_eprocess_mut(0) {
+                        ep.address_space.root = self.saved_root.0;
+                        ep.user_slot = self.saved_root.1;
+                        ep.heap_base = self.saved_root.2;
+                        ep.heap_break = self.saved_root.3;
+                    }
                     if let Some(k) = lock.find_kthread_mut(self.tid) {
-                        k.teb_base = self.saved;
+                        k.teb_base = self.saved_teb;
                     }
                 });
+                let _ = paging::destroy_address_space(self.root);
             }
         }
-        let marker = ExceptionFrame {
-            prev_frame: None,
-            handler_fn: Some(dummy),
-            exception_type: 0,
-        };
-        let mut fake = Teb::new();
-        fake.teb_self = &fake as *const Teb as u64;
-        fake.exception_list = Some(unsafe { &*(&marker as *const ExceptionFrame) });
-        let teb_ptr = &mut fake as *mut Teb as u64;
+        let root = paging::create_address_space().expect("create test root");
+        paging::map_fresh_user_page_in_root(root, paging::USER_BASE, 0x6)
+            .expect("map fresh TEB user page");
         let tid = crate::scheduler::current_tid();
         let saved = crate::hal::without_interrupts(|| {
             let s = crate::scheduler::current_scheduler();
             let mut lock = s.lock();
+            let ep = lock.find_eprocess_mut(0).expect("boot eprocess");
+            let saved_root = (
+                ep.address_space.root,
+                ep.user_slot,
+                ep.heap_base,
+                ep.heap_break,
+            );
+            ep.address_space.root = root;
+            ep.user_slot = Some(0);
+            ep.heap_base = 0;
+            ep.heap_break = 0;
             let k = lock.find_kthread_mut(tid).expect("current kthread");
-            let old = k.teb_base;
-            k.teb_base = teb_ptr;
-            old
+            let saved_teb = k.teb_base;
+            k.teb_base = paging::USER_BASE;
+            (saved_teb, saved_root)
         });
-        let _guard = TebGuard { tid, saved };
-        // A non-zero handler is rejected by the real syscall and leaves the
-        // user-readable TEB chain untouched.
+        vmm::install_root(root);
+        let _fixture = Fixture {
+            root,
+            tid,
+            saved_teb: saved.0,
+            saved_root: saved.1,
+        };
+        let mut fake_teb = Teb::new();
+        fake_teb.teb_self = paging::USER_BASE;
+        fake_teb.exception_list = Some(&MARKER);
+        let teb_bytes = unsafe {
+            core::slice::from_raw_parts(
+                &fake_teb as *const Teb as *const u8,
+                core::mem::size_of::<Teb>(),
+            )
+        };
+        copy_to_user(paging::USER_BASE, teb_bytes).expect("write user TEB page");
+        let off = core::mem::offset_of!(Teb, exception_list);
+        let read_list = || {
+            let mut buf = alloc::vec![0u8; core::mem::size_of::<Teb>()];
+            copy_from_user(&mut buf, paging::USER_BASE).expect("read user TEB page");
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&buf[off..off + 8]);
+            u64::from_le_bytes(raw)
+        };
+        test_true!(read_list() != 0);
+        // Non-zero registration is rejected by the real syscall and leaves the
+        // user TEB chain intact.
         let r = syscall_dispatch(4, dummy as usize as u64, 0, 0, 0, 0);
         test_eq!(r, err_to_u64(SyscallError::Inval));
-        test_true!(fake.exception_list.is_some());
-        // handler_fn=0 is the supported cleanup path and clears the chain via
-        // the SMAP-safe user-access window.
+        test_true!(read_list() != 0);
+        // handler_fn=0 clears the real user TEB page through the SMAP-safe
+        // user-access window.
         test_eq!(syscall_dispatch(4, 0, 0, 0, 0, 0), 0);
-        test_true!(fake.exception_list.is_none());
+        test_eq!(read_list(), 0);
     });
 
     test_case!("rax61_session_logoff_last_handle_close_revokes_token", {

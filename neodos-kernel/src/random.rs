@@ -11,6 +11,7 @@
 
 use lazy_static::lazy_static;
 use spin::Mutex;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Largest single read, so one syscall cannot drain the pool or spin forever.
 pub const MAX_READ: usize = 4096;
@@ -159,10 +160,33 @@ impl Drbg {
         self.counter = self.counter.wrapping_add(1);
         self.used = 0;
     }
+
+    fn generate(&mut self, buf: &mut [u8]) {
+        let mut written = 0usize;
+        while written < buf.len() {
+            if self.used >= self.block.len() {
+                self.next_block();
+            }
+            let take = (buf.len() - written).min(self.block.len() - self.used);
+            buf[written..written + take]
+                .copy_from_slice(&self.block[self.used..self.used + take]);
+            self.used += take;
+            self.bytes_since_reseed += take;
+            written += take;
+        }
+    }
 }
 
 lazy_static! {
     static ref DRBG: Mutex<Drbg> = Mutex::new(Drbg::new());
+}
+
+/// Test-only override to verify fail-closed behavior when hardware entropy is
+/// unavailable during initial seeding or a later reseed.
+static FORCE_HW_FAILURE_FOR_TEST: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_hw_failure_for_test(fail: bool) {
+    FORCE_HW_FAILURE_FOR_TEST.store(fail, Ordering::Release);
 }
 
 /// Monotonic microseconds, or 0 before the TSC is calibrated.
@@ -178,7 +202,11 @@ fn fill_material(out: &mut [u8]) -> bool {
     let mut mix = 0u64;
     let mut all_hw = true;
     while i < out.len() {
-        let hw = crate::hal::rdseed().or_else(crate::hal::rdrand);
+        let hw = if FORCE_HW_FAILURE_FOR_TEST.load(Ordering::Acquire) {
+            None
+        } else {
+            crate::hal::rdseed().or_else(crate::hal::rdrand)
+        };
         if hw.is_none() { all_hw = false; }
         let value = hw.unwrap_or_else(|| {
             // No hardware source: a TSC/counter mix. `RandomCaps` tells
@@ -196,14 +224,6 @@ fn fill_material(out: &mut [u8]) -> bool {
     all_hw
 }
 
-/// True only when the active DRBG seed was derived from hardware entropy.
-pub fn cryptographically_seeded() -> bool {
-    let mut drbg = DRBG.lock();
-    drbg.ensure_seeded();
-    drbg.reseed_if_due();
-    drbg.hw_seeded
-}
-
 /// Fill `buf` with random bytes (at most [`MAX_READ`]).
 pub fn fill(buf: &mut [u8]) -> Result<(), RngError> {
     if buf.len() > MAX_READ {
@@ -215,18 +235,27 @@ pub fn fill(buf: &mut [u8]) -> Result<(), RngError> {
     let mut drbg = DRBG.lock();
     drbg.ensure_seeded();
     drbg.reseed_if_due();
-    let mut written = 0usize;
-    while written < buf.len() {
-        if drbg.used >= drbg.block.len() {
-            drbg.next_block();
-        }
-        let take = (buf.len() - written).min(drbg.block.len() - drbg.used);
-        buf[written..written + take]
-            .copy_from_slice(&drbg.block[drbg.used..drbg.used + take]);
-        drbg.used += take;
-        drbg.bytes_since_reseed += take;
-        written += take;
+    drbg.generate(buf);
+    Ok(())
+}
+
+/// Atomically verify that the active seed came from hardware entropy and
+/// extract bytes under the same DRBG lock. A reseed between the check and the
+/// extraction can therefore never downgrade the output to TSC fallback.
+pub fn fill_cryptographic(buf: &mut [u8]) -> Result<(), RngError> {
+    if buf.len() > MAX_READ {
+        return Err(RngError::TooLarge);
     }
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let mut drbg = DRBG.lock();
+    drbg.ensure_seeded();
+    drbg.reseed_if_due();
+    if !drbg.hw_seeded {
+        return Err(RngError::Unavailable);
+    }
+    drbg.generate(buf);
     Ok(())
 }
 
@@ -319,19 +348,31 @@ pub fn register_tests() {
         test_eq!(caps._pad, 0);
     });
     test_case!("random_tcp_fails_closed_without_hardware_entropy", {
+        struct FailGuard;
+        impl Drop for FailGuard {
+            fn drop(&mut self) { set_hw_failure_for_test(false); }
+        }
+        let _guard = FailGuard;
+        set_hw_failure_for_test(true);
+        reset_for_test();
+        test_eq!(crate::net::tcp::tcp_random_u32(), None);
+        test_eq!(crate::net::tcp::tcp_random_port(), None);
+        test_eq!(crate::net::tcp::tcp_random_bind_port(), None);
+
+        // Hardware-seeded pool, then force a reseed while hardware fails: the
+        // atomic check+extract must reject the fallback seed too.
+        set_hw_failure_for_test(false);
         reset_for_test();
         {
             let mut drbg = DRBG.lock();
             drbg.ensure_seeded();
-            // Simulate a pool seeded only from the non-cryptographic TSC
-            // fallback; TCP ISN/port generation must refuse it.
-            drbg.hw_seeded = false;
-            drbg.bytes_since_reseed = 0;
+            drbg.bytes_since_reseed = RESEED_BYTES;
             drbg.last_reseed_us = uptime_us();
         }
+        set_hw_failure_for_test(true);
         test_eq!(crate::net::tcp::tcp_random_u32(), None);
-        test_eq!(crate::net::tcp::tcp_random_port(), None);
-        test_eq!(crate::net::tcp::tcp_random_bind_port(), None);
+
+        set_hw_failure_for_test(false);
         reset_for_test();
         let caps = caps();
         if caps.hw_rdrand != 0 || caps.hw_rdseed != 0 {

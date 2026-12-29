@@ -129,9 +129,9 @@ impl SocketManager {
         if let Some(idx) = self.sockets.iter().position(|s| {
             s.as_ref().is_some_and(|s| s.id == id)
         }) {
-            let (tcp_id, backlog, listener_id) = {
+            let (tcp_id, backlog, listener_id, nic_id) = {
                 let s = self.sockets[idx].as_ref().unwrap();
-                (s.tcp_conn_id, s.accept_backlog.clone(), s.listener_id)
+                (s.tcp_conn_id, s.accept_backlog.clone(), s.listener_id, s.nic_id)
             };
             // Detach from the owning listener's backlog.
             if let Some(lid) = listener_id {
@@ -143,6 +143,8 @@ impl SocketManager {
             ACTIVE_SOCKET_IDS[idx].store(0, Ordering::Release);
             freed.push(id);
             if let Some(tcp_id) = tcp_id {
+                // Preserve the interface binding on the orphan TCB (#960).
+                crate::net::tcp::tcp_set_nic(tcp_id, nic_id);
                 // Drain-then-free: unsent data/FIN are transmitted by
                 // tcp_tick before the connection is reaped.
                 crate::net::tcp::tcp_release_connection(tcp_id);
@@ -445,6 +447,7 @@ pub fn socket_bind(id: u32, local: SocketAddrV4) -> bool {
     if socket.socket_type == SocketType::Tcp {
         if let Some(tcp_id) = socket.tcp_conn_id {
             crate::net::tcp::tcp_bind(tcp_id, local);
+            crate::net::tcp::tcp_set_nic(tcp_id, socket.nic_id);
         }
     }
     true
@@ -469,7 +472,7 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
     // Snapshot under lock, then act without holding SOCKET_MANAGER:
     // tcp_connect() transmits the SYN, whose dispatch path takes this lock
     // again (#486).
-    let (old_remote, old_local, old_direction, tcp_id) = {
+    let (old_remote, old_local, old_direction, tcp_id, socket_nic) = {
         let mut mgr = SOCKET_MANAGER.lock();
         let socket = match mgr.get_socket_mut(id) {
             Some(s) => s,
@@ -478,6 +481,7 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
         let old_remote = socket.remote;
         let old_local = socket.local;
         let old_direction = socket.direction;
+        let socket_nic = socket.nic_id;
         if socket.socket_type != SocketType::Tcp {
             socket.remote = remote;
             socket.direction = SocketDirection::Connecting;
@@ -499,7 +503,7 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
         socket.connect_in_progress = true;
         socket.remote = remote;
         socket.direction = SocketDirection::Connecting;
-        (old_remote, old_local, old_direction, tcp_id)
+        (old_remote, old_local, old_direction, tcp_id, socket_nic)
     };
     // Release this call's connect claim and roll back the fields it owned.
     let rollback_connect = |local_to_restore: Option<SocketAddrV4>| {
@@ -535,6 +539,7 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
         rollback_connect(None);
         return false;
     }
+    crate::net::tcp::tcp_set_nic(tcp_id, socket_nic);
     if !crate::net::tcp::tcp_connect(tcp_id, remote) {
         crate::net::tcp::tcp_cancel_prepared_port(tcp_id, prepared);
         rollback_connect(Some(old_local));
@@ -878,6 +883,7 @@ pub fn socket_accept_incoming(
             c.send_base = srv_iss;
             c.send_seq = srv_iss.wrapping_add(1);
             c.retries = 0;
+            c.nic_id = listener_nic;
             c.last_tx_tsc = crate::net::tcp::tcp_now_tsc();
         }
         if let Some(s) = mgr.get_socket_mut(new_id) {
@@ -1138,8 +1144,12 @@ pub fn socket_set_nic(id: u32, nic_id: u32) -> bool {
             return false;
         }
     }
-    if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
+    let mut mgr = SOCKET_MANAGER.lock();
+    if let Some(s) = mgr.get_socket_mut(id) {
         s.nic_id = Some(nic_id);
+        if let Some(tcp_id) = s.tcp_conn_id {
+            crate::net::tcp::tcp_set_nic(tcp_id, Some(nic_id));
+        }
         true
     } else {
         false
@@ -1147,8 +1157,12 @@ pub fn socket_set_nic(id: u32, nic_id: u32) -> bool {
 }
 
 pub fn socket_set_tcp_conn(id: u32, tcp_id: u32) {
-    if let Some(socket) = SOCKET_MANAGER.lock().get_socket_mut(id) {
+    let mut mgr = SOCKET_MANAGER.lock();
+    if let Some(socket) = mgr.get_socket_mut(id) {
         socket.tcp_conn_id = Some(tcp_id);
+        if let Some(nic_id) = socket.nic_id {
+            crate::net::tcp::tcp_set_nic(tcp_id, Some(nic_id));
+        }
     }
 }
 
@@ -1156,9 +1170,13 @@ pub fn socket_set_tcp_conn(id: u32, tcp_id: u32) {
 /// Caller must not hold SOCKET_MANAGER lock when calling this.
 pub fn socket_assign_default_nic(id: u32) {
     if let Some(nic_id) = nic_default_id() {
-        if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
+        let mut mgr = SOCKET_MANAGER.lock();
+        if let Some(s) = mgr.get_socket_mut(id) {
             if s.nic_id.is_none() {
                 s.nic_id = Some(nic_id);
+                if let Some(tcp_id) = s.tcp_conn_id {
+                    crate::net::tcp::tcp_set_nic(tcp_id, Some(nic_id));
+                }
             }
         }
     }

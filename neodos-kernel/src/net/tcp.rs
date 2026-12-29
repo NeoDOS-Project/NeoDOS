@@ -24,15 +24,9 @@ pub const TCP_ACK_RETRY_US: u64 = 100_000;
 /// Cryptographically random u32 for TCP ISNs. Fails closed when the CSPRNG
 /// has no hardware-seeded entropy (never uses a predictable TSC fallback).
 pub fn tcp_random_u32() -> Option<u32> {
-    if !crate::random::cryptographically_seeded() {
-        return None;
-    }
     let mut bytes = [0u8; 4];
-    if crate::random::fill(&mut bytes).is_ok() {
-        Some(u32::from_le_bytes(bytes))
-    } else {
-        None
-    }
+    crate::random::fill_cryptographic(&mut bytes).ok()?;
+    Some(u32::from_le_bytes(bytes))
 }
 
 /// Disjoint ephemeral ranges prevent concurrent bind(0) vs connect port races:
@@ -189,6 +183,9 @@ pub struct TcpConnection {
     pub window: u16,
     pub retransmit_count: u32,
     pub ob_id: u64,
+    /// NIC this connection is bound to (survives socket destruction so an
+    /// orphan still flushes data/FIN on the right interface, #960).
+    pub nic_id: Option<u32>,
     /// Owner socket destroyed while data was still draining: `tcp_tick` may
     /// free this connection once it reaches `Closed`. Never set for a
     /// connection that is merely unreferenced during allocation.
@@ -237,7 +234,7 @@ impl TcpControlBlock {
                     recv_buf: VecDeque::new(),
                     window: TCP_DEFAULT_WINDOW,
                     retransmit_count: 0,
-                    ob_id: 0, reap_pending: false,
+                    ob_id: 0, nic_id: None, reap_pending: false,
                     last_adv_window: TCP_WINDOW_MAX,
                     ack_pending: false, ack_retry_tsc: 0,
                 });
@@ -255,7 +252,7 @@ impl TcpControlBlock {
                 recv_buf: VecDeque::new(),
                 window: TCP_DEFAULT_WINDOW,
                 retransmit_count: 0,
-                ob_id: 0, reap_pending: false,
+                ob_id: 0, nic_id: None, reap_pending: false,
                 last_adv_window: TCP_WINDOW_MAX,
                 ack_pending: false, ack_retry_tsc: 0,
             }));
@@ -374,8 +371,22 @@ fn tcp_nic_for(tcp_id: u32) -> Option<u32> {
             .find(|s| s.tcp_conn_id == Some(tcp_id))
             .and_then(|s| s.nic_id)
     };
-    bound.or_else(crate::net::nic::nic_default_id)
+    let stored = if bound.is_none() {
+        TCP.lock().get_connection(tcp_id).and_then(|c| c.nic_id)
+    } else {
+        None
+    };
+    bound.or(stored).or_else(crate::net::nic::nic_default_id)
 }
+
+/// Bind a TCP connection to a NIC choice so orphaned TCBs retain their
+/// interface after the owning socket is destroyed.
+pub fn tcp_set_nic(tcp_id: u32, nic_id: Option<u32>) {
+    if let Some(conn) = TCP.lock().get_connection_mut(tcp_id) {
+        conn.nic_id = nic_id;
+    }
+}
+
 
 fn resolve_src_ip(remote: Ipv4Addr, local: Ipv4Addr, nic: Option<u32>) -> Ipv4Addr {
     if !local.is_unspecified() {
@@ -1035,7 +1046,9 @@ pub fn tcp_tick() {
                     job.local, job.remote, job.next, job.rack,
                     adv_window(job.rused), nic,
                 ) {
-                    commit_fin(job.id, next_state, now);
+                    let _ = commit_fin(
+                        job.id, job.state, job.next, next_state, now,
+                    );
                 } else if expired {
                     if job.retries >= TCP_MAX_RETRIES {
                         let _ = close_dead_if_unchanged(job.id, job.state, job.last_tx, job.retries);
@@ -1086,15 +1099,34 @@ fn commit_sent(id: u32, expect_next: u32, len: u32, now: u64) {
     }
 }
 
-fn commit_fin(id: u32, next_state: TcpState, now: u64) {
+pub(crate) fn commit_fin(
+    id: u32,
+    expected_state: TcpState,
+    expected_next: u32,
+    next_state: TcpState,
+    now: u64,
+) -> bool {
     let mut tcp = TCP.lock();
-    if let Some(conn) = tcp.get_connection_mut(id) {
-        conn.send_seq = conn.send_seq.wrapping_add(1);
-        conn.state = next_state;
-        conn.fin_pending = false;
-        conn.last_tx_tsc = now;
-        conn.retries = 0;
+    let Some(conn) = tcp.get_connection_mut(id) else { return false; };
+    if !conn.fin_pending || conn.send_seq != expected_next {
+        return false;
     }
+    // Revalidate against concurrent FIN/RST/close transitions. If the peer's
+    // FIN arrived after our snapshot, our transmitted FIN must move CloseWait
+    // to LastAck, not overwrite it with FinWait1.
+    let target = if conn.state == expected_state {
+        next_state
+    } else if expected_state == TcpState::Established && conn.state == TcpState::CloseWait {
+        TcpState::LastAck
+    } else {
+        return false;
+    };
+    conn.send_seq = conn.send_seq.wrapping_add(1);
+    conn.state = target;
+    conn.fin_pending = false;
+    conn.last_tx_tsc = now;
+    conn.retries = 0;
+    true
 }
 
 /// Record the receive window carried by an ACK we just transmitted.

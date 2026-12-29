@@ -308,6 +308,12 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
         }
     }
 
+    // Step 5b: Even if the driver self-unregistered its NIC from inside a
+    // callback (so the resource record is already gone), wait for every
+    // in-flight NIC callback before freeing driver code.
+    if !crate::net::nic::nic_wait_for_callbacks() {
+        return Err("Driver has an active network callback on this CPU");
+    }
     // Step 6: Detach event handlers before freeing code so no queued or
     // future event can jump into unmapped driver memory (#942), then free
     // isolated/heap memory.
@@ -406,6 +412,10 @@ pub fn reload_driver(path: &str) -> Result<alloc::string::String, &'static str> 
                     let _ = crate::object::namespace::ob_remove_by_id(res.resource_id as u64);
                 }
             }
+        }
+        if !crate::net::nic::nic_wait_for_callbacks() {
+            kerror!(LogSubsys::Hotreload, "Leaving driver {} mapped: active NIC callback on this CPU", driver_id);
+            return;
         }
         let _ = v3loader::unregister_v3_driver(driver_id);
         let _ = driver_runtime::DRIVER_RUNTIME.lock().remove(driver_id);

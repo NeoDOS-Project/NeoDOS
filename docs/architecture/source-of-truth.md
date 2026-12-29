@@ -1020,7 +1020,7 @@ syscalls, highest assigned RAX = 99.
 | 1 | `yield` | `()` | STABLE |
 | 2 | `wait_alertable` | `()` | STABLE |
 | 3 | `sleep_ex` | `()` | STABLE |
-| 4 | `set_exception_handler` | `(handler_fn)` | STABLE |
+| 4 | `set_exception_handler` | `(handler_fn)` | STABLE (clear only; non-zero registration rejected with `EINVAL`) |
 | 10 | `brk` | `(new_break)` | STABLE |
 | 11 | `mmap` | `(hint, len, prot, flags, fd)` | STABLE |
 | 12 | `munmap` | `(addr, len)` | STABLE |

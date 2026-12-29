@@ -390,6 +390,31 @@ pub fn nic_unregister(id: u32) {
     }
 }
 
+/// Wait until no NIC callback is active on another CPU. Returns false when
+/// the current CPU itself is inside a NIC callback (waiting would self-deadlock).
+/// Driver unload calls this before freeing code so an untracked/self-unregistered
+/// NIC cannot leave an in-flight callback executing unmapped driver memory.
+pub fn nic_wait_for_callbacks() -> bool {
+    loop {
+        let mut other_active = false;
+        {
+            let reg = nic_registry();
+            for slot in reg.nics.iter() {
+                if slot.callback_active {
+                    if slot.callback_cpu == current_cpu_id() {
+                        return false;
+                    }
+                    other_active = true;
+                }
+            }
+        }
+        if !other_active {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 /// Poll the driver-reported link state of every registered NIC and store it in
 /// the registry.
 ///

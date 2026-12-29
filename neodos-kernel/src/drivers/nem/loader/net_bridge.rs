@@ -207,14 +207,20 @@ pub unsafe extern "C" fn hst_unregister_network_device(nic_id: i32) -> i32 {
         if !owned {
             return -1;
         }
+        // Unregister the NIC first: an external driver unload that observes
+        // the resource record will wait on any in-flight callback. Then drop
+        // the record; unload still performs the global callback barrier.
+        NEM_NIC_LINK_UP.store(false, Ordering::Release);
+        nic_unregister(nic_id as u32);
         crate::drivers::hotreload::untrack_resource(
             driver_id,
             crate::drivers::hotreload::ResourceType::NetworkDevice,
             nic_id as u32,
         );
+    } else {
+        NEM_NIC_LINK_UP.store(false, Ordering::Release);
+        nic_unregister(nic_id as u32);
     }
-    NEM_NIC_LINK_UP.store(false, Ordering::Release);
-    nic_unregister(nic_id as u32);
     kinfo!(LogSubsys::Net, "Unregistered NEM NIC id={}", nic_id);
     0
 }
