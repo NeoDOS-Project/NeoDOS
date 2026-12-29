@@ -234,23 +234,50 @@ pub fn init_isolated_region() {
         }
         addr += HUGE_PAGE_SIZE;
     }
+    let expected = (DRIVER_ISO_SIZE / HUGE_PAGE_SIZE) as u32;
+    if count != expected {
+        panic!("driver isolation init: split {}/{} huge pages", count, expected);
+    }
     kinfo!(LogSubsys::Isolation, "{} huge pages split for 4 KB isolation", count);
 
-    // Unmap the entire region initially (no pre-allocated pages)
+    // Clear every present leaf, including the initial identity mapping
+    // (phys == virt), under the page-table lock, then invalidate the whole
+    // window with a single TLB shootdown. Identity frames lie in the reserved
+    // DRIVER_ISO physical window and must never be returned to the buddy;
+    // any unexpected non-reserved frame is leaked fail-closed.
     let mut unmapped = 0u32;
-    addr = DRIVER_ISO_BASE;
-    while addr < DRIVER_ISO_END {
-        if let Some(entry) = hal::walk_ptes_4k(addr) {
-            if entry.flags().contains(PageTableFlags::PRESENT) {
-                let phys = entry.addr().as_u64();
-                if phys != addr {
-                    let _ = hal::unmap_page(addr);
-                    hal::free_page(phys as *mut u8);
-                    unmapped += 1;
+    let mut foreign_phys = 0u32;
+    {
+        let _ptl = crate::arch::x64::vmm::PAGE_TABLE_LOCK.lock();
+        let _fault = crate::arch::x64::paging::FAULT_LOCK.lock();
+        addr = DRIVER_ISO_BASE;
+        while addr < DRIVER_ISO_END {
+            if let Some(entry) = hal::walk_ptes_4k(addr) {
+                if entry.flags().contains(PageTableFlags::PRESENT) {
+                    let phys = entry.addr().as_u64();
+                    if !(DRIVER_ISO_BASE..DRIVER_ISO_END).contains(&phys) {
+                        foreign_phys = foreign_phys.saturating_add(1);
+                    }
+                    entry.set_unused();
+                    unmapped = unmapped.saturating_add(1);
                 }
             }
+            addr += PAGE_4K;
         }
-        addr += PAGE_4K;
+    }
+    crate::hal::flush_tlb(DRIVER_ISO_BASE);
+    let my_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as usize;
+    let online = crate::arch::x64::cpu_local::online_mask();
+    let mask = if my_cpu < 64 { online & !(1u64 << my_cpu) } else { online };
+    if crate::arch::x64::ipi::tlb_shootdown(
+        DRIVER_ISO_BASE, DRIVER_ISO_END, mask,
+    ).is_err() {
+        panic!("driver isolation init: TLB invalidation failed");
+    }
+    if foreign_phys != 0 {
+        kerror!(LogSubsys::Isolation,
+            "{} non-reserved identity frames in isolation window leaked fail-closed",
+            foreign_phys);
     }
     kinfo!(LogSubsys::Isolation, "{} identity-mapped pages stripped for isolation", unmapped);
 }
@@ -263,7 +290,13 @@ pub fn alloc_isolated_page(virt: u64, flags: u64) -> Option<u64> {
     if !is_in_isolated_region(virt) || virt & 0xFFF != 0 {
         return None;
     }
-
+    // Serialize with other demand/allocation/free paths on the same VA.
+    let _fault = crate::arch::x64::paging::FAULT_LOCK.lock();
+    if let Some(entry) = hal::walk_ptes_4k(virt) {
+        if entry.flags().contains(PageTableFlags::PRESENT) {
+            return None; // Never overwrite a live mapping or leak its frame.
+        }
+    }
     let phys = hal::alloc_page();
     if phys.is_null() {
         return None;
@@ -272,10 +305,11 @@ pub fn alloc_isolated_page(virt: u64, flags: u64) -> Option<u64> {
         core::ptr::write_bytes(phys, 0, PAGE_4K as usize);
     }
 
+    let nx = if crate::arch::x64::features::nx_enabled() { 1u64 << 63 } else { 0 };
     let pte_flags = if flags & 0x2 != 0 {
-        0x2 // PRESENT | WRITABLE (kernel-only, no USER_ACCESSIBLE)
+        0x2 | nx // PRESENT | WRITABLE | NX (kernel-only)
     } else {
-        0x0 // PRESENT only
+        0x0 // PRESENT only (RX code)
     };
 
     let rc = hal::map_page(phys as u64, virt, pte_flags);
@@ -286,66 +320,114 @@ pub fn alloc_isolated_page(virt: u64, flags: u64) -> Option<u64> {
     Some(phys as u64)
 }
 
-/// Free an isolated page.
-pub fn free_isolated_page(virt: u64) {
+/// Free an isolated page. Returns false if unmapping/TLB invalidation could
+/// not be confirmed; the frame stays mapped/quarantined in that case and its
+/// slot must not be reused.
+pub fn free_isolated_page(virt: u64) -> bool {
     if !is_in_isolated_region(virt) || virt & 0xFFF != 0 {
-        return;
+        return false;
     }
-    if let Some(entry) = hal::walk_ptes_4k(virt) {
-        if entry.flags().contains(PageTableFlags::PRESENT) {
-            let phys = entry.addr().as_u64();
-            if phys != virt {
-                let _ = hal::unmap_page(virt);
-                hal::free_page(phys as *mut u8);
-            }
-        }
+    let _fault = crate::arch::x64::paging::FAULT_LOCK.lock();
+    let Some(entry) = hal::walk_ptes_4k(virt) else { return true; };
+    if !entry.flags().contains(PageTableFlags::PRESENT) {
+        return true;
     }
+    let phys = entry.addr().as_u64();
+    if hal::unmap_page(virt) != 0 {
+        kerror!(LogSubsys::Isolation,
+            "free_isolated_page: unmap/TLB invalidation failed for 0x{:x} (phys 0x{:x}); quarantining",
+            virt, phys);
+        return false;
+    }
+    if !(DRIVER_ISO_BASE..DRIVER_ISO_END).contains(&phys) {
+        hal::free_page(phys as *mut u8);
+    }
+    true
 }
 
-/// Free a contiguous range of isolated pages [start, end).
-pub fn free_isolated_range(start: u64, end: u64) {
+/// Free a contiguous range of isolated pages [start, end). Returns false if
+/// any page could not be safely unmapped/invalidated.
+pub fn free_isolated_range(start: u64, end: u64) -> bool {
     let s = start.max(DRIVER_ISO_BASE);
     let e = end.min(DRIVER_ISO_END);
     let mut addr = s & !(PAGE_4K - 1);
+    let mut ok = true;
     while addr < e {
-        free_isolated_page(addr);
+        if !free_isolated_page(addr) {
+            ok = false;
+        }
         addr += PAGE_4K;
     }
+    ok
+}
+
+fn page_flags_for(writable: bool, executable: bool) -> u64 {
+    let nx = if crate::arch::x64::features::nx_enabled() && !executable {
+        1u64 << 63
+    } else {
+        0
+    };
+    let w = if writable { 0x2 } else { 0 };
+    w | nx
+}
+
+/// Update one page's protection through the locked/shootdown-safe kernel
+/// mapping path. Rejects absent PTEs and returns false if the TLB invalidation
+/// timed out (the paging helper restores the old entry).
+fn set_page_flags(virt: u64, writable: bool, executable: bool) -> bool {
+    if !is_in_isolated_region(virt) || virt & 0xFFF != 0 {
+        return false;
+    }
+    let _fault = crate::arch::x64::paging::FAULT_LOCK.lock();
+    let Some(entry) = hal::walk_ptes_4k(virt) else { return false; };
+    if !entry.flags().contains(PageTableFlags::PRESENT) {
+        return false;
+    }
+    let phys = entry.addr().as_u64();
+    hal::map_page(phys, virt, page_flags_for(writable, executable)) == 0
 }
 
 /// Set page table permissions for a single 4 KB page in the isolated region.
 pub fn set_page_permissions(virt: u64, writable: bool) -> bool {
-    if !is_in_isolated_region(virt) || virt & 0xFFF != 0 {
-        return false;
-    }
-    let entry = match hal::walk_ptes_4k(virt) {
-        Some(e) => e,
-        None => return false,
-    };
-    let phys = entry.addr();
-    let mut flags = entry.flags();
-    if writable {
-        flags |= PageTableFlags::WRITABLE;
-    } else {
-        flags.remove(PageTableFlags::WRITABLE);
-    }
-    entry.set_addr(phys, flags);
-    hal::flush_tlb(virt);
-    true
+    // Non-writable pages are treated as executable code (RX); writable pages
+    // are always NX (W^X).
+    set_page_flags(virt, writable, !writable)
 }
 
 /// Set RX permissions for a range (code section).
-pub fn set_rx_permissions(base: u64, size: u64) {
-    for off in (0..size).step_by(PAGE_4K as usize) {
-        set_page_permissions(base + off, false);
-    }
+pub fn set_rx_permissions(base: u64, size: u64) -> bool {
+    range_permissions(base, size, false, true)
 }
 
-/// Set RW permissions for a range (data/bss section).
-pub fn set_rw_permissions(base: u64, size: u64) {
-    for off in (0..size).step_by(PAGE_4K as usize) {
-        set_page_permissions(base + off, true);
+/// Set R/NX permissions for read-only data.
+pub fn set_ro_permissions(base: u64, size: u64) -> bool {
+    range_permissions(base, size, false, false)
+}
+
+/// Set RW/NX permissions for a range (data/bss section).
+pub fn set_rw_permissions(base: u64, size: u64) -> bool {
+    range_permissions(base, size, true, false)
+}
+
+fn range_permissions(base: u64, size: u64, writable: bool, executable: bool) -> bool {
+    if size == 0 {
+        return true;
     }
+    let Some(end) = base.checked_add(size) else { return false; };
+    if base & (PAGE_4K - 1) != 0 || !is_in_isolated_region(base)
+        || end > DRIVER_ISO_END
+    {
+        return false;
+    }
+    let mut addr = base;
+    let mut ok = true;
+    while addr < end {
+        if addr & (PAGE_4K - 1) == 0 && !set_page_flags(addr, writable, executable) {
+            ok = false;
+        }
+        addr = addr.saturating_add(PAGE_4K);
+    }
+    ok
 }
 
 // ── Driver region management ──
@@ -377,6 +459,26 @@ pub fn allocate_driver_slot(driver_id: u32, size: u64) -> Option<u64> {
     None
 }
 
+/// Set the sub-region sizes for a driver identified by its exact slot base.
+pub fn set_driver_layout_at(
+    slot_base: u64,
+    text_size: u64,
+    rodata_size: u64,
+    data_size: u64,
+    bss_size: u64,
+) -> bool {
+    for region in ISOLATED_REGIONS.lock().iter_mut() {
+        if region.in_use && region.base == slot_base {
+            region.text_size = text_size;
+            region.rodata_size = rodata_size;
+            region.data_size = data_size;
+            region.bss_size = bss_size;
+            return true;
+        }
+    }
+    false
+}
+
 /// Set the sub-region sizes for a driver (after loading).
 pub fn set_driver_layout(
     driver_id: u32,
@@ -397,17 +499,40 @@ pub fn set_driver_layout(
     false
 }
 
+/// Free a driver slot by exact base. The region entry is cleared only when
+/// every page unmapped and invalidated successfully; otherwise the slot is
+/// left reserved (quarantined) instead of being reused with stale mappings.
+pub fn free_driver_slot_at(slot_base: u64) -> bool {
+    let driver_id = {
+        let regions = ISOLATED_REGIONS.lock();
+        match regions.iter().find(|r| r.in_use && r.base == slot_base) {
+            Some(r) => r.driver_id,
+            None => return false,
+        }
+    };
+    let ok = free_isolated_range(slot_base, slot_base + DRIVER_SLOT_SIZE);
+    if !ok {
+        kerror!(LogSubsys::Isolation,
+            "Freeing driver slot 0x{:x} failed; slot quarantined (id={})", slot_base, driver_id);
+        return false;
+    }
+    let mut regions = ISOLATED_REGIONS.lock();
+    if let Some(region) = regions.iter_mut().find(|r| r.in_use && r.base == slot_base) {
+        *region = EMPTY_REGION;
+        kinfo!(LogSubsys::Isolation, "Freed driver slot: id={} @ 0x{:x}", driver_id, slot_base);
+        return true;
+    }
+    false
+}
+
 /// Free a driver slot and release all allocated pages.
 pub fn free_driver_slot(driver_id: u32) {
-    for region in ISOLATED_REGIONS.lock().iter_mut() {
-        if region.in_use && region.driver_id == driver_id {
-            let start = region.base;
-            let end = region.base + DRIVER_SLOT_SIZE;
-            free_isolated_range(start, end);
-            *region = EMPTY_REGION;
-            kinfo!(LogSubsys::Isolation, "Freed driver slot: id={} @ 0x{:x}", driver_id, start);
-            return;
-        }
+    let base = {
+        let regions = ISOLATED_REGIONS.lock();
+        regions.iter().find(|r| r.in_use && r.driver_id == driver_id).map(|r| r.base)
+    };
+    if let Some(base) = base {
+        let _ = free_driver_slot_at(base);
     }
 }
 
@@ -753,6 +878,48 @@ pub fn register_isolation_tests() {
         test_true!(validate_driver_str_ptr(core::ptr::null(), 2009).is_err());
 
         free_driver_slot(2009);
+    });
+
+    test_case!("iso_page_lifecycle_wx_and_quarantine", {
+        let slot = allocate_driver_slot(2060, 0x100000).expect("slot");
+        let page = slot + 0x2000;
+        let phys = alloc_isolated_page(page, 0x2).expect("isolated page");
+        test_true!(phys != 0);
+        // Isolated pages are backed by buddy frames outside the reserved
+        // DRIVER_ISO physical window.
+        test_true!(phys < DRIVER_ISO_BASE || phys >= DRIVER_ISO_END);
+        let pte = hal::walk_ptes_4k(page).expect("pte");
+        test_true!(pte.flags().contains(PageTableFlags::PRESENT));
+        test_true!(pte.flags().contains(PageTableFlags::WRITABLE));
+        if crate::arch::x64::features::nx_enabled() {
+            test_true!(pte.flags().contains(PageTableFlags::NO_EXECUTE));
+        }
+        // Duplicate allocation on a live VA must not overwrite/leak.
+        test_eq!(alloc_isolated_page(page, 0x2), None);
+        // W^X transitions use the safe mapping path.
+        test_true!(set_rx_permissions(page, PAGE_4K));
+        let pte = hal::walk_ptes_4k(page).expect("pte");
+        test_true!(pte.flags().contains(PageTableFlags::PRESENT));
+        test_true!(!pte.flags().contains(PageTableFlags::WRITABLE));
+        if crate::arch::x64::features::nx_enabled() {
+            test_true!(!pte.flags().contains(PageTableFlags::NO_EXECUTE));
+        }
+        test_true!(set_ro_permissions(page, PAGE_4K));
+        let pte = hal::walk_ptes_4k(page).expect("pte");
+        test_true!(!pte.flags().contains(PageTableFlags::WRITABLE));
+        if crate::arch::x64::features::nx_enabled() {
+            test_true!(pte.flags().contains(PageTableFlags::NO_EXECUTE));
+        }
+        test_true!(set_rw_permissions(page, PAGE_4K));
+        let pte = hal::walk_ptes_4k(page).expect("pte");
+        test_true!(pte.flags().contains(PageTableFlags::WRITABLE));
+        if crate::arch::x64::features::nx_enabled() {
+            test_true!(pte.flags().contains(PageTableFlags::NO_EXECUTE));
+        }
+        test_true!(free_driver_slot_at(slot));
+        test_eq!(driver_base(2060), None);
+        test_true!(hal::walk_ptes_4k(page).map(|e| !e.flags().contains(PageTableFlags::PRESENT)).unwrap_or(true));
+        test_eq!(free_driver_slot_at(slot), false);
     });
 
     test_case!("iso_mode_for_category", {

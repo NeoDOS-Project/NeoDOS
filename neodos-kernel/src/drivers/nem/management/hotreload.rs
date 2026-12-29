@@ -165,7 +165,12 @@ static UNLOAD_ACK_DRIVER: AtomicU32 = AtomicU32::new(0);
 // ── Internal: event handler for DRIVER_UNLOAD_ACK ──
 
 fn handle_unload_ack(event: &Event) {
-    if event.event_type == EVENT_DRIVER_UNLOAD_ACK {
+    if event.event_type != EVENT_DRIVER_UNLOAD_ACK {
+        return;
+    }
+    let expected = UNLOAD_ACK_DRIVER.load(Ordering::SeqCst);
+    // Ignore stale/unrelated ACKs when the event carries a driver id.
+    if expected == 0 || event.data0 == 0 || event.data0 as u32 == expected {
         UNLOAD_ACK_FLAG.store(true, Ordering::SeqCst);
     }
 }
@@ -233,7 +238,12 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
     let drv = driver_runtime::get_driver_by_name(name).ok_or("Driver not found in runtime")?;
     let id = drv.id;
 
-    // Check if we have hot reload info for this driver
+    // Check if we have hot reload info for this driver. Fall back to the
+    // runtime isolation metadata if the bounded hot-reload table lost it.
+    let isolated_fallback = driver_runtime::DRIVER_RUNTIME.lock()
+        .get(id)
+        .map(|d| (d.isolated_base, d.isolated_size))
+        .filter(|(base, _)| *base != 0);
     let entry = HOT_RELOAD_REGISTRY.lock().get(id).map(|e| HotReloadEntry {
         driver_id: e.driver_id,
         entry_fini: e.entry_fini,
@@ -243,7 +253,16 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
         isolated_base: e.isolated_base,
         isolated_size: e.isolated_size,
         loaded_at_tick: e.loaded_at_tick,
-    });
+    }).or_else(|| isolated_fallback.map(|(base, size)| HotReloadEntry {
+        driver_id: id,
+        entry_fini: None,
+        name: name.as_bytes().to_vec(),
+        category: nem::DriverCategory::Demand,
+        isolated: true,
+        isolated_base: base,
+        isolated_size: size,
+        loaded_at_tick: 0,
+    }));
 
     // Step 1: Transition to Unloading state
     {
@@ -326,7 +345,7 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
     }
     if let Some(ref entry) = entry {
         if entry.isolated {
-            v3loader::free_isolated_driver(id);
+            crate::drivers::isolation::free_driver_slot_at(entry.isolated_base);
             kinfo!(LogSubsys::Hotreload, "Freed isolated memory for driver {}", id);
         } else {
             // Heap-backed driver: release the image too.
@@ -375,6 +394,7 @@ pub fn unload_driver_by_id(id: driver_runtime::DriverId, force: bool) -> Result<
     unload_driver(&name, force)
 }
 
+
 // ── Reload driver ──
 
 /// Reload a driver from a NeoFS path.
@@ -388,6 +408,39 @@ pub fn unload_driver_by_id(id: driver_runtime::DriverId, force: bool) -> Result<
 ///
 /// Returns Ok(message) or Err(error_message).
 pub fn reload_driver(path: &str) -> Result<alloc::string::String, &'static str> {
+    // Roll back a failed reload after the new image was loaded/registered.
+    let cleanup_failed_reload = |driver_id: driver_runtime::DriverId,
+                                 result: &NemV3LoadResult,
+                                 call_fini: bool| {
+        if call_fini {
+            if let Some(fini) = result.entry_fini {
+                unsafe {
+                    crate::drivers::nem::driver::set_current_driver(driver_id);
+                    fini();
+                    crate::drivers::nem::driver::clear_current_driver();
+                }
+            }
+        }
+        let resources = RESOURCE_REGISTRY.lock().untrack_all(driver_id);
+        for res in &resources {
+            match res.resource_type {
+                ResourceType::BlockDevice => {
+                    crate::drivers::block::unregister_nem_block_device(res.resource_id as usize);
+                }
+                ResourceType::NetworkDevice => {
+                    crate::net::nic::nic_unregister(res.resource_id);
+                }
+                ResourceType::ObNamespace => {
+                    let _ = crate::object::namespace::ob_remove_by_id(res.resource_id as u64);
+                }
+            }
+        }
+        let _ = v3loader::unregister_v3_driver(driver_id);
+        let _ = driver_runtime::DRIVER_RUNTIME.lock().remove(driver_id);
+        HOT_RELOAD_REGISTRY.lock().unregister(driver_id);
+        unsafe { v3loader::unload_nem_v3(result); }
+    };
+
     // Step 1: Read and parse the new binary
     let data = read_whole_file(path).map_err(|_| "Cannot read driver file")?;
     let parsed = nem::parse_nem_v3(&data).ok_or("Invalid NEM v3 format")?;
@@ -431,7 +484,7 @@ pub fn reload_driver(path: &str) -> Result<alloc::string::String, &'static str> 
         .unwrap_or("?");
     let name_upper_str = name_str.to_ascii_uppercase();
 
-    let rt_id = driver_runtime::register_driver_ext(
+    let rt_id = match driver_runtime::register_driver_ext(
         &name_upper_str,
         nem::NemDriverType::Lifecycle,
         nem::NEM_API_VERSION,
@@ -440,7 +493,13 @@ pub fn reload_driver(path: &str) -> Result<alloc::string::String, &'static str> 
         parsed.header.abi_target,
         parsed.header.abi_max,
         load_result.category,
-    ).map_err(|_| "Failed to register reloaded driver in runtime")?;
+    ) {
+        Ok(id) => id,
+        Err(_) => {
+            unsafe { v3loader::unload_nem_v3(&load_result); }
+            return Err("Failed to register reloaded driver in runtime");
+        }
+    };
 
     // Step 6: Bind isolation and hot reload tracking
     v3loader::bind_isolated_driver(rt_id, &load_result);
@@ -458,6 +517,7 @@ pub fn reload_driver(path: &str) -> Result<alloc::string::String, &'static str> 
         driver_runtime::DRIVER_RUNTIME.lock()
             .set_error(rt_id, driver_runtime::ERR_INIT_FAILED, true);
         unsafe { crate::drivers::nem::driver::clear_current_driver(); }
+        cleanup_failed_reload(rt_id, &load_result, false);
         return Err("Driver init() failed on reload");
     }
 
@@ -483,6 +543,7 @@ pub fn reload_driver(path: &str) -> Result<alloc::string::String, &'static str> 
         driver_runtime::DRIVER_RUNTIME.lock()
             .set_error(rt_id, driver_runtime::ERR_INIT_FAILED, true);
         unsafe { crate::drivers::nem::driver::clear_current_driver(); }
+        cleanup_failed_reload(rt_id, &load_result, true);
         return Err("Driver activate() failed on reload");
     }
 
@@ -497,6 +558,7 @@ pub fn reload_driver(path: &str) -> Result<alloc::string::String, &'static str> 
         driver_runtime::DRIVER_RUNTIME.lock()
             .set_error(rt_id, driver_runtime::ERR_CERTIFICATION_FAILED, true);
         unsafe { crate::drivers::nem::driver::clear_current_driver(); }
+        cleanup_failed_reload(rt_id, &load_result, true);
         Err("Driver certification failed on reload")
     }
 }

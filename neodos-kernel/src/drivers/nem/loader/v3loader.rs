@@ -91,22 +91,15 @@ fn alloc_driver_memory(size: usize) -> Option<*mut u8> {
     let mut addr = slot_base;
     while addr < end {
         if isolation::alloc_isolated_page(addr, 0x2).is_none() {
-            // Rollback on OOM
-            isolation::free_isolated_range(slot_base, addr);
-            isolation::free_driver_slot(0xFFFF_FFFE);
+            // Rollback on OOM: freeing the slot once unmaps/releases only the
+            // pages actually allocated so far.
+            isolation::free_driver_slot_at(slot_base);
             return None;
         }
         addr += crate::arch::x64::paging::PAGE_4K;
     }
 
     Some(slot_base as *mut u8)
-}
-
-/// Free driver memory in the isolated region (use driver_id, not pointer).
-/// Called from unload_nem_v3 with the driver_id stored during activation.
-pub fn free_isolated_driver(driver_id: u32) {
-    isolation::free_driver_slot(driver_id);
-    kinfo!(LogSubsys::Nem, "Isolated driver {} freed", driver_id);
 }
 
 /// Legacy fallback for non-isolated drivers (heap allocated).
@@ -185,8 +178,24 @@ pub fn load_nem_v3(data: &[u8]) -> Result<NemV3LoadResult, &'static str> {
         .checked_sub(section_bytes)
         .ok_or("Driver section sizes exceed total_mem_size")?;
 
-    // Try to allocate from isolated region first
-    let (base, isolated) = match alloc_driver_memory(total) {
+    // Isolated drivers use page-aligned section bases so each section can get
+    // independent W^X permissions. Heap fallback keeps the compact layout.
+    let align_up = |v: usize| (v + 0xFFF) & !0xFFF;
+    let aligned_rodata_off = align_up(text_size as usize);
+    let aligned_data_off = align_up(aligned_rodata_off + rodata_size as usize);
+    let aligned_bss_off = align_up(aligned_data_off + data_size as usize);
+    let aligned_total = aligned_bss_off
+        .checked_add(align_up(bss_size as usize))
+        .ok_or("Aligned section sizes overflow")?;
+
+    // Try to allocate from isolated region first, with enough pages for the
+    // aligned isolated layout.
+    let isolated_alloc = if aligned_total <= isolation::MAX_DRIVER_SIZE as usize {
+        alloc_driver_memory(aligned_total)
+    } else {
+        None
+    };
+    let (base, isolated) = match isolated_alloc {
         Some(ptr) => (ptr, true),
         None => {
             let ptr = alloc_heap_fallback(total).ok_or("Out of memory for driver")?;
@@ -195,12 +204,17 @@ pub fn load_nem_v3(data: &[u8]) -> Result<NemV3LoadResult, &'static str> {
         }
     };
 
-    let text_off = 0usize;
-    let rodata_off = parsed.header.text_size as usize;
-    let data_off = rodata_off + parsed.header.rodata_size as usize;
+    let (rodata_off, data_off, bss_off) = if isolated {
+        (aligned_rodata_off, aligned_data_off, aligned_bss_off)
+    } else {
+        let rodata_off = text_size as usize;
+        let data_off = rodata_off + rodata_size as usize;
+        let bss_off = data_off + data_size as usize;
+        (rodata_off, data_off, bss_off)
+    };
 
     unsafe {
-        core::ptr::copy_nonoverlapping(parsed.text.as_ptr(), base.add(text_off), parsed.text.len());
+        core::ptr::copy_nonoverlapping(parsed.text.as_ptr(), base, parsed.text.len());
         core::ptr::copy_nonoverlapping(parsed.rodata.as_ptr(), base.add(rodata_off), parsed.rodata.len());
         core::ptr::copy_nonoverlapping(parsed.data.as_ptr(), base.add(data_off), parsed.data.len());
     }
@@ -208,17 +222,15 @@ pub fn load_nem_v3(data: &[u8]) -> Result<NemV3LoadResult, &'static str> {
     let text_base = base;
     let rodata_base = unsafe { base.add(rodata_off) };
     let data_base = unsafe { base.add(data_off) };
-    let bss_base = unsafe { data_base.add(parsed.header.data_size as usize) };
+    let bss_base = unsafe { base.add(bss_off) };
 
-    // If isolated, set proper page permissions.
-    // Code/data pages are kept RW (writable) for compatibility with existing
-    // NEM drivers that may write to .text during init. The isolation boundary
-    // (memory region restriction) is enforced by the page fault handler.
-    // Future optimization: set code pages to RX after driver_init() completes.
     if isolated {
         let slot_base = base as u64;
-        isolation::set_driver_layout(0xFFFF_FFFE, text_size, rodata_size, data_size, bss_size);
-        kinfo!(LogSubsys::Nem, "Loaded into isolated region @ 0x{:x} ({} KB, mode=basic)", slot_base, total / 1024);
+        if !isolation::set_driver_layout_at(slot_base, text_size, rodata_size, data_size, bss_size) {
+            isolation::free_driver_slot_at(slot_base);
+            return Err("Failed to bind isolated driver layout");
+        }
+        kinfo!(LogSubsys::Nem, "Loaded into isolated region @ 0x{:x} ({} KB, mode=basic)", slot_base, aligned_total / 1024);
     }
 
     // Apply relocations
@@ -239,11 +251,24 @@ pub fn load_nem_v3(data: &[u8]) -> Result<NemV3LoadResult, &'static str> {
             // AUDIT-003: a rejected relocation must not leak the slot/heap
             // allocation made for this image.
             if isolated {
-                isolation::free_driver_slot(0xFFFF_FFFE);
+                isolation::free_driver_slot_at(base as u64);
             } else {
                 unsafe { free_heap_fallback(base, total); }
             }
             return Err(e);
+        }
+    }
+
+    // Enforce W^X on isolated sections after relocations and before any
+    // driver code can execute.
+    if isolated {
+        let ok = isolation::set_rx_permissions(base as u64, text_size)
+            && isolation::set_ro_permissions(rodata_base as u64, rodata_size)
+            && isolation::set_rw_permissions(data_base as u64, data_size)
+            && isolation::set_rw_permissions(bss_base as u64, bss_size);
+        if !ok {
+            isolation::free_driver_slot_at(base as u64);
+            return Err("Failed to apply isolated driver page permissions");
         }
     }
 
@@ -255,7 +280,7 @@ pub fn load_nem_v3(data: &[u8]) -> Result<NemV3LoadResult, &'static str> {
 
     Ok(NemV3LoadResult {
         base,
-        total_size: total,
+        total_size: if isolated { aligned_total } else { total },
         text_base,
         rodata_base,
         data_base,
@@ -307,7 +332,9 @@ pub fn bind_isolated_driver(driver_id: u32, result: &NemV3LoadResult) {
 /// Unload a driver from the isolated region (or free heap memory).
 pub unsafe fn unload_nem_v3(result: &NemV3LoadResult) {
     if result.isolated {
-        isolation::free_driver_slot(result.driver_id);
+        // Always release by exact slot base: an unbound/failed load still has
+        // the placeholder driver id but its slot must be reclaimed.
+        isolation::free_driver_slot_at(result.base as u64);
     } else {
         free_heap_fallback(result.base, result.total_size);
     }
@@ -842,6 +869,29 @@ pub fn register_v3_loader_tests() {
 
     // Deterministic relocation matrix: every section/offset combination must
     // either load or be rejected without panicking (AUDIT-003 / #811).
+    test_case!("v3_load_unload_reclaims_slot_and_enforces_wx", {
+        use crate::nem::build_valid_nem_v3;
+        let code = [0xC3u8; 32];
+        let rodata = b"RD";
+        let data = [0x42u8; 8];
+        let raw = build_valid_nem_v3("WXTEST", &code, rodata, &data, 16, &[]);
+        let before = crate::drivers::isolation::iter_isolated_regions().len();
+        let r = load_nem_v3(&raw).expect("load");
+        test_true!(r.isolated);
+        test_eq!(crate::drivers::isolation::iter_isolated_regions().len(), before + 1);
+        let tx = crate::hal::walk_ptes_4k(r.text_base as u64).expect("text pte");
+        test_true!(!tx.flags().contains(x86_64::structures::paging::PageTableFlags::WRITABLE));
+        let rx = crate::hal::walk_ptes_4k(r.rodata_base as u64).expect("rodata pte");
+        test_true!(!rx.flags().contains(x86_64::structures::paging::PageTableFlags::WRITABLE));
+        let dx = crate::hal::walk_ptes_4k(r.data_base as u64).expect("data pte");
+        test_true!(dx.flags().contains(x86_64::structures::paging::PageTableFlags::WRITABLE));
+        let text_va = r.text_base as u64;
+        unsafe { unload_nem_v3(&r); }
+        test_eq!(crate::drivers::isolation::iter_isolated_regions().len(), before);
+        test_true!(crate::hal::walk_ptes_4k(text_va)
+            .map(|e| !e.flags().contains(x86_64::structures::paging::PageTableFlags::PRESENT)).unwrap_or(true));
+    });
+
     test_case!("v3_reloc_matrix_no_panic", {
         use crate::nem::{build_valid_nem_v3, NemReloc, R_NEM_64};
         let code = [0x90u8; 16];
