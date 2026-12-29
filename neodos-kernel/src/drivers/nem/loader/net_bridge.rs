@@ -100,6 +100,10 @@ pub(crate) fn poll_len_within(capacity: usize, reported: u32) -> Option<usize> {
     if len > 0 && len <= capacity { Some(len) } else { None }
 }
 
+fn check_net_cap() -> bool {
+    super::hst::check_cap(crate::drivers::nem::management::caps::CAP_MMIO)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hst_register_network_device(
     name: *const u8, name_len: u32,
@@ -113,6 +117,7 @@ pub unsafe extern "C" fn hst_register_network_device(
 ) -> i32 {
     let driver_id = crate::drivers::nem::driver::current_driver_id();
     if driver_id == 0 { return -1; }
+    if !check_net_cap() { return -1; }
     if !valid_callback_for_driver(send_fn as *const u8, driver_id)
         || !valid_callback_for_driver(poll_fn as *const u8, driver_id)
     {
@@ -184,6 +189,7 @@ pub unsafe extern "C" fn hst_register_network_device(
 
 #[no_mangle]
 pub unsafe extern "C" fn hst_unregister_network_device(nic_id: i32) -> i32 {
+    if !check_net_cap() { return -1; }
     if nic_id < 0 { return -1; }
     NEM_NIC_LINK_UP.store(false, Ordering::Release);
     let driver_id = crate::drivers::nem::driver::current_driver_id();
@@ -208,5 +214,6 @@ pub unsafe extern "C" fn hst_unregister_network_device(nic_id: i32) -> i32 {
 /// and cannot deadlock with `NIC_REGISTRY`.
 #[no_mangle]
 pub extern "C" fn hst_set_network_link_state(link_up: u32) {
+    if !check_net_cap() { return; }
     NEM_NIC_LINK_UP.store(link_up != 0, Ordering::Release);
 }

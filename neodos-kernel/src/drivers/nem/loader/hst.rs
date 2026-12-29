@@ -38,7 +38,7 @@ pub struct HalServiceTable {
 
 /// Check that the current driver has the required capability.
 /// Returns true if the capability is held or no driver context is set (kernel code).
-fn check_cap(required: u64) -> bool {
+pub(super) fn check_cap(required: u64) -> bool {
     let id = current_driver_id();
     if id == 0 {
         return true; // kernel context — always allowed
