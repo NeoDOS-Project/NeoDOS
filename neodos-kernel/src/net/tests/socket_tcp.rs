@@ -498,4 +498,44 @@ pub fn register() {
         let rp = crate::net::tcp::tcp_random_port();
         test_true!(rp >= 49152 && rp <= 65535);
     });
+
+    test_case!("tcp_new_syn_not_suppressed_by_closed_or_closewait_tuple", {
+        for state in [TcpState::Closed, TcpState::CloseWait] {
+            let listener = socket_alloc(SocketType::Tcp).unwrap();
+            let ltcp = tcp_alloc_connection().unwrap();
+            socket_set_tcp_conn(listener, ltcp);
+            let local = SocketAddrV4::new(Ipv4Addr::new([10, 0, 85, 2]), 48210);
+            test_true!(socket_bind(listener, local));
+            test_true!(socket_listen(listener));
+            let peer = SocketAddrV4::new(Ipv4Addr::new([10, 0, 85, 1]), 59210);
+            let old = socket_alloc(SocketType::Tcp).unwrap();
+            let old_tcp = tcp_alloc_connection().unwrap();
+            socket_set_tcp_conn(old, old_tcp);
+            {
+                let mut mgr = SOCKET_MANAGER.lock();
+                let s = mgr.get_socket_mut(old).unwrap();
+                s.direction = SocketDirection::Connected;
+                s.local = local;
+                s.remote = peer;
+                s.listener_id = Some(listener);
+            }
+            {
+                let mut tcp = TCP.lock();
+                let c = tcp.get_connection_mut(old_tcp).unwrap();
+                c.state = state;
+                c.local = local;
+                c.remote = peer;
+            }
+            let syn = crate::net::tcp::build_tcp_segment(
+                peer.ip.0, local.ip.0, peer.port, local.port,
+                777, 0, crate::net::tcp::TCP_FLAG_SYN, 65535, &[],
+            );
+            crate::net::socket::tcp_dispatch(peer.ip, local.ip, &syn);
+            let backlog = SOCKET_MANAGER.lock().get_socket(listener).unwrap().accept_backlog.clone();
+            test_true!(backlog.iter().any(|&sid| sid != old));
+            socket_free(listener);
+            socket_free(old);
+        }
+        super::super::loopback::loopback_pump();
+    });
 }

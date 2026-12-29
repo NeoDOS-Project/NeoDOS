@@ -71,7 +71,9 @@ impl SocketManager {
         for _ in 0..16384u32 {
             let port = self.next_ephemeral_port;
             self.next_ephemeral_port = if port == 65535 { 49152 } else { port + 1 };
-            if !self.sockets.iter().flatten().any(|s| s.local.port == port) {
+            if !self.sockets.iter().flatten().any(|s| s.local.port == port)
+                && !crate::net::tcp::tcp_port_in_use(port)
+            {
                 return port;
             }
         }
@@ -726,17 +728,30 @@ pub fn socket_accept_incoming(
                 continue;
             }
             let Some(tcp_id) = s.tcp_conn_id else { continue };
-            duplicate_seen = true;
             let mut tcp = crate::net::tcp::TCP.lock();
-            if let Some(c) = tcp.get_connection(tcp_id) {
-                if c.state == crate::net::types::TcpState::SynReceived {
+            let Some(c) = tcp.get_connection(tcp_id) else { continue };
+            match c.state {
+                crate::net::types::TcpState::SynReceived => {
+                    duplicate_seen = true;
                     duplicate_resend = Some((
                         c.local, c.remote, c.send_base, c.recv_seq,
                         s.nic_id.or(listener_nic),
                     ));
                 }
+                crate::net::types::TcpState::Established
+                | crate::net::types::TcpState::FinWait1
+                | crate::net::types::TcpState::FinWait2
+                | crate::net::types::TcpState::Closing
+                | crate::net::types::TcpState::LastAck => {
+                    duplicate_seen = true;
+                }
+                // Closed/CloseWait/SynSent entries must not swallow a fresh
+                // SYN from a peer reusing the same source port.
+                _ => {}
             }
-            break;
+            if duplicate_seen {
+                break;
+            }
         }
         if duplicate_seen {
             drop(mgr);
@@ -1278,7 +1293,7 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
     }
     let hit = {
         let mgr = SOCKET_MANAGER.lock();
-        let mut out: Option<(u8, Hit)> = None;
+        let mut out: Option<(u8, u8, Hit)> = None;
         for slot in mgr.sockets.iter() {
             let socket = match slot {
                 Some(s) if !s.destroyed => s,
@@ -1287,6 +1302,7 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
             if socket.socket_type != SocketType::Tcp {
                 continue;
             }
+            let mut priority = 1u8;
             let score = if is_pure_syn {
                 // Listener match: local port + local address (wildcard allowed).
                 if socket.direction != SocketDirection::Listening {
@@ -1316,12 +1332,19 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
                 }
             };
             if let Some(tcp_id) = socket.tcp_conn_id {
-                if out.as_ref().is_none_or(|(best, _)| score > *best) {
-                    out = Some((score, Hit { socket_id: socket.id, tcp_id }));
+                if !is_pure_syn {
+                    match crate::net::tcp::tcp_get_state(tcp_id) {
+                        Some(TcpState::Closed) => continue,
+                        Some(TcpState::Established) | Some(TcpState::SynReceived) => priority = 2,
+                        _ => {}
+                    }
+                }
+                if out.as_ref().is_none_or(|(best, best_p, _)| (score, priority) > (*best, *best_p)) {
+                    out = Some((score, priority, Hit { socket_id: socket.id, tcp_id }));
                 }
             }
         }
-        out.map(|(_, hit)| hit)
+        out.map(|(_, _, hit)| hit)
     };
     let Some(hit) = hit else {
         // Socket already destroyed: still deliver ACK/FIN/RST to its orphan

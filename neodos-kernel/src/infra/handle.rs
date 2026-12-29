@@ -391,6 +391,7 @@ impl HandleTable {
                 }
             }
         }
+        #[derive(Clone, Copy)]
         enum Plan { Reuse(u8, u8), GrowOne(u8), GrowTwo }
         let plan = match (first, second) {
             (Some(a), Some(b)) => Plan::Reuse(a, b),
@@ -404,6 +405,16 @@ impl HandleTable {
             }
             _ => return None,
         };
+        // Reserve Vec capacity fallibly BEFORE incrementing pipe/Ob refs so an
+        // OOM cannot leave reserved references behind or panic on push.
+        let additional = match plan {
+            Plan::Reuse(..) => 0,
+            Plan::GrowOne(_) => 1,
+            Plan::GrowTwo => 2,
+        };
+        if additional > 0 && self.entries.try_reserve(additional).is_err() {
+            return None;
+        }
         if !reserve() {
             return None;
         }
