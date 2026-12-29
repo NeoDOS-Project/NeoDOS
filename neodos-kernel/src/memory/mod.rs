@@ -263,7 +263,8 @@ const CRASH_DUMP_WINDOW: (u64, u64) = (0x0F00_0000, 0x1000_0000);
 
 #[inline]
 fn overlaps_window(start: u64, size: u64) -> bool {
-    let end = start.saturating_add(size);
+    let Some(end) = start.checked_add(size) else { return true; };
+    let start = start;
     let hits = |w: (u64, u64)| start < w.1 && w.0 < end;
     hits(USER_WINDOW)
         || hits(PROCESS_HEAP_WINDOW)
@@ -284,47 +285,142 @@ fn overlaps_window(start: u64, size: u64) -> bool {
 /// Subtract `[rs, re)` from `segments[..*count]`, splitting or dropping
 /// overlapping runs. Used for firmware-reserved and virtual-alias windows so
 /// neither the bitmap nor the buddy allocator can use those frames.
-const MAX_CLEAN_SEGMENTS: usize = 80; // 64 firmware runs + reserved/alias splits
+/// Maximum clean memory runs retained after merging/subtracting reserved,
+/// alias and heap windows. Beyond this we fail closed (halt) rather than
+/// silently dropping free memory or exposing a reserved range.
+const MAX_CLEAN_SEGMENTS: usize = 160;
 
-fn subtract_clean_range(segments: &mut [(u64, u64)], count: &mut usize, rs: u64, re: u64) {
-    // Output into a scratch array: splitting one segment into two would
-    // otherwise overwrite not-yet-read entries in the in-place buffer.
-    let mut out = [(0u64, 0u64); MAX_CLEAN_SEGMENTS];
-    let mut n = 0usize;
-    for k in 0..*count {
-        let (s, e) = segments[k];
-        let push = |out: &mut [(u64, u64); MAX_CLEAN_SEGMENTS], n: &mut usize, v: (u64, u64)| {
-            if *n < MAX_CLEAN_SEGMENTS {
-                out[*n] = v;
-                *n += 1;
-            }
-        };
-        if e <= rs || s >= re {
-            push(&mut out, &mut n, (s, e));
-        } else {
-            if s < rs {
-                push(&mut out, &mut n, (s, rs));
-            }
-            if e > re {
-                push(&mut out, &mut n, (re, e));
-            }
+#[inline]
+fn valid_page_range(start: u64, end: u64) -> bool {
+    start < end && start & (PAGE_SIZE - 1) == 0 && end & (PAGE_SIZE - 1) == 0
+}
+
+fn append_clean_segment(
+    segments: &mut [(u64, u64)],
+    count: &mut usize,
+    start: u64,
+    end: u64,
+) -> bool {
+    if !valid_page_range(start, end) {
+        return false;
+    }
+    if *count >= segments.len() {
+        return false;
+    }
+    segments[*count] = (start, end);
+    *count += 1;
+    true
+}
+
+/// Sort and merge overlapping/adjacent usable ranges so firmware descriptors
+/// cannot duplicate frames or exceed the clean-segment capacity.
+fn normalize_clean_segments(segments: &mut [(u64, u64)], count: &mut usize) {
+    let n = *count;
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 && segments[j - 1].0 > segments[j].0 {
+            segments.swap(j - 1, j);
+            j -= 1;
         }
     }
-    segments[..n].copy_from_slice(&out[..n]);
-    *count = n;
+    let mut out = 0usize;
+    for i in 0..n {
+        let (s, e) = segments[i];
+        if !valid_page_range(s, e) {
+            continue;
+        }
+        if out > 0 && s <= segments[out - 1].1 {
+            let prev_end = segments[out - 1].1;
+            segments[out - 1].1 = prev_end.max(e);
+        } else {
+            segments[out] = (s, e);
+            out += 1;
+        }
+    }
+    *count = out;
+}
+
+/// Subtract `[rs, re)` from `segments[..*count]`, shifting in place. Returns
+/// false (without mutating the list) on invalid range or capacity overflow, so
+/// callers can fail closed instead of exposing reserved frames.
+fn subtract_clean_range(
+    segments: &mut [(u64, u64)],
+    count: &mut usize,
+    rs: u64,
+    re: u64,
+) -> bool {
+    if rs >= re || !valid_page_range(rs, re) {
+        return false;
+    }
+    // Validate capacity for the worst-case single split first so failure
+    // leaves the segment list untouched.
+    let mut splits = 0usize;
+    for k in 0..*count {
+        let (s, e) = segments[k];
+        if e <= rs || s >= re {
+            continue;
+        }
+        if s < rs && e > re {
+            splits += 1;
+        }
+    }
+    if *count + splits > segments.len() {
+        return false;
+    }
+    let mut k = 0usize;
+    while k < *count {
+        let (s, e) = segments[k];
+        if s >= e {
+            segments.copy_within(k + 1..*count, k);
+            *count -= 1;
+            continue;
+        }
+        if e <= rs || s >= re {
+            k += 1;
+            continue;
+        }
+        if s < rs && e > re {
+            // Split: shift the tail right by one and write both pieces.
+            let n = *count;
+            segments.copy_within(k..n, k + 1);
+            segments[k] = (s, rs);
+            segments[k + 1] = (re, e);
+            *count += 1;
+            k += 2;
+        } else if s < rs {
+            segments[k] = (s, rs);
+            k += 1;
+        } else if e > re {
+            segments[k] = (re, e);
+            k += 1;
+        } else {
+            segments.copy_within(k + 1..*count, k);
+            *count -= 1;
+        }
+    }
+    true
 }
 
 fn place_bitmap(segments: &mut [(u64, u64)], count: usize, pages: usize, avoid: (u64, u64)) -> u64 {
     let bytes = pages as u64 * PAGE_SIZE;
     if bytes == 0 { return 0; }
-    let overlaps_avoid = |candidate: u64| candidate < avoid.1 && avoid.0 < candidate + bytes;
+    let overlaps_avoid = |candidate: u64| {
+        candidate
+            .checked_add(bytes)
+            .is_some_and(|end| candidate < avoid.1 && avoid.0 < end)
+    };
 
-    // Highest first: keeps low memory contiguous and avoids the user window.
+    // Highest first: keeps low memory contiguous and avoids reserved windows.
     for seg in segments[..count].iter_mut().rev() {
         let (s, e) = *seg;
-        if e - s < bytes { continue; }
+        if e <= s || e.checked_sub(s).is_none_or(|len| len < bytes) { continue; }
         let candidate = e - bytes;
-        if candidate < BITMAP_MIN_PHYS || overlaps_window(candidate, bytes) || overlaps_avoid(candidate) { continue; }
+        if candidate < BITMAP_MIN_PHYS
+            || overlaps_window(candidate, bytes)
+            || overlaps_avoid(candidate)
+        {
+            continue;
+        }
         if !unsafe { range_writable(candidate, bytes) } { continue; }
         *seg = (s, candidate);
         return candidate;
@@ -332,11 +428,17 @@ fn place_bitmap(segments: &mut [(u64, u64)], count: usize, pages: usize, avoid: 
     // Fallback: first writable segment that fits, taken from its start.
     for seg in segments[..count].iter_mut() {
         let (s, e) = *seg;
-        if e - s < bytes { continue; }
+        if e <= s || e.checked_sub(s).is_none_or(|len| len < bytes) { continue; }
         let candidate = s;
-        if candidate < BITMAP_MIN_PHYS || overlaps_window(candidate, bytes) || overlaps_avoid(candidate) { continue; }
+        if candidate < BITMAP_MIN_PHYS
+            || overlaps_window(candidate, bytes)
+            || overlaps_avoid(candidate)
+        {
+            continue;
+        }
+        let Some(next) = candidate.checked_add(bytes) else { continue; };
         if !unsafe { range_writable(candidate, bytes) } { continue; }
-        *seg = (candidate + bytes, e);
+        *seg = (next, e);
         return candidate;
     }
     0
@@ -408,8 +510,10 @@ pub fn init(boot_info: &crate::BootInfo) {
     let mut usable_max = 0u64;
     let mut total_frames = 0u64;
     let mut usable_frames = 0u64;
-    let mut free_regions: [Option<(u64, u64)>; 64] = [None; 64];
-    let mut free_count = 0usize;
+    let mut clean_segments: [(u64, u64); MAX_CLEAN_SEGMENTS] =
+        [(0u64, 0u64); MAX_CLEAN_SEGMENTS];
+    let mut clean_count = 0usize;
+    let mut clean_overflow = false;
 
     let (Ok(mmap_addr), Ok(mmap_size), Ok(desc_size)) = (
         usize::try_from(boot_info.memory_map_addr),
@@ -440,12 +544,23 @@ pub fn init(boot_info: &crate::BootInfo) {
         let desc_ptr = unsafe { mmap_bytes.as_ptr().add(off) as *const MemoryDescriptorV1 };
         let desc = unsafe { core::ptr::read_unaligned(desc_ptr) };
 
+        if desc.page_count == 0 {
+            continue;
+        }
+        let Some(span) = desc.page_count.checked_mul(PAGE_SIZE) else {
+            continue;
+        };
         let start = desc.phys_start;
-        let end = desc.phys_start.saturating_add(desc.page_count.saturating_mul(PAGE_SIZE));
+        let Some(end) = start.checked_add(span) else {
+            continue;
+        };
+        if !valid_page_range(start, end) {
+            continue;
+        }
         phys_max = phys_max.max(end);
 
-        let total_for_this = (end - start).div_ceil(PAGE_SIZE);
-        total_frames += total_for_this;
+        let total_for_this = (end - start) / PAGE_SIZE;
+        total_frames = total_frames.saturating_add(total_for_this);
 
         // Authoritative RAM set for panic/diagnostic validation: include all
         // firmware RAM types (loader/boot/runtime/conventional/ACPI), exclude
@@ -460,18 +575,20 @@ pub fn init(boot_info: &crate::BootInfo) {
             record_ram_region(start, end);
         }
         if matches!(desc.ty, MEM_CONVENTIONAL | MEM_BOOT_SERVICES_CODE | MEM_BOOT_SERVICES_DATA) {
-            usable_frames += total_for_this;
-            if free_count < 64 {
-                usable_max = usable_max.max(end);
-                free_regions[free_count] = Some((start, end));
-                free_count += 1;
-            } else {
-                // Region array full: still account for the address space so
-                // the bitmap covers every frame the allocator may see.
-                usable_max = usable_max.max(end);
+            usable_frames = usable_frames.saturating_add(total_for_this);
+            usable_max = usable_max.max(end);
+            if !append_clean_segment(&mut clean_segments, &mut clean_count, start, end) {
+                clean_overflow = true;
             }
         }
     }
+    if clean_overflow {
+        kwarn!(LogSubsys::Memory,
+            "Firmware memory map exceeds {} usable regions; refusing to drop memory silently",
+            MAX_CLEAN_SEGMENTS);
+        panic!("memory: firmware memory map exceeds clean-segment capacity");
+    }
+    normalize_clean_segments(&mut clean_segments, &mut clean_count);
 
     let fb_reserved = if boot_info.fb_info.is_valid() {
         let base = boot_info.fb_info.base_address;
@@ -488,32 +605,43 @@ pub fn init(boot_info: &crate::BootInfo) {
         fb_reserved,
     ];
 
-    let mut clean_segments: [(u64, u64); MAX_CLEAN_SEGMENTS] = [(0, 0); MAX_CLEAN_SEGMENTS];
-    let mut clean_count = 0usize;
-    for &region in free_regions.iter().take(free_count) {
-        if let Some((start, end)) = region {
-            clean_segments[clean_count] = (start, end);
-            clean_count += 1;
+    let mut ranges_to_subtract: [(u64, u64); 10] = [(0, 0); 10];
+    ranges_to_subtract[0] = reserved[0];
+    ranges_to_subtract[1] = reserved[1];
+    ranges_to_subtract[2] = reserved[2];
+    ranges_to_subtract[3] = USER_WINDOW;
+    ranges_to_subtract[4] = (
+        crate::memory::allocator::HEAP_START,
+        crate::memory::allocator::HEAP_START + crate::memory::allocator::HEAP_SIZE,
+    );
+    ranges_to_subtract[5] = PROCESS_HEAP_WINDOW;
+    ranges_to_subtract[6] = MMAP_WINDOW;
+    ranges_to_subtract[7] = NXL_WINDOW;
+    ranges_to_subtract[8] = DRIVER_ISO_WINDOW;
+    ranges_to_subtract[9] = CRASH_DUMP_WINDOW;
+    for &(raw_s, raw_e) in &ranges_to_subtract {
+        if raw_s >= raw_e {
+            continue;
         }
-    }
-    for &(rs, re) in reserved {
-        subtract_clean_range(&mut clean_segments, &mut clean_count, rs, re);
-    }
-    // Fixed virtual windows/heap/crash-dump ranges are owned by other
-    // subsystems (or remapped) and must not host the bitmap or buddy frames.
-    for &(rs, re) in &[
-        USER_WINDOW,
-        (
-            crate::memory::allocator::HEAP_START,
-            crate::memory::allocator::HEAP_START + crate::memory::allocator::HEAP_SIZE,
-        ),
-        PROCESS_HEAP_WINDOW,
-        MMAP_WINDOW,
-        NXL_WINDOW,
-        DRIVER_ISO_WINDOW,
-        CRASH_DUMP_WINDOW,
-    ] {
-        subtract_clean_range(&mut clean_segments, &mut clean_count, rs, re);
+        // Expand reserved regions to whole pages so no partially covered
+        // frame is ever handed to the allocator.
+        let rs = raw_s & !(PAGE_SIZE - 1);
+        let re = match raw_e.checked_add(PAGE_SIZE - 1) {
+            Some(v) => v & !(PAGE_SIZE - 1),
+            None => {
+                kwarn!(LogSubsys::Memory,
+                    "Reserved range end overflow 0x{:x}..0x{:x}; failing closed", raw_s, raw_e);
+                panic!("memory: reserved range overflow");
+            }
+        };
+        if re <= rs {
+            continue;
+        }
+        if !subtract_clean_range(&mut clean_segments, &mut clean_count, rs, re) {
+            kwarn!(LogSubsys::Memory,
+                "Invalid/overflowing reserved range 0x{:x}..0x{:x}; failing closed", rs, re);
+            panic!("memory: cannot subtract reserved/alias range from clean map");
+        }
     }
 
     // ── Allocate dynamic bitmap for buddy allocator ──
@@ -999,10 +1127,43 @@ pub fn register_stress_tests() {
         let mut seg = [(0u64, 0u64); MAX_CLEAN_SEGMENTS];
         seg[0] = (USER_WINDOW.0, CRASH_DUMP_WINDOW.1);
         let mut count = 1usize;
-        subtract_clean_range(&mut seg, &mut count, USER_WINDOW.0, USER_WINDOW.1);
-        subtract_clean_range(&mut seg, &mut count, CRASH_DUMP_WINDOW.0, CRASH_DUMP_WINDOW.1);
+        test_true!(subtract_clean_range(&mut seg, &mut count, USER_WINDOW.0, USER_WINDOW.1));
+        test_true!(subtract_clean_range(&mut seg, &mut count, CRASH_DUMP_WINDOW.0, CRASH_DUMP_WINDOW.1));
         test_eq!(count, 1);
         test_eq!(seg[0], (USER_WINDOW.1, CRASH_DUMP_WINDOW.0));
+    });
+
+    test_case!("memory_clean_segments_fragmented_and_capacity", {
+        // 64 disjoint usable runs are retained and an interior split adds one;
+        // invalid/empty ranges fail closed without mutating the list.
+        let mut seg = [(0u64, 0u64); MAX_CLEAN_SEGMENTS];
+        let mut count = 0usize;
+        for i in 0..65u64 {
+            let s = 0x0010_0000 + i * 0x20_0000;
+            test_true!(append_clean_segment(&mut seg, &mut count, s, s + 0x10_0000));
+        }
+        test_eq!(count, 65);
+        test_eq!(subtract_clean_range(&mut seg, &mut count, 0x0020_0000, 0x0020_0000), false);
+        test_eq!(subtract_clean_range(&mut seg, &mut count, 0x0030_0000, 0x0020_0000), false);
+        test_eq!(count, 65);
+        test_true!(subtract_clean_range(&mut seg, &mut count, 0x0018_0000, 0x001C_0000));
+        test_eq!(count, 66);
+        // Overlapping descriptors are merged, not double-counted.
+        let mut overlap = [(0x100000u64, 0x300000u64), (0x200000, 0x400000)];
+        let mut oc = 2usize;
+        normalize_clean_segments(&mut overlap, &mut oc);
+        test_eq!(oc, 1);
+        test_eq!(overlap[0], (0x100000, 0x400000));
+        // Capacity exhaustion fails closed without mutating the array.
+        let mut full = [(0x100000u64, 0x200000u64); MAX_CLEAN_SEGMENTS];
+        let mut fc = MAX_CLEAN_SEGMENTS;
+        let before = full[0];
+        test_eq!(subtract_clean_range(&mut full, &mut fc, 0x150000, 0x160000), false);
+        test_eq!(fc, MAX_CLEAN_SEGMENTS);
+        test_eq!(full[0], before);
+        // Misaligned/empty descriptors are rejected.
+        test_eq!(append_clean_segment(&mut seg, &mut count, 0x1001, 0x2000), false);
+        test_eq!(append_clean_segment(&mut seg, &mut count, 0x2000, 0x2000), false);
     });
 
     // Regression for #939: the mmap window is identity-mapped with
