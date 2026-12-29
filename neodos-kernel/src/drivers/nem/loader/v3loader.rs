@@ -188,13 +188,13 @@ pub fn load_nem_v3(data: &[u8]) -> Result<NemV3LoadResult, &'static str> {
         .checked_add(align_up(bss_size as usize))
         .ok_or("Aligned section sizes overflow")?;
 
-    // Try to allocate from isolated region first, with enough pages for the
-    // aligned isolated layout.
-    let isolated_alloc = if aligned_total <= isolation::MAX_DRIVER_SIZE as usize {
-        alloc_driver_memory(aligned_total)
-    } else {
-        None
-    };
+    // A page-aligned W^X layout must fit inside one isolated slot. Refusing
+    // oversized aligned layouts is safer than silently dropping isolation and
+    // falling back to executable/executable-capable heap memory.
+    if aligned_total > isolation::MAX_DRIVER_SIZE as usize {
+        return Err("Aligned driver layout exceeds isolated slot size");
+    }
+    let isolated_alloc = alloc_driver_memory(aligned_total);
     let (base, isolated) = match isolated_alloc {
         Some(ptr) => (ptr, true),
         None => {
@@ -875,6 +875,18 @@ pub fn register_v3_loader_tests() {
 
     // Deterministic relocation matrix: every section/offset combination must
     // either load or be rejected without panicking (AUDIT-003 / #811).
+    test_case!("v3_reject_aligned_layout_exceeding_slot", {
+        use crate::nem::build_valid_nem_v3;
+        let code = alloc::vec![0x90u8; 0x7FF00];
+        let rodata = [1u8; 1];
+        let data = [2u8; 1];
+        let bss = 0x800FEu32;
+        let raw = build_valid_nem_v3("ALIGNBIG", &code, &rodata, &data, bss, &[]);
+        let before = crate::drivers::isolation::iter_isolated_regions().len();
+        test_true!(load_nem_v3(&raw).is_err());
+        test_eq!(crate::drivers::isolation::iter_isolated_regions().len(), before);
+    });
+
     test_case!("v3_load_unload_reclaims_slot_and_enforces_wx", {
         use crate::nem::build_valid_nem_v3;
         let code = [0xC3u8; 32];
