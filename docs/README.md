@@ -1,6 +1,6 @@
 # NeoDOS Documentation
 
-> **Version:** v0.57 | **Tests:** 1.423 (kernel) | **ABI:** v8
+> **Version:** v0.58 | **Tests:** 1.600 (kernel) | **ABI:** v8
 
 ## Architecture
 

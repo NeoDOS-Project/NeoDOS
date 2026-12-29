@@ -2,7 +2,32 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
-## Unreleased
+## v0.58.0 — 2026-12-29
+
+Release de estabilidad: consolidación de correcciones de scheduler, memoria,
+IPC, red/TCP, aislamiento NEM, sesiones y userland. Sin cambios incompatibles
+de ABI (syscalls v8, NEM ABI sin cambios).
+
+### Final correctness campaign
+
+- **TCP/socket hardening**: full 4-tuple demux, listener backlog dedup/reaping,
+  validated RST handling (atomic validation+close), CSPRNG ISN/ephemeral ports
+  with fail-closed TCP entropy (UDP bind fallback), bounded zero-window probes,
+  FinWait payload acceptance, simultaneous-close `TIME_WAIT` linger and orphan
+  ACK retries, and EOF/`EAGAIN`/`EIO` distinction for `SocketRecv`.
+- **NEM/NIC lifecycle**: isolated driver W^X/TLB lifecycle hardening, callback
+  preemption pinning, per-CPU driver context, callback-safe NIC metadata and
+  unregister barriers, plus exclusive unload claim and quarantined-slot error
+  reporting.
+- **Scheduler/objects**: wakeup/abort delivery for deferred and overflow paths,
+  generation-safe session revocation, exact Ob wait targets, pipe handle
+  transactions and CPU-local wake fixes.
+- **Memory/boot**: clean-segment merge-before-capacity, high-RAM identity map
+  and bitmap placement bounds, direct-map limits and NEM isolation window
+  reservation.
+- **Tests/docs**: kernel regression coverage for slot reuse, simultaneous
+  close, half-close data delivery, FIFO/TCP orphan lifecycles, SEH fail-closed
+  contract and readiness-e2e cleanup; documentation synchronized.
 
 ### Stabilization / security
 
