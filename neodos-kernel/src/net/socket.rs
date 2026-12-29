@@ -30,6 +30,9 @@ pub struct Socket {
     /// Set atomically when destruction begins; hides the socket from new
     /// operations/dispatch while TCP close runs outside SOCKET_MANAGER.
     pub destroyed: bool,
+    /// Serializes TCP connect attempts on this socket while SOCKET_MANAGER is
+    /// released around port reservation/SYN transmission.
+    connect_in_progress: bool,
 }
 
 pub struct SocketManager {
@@ -55,18 +58,17 @@ impl SocketManager {
         SocketManager {
             sockets: Vec::new(),
             next_id: 1,
-            next_ephemeral_port: 49152,
+            next_ephemeral_port: 0,
         }
     }
 
     /// Allocate an ephemeral port in the IANA dynamic range 49152–65535.
     pub fn allocate_ephemeral_port(&mut self) -> u16 {
+        if self.next_ephemeral_port < 49152 {
+            self.next_ephemeral_port = crate::net::tcp::tcp_random_port();
+        }
         let port = self.next_ephemeral_port;
-        self.next_ephemeral_port = if self.next_ephemeral_port == 65535 {
-            49152
-        } else {
-            self.next_ephemeral_port.wrapping_add(1)
-        };
+        self.next_ephemeral_port = if port == 65535 { 49152 } else { port + 1 };
         port
     }
 
@@ -88,6 +90,7 @@ impl SocketManager {
             accept_backlog: Vec::new(),
             listener_id: None,
             destroyed: false,
+            connect_in_progress: false,
         };
         for idx in 0..self.sockets.len() {
             if self.sockets[idx].is_none() {
@@ -420,25 +423,23 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
             // TCP socket without a connection object cannot handshake.
             return false;
         };
-        // Refuse connect on an already-active/established TCB before touching
-        // the socket fields, so a failed call never leaves it Connecting with
-        // a mismatched remote tuple.
-        if crate::net::tcp::tcp_get_state(tcp_id)
-            != Some(crate::net::types::TcpState::Closed)
+        // Refuse connect on an already-active/established TCB or a concurrent
+        // connect claim before touching the socket fields.
+        if socket.connect_in_progress
+            || crate::net::tcp::tcp_get_state(tcp_id)
+                != Some(crate::net::types::TcpState::Closed)
         {
             return false;
         }
+        socket.connect_in_progress = true;
         socket.remote = remote;
         socket.direction = SocketDirection::Connecting;
         (old_remote, old_local, old_direction, tcp_id)
     };
-    // Roll back only if this call still owns the Connecting attempt; a
-    // concurrent connect() on a duplicated handle may have already succeeded.
+    // Release this call's connect claim and roll back the fields it owned.
     let rollback_connect = |local_to_restore: Option<SocketAddrV4>| {
-        if crate::net::tcp::tcp_get_state(tcp_id) != Some(crate::net::types::TcpState::Closed) {
-            return;
-        }
         if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
+            s.connect_in_progress = false;
             if s.direction == SocketDirection::Connecting && s.remote == remote {
                 s.direction = old_direction;
                 s.remote = old_remote;
@@ -465,14 +466,16 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
         return false;
     }
     // tcp_connect may resolve the local source address; publish the final
-    // local tuple so incoming SYN-ACK/data always matches.
-    if let Some(local) = crate::net::tcp::tcp_local_addr(tcp_id) {
-        if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
-            // Never clobber a concurrent connect's tuple/local address.
-            if s.remote == remote {
+    // local tuple so incoming SYN-ACK/data always matches, then release the
+    // connect claim.
+    let final_local = crate::net::tcp::tcp_local_addr(tcp_id);
+    if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
+        if s.remote == remote {
+            if let Some(local) = final_local {
                 s.local = local;
             }
         }
+        s.connect_in_progress = false;
     }
     true
 }
@@ -676,7 +679,7 @@ pub fn socket_accept_incoming(
     peer_port: u16,
     their_seq: u32,
 ) -> bool {
-    const SRV_ISS: u32 = 2000;
+    let srv_iss = crate::net::tcp::tcp_random_u32();
     let local = SocketAddrV4::new(our_ip, our_port);
     let remote = SocketAddrV4::new(peer_ip, peer_port);
 
@@ -764,8 +767,8 @@ pub fn socket_accept_incoming(
             c.local = local;
             c.remote = remote;
             c.recv_seq = their_seq.wrapping_add(1);
-            c.send_base = SRV_ISS;
-            c.send_seq = SRV_ISS.wrapping_add(1);
+            c.send_base = srv_iss;
+            c.send_seq = srv_iss.wrapping_add(1);
             c.retries = 0;
             c.last_tx_tsc = crate::net::tcp::tcp_now_tsc();
         }
@@ -784,14 +787,14 @@ pub fn socket_accept_incoming(
     };
     let (new_id, nic) = result;
     let _ = crate::net::tcp::send_synack_segment(
-        local, remote, SRV_ISS, their_seq.wrapping_add(1), nic,
+        local, remote, srv_iss, their_seq.wrapping_add(1), nic,
     );
     // The listener/child may have been destroyed while SYN-ACK was on the
     // wire. Reset the peer if the child is gone so the half-open connection
     // does not linger until timeout.
     if SOCKET_MANAGER.lock().get_socket(new_id).is_none() {
         crate::net::tcp::tcp_send_reset(
-            local, remote, SRV_ISS.wrapping_add(1),
+            local, remote, srv_iss.wrapping_add(1),
             their_seq.wrapping_add(1), nic,
         );
         return false;
