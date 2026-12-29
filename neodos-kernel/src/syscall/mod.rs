@@ -19,6 +19,7 @@ pub mod usermode;
 pub mod permission;
 mod handlers;
 mod ob;
+pub(crate) use ob::create::session::SESSION_OPS as TEST_SESSION_OPS;
 pub(crate) use ob::set::fs::revalidate_path;
 pub(crate) use ob::destroy::register_destroy_tests;
 mod cm;
@@ -363,7 +364,9 @@ pub(crate) fn normalize_dos_path(path: &str) -> String {
     result
 }
 
-pub(crate) fn copy_handle_entry_for_child(entry: &crate::handle::HandleEntry) -> crate::handle::HandleEntry {
+pub(crate) fn copy_handle_entry_for_child(
+    entry: &crate::handle::HandleEntry,
+) -> Option<crate::handle::HandleEntry> {
     // The child owns its own reference: closing the parent's fd must not
     // destroy the pipe/file still in use by the child (#815).
     entry.duplicate()

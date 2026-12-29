@@ -165,10 +165,13 @@ busy-wait. libneodos exposes it as `sys_sleep_ex()` (yield) and
 
 #### 4 — `sys_set_exception_handler`
 
-Sets SEH handler for current thread. `handler_fn=0` clears chain.
+Sets SEH handler for current thread. User-mode SEH callbacks are **not
+supported** in the current ABI: `handler_fn=0` clears the TEB chain, while
+non-zero handlers are rejected with `EINVAL` (#984). The kernel never invokes a
+user pointer from Ring 0 and user exceptions terminate the faulting process.
 
 - **Args**: `RBX`=handler_fn.
-- **Returns**: 0 success, -1 TEB not ready.
+- **Returns**: 0 on clear, `EINVAL` for a non-zero handler, -1 if TEB not ready.
 
 ### Memory (RAX 10-12)
 

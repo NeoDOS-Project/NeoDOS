@@ -12,7 +12,7 @@ use crate::syscall::{err_to_u64, SyscallError};
 use crate::scheduler;
 
 /// Cleanup hook: `ob_destroy`/final close removes the session from the table.
-struct SessionObOps;
+pub(crate) struct SessionObOps;
 
 impl crate::object::ObOperations for SessionObOps {
     fn on_destroy(&self, id: crate::object::ObId, _native_id: u64) {
@@ -22,7 +22,7 @@ impl crate::object::ObOperations for SessionObOps {
     }
 }
 
-static SESSION_OPS: SessionObOps = SessionObOps;
+pub(crate) static SESSION_OPS: SessionObOps = SessionObOps;
 
 pub(super) fn handles(obj_type: crate::object::ObType) -> bool {
     obj_type == crate::object::ObType::Session

@@ -19,6 +19,121 @@ pub use enum_mod::ob_enum_directory;
 
 // NEODOS-06 (#636): Ob dispatch — handlers consult the object's `ObOperations`
 // first; `None` means "not handled by Ob, use the legacy path".
+
+/// Determine whether a blocked wait on `magic` refers to a dispatcher object
+/// that no longer exists (or whose wait side was closed) and therefore must
+/// be aborted with the returned staged error result. Callable with
+/// `SCHEDULER` held (lock order: SCHEDULER -> object manager locks); the
+/// socket probe is lock-free and the Event registry takes a short lock.
+/// Returns `None` for live objects and for wait classes not owned here.
+static SOCKET_LIVENESS_HOOK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Register the lock-free socket-id liveness probe (called by net init) so
+/// deferred wake overflow reconciliation can detect destroyed sockets without
+/// depending on net internals from the object layer.
+pub fn register_socket_liveness_hook(probe: fn(u32) -> bool) {
+    SOCKET_LIVENESS_HOOK.store(probe as usize, core::sync::atomic::Ordering::Release);
+}
+
+fn socket_public_alive(socket_id: u32) -> bool {
+    let raw = SOCKET_LIVENESS_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        return true; // net not initialized; no socket wait can exist yet
+    }
+    let probe: fn(u32) -> bool = unsafe { core::mem::transmute(raw) };
+    probe(socket_id)
+}
+
+/// Liveness registry for Event wait objects, keyed by event_type.
+/// `WaitReason::Event` only carries the type (ABI-frozen), so destroying the
+/// last live Event object of a type aborts waiters blocked on that magic.
+/// Creation/destruction and the scheduler-held liveness probe use a short
+/// IfMutex + Vec (never held while taking SCHEDULER), tracking arbitrary
+/// numbers of distinct event types exactly.
+static EVENT_LIVE: crate::hal::x64::irql::IfMutex<alloc::vec::Vec<(u32, u32)>> =
+    crate::hal::x64::irql::IfMutex::new(alloc::vec::Vec::new());
+pub(crate) fn event_object_registered(event_type: u32) {
+    let mut live = EVENT_LIVE.lock();
+    if let Some(entry) = live.iter_mut().find(|e| e.0 == event_type) {
+        entry.1 = entry.1.saturating_add(1);
+    } else {
+        live.push((event_type, 1));
+    }
+}
+
+/// Returns true when the last live Event object of this type was destroyed.
+pub(crate) fn event_object_unregistered(event_type: u32) -> bool {
+    let mut live = EVENT_LIVE.lock();
+    let Some(pos) = live.iter().position(|e| e.0 == event_type) else {
+        return false;
+    };
+    if live[pos].1 <= 1 {
+        live.swap_remove(pos);
+        true
+    } else {
+        live[pos].1 -= 1;
+        false
+    }
+}
+
+fn event_type_alive(event_type: u32) -> bool {
+    // Short critical section; EVENT_LIVE is never held while acquiring the
+    // scheduler lock, so taking it here obeys SCHEDULER -> object order and
+    // avoids a conservative false-alive result during destroy/reconcile races.
+    let live = EVENT_LIVE.lock();
+    if live.iter().any(|e| e.0 == event_type && e.1 > 0) {
+        return true;
+    }
+    // Direct kernel waits on EVENT_NET_CONFIG_CHANGED are event-type waits,
+    // not bound to an Event Ob; object-bound waits use per-Ob abort tracking.
+    event_type == crate::eventbus::EVENT_NET_CONFIG_CHANGED
+}
+
+pub fn wait_target_abort_result(magic: u64) -> Option<u64> {
+    use crate::kwait::{WaitReason, WAIT_ABORT_RESULT_BAD_HANDLE, WAIT_ABORT_RESULT_NOT_FOUND};
+    match WaitReason::decode_magic(magic)? {
+        WaitReason::PipeRead { pipe_id } => {
+            crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, false)
+        }
+        WaitReason::PipeWrite { pipe_id } => {
+            crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, true)
+        }
+        WaitReason::Timer { timer_id } => {
+            if crate::object::timer::timer_exists_public(timer_id) {
+                None
+            } else {
+                Some(WAIT_ABORT_RESULT_NOT_FOUND)
+            }
+        }
+        WaitReason::Semaphore { sem_id } => {
+            if crate::object::semaphore::semaphore_exists_public(sem_id) {
+                None
+            } else {
+                Some(WAIT_ABORT_RESULT_NOT_FOUND)
+            }
+        }
+        WaitReason::SocketRead { socket_id }
+        | WaitReason::SocketConnect { socket_id }
+        | WaitReason::SocketAccept { socket_id }
+        | WaitReason::SocketWrite { socket_id } => {
+            if socket_public_alive(socket_id) {
+                None
+            } else {
+                Some(WAIT_ABORT_RESULT_BAD_HANDLE)
+            }
+        }
+        WaitReason::Event { event_type } => {
+            if event_type_alive(event_type) {
+                None
+            } else {
+                Some(WAIT_ABORT_RESULT_NOT_FOUND)
+            }
+        }
+        _ => None,
+    }
+}
+
 pub fn ob_dispatch_read(object_id: ObId, offset: u64, buf: &mut [u8]) -> Option<usize> {
     let obj = ob_lookup(object_id)?;
     obj.ops?.read(object_id, obj.native_id, offset, buf)

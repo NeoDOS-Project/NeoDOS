@@ -33,6 +33,7 @@ pub extern "C" fn syscall_apply_wait_result(frame_rsp: u64) {
         return;
     }
     let k = unsafe { &*k };
+    k.wait_wake_magic.store(0, Ordering::Release);
     if k.timed_out.load(Ordering::Acquire) {
         k.timed_out.store(false, Ordering::Release);
         let value = k.wait_timeout_result.load(Ordering::Acquire);

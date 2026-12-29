@@ -12,8 +12,9 @@ pub type ExceptionHandler = extern "C" fn(u32, u64, u64) -> u32;
 
 /// Register an SEH handler for the current thread (RAX=4).
 ///
-/// `handler` is an optional callback (None to clear).
-/// Returns 0 on success, -1 on error.
+/// `handler` is an optional callback (`None` clears the TEB chain). Non-zero
+/// registration is currently rejected with `EINVAL` until handlers can be
+/// entered at CPL3 (#984); the wrapper maps any failure to -1.
 pub fn sys_set_exception_handler(handler: Option<ExceptionHandler>) -> i64 {
     let fn_addr = match handler {
         Some(f) => f as u64,

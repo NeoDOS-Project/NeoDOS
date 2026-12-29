@@ -784,12 +784,18 @@ pub unsafe fn this_cpu_set_need_resched(val: bool) {
 /// Get the current CPU's IRQL level.
 #[inline(always)]
 pub unsafe fn this_cpu_irql() -> u8 {
+    if crate::hal::safe::GsBase::read() == 0 {
+        return 0; // early boot before GS/KPRCB programming
+    }
     gs_read_u8(OFFSET_CURRENT_IRQL)
 }
 
 /// Set the current CPU's IRQL level.
 #[inline(always)]
 pub unsafe fn this_cpu_set_irql(level: u8) {
+    if crate::hal::safe::GsBase::read() == 0 {
+        return; // early boot before GS/KPRCB programming
+    }
     gs_write_u8(OFFSET_CURRENT_IRQL, level);
 }
 

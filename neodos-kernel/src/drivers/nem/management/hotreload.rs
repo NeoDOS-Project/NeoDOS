@@ -26,9 +26,6 @@ use crate::log::LogSubsys;
 /// Maximum ticks to wait for a driver ACK before force-unloading.
 pub const UNLOAD_DRAIN_TIMEOUT_TICKS: u64 = 100;
 
-/// Number of hot reload tracking entries.
-const MAX_HOTRELOAD_ENTRIES: usize = 16;
-
 // ── Resource types ──
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,23 +97,19 @@ impl ResourceRegistry {
 
 pub struct HotReloadRegistry {
     entries: Vec<HotReloadEntry>,
-    dropped: u64,
 }
 
 impl HotReloadRegistry {
     pub const fn new() -> Self {
-        HotReloadRegistry { entries: Vec::new(), dropped: 0 }
+        HotReloadRegistry { entries: Vec::new() }
     }
 
-    /// Register a load result. Returns false (and counts the drop) when the
-    /// registry is full.
+    /// Register (or replace) a load result. The registry is unbounded in
+    /// practice (drivers are bounded by DriverRuntime::MAX_DRIVERS) so unload
+    /// metadata is never dropped for a live driver.
     pub fn register(&mut self, driver_id: DriverId, result: &NemV3LoadResult) -> bool {
         // Remove old entry for same driver_id (if reloading)
         self.entries.retain(|e| e.driver_id != driver_id);
-        if self.entries.len() >= MAX_HOTRELOAD_ENTRIES {
-            self.dropped += 1;
-            return false;
-        }
         self.entries.push(HotReloadEntry {
             driver_id,
             entry_fini: result.entry_fini,
@@ -130,11 +123,6 @@ impl HotReloadRegistry {
         true
     }
 
-    /// Number of load results rejected because the registry was full.
-    pub fn dropped(&self) -> u64 {
-        self.dropped
-    }
-
     pub fn unregister(&mut self, driver_id: DriverId) {
         self.entries.retain(|e| e.driver_id != driver_id);
     }
@@ -143,12 +131,6 @@ impl HotReloadRegistry {
         self.entries.iter().find(|e| e.driver_id == driver_id)
     }
 
-    pub fn get_by_name(&self, name: &str) -> Option<&HotReloadEntry> {
-        self.entries.iter().find(|e| {
-            let ename = core::str::from_utf8(&e.name).unwrap_or("");
-            ename.eq_ignore_ascii_case(name)
-        })
-    }
 }
 
 // ── Global singletons ──
@@ -165,7 +147,12 @@ static UNLOAD_ACK_DRIVER: AtomicU32 = AtomicU32::new(0);
 // ── Internal: event handler for DRIVER_UNLOAD_ACK ──
 
 fn handle_unload_ack(event: &Event) {
-    if event.event_type == EVENT_DRIVER_UNLOAD_ACK {
+    if event.event_type != EVENT_DRIVER_UNLOAD_ACK {
+        return;
+    }
+    let expected = UNLOAD_ACK_DRIVER.load(Ordering::SeqCst);
+    // Ignore stale/unrelated ACKs when the event carries a driver id.
+    if expected == 0 || event.data0 == 0 || event.data0 as u32 == expected {
         UNLOAD_ACK_FLAG.store(true, Ordering::SeqCst);
     }
 }
@@ -196,19 +183,9 @@ pub fn untrack_ob_entry(driver_id: DriverId, resource_id: u32) {
 
 /// Register a load result for future hot reload/unload use.
 pub fn register_load_result(driver_id: DriverId, result: &NemV3LoadResult) {
-    if HOT_RELOAD_REGISTRY.lock().register(driver_id, result) {
-        ktrace!(LogSubsys::Hotreload, "Registered load result for driver {} ({})", driver_id,
-            core::str::from_utf8(&result.name).unwrap_or("?"));
-    } else {
-        kerror!(LogSubsys::Hotreload,
-            "Hot reload registry full (max {}); load result for driver {} not stored",
-            MAX_HOTRELOAD_ENTRIES, driver_id);
-    }
-}
-
-/// Number of load results the hot reload registry rejected because it was full.
-pub fn hotreload_dropped_count() -> u64 {
-    HOT_RELOAD_REGISTRY.lock().dropped()
+    let _ = HOT_RELOAD_REGISTRY.lock().register(driver_id, result);
+    ktrace!(LogSubsys::Hotreload, "Registered load result for driver {} ({})", driver_id,
+        core::str::from_utf8(&result.name).unwrap_or("?"));
 }
 
 /// Register the unload ack handler with the event bus.
@@ -233,7 +210,12 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
     let drv = driver_runtime::get_driver_by_name(name).ok_or("Driver not found in runtime")?;
     let id = drv.id;
 
-    // Check if we have hot reload info for this driver
+    // Check if we have hot reload info for this driver. Fall back to the
+    // runtime isolation metadata if the bounded hot-reload table lost it.
+    let isolated_fallback = driver_runtime::DRIVER_RUNTIME.lock()
+        .get(id)
+        .map(|d| (d.isolated_base, d.isolated_size))
+        .filter(|(base, _)| *base != 0);
     let entry = HOT_RELOAD_REGISTRY.lock().get(id).map(|e| HotReloadEntry {
         driver_id: e.driver_id,
         entry_fini: e.entry_fini,
@@ -243,7 +225,16 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
         isolated_base: e.isolated_base,
         isolated_size: e.isolated_size,
         loaded_at_tick: e.loaded_at_tick,
-    });
+    }).or_else(|| isolated_fallback.map(|(base, size)| HotReloadEntry {
+        driver_id: id,
+        entry_fini: None,
+        name: name.as_bytes().to_vec(),
+        category: nem::DriverCategory::Demand,
+        isolated: true,
+        isolated_base: base,
+        isolated_size: size,
+        loaded_at_tick: 0,
+    }));
 
     // Step 1: Transition to Unloading state
     {
@@ -317,6 +308,12 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
         }
     }
 
+    // Step 5b: Even if the driver self-unregistered its NIC from inside a
+    // callback (so the resource record is already gone), wait for every
+    // in-flight NIC callback before freeing driver code.
+    if !crate::net::nic::nic_wait_for_callbacks() {
+        return Err("Driver has an active network callback on this CPU");
+    }
     // Step 6: Detach event handlers before freeing code so no queued or
     // future event can jump into unmapped driver memory (#942), then free
     // isolated/heap memory.
@@ -324,10 +321,16 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
     if removed_handlers > 0 {
         kinfo!(LogSubsys::Hotreload, "Removed {} v3 event handler(s) for driver {}", removed_handlers, id);
     }
+    let mut free_failed = false;
     if let Some(ref entry) = entry {
         if entry.isolated {
-            v3loader::free_isolated_driver(id);
-            kinfo!(LogSubsys::Hotreload, "Freed isolated memory for driver {}", id);
+            if crate::drivers::isolation::free_driver_slot_at(entry.isolated_base) {
+                kinfo!(LogSubsys::Hotreload, "Freed isolated memory for driver {}", id);
+            } else {
+                kerror!(LogSubsys::Hotreload,
+                    "Failed to free isolated memory for driver {} (slot quarantined)", id);
+                free_failed = true;
+            }
         } else {
             // Heap-backed driver: release the image too.
             let dummy = v3loader::NemV3LoadResult {
@@ -359,6 +362,9 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
     // Step 8: Remove from hot reload registry
     HOT_RELOAD_REGISTRY.lock().unregister(id);
 
+    if free_failed {
+        return Err("Failed to release isolated driver memory; slot quarantined");
+    }
     let msg = alloc::format!("Driver '{}' (id={}) unloaded successfully{}", name, id,
         if force { " (forced)" } else { "" });
     kinfo!(LogSubsys::Hotreload, "{}", msg);
@@ -375,6 +381,7 @@ pub fn unload_driver_by_id(id: driver_runtime::DriverId, force: bool) -> Result<
     unload_driver(&name, force)
 }
 
+
 // ── Reload driver ──
 
 /// Reload a driver from a NeoFS path.
@@ -388,6 +395,43 @@ pub fn unload_driver_by_id(id: driver_runtime::DriverId, force: bool) -> Result<
 ///
 /// Returns Ok(message) or Err(error_message).
 pub fn reload_driver(path: &str) -> Result<alloc::string::String, &'static str> {
+    // Roll back a failed reload after the new image was loaded/registered.
+    let cleanup_failed_reload = |driver_id: driver_runtime::DriverId,
+                                 result: &NemV3LoadResult,
+                                 call_fini: bool| {
+        if call_fini {
+            if let Some(fini) = result.entry_fini {
+                unsafe {
+                    crate::drivers::nem::driver::set_current_driver(driver_id);
+                    fini();
+                    crate::drivers::nem::driver::clear_current_driver();
+                }
+            }
+        }
+        let resources = RESOURCE_REGISTRY.lock().untrack_all(driver_id);
+        for res in &resources {
+            match res.resource_type {
+                ResourceType::BlockDevice => {
+                    crate::drivers::block::unregister_nem_block_device(res.resource_id as usize);
+                }
+                ResourceType::NetworkDevice => {
+                    crate::net::nic::nic_unregister(res.resource_id);
+                }
+                ResourceType::ObNamespace => {
+                    let _ = crate::object::namespace::ob_remove_by_id(res.resource_id as u64);
+                }
+            }
+        }
+        if !crate::net::nic::nic_wait_for_callbacks() {
+            kerror!(LogSubsys::Hotreload, "Leaving driver {} mapped: active NIC callback on this CPU", driver_id);
+            return;
+        }
+        let _ = v3loader::unregister_v3_driver(driver_id);
+        let _ = driver_runtime::DRIVER_RUNTIME.lock().remove(driver_id);
+        HOT_RELOAD_REGISTRY.lock().unregister(driver_id);
+        unsafe { v3loader::unload_nem_v3(result); }
+    };
+
     // Step 1: Read and parse the new binary
     let data = read_whole_file(path).map_err(|_| "Cannot read driver file")?;
     let parsed = nem::parse_nem_v3(&data).ok_or("Invalid NEM v3 format")?;
@@ -431,7 +475,7 @@ pub fn reload_driver(path: &str) -> Result<alloc::string::String, &'static str> 
         .unwrap_or("?");
     let name_upper_str = name_str.to_ascii_uppercase();
 
-    let rt_id = driver_runtime::register_driver_ext(
+    let rt_id = match driver_runtime::register_driver_ext(
         &name_upper_str,
         nem::NemDriverType::Lifecycle,
         nem::NEM_API_VERSION,
@@ -440,7 +484,13 @@ pub fn reload_driver(path: &str) -> Result<alloc::string::String, &'static str> 
         parsed.header.abi_target,
         parsed.header.abi_max,
         load_result.category,
-    ).map_err(|_| "Failed to register reloaded driver in runtime")?;
+    ) {
+        Ok(id) => id,
+        Err(_) => {
+            unsafe { v3loader::unload_nem_v3(&load_result); }
+            return Err("Failed to register reloaded driver in runtime");
+        }
+    };
 
     // Step 6: Bind isolation and hot reload tracking
     v3loader::bind_isolated_driver(rt_id, &load_result);
@@ -458,6 +508,7 @@ pub fn reload_driver(path: &str) -> Result<alloc::string::String, &'static str> 
         driver_runtime::DRIVER_RUNTIME.lock()
             .set_error(rt_id, driver_runtime::ERR_INIT_FAILED, true);
         unsafe { crate::drivers::nem::driver::clear_current_driver(); }
+        cleanup_failed_reload(rt_id, &load_result, false);
         return Err("Driver init() failed on reload");
     }
 
@@ -483,6 +534,7 @@ pub fn reload_driver(path: &str) -> Result<alloc::string::String, &'static str> 
         driver_runtime::DRIVER_RUNTIME.lock()
             .set_error(rt_id, driver_runtime::ERR_INIT_FAILED, true);
         unsafe { crate::drivers::nem::driver::clear_current_driver(); }
+        cleanup_failed_reload(rt_id, &load_result, true);
         return Err("Driver activate() failed on reload");
     }
 
@@ -497,6 +549,7 @@ pub fn reload_driver(path: &str) -> Result<alloc::string::String, &'static str> 
         driver_runtime::DRIVER_RUNTIME.lock()
             .set_error(rt_id, driver_runtime::ERR_CERTIFICATION_FAILED, true);
         unsafe { crate::drivers::nem::driver::clear_current_driver(); }
+        cleanup_failed_reload(rt_id, &load_result, true);
         Err("Driver certification failed on reload")
     }
 }
@@ -520,230 +573,6 @@ fn read_whole_file(path: &str) -> Result<alloc::vec::Vec<u8>, ()> {
     })
 }
 
-// ── Tests ──
-
-pub fn register_hotreload_tests() {
-    use crate::test_case;
-    use crate::test_eq;
-    use crate::test_true;
-
-    test_case!("hotreload_resource_track_untrack", {
-        let mut registry = ResourceRegistry::new();
-        registry.track(1, ResourceType::BlockDevice, 0);
-        registry.track(1, ResourceType::BlockDevice, 1);
-        registry.track(2, ResourceType::BlockDevice, 2);
-        let res1 = registry.resources_for(1);
-        test_eq!(res1.len(), 2);
-        let res2 = registry.resources_for(2);
-        test_eq!(res2.len(), 1);
-        // Untrack one
-        registry.untrack(1, ResourceType::BlockDevice, 0);
-        let res1 = registry.resources_for(1);
-        test_eq!(res1.len(), 1);
-        test_eq!(res1[0].resource_id, 1);
-        // Untrack all
-        let removed = registry.untrack_all(2);
-        test_eq!(removed.len(), 1);
-        test_eq!(registry.resources_for(2).len(), 0);
-    });
-
-    test_case!("hotreload_resource_track_max", {
-        let mut registry = ResourceRegistry::new();
-        for i in 0..100 {
-            registry.track(1, ResourceType::BlockDevice, i);
-        }
-        test_eq!(registry.resources_for(1).len(), 100);
-        let removed = registry.untrack_all(1);
-        test_eq!(removed.len(), 100);
-    });
-
-    test_case!("hotreload_registry_register", {
-        let mut registry = HotReloadRegistry::new();
-        let result = NemV3LoadResult {
-            base: core::ptr::null_mut(),
-            total_size: 4096,
-            text_base: core::ptr::null_mut(),
-            rodata_base: core::ptr::null_mut(),
-            data_base: core::ptr::null_mut(),
-            text_size: 1024,
-            rodata_size: 1024,
-            data_size: 1024,
-            bss_size: 1024,
-            entry_init: None,
-            entry_event: None,
-            entry_activate: None,
-            entry_fini: None,
-            name: b"TEST".to_vec(),
-            category: nem::DriverCategory::System,
-            isolated: false,
-            driver_id: 0,
-        };
-        registry.register(42, &result);
-        let entry = registry.get(42);
-        test_true!(entry.is_some());
-        test_eq!(entry.unwrap().driver_id, 42);
-        registry.unregister(42);
-        test_true!(registry.get(42).is_none());
-    });
-
-    test_case!("hotreload_registry_reregister", {
-        let mut registry = HotReloadRegistry::new();
-        let result1 = NemV3LoadResult {
-            base: core::ptr::null_mut(),
-            total_size: 4096,
-            text_base: core::ptr::null_mut(),
-            rodata_base: core::ptr::null_mut(),
-            data_base: core::ptr::null_mut(),
-            text_size: 1024,
-            rodata_size: 1024,
-            data_size: 1024,
-            bss_size: 1024,
-            entry_init: None,
-            entry_event: None,
-            entry_activate: None,
-            entry_fini: None,
-            name: b"RELOAD".to_vec(),
-            category: nem::DriverCategory::System,
-            isolated: false,
-            driver_id: 0,
-        };
-        registry.register(1, &result1);
-        let name1 = core::str::from_utf8(&registry.get(1).unwrap().name).unwrap_or("").to_string();
-        test_eq!(name1.as_str(), "RELOAD");
-        // Re-register same ID — replaces old entry
-        let result2 = NemV3LoadResult {
-            base: core::ptr::null_mut(),
-            total_size: 2048,
-            text_base: core::ptr::null_mut(),
-            rodata_base: core::ptr::null_mut(),
-            data_base: core::ptr::null_mut(),
-            text_size: 512,
-            rodata_size: 512,
-            data_size: 512,
-            bss_size: 512,
-            entry_init: None,
-            entry_event: None,
-            entry_activate: None,
-            entry_fini: None,
-            name: b"V2".to_vec(),
-            category: nem::DriverCategory::Boot,
-            isolated: true,
-            driver_id: 0,
-        };
-        registry.register(1, &result2);
-        let entry = registry.get(1).unwrap();
-        let name2 = core::str::from_utf8(&entry.name).unwrap_or("");
-        test_eq!(name2, "V2");
-        test_eq!(entry.isolated, true);
-        test_eq!(entry.isolated_size, 2048);
-    });
-
-    test_case!("hotreload_init_event_handler", {
-        // Verify the handler registration doesn't crash
-        let id = driver_runtime::register_driver("HOTRELOAD_TEST", crate::nem::NemDriverType::Null, 1, 0).unwrap();
-        let result = NemV3LoadResult {
-            base: core::ptr::null_mut(),
-            total_size: 100,
-            text_base: core::ptr::null_mut(),
-            rodata_base: core::ptr::null_mut(),
-            data_base: core::ptr::null_mut(),
-            text_size: 0,
-            rodata_size: 0,
-            data_size: 0,
-            bss_size: 0,
-            entry_init: None,
-            entry_event: None,
-            entry_activate: None,
-            entry_fini: None,
-            name: b"HOTRELOAD_TEST".to_vec(),
-            category: nem::DriverCategory::System,
-            isolated: false,
-            driver_id: 0,
-        };
-        register_load_result(id, &result);
-        let reg = HOT_RELOAD_REGISTRY.lock();
-        let entry = reg.get(id);
-        test_true!(entry.is_some());
-        test_eq!(entry.unwrap().driver_id, id);
-        drop(reg);
-        HOT_RELOAD_REGISTRY.lock().unregister(id);
-        driver_runtime::DRIVER_RUNTIME.lock().remove(id);
-    });
-
-    test_case!("hotreload_state_transitions", {
-        // Test that the new state transitions work
-        let mut rt = driver_runtime::DriverRuntime::new();
-        let id = rt.register("HOTRELOAD", crate::nem::NemDriverType::Null, 1, 0).unwrap();
-        // Full pipeline to Active
-        rt.try_transition(id, DriverState::Initialized).unwrap();
-        rt.try_transition(id, DriverState::Registered).unwrap();
-        rt.try_transition(id, DriverState::Bound).unwrap();
-        rt.try_transition(id, DriverState::Active).unwrap();
-        test_eq!(rt.get(id).unwrap().state, DriverState::Active);
-        // Active → Unloading (new transition)
-        test_true!(rt.try_transition(id, DriverState::Unloading).is_ok());
-        test_eq!(rt.get(id).unwrap().state, DriverState::Unloading);
-        // Unloading → Unloaded (new transition)
-        test_true!(rt.try_transition(id, DriverState::Unloaded).is_ok());
-        test_eq!(rt.get(id).unwrap().state, DriverState::Unloaded);
-        // Unloaded → Loaded (reload path, new transition)
-        test_true!(rt.try_transition(id, DriverState::Loaded).is_ok());
-        test_eq!(rt.get(id).unwrap().state, DriverState::Loaded);
-        rt.remove(id);
-    });
-
-    test_case!("hotreload_invalid_transitions", {
-        let mut rt = driver_runtime::DriverRuntime::new();
-        let id = rt.register("BAD", crate::nem::NemDriverType::Null, 1, 0).unwrap();
-        // Cannot go from Loaded to Unloading (must be Active first)
-        test_true!(rt.try_transition(id, DriverState::Unloading).is_err());
-        // Cannot go from Unloaded to Active (must go through pipeline)
-        rt.try_transition(id, DriverState::Unloaded).ok();
-        test_true!(rt.try_transition(id, DriverState::Active).is_err());
-        // Unloaded → Loaded is valid (reload path)
-        test_true!(rt.try_transition(id, DriverState::Loaded).is_ok());
-        rt.remove(id);
-    });
-
-    test_case!("hotreload_state_counts_with_unloading", {
-        let mut rt = driver_runtime::DriverRuntime::new();
-        let id = rt.register("COUNT1", crate::nem::NemDriverType::Null, 1, 0).unwrap();
-        let _id2 = rt.register("COUNT2", crate::nem::NemDriverType::Echo, 1, 0).unwrap();
-        // id through pipeline to Active, then to Unloading
-        rt.try_transition(id, DriverState::Initialized).unwrap();
-        rt.try_transition(id, DriverState::Registered).unwrap();
-        rt.try_transition(id, DriverState::Bound).unwrap();
-        rt.try_transition(id, DriverState::Active).unwrap();
-        rt.try_transition(id, DriverState::Unloading).unwrap();
-        let counts = rt.state_counts();
-        // Should have: 1 Unloading, 1 Loaded
-        let mut found_unloading = false;
-        let mut found_loaded = false;
-        for (state, count) in &counts {
-            if *state == DriverState::Unloading { found_unloading = true; test_eq!(*count, 1); }
-            if *state == DriverState::Loaded { found_loaded = true; test_eq!(*count, 1); }
-        }
-        test_true!(found_unloading);
-        test_true!(found_loaded);
-        rt.remove(id);
-        rt.remove(_id2);
-    });
-
-    test_case!("hotreload_unload_non_existent", {
-        let result = unload_driver("NONEXISTENT_DRIVER_XYZ", false);
-        test_true!(result.is_err());
-    });
-
-    test_case!("hotreload_error_codes", {
-        // Verify new error codes exist
-        test_eq!(driver_runtime::ERR_UNLOAD_FAILED, 10);
-        test_eq!(driver_runtime::ERR_UNLOAD_TIMEOUT, 11);
-        test_eq!(driver_runtime::err_to_str(driver_runtime::ERR_UNLOAD_FAILED), "UNLOAD_FAILED");
-        test_eq!(driver_runtime::err_to_str(driver_runtime::ERR_UNLOAD_TIMEOUT), "UNLOAD_TIMEOUT");
-    });
-
-    test_case!("hotreload_pipeline_step_unloading", {
-        test_eq!(PipelineStep::Unloading as u8, 6);
-        test_eq!(PipelineStep::Unloading.to_str(), "UNLOAD");
-    });
-}
+#[path = "hotreload_tests.rs"]
+mod tests;
+pub use tests::register_hotreload_tests;

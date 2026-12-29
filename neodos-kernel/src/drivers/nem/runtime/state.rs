@@ -63,7 +63,8 @@ pub(super) fn is_valid_transition(from: DriverState, to: DriverState) -> bool {
         (_, DriverState::Faulted) => true,
         (_, DriverState::Unloaded) => true,
 
-        // Identity (no-op) — always valid
+        // Identity (no-op) — except Unloading, which is an exclusive claim.
+        (DriverState::Unloading, DriverState::Unloading) => false,
         (a, b) if a == b => true,
 
         // Everything else is forbidden

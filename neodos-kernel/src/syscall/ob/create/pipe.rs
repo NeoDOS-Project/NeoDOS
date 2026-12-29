@@ -34,64 +34,76 @@ pub(super) fn dispatch(
                     return err_to_u64(SyscallError::BadF);
                 }
             };
+            // Acquire the two handle-owned Ob references before publishing
+            // anything; the creation reference remains until commit/rollback.
+            let mut ob_refs = 1u32; // creation reference
+            for _ in 0..2 {
+                if crate::object::ob_reference(ob_id).is_err() {
+                    for _ in 0..ob_refs {
+                        let _ = crate::object::ob_close_object(ob_id);
+                    }
+                    return err_to_u64(SyscallError::NoMem);
+                }
+                ob_refs += 1;
+            }
             let read_entry = crate::handle::HandleEntry {
                 object_id: ob_id,
                 offset: 0,
                 access: 1,
+                pipe_end: 1,
             };
             let write_entry = crate::handle::HandleEntry {
                 object_id: ob_id,
                 offset: 1,
                 access: 2,
+                pipe_end: 2,
             };
-            let (rfd, wfd) = crate::hal::without_interrupts(|| {
+            // Publish both handles under the scheduler lock only after both
+            // pipe endpoint references are reserved. On failure nothing is
+            // published and all Ob references are rolled back.
+            let pair = crate::hal::without_interrupts(|| {
                 let s = scheduler::current_scheduler();
                 let mut lock = s.lock();
-                if let Some(ep) = lock.current_eprocess_mut() {
-                    match crate::handle::alloc_two_handles(&mut ep.handle_table, read_entry, write_entry) {
-                        Some((r, w)) => {
-                            crate::object::pipe::PIPE_MANAGER.inc_read_ref(pipe_id);
-                            crate::object::pipe::PIPE_MANAGER.inc_write_ref(pipe_id);
-                            (r as u64, w as u64)
+                let ep = lock.current_eprocess_mut()?;
+                ep.handle_table.alloc_two_handles_with(
+                    read_entry,
+                    write_entry,
+                    || {
+                        if !crate::object::pipe::PIPE_MANAGER.inc_read_ref(pipe_id) {
+                            return false;
                         }
-                        None => (0u64, 0u64)
-                    }
-                } else {
-                    (0u64, 0u64)
-                }
+                        if !crate::object::pipe::PIPE_MANAGER.inc_write_ref(pipe_id) {
+                            crate::object::pipe::PIPE_MANAGER.rollback_read_ref(pipe_id);
+                            return false;
+                        }
+                        true
+                    },
+                )
             });
-            if rfd == 0 {
-                let _ = crate::object::ob_close_object(ob_id);
-                return err_to_u64(SyscallError::NoMem);
-            }
-            // Transfer the creation reference to one Ob reference per handle.
-            if crate::object::ob_reference(ob_id).is_err()
-                || crate::object::ob_reference(ob_id).is_err()
-            {
-                for fd in [rfd as u8, wfd as u8] {
-                    let mut entry = crate::syscall::take_current_handle_if_object(fd, ob_id);
-                    if entry.is_open() {
-                        entry.close();
-                    }
+            let Some((rfd, wfd)) = pair else {
+                for _ in 0..ob_refs {
+                    let _ = crate::object::ob_close_object(ob_id);
                 }
-                let _ = crate::object::ob_close_object(ob_id);
                 return err_to_u64(SyscallError::NoMem);
-            }
-            let _ = crate::object::ob_close_object(ob_id);
+            };
+            let (rfd, wfd) = (rfd as u64, wfd as u64);
             let mut out = [0u8; 16];
             out[..8].copy_from_slice(&rfd.to_ne_bytes());
             out[8..].copy_from_slice(&wfd.to_ne_bytes());
             if copy_to_user(fds_out, &out).is_err() {
-                // Roll back both published handles/refs; the caller must not be
-                // left with undisclosed fds when the output copy faults.
+                // Roll back both published handles/refs and the creation ref;
+                // the caller must not be left with undisclosed fds.
                 for fd in [rfd as u8, wfd as u8] {
                     let mut entry = crate::syscall::take_current_handle_if_object(fd, ob_id);
                     if entry.is_open() {
                         entry.close();
                     }
                 }
+                let _ = crate::object::ob_close_object(ob_id);
                 return err_to_u64(SyscallError::Fault);
             }
+            // Drop the creation reference; the two handles own the survivors.
+            let _ = crate::object::ob_close_object(ob_id);
             rfd
         }
         _ => err_to_u64(SyscallError::Inval),

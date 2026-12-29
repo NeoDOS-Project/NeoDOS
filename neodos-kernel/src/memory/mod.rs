@@ -77,6 +77,21 @@ pub fn is_ram_range(start: u64, size: u64) -> bool {
     false
 }
 
+/// Highest physical end of any firmware-reported RAM range. Used by the
+/// paging layer to identity-map RAM above 4 GiB so the buddy allocator can
+/// safely dereference frames it manages through virtual == physical.
+pub fn max_ram_end() -> u64 {
+    let count = RAM_REGION_COUNT.load(Ordering::Acquire).min(MAX_RAM_REGIONS);
+    let mut end = 0u64;
+    for i in 0..count {
+        let hi = RAM_REGION_END[i].load(Ordering::Acquire);
+        if hi > end {
+            end = hi;
+        }
+    }
+    end
+}
+
 /// Whether a whole 4 KiB frame is firmware-reported RAM.
 pub fn is_ram_frame(phys: u64) -> bool {
     phys & (PAGE_SIZE - 1) == 0 && is_ram_range(phys, PAGE_SIZE)
@@ -251,26 +266,240 @@ const NXL_WINDOW: (u64, u64) = (
     crate::arch::x64::paging::NXL_REGION_BASE + crate::arch::x64::paging::NXL_REGION_SIZE,
 );
 
+/// NEM isolated driver virtual window (16 MiB at 0x3000_0000).
+const DRIVER_ISO_WINDOW: (u64, u64) = (
+    crate::memory::layout::DRIVER_ISO_BASE,
+    crate::memory::layout::DRIVER_ISO_BASE + 0x0100_0000,
+);
+
+/// Crash-dump area zeroed by `crash::init_crash_dump_area()` during boot
+/// (mirrors `crash::CRASH_DUMP_AREA_BASE/SIZE`; memory must not depend on crash).
+const CRASH_DUMP_WINDOW: (u64, u64) = (0x0F00_0000, 0x1000_0000);
+
 #[inline]
 fn overlaps_window(start: u64, size: u64) -> bool {
-    start < USER_WINDOW.1 && start + size > USER_WINDOW.0
+    let Some(end) = start.checked_add(size) else { return true; };
+    let start = start;
+    let hits = |w: (u64, u64)| start < w.1 && w.0 < end;
+    hits(USER_WINDOW)
+        || hits(PROCESS_HEAP_WINDOW)
+        || hits(MMAP_WINDOW)
+        || hits(NXL_WINDOW)
+        || hits(DRIVER_ISO_WINDOW)
+        || hits(CRASH_DUMP_WINDOW)
+        || hits((
+            crate::memory::allocator::HEAP_START,
+            crate::memory::allocator::HEAP_START + crate::memory::allocator::HEAP_SIZE,
+        ))
 }
 
 /// Place the bitmap in writable memory, preferring the highest clean segment
 /// (away from low memory and the user window). Returns 0 if no candidate is
 /// usable, in which case the caller retries with the legacy bitmap size.
 /// `avoid` is a live range (the boot stack) the bitmap must never overlap.
+/// Subtract `[rs, re)` from `segments[..*count]`, splitting or dropping
+/// overlapping runs. Used for firmware-reserved and virtual-alias windows so
+/// neither the bitmap nor the buddy allocator can use those frames.
+/// Maximum clean memory runs retained after merging/subtracting reserved,
+/// alias and heap windows. Beyond this we fail closed (halt) rather than
+/// silently dropping free memory or exposing a reserved range.
+const MAX_CLEAN_SEGMENTS: usize = 160;
+
+/// Clamp a firmware usable range to the kernel direct-map boundary so the
+/// buddy allocator never returns frames the kernel cannot dereference.
+fn clamp_usable_range(start: u64, end: u64) -> Option<(u64, u64)> {
+    let limit = crate::memory::layout::DIRECT_MAP_LIMIT;
+    if start >= limit || end <= start {
+        return None;
+    }
+    let clamped_end = end.min(limit);
+    if clamped_end > start && clamped_end - start >= PAGE_SIZE {
+        Some((start, clamped_end))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn valid_page_range(start: u64, end: u64) -> bool {
+    start < end && start & (PAGE_SIZE - 1) == 0 && end & (PAGE_SIZE - 1) == 0
+}
+
+fn append_clean_segment(
+    segments: &mut [(u64, u64)],
+    count: &mut usize,
+    start: u64,
+    end: u64,
+) -> bool {
+    if !valid_page_range(start, end) {
+        return false;
+    }
+    if *count >= segments.len() {
+        return false;
+    }
+    segments[*count] = (start, end);
+    *count += 1;
+    true
+}
+
+/// Sort and merge overlapping/adjacent usable ranges so firmware descriptors
+/// cannot duplicate frames or exceed the clean-segment capacity.
+fn normalize_clean_segments(segments: &mut [(u64, u64)], count: &mut usize) {
+    let n = *count;
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 && segments[j - 1].0 > segments[j].0 {
+            segments.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    let mut out = 0usize;
+    for i in 0..n {
+        let (s, e) = segments[i];
+        if !valid_page_range(s, e) {
+            continue;
+        }
+        if out > 0 && s <= segments[out - 1].1 {
+            let prev_end = segments[out - 1].1;
+            segments[out - 1].1 = prev_end.max(e);
+        } else {
+            segments[out] = (s, e);
+            out += 1;
+        }
+    }
+    *count = out;
+}
+
+/// Insert `[start, end)` into a sorted merged interval list. Returns false on
+/// capacity exhaustion so callers can fail closed/diagnose instead of
+/// silently undercounting.
+fn add_merged_range(segments: &mut [(u64, u64)], count: &mut usize, start: u64, end: u64) -> bool {
+    if !valid_page_range(start, end) {
+        return false;
+    }
+    let n = *count;
+    let mut pos = 0usize;
+    while pos < n && segments[pos].1 < start {
+        pos += 1;
+    }
+    let mut lo = start;
+    let mut hi = end;
+    let mut remove = 0usize;
+    let mut scan = pos;
+    while scan < n && segments[scan].0 <= hi {
+        lo = lo.min(segments[scan].0);
+        hi = hi.max(segments[scan].1);
+        scan += 1;
+        remove += 1;
+    }
+    if remove == 0 {
+        if n >= segments.len() {
+            return false;
+        }
+        segments.copy_within(pos..n, pos + 1);
+        segments[pos] = (lo, hi);
+        *count = n + 1;
+        return true;
+    }
+    segments[pos] = (lo, hi);
+    if scan > pos + 1 {
+        segments.copy_within(scan..n, pos + 1);
+    }
+    *count = n - (remove - 1);
+    true
+}
+
+/// Subtract `[rs, re)` from `segments[..*count]`, shifting in place. Returns
+/// false (without mutating the list) on invalid range or capacity overflow, so
+/// callers can fail closed instead of exposing reserved frames.
+fn subtract_clean_range(
+    segments: &mut [(u64, u64)],
+    count: &mut usize,
+    rs: u64,
+    re: u64,
+) -> bool {
+    if rs >= re || !valid_page_range(rs, re) {
+        return false;
+    }
+    // Validate capacity for the worst-case single split first so failure
+    // leaves the segment list untouched.
+    let mut splits = 0usize;
+    for k in 0..*count {
+        let (s, e) = segments[k];
+        if e <= rs || s >= re {
+            continue;
+        }
+        if s < rs && e > re {
+            splits += 1;
+        }
+    }
+    if *count + splits > segments.len() {
+        return false;
+    }
+    let mut k = 0usize;
+    while k < *count {
+        let (s, e) = segments[k];
+        if s >= e {
+            segments.copy_within(k + 1..*count, k);
+            *count -= 1;
+            continue;
+        }
+        if e <= rs || s >= re {
+            k += 1;
+            continue;
+        }
+        if s < rs && e > re {
+            // Split: shift the tail right by one and write both pieces.
+            let n = *count;
+            segments.copy_within(k..n, k + 1);
+            segments[k] = (s, rs);
+            segments[k + 1] = (re, e);
+            *count += 1;
+            k += 2;
+        } else if s < rs {
+            segments[k] = (s, rs);
+            k += 1;
+        } else if e > re {
+            segments[k] = (re, e);
+            k += 1;
+        } else {
+            segments.copy_within(k + 1..*count, k);
+            *count -= 1;
+        }
+    }
+    true
+}
+
+/// The base custom identity map is guaranteed for 0..4 GiB; high RAM is mapped
+/// separately through PD_HIGH. The buddy bitmap is dereferenced directly after
+/// the CR3 switch, so keep its placement inside the guaranteed 0..4 GiB window.
+const BITMAP_IDENTITY_LIMIT: u64 = 0x1_0000_0000;
+
+fn bitmap_candidate_in_identity(candidate: u64, bytes: u64) -> bool {
+    candidate >= BITMAP_MIN_PHYS
+        && candidate.checked_add(bytes).is_some_and(|end| end <= BITMAP_IDENTITY_LIMIT)
+}
+
 fn place_bitmap(segments: &mut [(u64, u64)], count: usize, pages: usize, avoid: (u64, u64)) -> u64 {
     let bytes = pages as u64 * PAGE_SIZE;
     if bytes == 0 { return 0; }
-    let overlaps_avoid = |candidate: u64| candidate < avoid.1 && avoid.0 < candidate + bytes;
+    let overlaps_avoid = |candidate: u64| {
+        candidate
+            .checked_add(bytes)
+            .is_some_and(|end| candidate < avoid.1 && avoid.0 < end)
+    };
 
-    // Highest first: keeps low memory contiguous and avoids the user window.
+    // Highest first: keeps low memory contiguous and avoids reserved windows.
     for seg in segments[..count].iter_mut().rev() {
         let (s, e) = *seg;
-        if e - s < bytes { continue; }
+        if e <= s || e.checked_sub(s).is_none_or(|len| len < bytes) { continue; }
         let candidate = e - bytes;
-        if candidate < BITMAP_MIN_PHYS || overlaps_window(candidate, bytes) || overlaps_avoid(candidate) { continue; }
+        if !bitmap_candidate_in_identity(candidate, bytes)
+            || overlaps_window(candidate, bytes)
+            || overlaps_avoid(candidate)
+        {
+            continue;
+        }
         if !unsafe { range_writable(candidate, bytes) } { continue; }
         *seg = (s, candidate);
         return candidate;
@@ -278,11 +507,17 @@ fn place_bitmap(segments: &mut [(u64, u64)], count: usize, pages: usize, avoid: 
     // Fallback: first writable segment that fits, taken from its start.
     for seg in segments[..count].iter_mut() {
         let (s, e) = *seg;
-        if e - s < bytes { continue; }
+        if e <= s || e.checked_sub(s).is_none_or(|len| len < bytes) { continue; }
         let candidate = s;
-        if candidate < BITMAP_MIN_PHYS || overlaps_window(candidate, bytes) || overlaps_avoid(candidate) { continue; }
+        if !bitmap_candidate_in_identity(candidate, bytes)
+            || overlaps_window(candidate, bytes)
+            || overlaps_avoid(candidate)
+        {
+            continue;
+        }
+        let Some(next) = candidate.checked_add(bytes) else { continue; };
         if !unsafe { range_writable(candidate, bytes) } { continue; }
-        *seg = (candidate + bytes, e);
+        *seg = (next, e);
         return candidate;
     }
     0
@@ -354,8 +589,14 @@ pub fn init(boot_info: &crate::BootInfo) {
     let mut usable_max = 0u64;
     let mut total_frames = 0u64;
     let mut usable_frames = 0u64;
-    let mut free_regions: [Option<(u64, u64)>; 64] = [None; 64];
-    let mut free_count = 0usize;
+    let mut clean_segments: [(u64, u64); MAX_CLEAN_SEGMENTS] =
+        [(0u64, 0u64); MAX_CLEAN_SEGMENTS];
+    let mut clean_count = 0usize;
+    let mut clean_overflow = false;
+    let mut total_segments: [(u64, u64); MAX_CLEAN_SEGMENTS] =
+        [(0u64, 0u64); MAX_CLEAN_SEGMENTS];
+    let mut total_count = 0usize;
+    let mut total_overflow = false;
 
     let (Ok(mmap_addr), Ok(mmap_size), Ok(desc_size)) = (
         usize::try_from(boot_info.memory_map_addr),
@@ -386,12 +627,25 @@ pub fn init(boot_info: &crate::BootInfo) {
         let desc_ptr = unsafe { mmap_bytes.as_ptr().add(off) as *const MemoryDescriptorV1 };
         let desc = unsafe { core::ptr::read_unaligned(desc_ptr) };
 
+        if desc.page_count == 0 {
+            continue;
+        }
+        let Some(span) = desc.page_count.checked_mul(PAGE_SIZE) else {
+            continue;
+        };
         let start = desc.phys_start;
-        let end = desc.phys_start.saturating_add(desc.page_count.saturating_mul(PAGE_SIZE));
+        let Some(end) = start.checked_add(span) else {
+            continue;
+        };
+        if !valid_page_range(start, end) {
+            continue;
+        }
         phys_max = phys_max.max(end);
 
-        let total_for_this = (end - start).div_ceil(PAGE_SIZE);
-        total_frames += total_for_this;
+        let total_for_this = (end - start) / PAGE_SIZE;
+        if !add_merged_range(&mut total_segments, &mut total_count, start, end) {
+            total_overflow = true;
+        }
 
         // Authoritative RAM set for panic/diagnostic validation: include all
         // firmware RAM types (loader/boot/runtime/conventional/ACPI), exclude
@@ -406,18 +660,39 @@ pub fn init(boot_info: &crate::BootInfo) {
             record_ram_region(start, end);
         }
         if matches!(desc.ty, MEM_CONVENTIONAL | MEM_BOOT_SERVICES_CODE | MEM_BOOT_SERVICES_DATA) {
-            usable_frames += total_for_this;
-            if free_count < 64 {
-                usable_max = usable_max.max(end);
-                free_regions[free_count] = Some((start, end));
-                free_count += 1;
-            } else {
-                // Region array full: still account for the address space so
-                // the bitmap covers every frame the allocator may see.
-                usable_max = usable_max.max(end);
+            if let Some((usable_start, usable_end)) = clamp_usable_range(start, end) {
+                usable_max = usable_max.max(usable_end);
+                if !add_merged_range(
+                    &mut clean_segments,
+                    &mut clean_count,
+                    usable_start,
+                    usable_end,
+                ) {
+                    clean_overflow = true;
+                }
             }
         }
     }
+    if clean_overflow {
+        kwarn!(LogSubsys::Memory,
+            "Firmware memory map exceeds {} usable regions; refusing to drop memory silently",
+            MAX_CLEAN_SEGMENTS);
+        panic!("memory: firmware memory map exceeds clean-segment capacity");
+    }
+    if total_overflow {
+        kwarn!(LogSubsys::Memory,
+            "Firmware memory map exceeds {} total regions", MAX_CLEAN_SEGMENTS);
+        panic!("memory: firmware memory map exceeds total-region capacity");
+    }
+    total_frames = total_segments[..total_count].iter()
+        .map(|&(s, e)| (e - s) / PAGE_SIZE)
+        .sum();
+    normalize_clean_segments(&mut clean_segments, &mut clean_count);
+    // Recount usable frames after merging raw descriptors so duplicate or
+    // overlapping firmware entries cannot inflate memory statistics.
+    usable_frames = clean_segments[..clean_count].iter()
+        .map(|&(s, e)| (e - s) / PAGE_SIZE)
+        .sum();
 
     let fb_reserved = if boot_info.fb_info.is_valid() {
         let base = boot_info.fb_info.base_address;
@@ -434,33 +709,43 @@ pub fn init(boot_info: &crate::BootInfo) {
         fb_reserved,
     ];
 
-    let mut clean_segments: [(u64, u64); 64] = [(0, 0); 64];
-    let mut clean_count = 0usize;
-    for &region in free_regions.iter().take(free_count) {
-        if let Some((start, end)) = region {
-            clean_segments[clean_count] = (start, end);
-            clean_count += 1;
+    let mut ranges_to_subtract: [(u64, u64); 10] = [(0, 0); 10];
+    ranges_to_subtract[0] = reserved[0];
+    ranges_to_subtract[1] = reserved[1];
+    ranges_to_subtract[2] = reserved[2];
+    ranges_to_subtract[3] = USER_WINDOW;
+    ranges_to_subtract[4] = (
+        crate::memory::allocator::HEAP_START,
+        crate::memory::allocator::HEAP_START + crate::memory::allocator::HEAP_SIZE,
+    );
+    ranges_to_subtract[5] = PROCESS_HEAP_WINDOW;
+    ranges_to_subtract[6] = MMAP_WINDOW;
+    ranges_to_subtract[7] = NXL_WINDOW;
+    ranges_to_subtract[8] = DRIVER_ISO_WINDOW;
+    ranges_to_subtract[9] = CRASH_DUMP_WINDOW;
+    for &(raw_s, raw_e) in &ranges_to_subtract {
+        if raw_s >= raw_e {
+            continue;
         }
-    }
-    for &(rs, re) in reserved {
-        let mut n = 0usize;
-        for k in 0..clean_count {
-            let (s, e) = clean_segments[k];
-            if e <= rs || s >= re {
-                clean_segments[n] = (s, e);
-                n += 1;
-            } else {
-                if s < rs {
-                    clean_segments[n] = (s, rs);
-                    n += 1;
-                }
-                if e > re {
-                    clean_segments[n] = (re, e);
-                    n += 1;
-                }
+        // Expand reserved regions to whole pages so no partially covered
+        // frame is ever handed to the allocator.
+        let rs = raw_s & !(PAGE_SIZE - 1);
+        let re = match raw_e.checked_add(PAGE_SIZE - 1) {
+            Some(v) => v & !(PAGE_SIZE - 1),
+            None => {
+                kwarn!(LogSubsys::Memory,
+                    "Reserved range end overflow 0x{:x}..0x{:x}; failing closed", raw_s, raw_e);
+                panic!("memory: reserved range overflow");
             }
+        };
+        if re <= rs {
+            continue;
         }
-        clean_count = n;
+        if !subtract_clean_range(&mut clean_segments, &mut clean_count, rs, re) {
+            kwarn!(LogSubsys::Memory,
+                "Invalid/overflowing reserved range 0x{:x}..0x{:x}; failing closed", rs, re);
+            panic!("memory: cannot subtract reserved/alias range from clean map");
+        }
     }
 
     // ── Allocate dynamic bitmap for buddy allocator ──
@@ -511,10 +796,10 @@ pub fn init(boot_info: &crate::BootInfo) {
     // Initialise the buddy bitmap
     buddy::init_bitmap(bitmap_phys as *mut u64, bitmap_words);
 
-    let mut buddy_regions: [(u64, u64); 64] = [(0, 0); 64];
+    let mut buddy_regions: [(u64, u64); MAX_CLEAN_SEGMENTS] = [(0, 0); MAX_CLEAN_SEGMENTS];
     let mut buddy_count = 0usize;
     for &(s, e) in clean_segments[..clean_count].iter() {
-        if e > s && buddy_count < 64 {
+        if e > s && buddy_count < MAX_CLEAN_SEGMENTS {
             buddy_regions[buddy_count] = (s, e);
             buddy_count += 1;
         }
@@ -573,6 +858,17 @@ pub fn init(boot_info: &crate::BootInfo) {
         let end = NXL_WINDOW.1.min(usable_max);
         if end > NXL_WINDOW.0 {
             buddy::mark_used_region(NXL_WINDOW.0, end - NXL_WINDOW.0);
+        }
+    }
+    // NEM driver isolation window: its virtual range is remapped to driver
+    // frames in every process root (shared kernel PT), so physical frames at
+    // these addresses must never be handed out as user/page-table frames.
+    // Otherwise kernel physical-address aliases (ELF load, PTE walks) would
+    // hit the isolated driver mapping instead of the allocated frame (#ISO).
+    if DRIVER_ISO_WINDOW.0 < usable_max {
+        let end = DRIVER_ISO_WINDOW.1.min(usable_max);
+        if end > DRIVER_ISO_WINDOW.0 {
+            buddy::mark_used_region(DRIVER_ISO_WINDOW.0, end - DRIVER_ISO_WINDOW.0);
         }
     }
 
@@ -788,8 +1084,9 @@ pub fn register_stress_tests() {
         let rsp = unsafe { crate::hal::raw::raw_read_rsp() };
         test_true!(is_ram_range(rsp.saturating_sub(0x1000) & !0xFFF, 0x1000));
         test_true!(is_ram_range(0x0F00_0000, 0x1000));
-        // Known non-RAM address (top of identity window / no firmware RAM).
-        test_true!(!is_ram_range(0x1_0000_0000, 0x1000));
+        // Known non-RAM address well above any firmware RAM/MMIO window
+        // (4 GiB machines can legitimately have RAM starting at 0x1_0000_0000).
+        test_true!(!is_ram_range(0x0000_8000_0000_0000, 0x1000));
     });
 
     test_case!("memory_bitmap_sized_by_usable", {
@@ -879,6 +1176,130 @@ pub fn register_stress_tests() {
                 }
             }
         }
+    });
+
+    // Regression: the NEM isolation window remaps 0x3000_0000..0x3100_0000
+    // to driver frames in the shared kernel page tables. Physical frames in
+    // that range must never be allocated to user/page-table memory, otherwise
+    // kernel identity-alias copies (ELF loading, page-table walks) silently
+    // write/read the driver mapping instead of the allocated frame.
+    test_case!("memory_driver_iso_window_reserved", {
+        let base = crate::memory::layout::DRIVER_ISO_BASE;
+        let limit = base + 0x0100_0000;
+        for p in (base..limit).step_by(PAGE_SIZE as usize) {
+            test_true!(!buddy::is_free_frame(p));
+        }
+        let mut frames = Vec::new();
+        for _ in 0..128 {
+            match allocate_frame() {
+                Some(p) => {
+                    test_true!(p < base || p >= limit);
+                    frames.push(p);
+                }
+                None => break,
+            }
+        }
+        for p in frames {
+            free_frame(p);
+        }
+        let block = alloc_frames(2).expect("alloc_frames failed");
+        test_true!(block + 4 * PAGE_SIZE <= base || block >= limit);
+        free_frames(block, 2);
+    });
+
+    // Regression: the dynamic buddy bitmap itself must not be placed inside
+    // a fixed alias window (notably DRIVER_ISO): the isolation layer later
+    // remaps those virtual addresses to driver frames, which would overwrite
+    // the live bitmap. A candidate segment wholly inside the window has no
+    // safe placement and must return 0 rather than alias the bitmap.
+    test_case!("memory_bitmap_placement_avoids_virtual_alias_windows", {
+        for window in [
+            USER_WINDOW,
+            PROCESS_HEAP_WINDOW,
+            MMAP_WINDOW,
+            NXL_WINDOW,
+            DRIVER_ISO_WINDOW,
+            CRASH_DUMP_WINDOW,
+        ] {
+            let mut seg = [(window.0, window.1)];
+            let phys = place_bitmap(&mut seg, 1, 1, (0, 0));
+            test_eq!(phys, 0);
+        }
+    });
+
+    test_case!("memory_bitmap_stays_inside_identity_map", {
+        // Firmware may map RAM above 4 GiB writable, but the kernel's custom
+        // page tables only identity-map 0..4 GiB. The bitmap must never be
+        // placed above that boundary (5 GiB machines used to fault on first
+        // allocation after CR3 switch).
+        let mut seg = [(0u64, 0u64); MAX_CLEAN_SEGMENTS];
+        seg[0] = (0x1_0000_0000, 0x1_4000_0000);
+        let count = 1usize;
+        test_eq!(place_bitmap(&mut seg, count, 4, (0, 0)), 0);
+        let mut seg2 = [(0u64, 0u64); MAX_CLEAN_SEGMENTS];
+        seg2[0] = (0x100_0000, 0x4000_0000);
+        seg2[1] = (0x4000_0000, 0x1_4000_0000);
+        let phys = place_bitmap(&mut seg2, 2, 4, (0, 0));
+        test_true!(phys >= 0x100_0000 && phys + 4 * PAGE_SIZE <= 0x1_0000_0000);
+    });
+
+    test_case!("memory_bitmap_clean_segments_split_around_windows", {
+        let mut seg = [(0u64, 0u64); MAX_CLEAN_SEGMENTS];
+        seg[0] = (USER_WINDOW.0, CRASH_DUMP_WINDOW.1);
+        let mut count = 1usize;
+        test_true!(subtract_clean_range(&mut seg, &mut count, USER_WINDOW.0, USER_WINDOW.1));
+        test_true!(subtract_clean_range(&mut seg, &mut count, CRASH_DUMP_WINDOW.0, CRASH_DUMP_WINDOW.1));
+        test_eq!(count, 1);
+        test_eq!(seg[0], (USER_WINDOW.1, CRASH_DUMP_WINDOW.0));
+    });
+
+    test_case!("memory_clean_segments_fragmented_and_capacity", {
+        // 64 disjoint usable runs are retained and an interior split adds one;
+        // invalid/empty ranges fail closed without mutating the list.
+        let mut seg = [(0u64, 0u64); MAX_CLEAN_SEGMENTS];
+        let mut count = 0usize;
+        for i in 0..65u64 {
+            let s = 0x0010_0000 + i * 0x20_0000;
+            test_true!(append_clean_segment(&mut seg, &mut count, s, s + 0x10_0000));
+        }
+        test_eq!(count, 65);
+        test_eq!(subtract_clean_range(&mut seg, &mut count, 0x0020_0000, 0x0020_0000), false);
+        test_eq!(subtract_clean_range(&mut seg, &mut count, 0x0030_0000, 0x0020_0000), false);
+        test_eq!(count, 65);
+        test_true!(subtract_clean_range(&mut seg, &mut count, 0x0018_0000, 0x001C_0000));
+        test_eq!(count, 66);
+        // Overlapping descriptors are merged, not double-counted.
+        let mut overlap = [(0x100000u64, 0x300000u64), (0x200000, 0x400000)];
+        let mut oc = 2usize;
+        normalize_clean_segments(&mut overlap, &mut oc);
+        test_eq!(oc, 1);
+        test_eq!(overlap[0], (0x100000, 0x400000));
+        // Many adjacent firmware descriptors must merge in place instead of
+        // overflowing the fixed capacity before normalization.
+        let mut adjacent = [(0u64, 0u64); MAX_CLEAN_SEGMENTS];
+        let mut ac = 0usize;
+        for i in 0..161u64 {
+            let s = 0x1000_0000 + i * 0x10_0000;
+            test_true!(add_merged_range(&mut adjacent, &mut ac, s, s + 0x10_0000));
+        }
+        test_eq!(ac, 1);
+        test_eq!(adjacent[0], (0x1000_0000, 0x1000_0000 + 161 * 0x10_0000));
+        // Capacity exhaustion fails closed without mutating the array.
+        let mut full = [(0x100000u64, 0x200000u64); MAX_CLEAN_SEGMENTS];
+        let mut fc = MAX_CLEAN_SEGMENTS;
+        let before = full[0];
+        test_eq!(subtract_clean_range(&mut full, &mut fc, 0x150000, 0x160000), false);
+        test_eq!(fc, MAX_CLEAN_SEGMENTS);
+        test_eq!(full[0], before);
+        // Misaligned/empty descriptors are rejected.
+        test_eq!(append_clean_segment(&mut seg, &mut count, 0x1001, 0x2000), false);
+        test_eq!(append_clean_segment(&mut seg, &mut count, 0x2000, 0x2000), false);
+        // Usable ranges above the 68 GiB direct-map limit are never exposed.
+        let limit = crate::memory::layout::DIRECT_MAP_LIMIT;
+        test_eq!(clamp_usable_range(limit, limit + 0x10_0000), None);
+        let straddle = clamp_usable_range(limit - 0x20_0000, limit + 0x20_0000);
+        test_eq!(straddle, Some((limit - 0x20_0000, limit)));
+        test_eq!(clamp_usable_range(0x1000_0000, 0x2000_0000), Some((0x1000_0000, 0x2000_0000)));
     });
 
     // Regression for #939: the mmap window is identity-mapped with

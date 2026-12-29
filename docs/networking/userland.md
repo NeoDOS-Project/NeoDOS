@@ -448,7 +448,7 @@ NETSRV                   (sin args) ejecuta selftest
   no hay código de retorno distinto para el timeout).
 - Para escritura, `sys_ob_wait_write_timeout` (`wait_type = 2`) espera a que el
   buffer de envío TCP (16 KiB) tenga espacio cuando `SocketSend` devuelve
-  `EAGAIN`. `SocketRecv` devuelve `0` en EOF.
+  `EAGAIN`. `SocketRecv` devuelve `0` en EOF y `EIO` tras un fallo terminal de TCP (reset o agotamiento de reintentos).
 - Empaquetado por el flujo normal de imagen en `C:\System\Tools\`.
 
 ### 3.1 ipconfig.nxe
@@ -739,8 +739,8 @@ a esa dirección.
 búsqueda de inmediato; un timeout o servidor inalcanzable pasa al siguiente.
 Solo se implementa resolución A/IPv4 (y seguimiento de CNAME); no hay fallback
 TCP (una respuesta con el bit TC se reporta como `Truncated`). La espera de
-respuesta usa un presupuesto de tiempo RDTSC (no hay `ob_wait` para sockets ni
-sleep con duración en userland).
+respuesta UDP usa un presupuesto de tiempo RDTSC acotado; el scheduler ya
+ofrece `ObWait` para sockets y `sys_sleep_ms` con duración.
 
 ### 3.5 ping.nxe — integración con DNS (implementado)
 
@@ -1228,8 +1228,9 @@ netd    (Ring 3) ── observa NIC / link state (NicInfo) y expone estado
 netpump (Ring 0) ── network_poll_all() + arp_tick + tcp_tick  (RX pump)
 ```
 
-- v1: identidad de proceso/servicio, bucle con `yield` y monitorización de
-  enlace (subida/bajada por NIC). No aplica configuración (eso es `netapplier`).
+- v1: identidad de proceso/servicio, bucle con `sys_sleep_ms` bloqueante (50 ms)
+  y monitorización de enlace (subida/bajada por NIC). No aplica configuración
+  (eso es `netapplier`).
 - Fuera de alcance de v1: DHCP (`dhcpd`), DNS, routing y firewall.
 - Binario `C:\System\Tools\netd.nxe`; servicio `Netd` en el hive por defecto.
 - Identidad y frontera se deciden en #362; implementación en #372.

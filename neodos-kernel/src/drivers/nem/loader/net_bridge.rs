@@ -10,14 +10,41 @@ static NEXT_NEM_NIC_ID: AtomicU32 = AtomicU32::new(0x8000_0000);
 /// and the `SetNicIp` syscall path.
 static NEM_NIC_LINK_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-fn valid_callback_address(addr: usize) -> bool {
-    (0x0010_0000..0x1000_0000).contains(&addr)
-        || (0x3000_0000..0x3100_0000).contains(&addr)
+fn valid_callback_for_driver(ptr: *const u8, driver_id: u32) -> bool {
+    crate::drivers::isolation::validate_driver_exec_ptr(ptr, driver_id)
+}
+
+fn valid_network_arg_ptr(ptr: *const u8, len: usize, driver_id: u32) -> bool {
+    if len == 0 {
+        return false;
+    }
+    if crate::drivers::isolation::validate_driver_local_ptr(ptr, len, driver_id, false).is_ok() {
+        return true;
+    }
+    // Drivers may pass short-lived stack buffers during init (e.g. e1000 name/
+    // MAC). Permit only the current thread's live stack window (bounded by
+    // kernel_stack_top/16 KiB), never arbitrary kernel/user memory.
+    let addr = ptr as u64;
+    let Some(end) = addr.checked_add(len as u64) else { return false; };
+    let rsp = unsafe { crate::hal::raw::raw_read_rsp() };
+    let max_span = crate::scheduler::types::KERNEL_STACK_SIZE as u64;
+    let mut stack_top = rsp.saturating_add(max_span);
+    if crate::hal::safe::GsBase::read() != 0 {
+        let cur = unsafe { crate::arch::x64::cpu_local::this_cpu_current_thread() };
+        if !cur.is_null() {
+            let top = unsafe { (*cur).kernel_stack_top };
+            if top > rsp && top - rsp <= max_span {
+                stack_top = top;
+            }
+        }
+    }
+    addr >= rsp && end <= stack_top
 }
 
 #[repr(C)]
 pub struct NemNetworkDevice {
     device_id: u32,
+    driver_id: u32,
     mac: MacAddr,
     ip: Ipv4Addr,
     name: [u8; 24],
@@ -45,22 +72,28 @@ impl NetworkInterface for NemNetworkDevice {
     fn is_link_up(&self) -> bool { NEM_NIC_LINK_UP.load(Ordering::Acquire) }
 
     fn send_packet(&mut self, packet: &[u8]) -> Result<(), ()> {
-        if !valid_callback_address(self.send_fn as usize) {
+        if !valid_callback_for_driver(self.send_fn as *const u8, self.driver_id) {
             return Err(());
         }
         let len = packet.len().min(2048) as u32;
         crate::net::counters::COUNTERS.tx_packets.fetch_add(1, Ordering::Relaxed);
         crate::net::counters::COUNTERS.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        let prev = crate::drivers::nem::driver::current_driver_id();
+        unsafe { crate::drivers::nem::driver::set_current_driver(self.driver_id); }
         let rc = unsafe { (self.send_fn)(self.device_id, packet.as_ptr(), len) };
+        unsafe { crate::drivers::nem::driver::set_current_driver(prev); }
         if rc == 0 { Ok(()) } else { Err(()) }
     }
 
     fn poll_packet(&mut self, buf: &mut [u8]) -> Option<usize> {
-        if !valid_callback_address(self.poll_fn as usize) {
+        if !valid_callback_for_driver(self.poll_fn as *const u8, self.driver_id) {
             return None;
         }
         let mut len: u32 = buf.len() as u32;
+        let prev = crate::drivers::nem::driver::current_driver_id();
+        unsafe { crate::drivers::nem::driver::set_current_driver(self.driver_id); }
         let rc = unsafe { (self.poll_fn)(self.device_id, buf.as_mut_ptr(), &mut len as *mut u32) };
+        unsafe { crate::drivers::nem::driver::set_current_driver(prev); }
         if rc == 0 { poll_len_within(buf.len(), len) } else { None }
     }
 }
@@ -71,6 +104,10 @@ impl NetworkInterface for NemNetworkDevice {
 pub(crate) fn poll_len_within(capacity: usize, reported: u32) -> Option<usize> {
     let len = reported as usize;
     if len > 0 && len <= capacity { Some(len) } else { None }
+}
+
+fn check_net_cap() -> bool {
+    super::hst::check_cap(crate::drivers::nem::management::caps::CAP_MMIO)
 }
 
 #[no_mangle]
@@ -86,11 +123,27 @@ pub unsafe extern "C" fn hst_register_network_device(
 ) -> i32 {
     let driver_id = crate::drivers::nem::driver::current_driver_id();
     if driver_id == 0 { return -1; }
+    if !check_net_cap() { return -1; }
+    if !valid_callback_for_driver(send_fn as *const u8, driver_id)
+        || !valid_callback_for_driver(poll_fn as *const u8, driver_id)
+    {
+        kerror!(LogSubsys::Isolation, "DENIED: hst_register_network_device invalid callback from driver {}", driver_id);
+        return -1;
+    }
+    let name_read = (name_len as usize).min(23);
+    let desc_read = (desc_len as usize).min(47);
+    if !valid_network_arg_ptr(name, name_read, driver_id)
+        || !valid_network_arg_ptr(mac_addr, 6, driver_id)
+        || (desc_read > 0 && !valid_network_arg_ptr(desc, desc_read, driver_id))
+    {
+        kerror!(LogSubsys::Isolation, "DENIED: hst_register_network_device invalid pointer from driver {}", driver_id);
+        return -1;
+    }
 
-    let name_slice = unsafe { core::slice::from_raw_parts(name, name_len as usize) };
+    let name_slice = unsafe { core::slice::from_raw_parts(name, name_read) };
     let mac_slice = unsafe { core::slice::from_raw_parts(mac_addr, 6) };
-    let desc_slice = if !desc.is_null() && desc_len > 0 {
-        unsafe { core::slice::from_raw_parts(desc, desc_len.min(47) as usize) }
+    let desc_slice = if desc_read > 0 {
+        unsafe { core::slice::from_raw_parts(desc, desc_read) }
     } else {
         &[]
     };
@@ -111,6 +164,7 @@ pub unsafe extern "C" fn hst_register_network_device(
 
     let nic = NemNetworkDevice {
         device_id: inner_device_id,
+        driver_id,
         mac: MacAddr(mac),
         ip: Ipv4Addr::unspecified(),
         name: name_buf,
@@ -141,17 +195,32 @@ pub unsafe extern "C" fn hst_register_network_device(
 
 #[no_mangle]
 pub unsafe extern "C" fn hst_unregister_network_device(nic_id: i32) -> i32 {
+    if !check_net_cap() { return -1; }
     if nic_id < 0 { return -1; }
-    NEM_NIC_LINK_UP.store(false, Ordering::Release);
     let driver_id = crate::drivers::nem::driver::current_driver_id();
     if driver_id != 0 {
+        let owned = crate::drivers::hotreload::RESOURCE_REGISTRY.lock()
+            .resources_for(driver_id)
+            .iter()
+            .any(|r| r.resource_type == crate::drivers::hotreload::ResourceType::NetworkDevice
+                && r.resource_id == nic_id as u32);
+        if !owned {
+            return -1;
+        }
+        // Unregister the NIC first: an external driver unload that observes
+        // the resource record will wait on any in-flight callback. Then drop
+        // the record; unload still performs the global callback barrier.
+        NEM_NIC_LINK_UP.store(false, Ordering::Release);
+        nic_unregister(nic_id as u32);
         crate::drivers::hotreload::untrack_resource(
             driver_id,
             crate::drivers::hotreload::ResourceType::NetworkDevice,
             nic_id as u32,
         );
+    } else {
+        NEM_NIC_LINK_UP.store(false, Ordering::Release);
+        nic_unregister(nic_id as u32);
     }
-    nic_unregister(nic_id as u32);
     kinfo!(LogSubsys::Net, "Unregistered NEM NIC id={}", nic_id);
     0
 }
@@ -165,5 +234,16 @@ pub unsafe extern "C" fn hst_unregister_network_device(nic_id: i32) -> i32 {
 /// and cannot deadlock with `NIC_REGISTRY`.
 #[no_mangle]
 pub extern "C" fn hst_set_network_link_state(link_up: u32) {
+    if !check_net_cap() { return; }
+    let driver_id = crate::drivers::nem::driver::current_driver_id();
+    if driver_id != 0 {
+        let owns_nic = crate::drivers::hotreload::RESOURCE_REGISTRY.lock()
+            .resources_for(driver_id)
+            .iter()
+            .any(|r| r.resource_type == crate::drivers::hotreload::ResourceType::NetworkDevice);
+        if !owns_nic {
+            return;
+        }
+    }
     NEM_NIC_LINK_UP.store(link_up != 0, Ordering::Release);
 }

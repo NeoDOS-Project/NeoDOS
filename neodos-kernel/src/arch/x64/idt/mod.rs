@@ -1277,6 +1277,14 @@ fn timer_handler_body(current_rsp: u64, irql: &mut IrqlGuard) -> u64 {
             if let Some(k) = scheduler.current_kthread_mut() {
                 crate::scheduler::diag::rsp_ev(crate::scheduler::diag::SITE_RSP_IDT_IDLE, k, current_rsp);
                 crate::scheduler::stack::save_live_rsp_checked(k, current_rsp, "idt_idle");
+                // The idle thread is not enqueued, but it must not stay
+                // Running while another thread is dispatched on this CPU.
+                // Without this transition the IRQ path (need_resched handoff)
+                // leaves two threads Running on one CPU and corrupts stacks.
+                if k.state == ThreadState::Running {
+                    k.state = ThreadState::Ready;
+                    k.yield_requested = false;
+                }
             }
             let next = scheduler.schedule();
             let next_ks = unsafe { (*next).kernel_stack_top };

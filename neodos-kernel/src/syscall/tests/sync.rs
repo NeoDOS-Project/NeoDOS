@@ -280,9 +280,9 @@ pub fn register_sync_tests() {
         test_eq!(probe_read_u8(&x as *const u8 as u64), Some(0x5A));
         test_true!(!probe_armed());
         // A ring-0 access to an unmapped address faults and is recovered — it
-        // returns None instead of bugchecking (no silent access). 0x1_0000_0000
-        // is beyond the 4 GiB identity map.
-        test_true!(probe_read_u8(0x1_0000_0000).is_none());
+        // returns None instead of bugchecking (no silent access). 1 TiB lies
+        // beyond both the low 4 GiB and the high-RAM identity map (<=68 GiB).
+        test_true!(probe_read_u8(0x100_0000_0000).is_none());
         test_true!(!probe_armed());
     });
     // ── NEODOS-09 (#639): SMEP blocks Ring-0 execution of user pages ─────────
@@ -369,6 +369,136 @@ pub fn register_sync_tests() {
                 alloc::string::String::from("System")
             ))
         );
+    });
+
+    test_case!("rax4_seh_registration_contract_and_clear", {
+        use crate::arch::x64::{paging, vmm};
+        use crate::exception::{ExceptionFrame, Teb};
+        use crate::syscall::{copy_from_user, copy_to_user, syscall_dispatch, err_to_u64, SyscallError};
+        extern "C" fn dummy(_: u32, _: u64, _: u64) -> u32 { 1 }
+        static MARKER: ExceptionFrame = ExceptionFrame {
+            prev_frame: None,
+            handler_fn: None,
+            exception_type: 0,
+        };
+        struct Fixture {
+            root: u64,
+            tid: u32,
+            saved_teb: u64,
+            saved_root: (u64, Option<u8>, u64, u64),
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                vmm::install_root(paging::kernel_pml4());
+                crate::hal::without_interrupts(|| {
+                    let s = crate::scheduler::current_scheduler();
+                    let mut lock = s.lock();
+                    if let Some(ep) = lock.find_eprocess_mut(0) {
+                        ep.address_space.root = self.saved_root.0;
+                        ep.user_slot = self.saved_root.1;
+                        ep.heap_base = self.saved_root.2;
+                        ep.heap_break = self.saved_root.3;
+                    }
+                    if let Some(k) = lock.find_kthread_mut(self.tid) {
+                        k.teb_base = self.saved_teb;
+                    }
+                });
+                let _ = paging::destroy_address_space(self.root);
+            }
+        }
+        let root = paging::create_address_space().expect("create test root");
+        paging::map_fresh_user_page_in_root(root, paging::USER_BASE, 0x6)
+            .expect("map fresh TEB user page");
+        let tid = crate::scheduler::current_tid();
+        let saved = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            let ep = lock.find_eprocess_mut(0).expect("boot eprocess");
+            let saved_root = (
+                ep.address_space.root,
+                ep.user_slot,
+                ep.heap_base,
+                ep.heap_break,
+            );
+            ep.address_space.root = root;
+            ep.user_slot = Some(0);
+            ep.heap_base = 0;
+            ep.heap_break = 0;
+            let k = lock.find_kthread_mut(tid).expect("current kthread");
+            let saved_teb = k.teb_base;
+            k.teb_base = paging::USER_BASE;
+            (saved_teb, saved_root)
+        });
+        vmm::install_root(root);
+        let _fixture = Fixture {
+            root,
+            tid,
+            saved_teb: saved.0,
+            saved_root: saved.1,
+        };
+        let mut fake_teb = Teb::new();
+        fake_teb.teb_self = paging::USER_BASE;
+        fake_teb.exception_list = Some(&MARKER);
+        let teb_bytes = unsafe {
+            core::slice::from_raw_parts(
+                &fake_teb as *const Teb as *const u8,
+                core::mem::size_of::<Teb>(),
+            )
+        };
+        copy_to_user(paging::USER_BASE, teb_bytes).expect("write user TEB page");
+        let off = core::mem::offset_of!(Teb, exception_list);
+        let read_list = || {
+            let mut buf = alloc::vec![0u8; core::mem::size_of::<Teb>()];
+            copy_from_user(&mut buf, paging::USER_BASE).expect("read user TEB page");
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&buf[off..off + 8]);
+            u64::from_le_bytes(raw)
+        };
+        test_true!(read_list() != 0);
+        // Non-zero registration is rejected by the real syscall and leaves the
+        // user TEB chain intact.
+        let r = syscall_dispatch(4, dummy as usize as u64, 0, 0, 0, 0);
+        test_eq!(r, err_to_u64(SyscallError::Inval));
+        test_true!(read_list() != 0);
+        // handler_fn=0 clears the real user TEB page through the SMAP-safe
+        // user-access window.
+        test_eq!(syscall_dispatch(4, 0, 0, 0, 0, 0), 0);
+        test_eq!(read_list(), 0);
+    });
+
+    test_case!("rax61_session_logoff_last_handle_close_revokes_token", {
+        use crate::security::session::{allows_token, token_session_valid};
+        let entry = {
+            let db = crate::security::SAM_DB.lock();
+            db.find_by_username("NeoDOS").unwrap().clone()
+        };
+        let id = crate::security::SESSIONS.lock().next_free_id().unwrap();
+        let path = alloc::format!("\\Session\\{}", id);
+        let ob = crate::object::ob_create_object_path(
+            &path,
+            crate::object::ObType::Session,
+            id,
+            Some(&crate::syscall::TEST_SESSION_OPS),
+        ).expect("create session object");
+        crate::security::SESSIONS.lock().register(Some(id), ob, 0, 0).unwrap();
+        let token = crate::security::SESSIONS.lock().bind(id, &entry).unwrap();
+        test_true!(token_session_valid(&token));
+        // Transfer the creation reference into a real per-process handle and
+        // close it through the public Close syscall.
+        let fd = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            let ep = lock.current_eprocess_mut()?;
+            crate::handle::alloc_handle(
+                &mut ep.handle_table,
+                crate::handle::HandleEntry::ob_object(ob, crate::security::acl::ACCESS_ALL),
+            )
+        }).expect("allocate session handle");
+        crate::security::SESSIONS.lock().logoff(id).unwrap();
+        test_eq!(crate::syscall::syscall_dispatch(23, fd as u64, 0, 0, 0, 0), 0);
+        test_eq!(token_session_valid(&token), false);
+        test_eq!(allows_token(&token), false);
+        test_true!(crate::object::ob_lookup(ob).is_none());
     });
 
 }

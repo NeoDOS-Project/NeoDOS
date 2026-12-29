@@ -99,10 +99,14 @@ Enforced by: `ring0_publish_is_dispatchable`, `frame_is_ring3`,
   close the lost-wakeup window: after publishing `Blocked`, re-check readiness
   and self-wake if readiness was already true.
 - Destroyed dispatcher objects abort blocked waiters with a staged error result
-  (never park forever and never synthesize success). Semaphore/timer/pipe public
-  ids are monotonic and never reused across slot reuse. Aborts use a bounded,
-  allocation-free deferred queue when the scheduler lock is already held
-  (process teardown); the queue is drained by `schedule()` and the timer tick.
+  (never park forever and never synthesize success). Semaphore/timer/pipe/socket
+  public ids are monotonic and never reused across slot reuse. Aborts/normal
+  socket wakes use an allocation-free deferred ring when the scheduler lock is
+  already held (process teardown); entries are coalesced per magic and the ring
+  never drops obligations. If the fixed ring saturates, the drain path runs a
+  full blocked-waiter reconciliation against lock-free/ordered object liveness
+  tables, so every destroyed-object obligation is still delivered. The queue
+  is drained by `schedule()` and the timer tick.
 - A blocked syscall must never return to Ring 3 as the running thread; the
   syscall-return path must switch to a runnable thread or this CPU's idle.
 
@@ -149,9 +153,18 @@ Tests: `scheduler/tests/*`, aging/priority tests, `ipi_*`, `tlb_*`.
   started is drained before the caller returns/error-frees its argument.
 - TLB shootdown local invalidation always runs, preserves caller IF/IRQL,
   services inbound shootdowns inline when waiting with IF=0, and never
-  re-enables interrupts to wait.
+  re-enables interrupts to wait. Waiting for SPLIT_LOCK also services inbound
+  shootdowns so a lock spinner cannot block the shooter it is waiting for.
+- LAPIC ICR writes are serialized per CPU, wait boundedly for delivery-status
+  clear before programming the destination and while IF is masked, and report
+  delivery timeouts. TLB/call-function cancellation waits for in-flight
+  handlers within a bounded TSC budget; a wedged TLB slot is poisoned and never
+  reused, while a call-function callback that cannot quiesce fails explicitly
+  instead of freeing payload memory still in use.
 - A shootdown failure quarantines frames instead of freeing them; pending
-  free-drop is fail-closed and observable.
+  free-drop is fail-closed and observable. Rollback matches ignore hardware
+  Accessed/Dirty bits but reject concurrent mapping changes, preserving A/D on
+  present restore and clearing them on non-present restore.
 
 Enforced by: `arch/x64/ipi.rs`, `arch/x64/paging.rs`, `arch/x64/vmm.rs`.
 Tests: `ipi_call_function_*`, `ipi_tlb_shootdown_*`, `tlb_local_*`,

@@ -285,6 +285,7 @@ pub fn wake_waiters_n_locked(
             let tid = k.tid;
             let generation = k.wait_generation;
             k.waiting_for = None;
+            k.wait_wake_magic.store(magic, core::sync::atomic::Ordering::Release);
             // A real wake supersedes this waiter's timeout: clear both the
             // timeout marker and the staged result, and cancel only the
             // deadline armed for this exact wait generation.

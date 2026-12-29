@@ -87,6 +87,14 @@ NIC. `net_handle_incoming_packet(nic_id, frame)` takes the interface id (not a
 borrowed interface) and emits replies through `net_send_frame()`, which routes
 loopback frames through the loopback queue.
 
+NIC driver callbacks (`poll_packet`/`send_packet`) run with the interface
+temporarily borrowed **outside** `NIC_REGISTRY`, so callbacks can re-enter
+the network stack or unregister themselves. Metadata queries (`get_ip`,
+`default_nic_id`, next hop, MAC, counters) remain valid during the callback,
+sends serialize on the borrowed slot, and an external unregister waits for an
+in-flight callback on another CPU while a self-unregister drops the interface
+when the callback returns.
+
 ### RX validation
 
 Received IPv4 datagrams are bounded by the header's total length (so Ethernet
@@ -95,14 +103,36 @@ verified, and TCP/UDP checksums are verified (`tcp_checksum_valid`,
 `udp_checksum_valid`; a zero UDP checksum means "not computed" and is
 accepted). Invalid frames are counted as RX errors and dropped.
 
+### Demultiplexing and accept backlog
+
+`tcp_dispatch` matches listeners and active connections by the full 4-tuple
+(local IP/port, remote IP/port), preferring exact addresses over `0.0.0.0`
+wildcards. Listener SYNs are deduplicated per 4-tuple before allocating a
+child, and listener backlog capacity is checked and published under a single
+`SOCKET_MANAGER` critical section. Connections accepted in `CloseWait` remain
+deliverable so a peer FIN before `accept` does not strand a backlog slot.
+RSTs require the exact expected sequence number for the matched connection,
+and SYN-SENT only completes on SYN|ACK. Initial sequence numbers and ephemeral
+ports are drawn from the kernel CSPRNG (`tcp_random_u32`/`tcp_random_port`).
+If the CSPRNG was seeded only from the non-cryptographic TSC fallback (no
+RDRAND/RDSEED), ISN/port generation fails closed instead of emitting
+predictable values. Consecutive ephemeral allocations also avoid immediate
+collisions. A zero advertised window makes `tcp_tick` send bounded one-byte
+probes until the peer re-announces window space.
+
 ### Connection teardown
 
 `socket_free` calls `tcp_release_connection`: a connection that still has
 buffered/unacknowledged data is not freed immediately — it is marked
 `reap_pending` and `tcp_tick` transmits the remaining payload and FIN before
-reaping it once Closed. Freed immediately only when already drained. This
-prevents losing the last write when an application closes right after `send`.
-There is no TIME_WAIT / delayed-ACK handling yet.
+reaping it once Closed. Orphan connections in FinWait2 are kept for a bounded
+linger so a following peer FIN is still ACKed, then reaped on timeout. Freed
+immediately only when already drained. This prevents losing the last write
+when an application closes right after `send`. Deferred FINs advance
+`SND.NXT` before transmission so loopback ACKs are accepted, and orphan cleanup
+keeps a `TimeWait`/`FinWait2` TCB while a final ACK is still pending or within
+the bounded linger; pending final ACKs are retried before cleanup and duplicate
+FINs are re-ACKed.
 
 ### Socket wait (Ring 3)
 
@@ -229,8 +259,10 @@ Indefinite waits (`timeout = 0`) block until readiness or error.
 returns `EAGAIN` (16 KiB per connection): wait for space with
 `ob_wait(wait_type = 2)` and retry. Any other send failure is `EIO`.
 `SocketRecv` returns the bytes copied; **`0` means EOF** (the peer's FIN was
-consumed or the socket was closed) and `EAGAIN` means no data is buffered yet.
-The connection state (`TcpStatus`) remains the authoritative diagnostic.
+consumed or the socket was closed cleanly), `EAGAIN` means no data is buffered
+yet, and `EIO` means a terminal TCP failure (peer reset or retransmission
+exhaustion). The connection state (`TcpStatus`) remains the authoritative
+diagnostic.
 Zero-length sends/recvs are rejected as `EINVAL`.
 
 `sys_poll`'s `POLLOUT` now means "TCP send buffer has space" (it previously

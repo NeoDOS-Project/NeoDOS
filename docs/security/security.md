@@ -87,8 +87,9 @@ when the path is `\Session`) in `LoggedOff` and returns a handle.
 - **Lock / unlock / logoff** — `SessionLock`/`SessionLogoff` are restricted to
   an administrator or the session's own identity. Logoff drops the token and
   invalidates every copy already handed to processes: `SeAccessCheck` denies a
-  token whose registered session is no longer `Active` (`session_id == 0` and
-  unregistered ids are unaffected). `SessionUnlock` (59) re-authenticates the
+  token whose session incarnation is no longer `Active`; legacy tokens with
+  session id 0/1 remain valid, while destroyed/reused ids are tracked by
+  generation and never fall back to legacy acceptance. `SessionUnlock` (59) re-authenticates the
   session user's password and restores `Active` while keeping the token. A
   logged-off session invalidates its tokens; a session-bound NeoShell notices
   the closed session before its next command and exits, returning to the

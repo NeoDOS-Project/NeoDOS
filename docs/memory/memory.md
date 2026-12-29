@@ -65,7 +65,10 @@ memory map, not hard-coded. Initialization sequence:
    range mapped **read-only** by firmware W^X. The kernel still runs on the UEFI
    tables until `init_custom_page_tables()`, so reusing those frames would fault
    on write or corrupt paging (#714)
-5. Supports physical RAM above 4 GiB natively
+5. Supports physical RAM above 4 GiB natively: `init_custom_page_tables`
+   identity-maps firmware RAM up to the 68 GiB `PD_HIGH` window with supervisor
+   2 MiB pages, while the buddy bitmap itself is always placed below 4 GiB in
+   the base identity map (5 GiB machines allocate from high RAM safely).
 
 Reservations made after `init_from_regions` (firmware page tables, kernel heap,
 crash-dump area) flip bitmap bits and then rebuild the order free lists, so the
@@ -101,6 +104,20 @@ on overlap detection. `init_default()` defines the canonical layout:
 `validate_layout_consistency()` asserts boot-time invariants: no overlap between
 any two reserved regions, all regions fit within detected physical memory, and
 critical regions (kernel_image, kernel_heap) are non-overlapping.
+
+The `driver_iso` virtual window (`0x30000000..0x31000000`), fixed alias/heap
+windows, and the crash-dump range are subtracted from the clean usable segments
+before bitmap placement and are also reserved in the buddy bitmap during
+`memory::init()`. Usable firmware descriptors are validated for page alignment
+and overflow, sorted/merged, and tracked with enough segment capacity for
+fragmented maps; capacity exhaustion or invalid reservation ranges fail closed
+with a diagnostic instead of exposing reserved frames. The NEM isolation layer
+remaps `0x30000000..0x31000000` to per-driver 4 KB frames in the shared kernel
+page tables, so physical frames from that numeric range must never be allocated
+as user or page-table memory. Regressions:
+`memory_driver_iso_window_reserved`,
+`memory_bitmap_clean_segments_split_around_windows`,
+`memory_clean_segments_fragmented_and_capacity`.
 
 ### Ventana de usuario 4–36 MB (#761) y raíces por proceso
 

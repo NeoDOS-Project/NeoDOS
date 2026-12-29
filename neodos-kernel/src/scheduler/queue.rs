@@ -132,7 +132,7 @@ impl Scheduler {
                     let apic_id = core::ptr::read_volatile(
                         (kprcb_addr + 4) as *const u32 // apic_id at offset 0x004
                     );
-                    crate::arch::x64::ipi::send_ipi(
+                    let _ = crate::arch::x64::ipi::send_ipi(
                         apic_id,
                         crate::arch::x64::ipi::IPI_RESCHEDULE,
                     );
@@ -145,6 +145,7 @@ impl Scheduler {
     /// Safe to call if thread is already Ready (no-op, avoids duplicate enqueue).
     /// Must be called under scheduler lock + interrupts disabled.
     pub fn make_thread_ready(k: &mut Kthread) {
+        k.wait_event_ob.store(0, core::sync::atomic::Ordering::Release);
         // A Terminated thread must never be revived by a late wake (#945).
         if k.state == ThreadState::Ready || k.state == ThreadState::Terminated {
             return;
@@ -168,12 +169,14 @@ impl Scheduler {
         // HLT otherwise sleeps until its next timer, and the woken thread
         // (e.g. a child activated by ObWait) never runs (#902).
         let current = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
-        if k.cpu != current
-            && crate::arch::x64::cpu_local::cpu_is_online(k.cpu as usize)
-        {
+        if k.cpu == current {
+            // A local wake/enqueue must also request rescheduling; otherwise
+            // the ready thread waits for the next tick or slice expiry.
+            crate::scheduler::request_resched();
+        } else if crate::arch::x64::cpu_local::cpu_is_online(k.cpu as usize) {
             if let Some(apic) = crate::arch::x64::cpu_local::apic_id(k.cpu as usize) {
                 unsafe {
-                    crate::arch::x64::ipi::send_ipi(
+                    let _ = crate::arch::x64::ipi::send_ipi(
                         apic,
                         crate::arch::x64::ipi::IPI_RESCHEDULE,
                     );

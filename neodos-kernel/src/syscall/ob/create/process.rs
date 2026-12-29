@@ -65,7 +65,10 @@ fn duplicate_child_stdio(
                 // scheduler lock (see below).
                 break;
             }
-            out[slots] = copy_handle_entry_for_child(&entry);
+            let Some(dup) = copy_handle_entry_for_child(&entry) else {
+                return Err(SyscallError::NoMem);
+            };
+            out[slots] = dup;
             slots += 1;
         }
         if slots < 3 {

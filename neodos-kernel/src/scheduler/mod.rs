@@ -549,6 +549,8 @@ impl Scheduler {
             cpu_time_base: Kthread::CPU_TIME_UNSET,
             waiting_for: None,
             wait_generation: 0,
+            wait_event_ob: core::sync::atomic::AtomicU64::new(0),
+            wait_wake_magic: core::sync::atomic::AtomicU64::new(0),
             execution_stopped: false,
             priority: PRIORITY_NORMAL,
             base_priority: PRIORITY_NORMAL,
@@ -719,7 +721,15 @@ struct DeferredWakes {
     entries: [DeferredWake; DEFERRED_WAKE_CAP],
     head: usize,
     len: usize,
-    dropped: u64,
+    /// Set when a distinct obligation could not fit in the fixed ring. The
+    /// obligation is NOT lost: the drain path reconciles every blocked waiter
+    /// against the authoritative dispatcher-object liveness tables.
+    overflow: bool,
+    /// Set when an evicted obligation was a normal wake (not an abort). The
+    /// drain path conservatively re-signals all blocked socket waiters, whose
+    /// readiness checks are level-triggered.
+    overflow_normal: bool,
+    overflow_events: u64,
 }
 
 impl DeferredWakes {
@@ -728,17 +738,40 @@ impl DeferredWakes {
             entries: [DeferredWake { magic: 0, result: 0 }; DEFERRED_WAKE_CAP],
             head: 0,
             len: 0,
-            dropped: 0,
+            overflow: false,
+            overflow_normal: false,
+            overflow_events: 0,
         }
     }
 
     fn push(&mut self, magic: u64, result: u64) {
+        // Coalesce repeated obligations for the same dispatcher object: one
+        // abort scan per magic is sufficient and keeps no-waiter churn from
+        // consuming ring capacity. An error abort always dominates an earlier
+        // normal wake (e.g. readiness then destruction before drain); keep the
+        // first abort result otherwise.
+        for i in 0..self.len {
+            let idx = (self.head + i) % DEFERRED_WAKE_CAP;
+            if self.entries[idx].magic == magic {
+                if result != WAIT_RESULT_NONE
+                    && self.entries[idx].result == WAIT_RESULT_NONE
+                {
+                    self.entries[idx].result = result;
+                }
+                return;
+            }
+        }
         if self.len >= DEFERRED_WAKE_CAP {
-            self.dropped += 1;
-            // Lock-free diagnostic: this path can run in IRQ/teardown context.
-            crate::raw_serial_println!(
-                "[SCHED] deferred wake queue full (cap={} dropped={}) magic=0x{:x}",
-                DEFERRED_WAKE_CAP, self.dropped, magic);
+            self.overflow_events += 1;
+            if !self.overflow {
+                crate::raw_serial_println!(
+                    "[SCHED] deferred wake ring saturated (cap={}); draining via liveness reconciliation",
+                    DEFERRED_WAKE_CAP);
+            }
+            self.overflow = true;
+            if result == crate::scheduler::WAIT_RESULT_NONE {
+                self.overflow_normal = true;
+            }
             return;
         }
         let idx = (self.head + self.len) % DEFERRED_WAKE_CAP;
@@ -756,11 +789,74 @@ impl DeferredWakes {
         Some(e)
     }
 
-    fn is_empty(&self) -> bool { self.len == 0 }
+    fn take_overflow(&mut self) -> (bool, bool) {
+        (
+            core::mem::replace(&mut self.overflow, false),
+            core::mem::replace(&mut self.overflow_normal, false),
+        )
+    }
+
+    fn is_empty(&self) -> bool { self.len == 0 && !self.overflow && !self.overflow_normal }
 }
 
 static DEFERRED_WAKES: crate::hal::x64::irql::IfMutex<DeferredWakes> =
     crate::hal::x64::irql::IfMutex::new(DeferredWakes::new());
+
+const DEFERRED_EVENT_ABORT_CAP: usize = 64;
+#[derive(Clone, Copy)]
+struct DeferredEventAbort { magic: u64, ob_id: u64, result: u64 }
+struct DeferredEventAborts {
+    entries: [DeferredEventAbort; DEFERRED_EVENT_ABORT_CAP],
+    head: usize,
+    len: usize,
+    overflow: bool,
+}
+impl DeferredEventAborts {
+    const fn new() -> Self {
+        Self {
+            entries: [DeferredEventAbort { magic: 0, ob_id: 0, result: 0 }; DEFERRED_EVENT_ABORT_CAP],
+            head: 0, len: 0, overflow: false,
+        }
+    }
+    fn push(&mut self, ob_id: u64, magic: u64, result: u64) {
+        for i in 0..self.len {
+            let idx = (self.head + i) % DEFERRED_EVENT_ABORT_CAP;
+            if self.entries[idx].magic == magic && self.entries[idx].ob_id == ob_id {
+                return;
+            }
+        }
+        if self.len >= DEFERRED_EVENT_ABORT_CAP {
+            self.overflow = true;
+            return;
+        }
+        let idx = (self.head + self.len) % DEFERRED_EVENT_ABORT_CAP;
+        self.entries[idx] = DeferredEventAbort { magic, ob_id, result };
+        self.len += 1;
+    }
+    fn pop(&mut self) -> Option<DeferredEventAbort> {
+        if self.len == 0 { return None; }
+        let e = self.entries[self.head];
+        self.head = (self.head + 1) % DEFERRED_EVENT_ABORT_CAP;
+        self.len -= 1;
+        Some(e)
+    }
+    fn is_empty(&self) -> bool { self.len == 0 && !self.overflow }
+}
+static DEFERRED_EVENT_ABORTS: crate::hal::x64::irql::IfMutex<DeferredEventAborts> =
+    crate::hal::x64::irql::IfMutex::new(DeferredEventAborts::new());
+
+pub(crate) fn defer_event_abort(ob_id: u64, magic: u64, result: u64) {
+    DEFERRED_EVENT_ABORTS.lock().push(ob_id, magic, result);
+}
+
+pub(crate) fn pop_deferred_event_abort() -> Option<(u64, u64, u64)> {
+    DEFERRED_EVENT_ABORTS.lock().pop().map(|e| (e.ob_id, e.magic, e.result))
+}
+
+pub(crate) fn take_deferred_event_abort_overflow() -> bool {
+    let mut q = DEFERRED_EVENT_ABORTS.lock();
+    core::mem::replace(&mut q.overflow, false)
+}
 
 /// Enqueue a wait-abort notification (destroyed dispatcher object). Safe from
 /// IRQ/teardown context: never blocks on SCHEDULER and allocates nothing.
@@ -783,8 +879,84 @@ pub(crate) fn abort_or_defer_wait(magic: u64, result: u64) {
     }
 }
 
+pub(crate) fn bind_current_event_wait(ob_id: u64) {
+    let old_irql = unsafe { crate::hal::x64::irql::raise_irql(crate::hal::x64::irql::DISPATCH_LEVEL) };
+    if let Some(mut sched) = Some(current_scheduler().lock()) {
+        let tid = sched.current_tid_for_this_cpu();
+        if let Some(k) = sched.find_kthread_mut(tid) {
+            k.wait_event_ob.store(ob_id, core::sync::atomic::Ordering::Release);
+        }
+    }
+    unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+}
+
+pub(crate) fn clear_current_event_wait() {
+    let old_irql = unsafe { crate::hal::x64::irql::raise_irql(crate::hal::x64::irql::DISPATCH_LEVEL) };
+    {
+        let mut sched = current_scheduler().lock();
+        let tid = sched.current_tid_for_this_cpu();
+        if let Some(k) = sched.find_kthread_mut(tid) {
+            k.wait_event_ob.store(0, core::sync::atomic::Ordering::Release);
+        }
+    }
+    unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+}
+
+pub(crate) fn abort_event_waiters_for_ob(ob_id: u64, magic: u64, result: u64) -> Option<bool> {
+    let old_irql = unsafe { crate::hal::x64::irql::raise_irql(crate::hal::x64::irql::DISPATCH_LEVEL) };
+    if let Some(mut sched) = current_scheduler().try_lock() {
+        let matched = sched.abort_blocked_event_ob(magic, ob_id, result);
+        drop(sched);
+        unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+        Some(matched)
+    } else {
+        unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+        None
+    }
+}
+
+pub(crate) fn abort_current_waiter(result: u64) {
+    let old_irql = unsafe { crate::hal::x64::irql::raise_irql(crate::hal::x64::irql::DISPATCH_LEVEL) };
+    {
+        let mut sched = current_scheduler().lock();
+        let tid = sched.current_tid_for_this_cpu();
+        let _ = sched.abort_current_blocked(tid, result);
+    }
+    unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+}
+
+/// Normal wake when the scheduler lock is uncontended, otherwise defer a
+/// normal-wake obligation (`WAIT_RESULT_NONE` sentinel) without blocking.
+/// Safe from object destruction or paths that may already hold SCHEDULER.
+pub(crate) fn wake_or_defer_magic(magic: u64) {
+    let old_irql = unsafe { crate::hal::x64::irql::raise_irql(crate::hal::x64::irql::DISPATCH_LEVEL) };
+    if let Some(mut sched) = current_scheduler().try_lock() {
+        sched.wake_blocked_on_magic(magic);
+        drop(sched);
+        unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+    } else {
+        unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+        defer_wait_abort(magic, WAIT_RESULT_NONE);
+    }
+}
+
 pub(crate) fn deferred_wakes_pending() -> bool {
     !DEFERRED_WAKES.lock().is_empty()
+        || !DEFERRED_EVENT_ABORTS.lock().is_empty()
+}
+
+#[doc(hidden)]
+pub(crate) fn deferred_wake_overflow_stats() -> (bool, u64) {
+    let q = DEFERRED_WAKES.lock();
+    (q.overflow, q.overflow_events)
+}
+
+#[doc(hidden)]
+pub(crate) fn deferred_wake_fill_for_test(base_magic: u64, count: usize) {
+    let mut q = DEFERRED_WAKES.lock();
+    for i in 0..count {
+        q.push(base_magic.wrapping_add(i as u64), 0);
+    }
 }
 
 /// Whether the scheduler singleton is already completely constructed.

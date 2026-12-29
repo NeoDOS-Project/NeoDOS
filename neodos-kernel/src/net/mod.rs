@@ -23,6 +23,7 @@ pub fn init_networking() {
         return;
     }
     kinfo!(LogSubsys::Net, "Initializing networking subsystem...");
+    crate::object::register_socket_liveness_hook(crate::net::socket::socket_exists_public);
 
     crate::object::namespace::ob_create_directory("\\Device\\Tcp").unwrap_or(());
     if let Ok(tcp_id) = crate::object::ob_create_object(
@@ -198,8 +199,7 @@ pub fn net_nic_mac(nic_id: u32) -> Option<crate::net::types::MacAddr> {
     if nic_id == loopback::LOOPBACK_NIC_ID {
         return Some(crate::net::types::MacAddr::loopback());
     }
-    let mut reg = nic::nic_registry();
-    reg.get(nic_id).map(|n| n.mac_address())
+    nic::nic_mac(nic_id)
 }
 
 /// IPv4 address of the interface that received a frame. Loopback is 127.0.0.1.
@@ -360,7 +360,7 @@ pub fn net_handle_incoming_packet(nic_id: u32, packet: &[u8]) {
                 &*(payload.as_ptr() as *const crate::net::udp::UdpHeader)
             };
             let udp_data = &payload[core::mem::size_of::<crate::net::udp::UdpHeader>()..];
-            socket::udp_dispatch(ip_hdr.src_ip(), udp_hdr.src_port(), udp_hdr.dst_port(), udp_data);
+            socket::udp_dispatch(ip_hdr.src_ip(), ip_hdr.dst_ip(), udp_hdr.src_port(), udp_hdr.dst_port(), udp_data);
         } else if ip_hdr.protocol() == crate::net::ipv4::IPV4_PROTO_TCP {
             if payload.len() < 20 { return; }
             if !crate::net::tcp::tcp_checksum_valid(ip_hdr.src, ip_hdr.dst, payload) {
@@ -454,17 +454,18 @@ pub fn network_poll_all() {
     // first TCP segment received over a real NIC.
     const RX_BATCH_MAX: usize = 64;
     let mut batch: alloc::vec::Vec<(u32, alloc::vec::Vec<u8>)> = alloc::vec::Vec::new();
-    {
-        let mut registry = nic::nic_registry();
-        registry.for_each(|nic_id, nic| {
-            let mut buf = [0u8; 2048];
-            while batch.len() < RX_BATCH_MAX {
-                match nic.poll_packet(&mut buf) {
-                    Some(len) => batch.push((nic_id, buf[..len].to_vec())),
-                    None => break,
-                }
+    let nic_ids = nic::nic_registry().callback_ids();
+    for nic_id in nic_ids {
+        let mut buf = [0u8; 2048];
+        while batch.len() < RX_BATCH_MAX {
+            let Some(mut nic) = nic::nic_registry().take_for_callback(nic_id) else { break; };
+            let polled = nic.poll_packet(&mut buf);
+            nic::nic_registry().restore_after_callback(nic_id, nic);
+            match polled {
+                Some(len) => batch.push((nic_id, buf[..len].to_vec())),
+                None => break,
             }
-        });
+        }
     }
     for (nic_id, frame) in batch.iter() {
         net_handle_incoming_packet(*nic_id, frame);

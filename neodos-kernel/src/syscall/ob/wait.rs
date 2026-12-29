@@ -62,7 +62,13 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
         }
         crate::object::ObType::Pipe => {
             let pipe_id = obj.native_id as u16;
-            if wait_type == 2 {
+            let write_wait = wait_type == 2;
+            if let Some(result) = crate::object::pipe::PIPE_MANAGER
+                .wait_abort_result(pipe_id, write_wait)
+            {
+                return result;
+            }
+            if write_wait {
                 // Write-intent wait: ready when space is free or the reader
                 // closed (the subsequent write reports EPIPE).
                 if let Some(true) = crate::object::pipe::pipe_peek_write_ready(pipe_id) {
@@ -309,13 +315,21 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
         }
         _ => None,
     };
-    match crate::kwait::kwait_block_with_deadline_status(
+    if obj.obj_type == crate::object::ObType::Event {
+        crate::scheduler::bind_current_event_wait(obj.id as u64);
+    }
+    let block_outcome = crate::kwait::kwait_block_with_deadline_status(
         reason,
         deadline,
         timeout_result,
-    ) {
+    );
+    match block_outcome {
         crate::kwait::KwaitBlockOutcome::DeadlineTableFull => {
+            crate::scheduler::clear_current_event_wait();
             return err_to_u64(SyscallError::NoMem);
+        }
+        outcome if !outcome.is_blocked() => {
+            crate::scheduler::clear_current_event_wait();
         }
         _ => {}
     }
@@ -324,19 +338,38 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
     // its wakeup. Re-check after blocking and self-wake when ready.
     match reason {
         crate::kwait::WaitReason::PipeRead { pipe_id } => {
-            if matches!(crate::object::pipe::pipe_peek_read_ready(pipe_id), Some(true)) {
+            if let Some(result) =
+                crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, false)
+            {
+                crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
+            } else if matches!(crate::object::pipe::pipe_peek_read_ready(pipe_id), Some(true)) {
                 crate::kwait::kwait_wake(&reason);
             }
         }
         crate::kwait::WaitReason::PipeWrite { pipe_id } => {
-            if matches!(crate::object::pipe::pipe_peek_write_ready(pipe_id), Some(true)) {
+            if let Some(result) =
+                crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, true)
+            {
+                crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
+            } else if matches!(crate::object::pipe::pipe_peek_write_ready(pipe_id), Some(true)) {
                 crate::kwait::kwait_wake(&reason);
             }
         }
-        crate::kwait::WaitReason::Event { event_type }
-            if event_type == crate::eventbus::EVENT_NET_CONFIG_CHANGED =>
-        {
-            if event_cfg_gen.is_some_and(|g| crate::net::config_changed_gen() != g) {
+        crate::kwait::WaitReason::Event { event_type } => {
+            // Destroying and recreating an Event of the same type must not let
+            // this waiter (bound to the old Ob incarnation) survive the ABA;
+            // abort only this waiter (not other Event objects of same type).
+            if crate::object::ob_lookup(obj.id).is_none() {
+                crate::scheduler::abort_current_waiter(
+                    crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND,
+                );
+            } else if let Some(result) =
+                crate::object::wait_target_abort_result(reason.encode_magic())
+            {
+                crate::scheduler::abort_current_waiter(result);
+            } else if event_type == crate::eventbus::EVENT_NET_CONFIG_CHANGED
+                && event_cfg_gen.is_some_and(|g| crate::net::config_changed_gen() != g)
+            {
                 crate::kwait::kwait_wake(&reason);
             }
         }
@@ -350,12 +383,28 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
             if crate::net::socket::socket_wait_needs_self_wake(
                 socket_id, write_intent, reason,
             ) {
-                crate::kwait::kwait_wake(&reason);
+                if let Some(result) = crate::object::wait_target_abort_result(
+                    reason.encode_magic(),
+                ) {
+                    crate::scheduler::abort_or_defer_wait(
+                        reason.encode_magic(), result,
+                    );
+                } else {
+                    crate::kwait::kwait_wake(&reason);
+                }
             }
         }
         crate::kwait::WaitReason::SocketWrite { socket_id } => {
             if crate::net::socket::socket_wait_needs_self_wake(socket_id, true, reason) {
-                crate::kwait::kwait_wake(&reason);
+                if let Some(result) = crate::object::wait_target_abort_result(
+                    reason.encode_magic(),
+                ) {
+                    crate::scheduler::abort_or_defer_wait(
+                        reason.encode_magic(), result,
+                    );
+                } else {
+                    crate::kwait::kwait_wake(&reason);
+                }
             }
         }
         _ => {}
@@ -596,6 +645,47 @@ pub fn register_ob_wait_tests() {
         kwait::cancel_deadline(magic);
         restore_boot_thread(orig);
         let _ = ob_destroy_object(id);
+    });
+
+    test_case!("ob_wait_event_destroyed_aborts_waiter", {
+        use crate::kwait::WaitReason;
+        let orig = boot_thread_state();
+        let id = ob_create_object(ObType::Event, "destroy_wait_evt", 0x6161, 0, None).unwrap();
+        let r = with_wait_fixture(
+            HandleEntry::ob_object(id, 1),
+            TEST_FD,
+            |ptr| handler_ob_wait(Registers::new(45, 1, ptr, 0, 0, 0)),
+        );
+        test_eq!(r, 0);
+        let magic = WaitReason::Event { event_type: 0x6161 }.encode_magic();
+        // Destroy the event object: the blocked waiter must be aborted with
+        // the staged NOT_FOUND result instead of staying blocked forever.
+        let _ = ob_destroy_object(id);
+        let (state, stored, timed_out, staged) = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let lock = s.lock();
+            let k = lock.find_kthread(0).unwrap();
+            (
+                k.state,
+                k.waiting_for,
+                k.timed_out.load(core::sync::atomic::Ordering::Relaxed),
+                k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed),
+            )
+        });
+        test_true!(matches!(state, crate::scheduler::ThreadState::Ready
+            | crate::scheduler::ThreadState::Running));
+        test_eq!(stored, None);
+        test_true!(timed_out);
+        test_eq!(staged, crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND);
+        test_eq!(
+            crate::object::wait_target_abort_result(magic),
+            Some(crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND)
+        );
+        // Creating a fresh Event of the same type makes the wait key live again.
+        let id2 = ob_create_object(ObType::Event, "destroy_wait_evt2", 0x6161, 0, None).unwrap();
+        test_eq!(crate::object::wait_target_abort_result(magic), None);
+        restore_boot_thread(orig);
+        let _ = ob_destroy_object(id2);
     });
 
     test_case!("ob_wait_process_wake_after_block_clears_deadline", {

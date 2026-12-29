@@ -295,7 +295,9 @@ pub(super) fn handler_dup2(regs: super::Registers) -> u64 {
 
     // Each fd owns its own reference; close the destination's references and
     // give the duplicate a fresh one (#815).
-    let dup = src_entry.duplicate();
+    let Some(dup) = src_entry.duplicate() else {
+        return err_to_u64(SyscallError::NoMem);
+    };
     let mut dst_entry = current_handle_entry(new_fd);
     if dst_entry.is_open() {
         dst_entry.close();
@@ -588,18 +590,10 @@ pub(super) fn handler_set_exception_handler(regs: super::Registers) -> u64 {
         return 0;
     }
 
-    if !is_user_ptr_valid(handler_fn_addr, 1) {
-        return err_to_u64(SyscallError::Fault);
-    }
-
-    let handler_fn = unsafe {
-        core::mem::transmute::<u64, extern "C" fn(u32, u64, u64) -> u32>(handler_fn_addr)
-    };
-
-    match crate::exception::set_thread_exception_handler(Some(handler_fn)) {
-        0 => 0,
-        _ => (-1i64) as u64,
-    }
+    // #984: a user exception handler cannot be invoked safely from Ring 0.
+    // Fail closed until handlers are entered at CPL3 via a proper Ring-3
+    // transition; clearing (handler_fn_addr == 0) remains supported.
+    err_to_u64(SyscallError::Inval)
 }
 
 pub(super) fn handler_cursor_blink(regs: super::Registers) -> u64 {
@@ -820,7 +814,11 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
         // the timeout.
         match reason {
             crate::kwait::WaitReason::PipeRead { pipe_id } => {
-                if matches!(
+                if let Some(result) =
+                    crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, false)
+                {
+                    crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
+                } else if matches!(
                     crate::object::pipe::pipe_peek_read_ready(pipe_id),
                     Some(true)
                 ) {
@@ -828,7 +826,11 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
                 }
             }
             crate::kwait::WaitReason::PipeWrite { pipe_id } => {
-                if matches!(
+                if let Some(result) =
+                    crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, true)
+                {
+                    crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
+                } else if matches!(
                     crate::object::pipe::pipe_peek_write_ready(pipe_id),
                     Some(true)
                 ) {
@@ -844,7 +846,15 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
                 if crate::net::socket::socket_wait_needs_self_wake(
                     socket_id, write_intent, reason,
                 ) {
-                    crate::kwait::kwait_wake(&reason);
+                    if let Some(result) = crate::object::wait_target_abort_result(
+                        reason.encode_magic(),
+                    ) {
+                        crate::scheduler::abort_or_defer_wait(
+                            reason.encode_magic(), result,
+                        );
+                    } else {
+                        crate::kwait::kwait_wake(&reason);
+                    }
                 }
             }
             _ => {}

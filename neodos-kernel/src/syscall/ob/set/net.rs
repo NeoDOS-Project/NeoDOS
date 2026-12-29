@@ -173,7 +173,9 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Inval);
             }
             let socket_id = obj.native_id as u32;
-            crate::net::socket::socket_close(socket_id);
+            // Unified destroy path closes TCP, frees the native socket and
+            // aborts blocked waiters with EBADF without an intermediate normal
+            // wake that could mask the error.
             crate::net::socket::socket_free(socket_id);
             let _ = crate::object::namespace::ob_remove_object(obj.name_str());
             // Closing the socket must also close the caller's handle entry and

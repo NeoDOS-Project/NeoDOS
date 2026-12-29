@@ -286,7 +286,20 @@ pub fn create_address_space() -> Option<u64> {
         vmm::write_raw(pd0, 0, vmm::make_entry(low_pt, low_pde_flags));
     }
 
-    vmm::register_root_locked(&mut *roots, root);
+    if !vmm::register_root_locked(&mut *roots, root) {
+        // OOM growing the registry: tear down all just-built private tables
+        // while still holding the roots lock (no CPU can observe this root).
+        unsafe {
+            let pde0 = vmm::read_raw(pd0, 0);
+            if vmm::entry_present(pde0) && pde0 & vmm::PTE_HUGE == 0 {
+                vmm::free_table(vmm::entry_addr(pde0));
+            }
+        }
+        vmm::free_table(pd1); vmm::free_table(pd0); vmm::free_table(pdpt);
+        drop(roots);
+        vmm::free_table(root);
+        return None;
+    }
     Some(root)
 }
 
@@ -376,6 +389,15 @@ pub fn release_owned_pages_in_root(root: u64, start: u64, end: u64) -> u32 {
                     && raw & PTE_SW_OWNED != 0
                     && raw & PTE_SW_SHARED == 0
                 {
+                    if cleared.try_reserve(1).is_err() {
+                        // OOM in recovery: stop clearing further PTEs so the
+                        // remaining owned frames stay mapped/leaked, never
+                        // silently lost or double-freed.
+                        kwarn!(crate::log::LogSubsys::Memory,
+                            "release_owned_pages_in_root: OOM recording page 0x{:x}; stopping",
+                            page);
+                        break;
+                    }
                     entry.set_unused();
                     cleared.push((page, vmm::entry_addr(raw)));
                 }
@@ -640,8 +662,11 @@ fn retry_pending_frees() {
     }
     if !keep.is_empty() {
         let mut guard = PENDING_FREES.lock();
-        let extra = guard.len().saturating_add(keep.len()).saturating_sub(guard.capacity());
-        if guard.try_reserve(extra).is_ok() {
+        // try_reserve(additional) requires room for len + additional, so ask
+        // for all pending entries; the old capacity-based delta under-reserved
+        // when spare capacity existed and could make extend() allocate
+        // infallibly in this OOM-recovery path.
+        if guard.try_reserve(keep.len()).is_ok() {
             guard.extend(keep);
         } else {
             // Keep whatever fits without panicking; leak the rest fail-closed.
@@ -716,7 +741,7 @@ pub fn paging_final() -> bool {
 // physical address is also its virtual identity address (#1025).
 pub const HIGH_PDPT_BASE: usize = 4;
 pub const HIGH_PDPT_ENTRIES: usize = 64;
-pub const HIGH_PHYS_LIMIT: u64 = (HIGH_PDPT_BASE + HIGH_PDPT_ENTRIES) as u64 * (1u64 << 30);
+pub const HIGH_PHYS_LIMIT: u64 = crate::memory::layout::DIRECT_MAP_LIMIT;
 static mut PD_HIGH: [AlignedPageTable; HIGH_PDPT_ENTRIES] = [
     AlignedPageTable(PageTable::new()),
     AlignedPageTable(PageTable::new()),
@@ -1081,6 +1106,50 @@ pub fn register_slot_tests() {
         Ok(())
     });
 
+    crate::testing::register("vmm_rollback_match_preserves_hardware_ad_bits", || {
+        // Hardware may set Accessed/Dirty asynchronously on installed PTEs.
+        let mut old = vmm::make_entry(0x200000, vmm::PTE_PRESENT | vmm::PTE_WRITABLE);
+        let mut new = vmm::make_entry(0x300000, vmm::PTE_PRESENT | vmm::PTE_WRITABLE | vmm::PTE_SW_OWNED);
+        // Same mapping with A/D + accessed on non-leaf: still our publication.
+        let cur = new | vmm::PTE_ACCESSED | vmm::PTE_DIRTY;
+        crate::test_true!(vmm::leaf_entry_matches(cur, new));
+        let restored = vmm::leaf_entry_restore(old, cur);
+        crate::test_eq!(restored & !vmm::PTE_LEAF_HW_BITS, old & !vmm::PTE_LEAF_HW_BITS);
+        crate::test_eq!(
+            restored & vmm::PTE_LEAF_HW_BITS,
+            (old | cur) & vmm::PTE_LEAF_HW_BITS
+        );
+        // Dirty/Accessed present on the old mapping survive a rollback even
+        // when the temporary entry was not accessed/written (e.g. unmap
+        // restored after a failed shootdown).
+        let old_ad = old | vmm::PTE_ACCESSED | vmm::PTE_DIRTY;
+        let restored_old = vmm::leaf_entry_restore(old_ad, 0);
+        crate::test_eq!(
+            restored_old & vmm::PTE_LEAF_HW_BITS,
+            vmm::PTE_ACCESSED | vmm::PTE_DIRTY
+        );
+        let restored_table = vmm::table_entry_restore(new | vmm::PTE_ACCESSED, 0);
+        crate::test_eq!(restored_table & vmm::PTE_ACCESSED, vmm::PTE_ACCESSED);
+        // Concurrent modification (different physical frame/flags) must not
+        // match and therefore must never be clobbered by rollback.
+        let concurrent = vmm::make_entry(0x400000, vmm::PTE_PRESENT);
+        crate::test_true!(!vmm::leaf_entry_matches(concurrent, new));
+        // Non-present rollback target strips A/D bits instead of leaving them
+        // set in an absent entry.
+        old &= !vmm::PTE_PRESENT;
+        let restored_absent = vmm::leaf_entry_restore(old, cur);
+        crate::test_eq!(restored_absent & vmm::PTE_LEAF_HW_BITS, 0);
+        crate::test_true!(vmm::table_entry_matches(
+            new | vmm::PTE_ACCESSED,
+            new,
+        ));
+        crate::test_true!(!vmm::table_entry_matches(
+            new | vmm::PTE_DIRTY,
+            new,
+        ));
+        Ok(())
+    });
+
     crate::testing::register("framebuffer_high_range_plan_and_flags", || {
         let flags = high_fb_flags();
         crate::test_true!(flags.contains(PageTableFlags::PRESENT));
@@ -1122,8 +1191,9 @@ pub fn register_slot_tests() {
         crate::test_true!(!kernel_identity_range_mapped(USER_BASE, 0x1000));
         crate::test_true!(kernel_identity_range_mapped(0x1800_0000, 0x1000));
         // An identity-mapped address outside firmware RAM (MMIO/hole) is
-        // rejected by the authoritative RAM map.
-        crate::test_true!(!kernel_identity_range_mapped(0x1_0000_0000, 0x1000));
+        // rejected by the authoritative RAM map; 1 TiB is beyond the 68 GiB
+        // direct-map window even on machines with high RAM.
+        crate::test_true!(!kernel_identity_range_mapped(0x100_0000_0000, 0x1000));
         Ok(())
     });
 
@@ -1281,8 +1351,15 @@ pub fn register_slot_tests() {
                     core::ptr::write_volatile(low_ptr, old_pde);
                     vmm::propagate_kernel_pde(low_va, old_pde);
                     drop(_ptl);
-                    vmm::free_table(pt_phys);
                     crate::hal::flush_tlb(low_va);
+                    let mask = build_tlb_target_mask();
+                    if mask == 0 || crate::arch::x64::ipi::tlb_shootdown(
+                        low_va, low_va + HUGE_PAGE_SIZE, mask,
+                    ).is_ok() {
+                        vmm::free_table(pt_phys);
+                    } else {
+                        defer_free_table(low_va, low_va + HUGE_PAGE_SIZE, pt_phys);
+                    }
                 }
             }
         }
@@ -1329,13 +1406,25 @@ pub fn register_slot_tests() {
                     core::ptr::write_volatile(low_ptr, old_pde);
                     vmm::propagate_kernel_pde(low_va, old_pde);
                     drop(_ptl);
-                    vmm::free_table(pt_phys);
                     crate::hal::flush_tlb(low_va);
+                    let mask = build_tlb_target_mask();
+                    if mask == 0 || crate::arch::x64::ipi::tlb_shootdown(
+                        low_va, low_va + HUGE_PAGE_SIZE, mask,
+                    ).is_ok() {
+                        vmm::free_table(pt_phys);
+                    } else {
+                        defer_free_table(low_va, low_va + HUGE_PAGE_SIZE, pt_phys);
+                    }
                 } else {
                     let _ptl = vmm::PAGE_TABLE_LOCK.lock();
                     core::ptr::write_volatile(low_ptr, old_pde);
+                    vmm::propagate_kernel_pde(low_va, old_pde);
                     drop(_ptl);
                     crate::hal::flush_tlb(low_va);
+                    let mask = build_tlb_target_mask();
+                    let _ = crate::arch::x64::ipi::tlb_shootdown(
+                        low_va, low_va + HUGE_PAGE_SIZE, mask,
+                    );
                 }
             }
         }
@@ -2169,7 +2258,7 @@ pub fn kernel_identity_range_mapped(start: u64, size: u64) -> bool {
         Some(e) => e,
         None => return false,
     };
-    if start < 0x1000 || end > 0x1_0000_0000 {
+    if start < 0x1000 || end > crate::memory::layout::DIRECT_MAP_LIMIT {
         return false;
     }
     let root = crate::hal::read_cr3() & !(PAGE_4K - 1);
@@ -2218,7 +2307,7 @@ pub fn safe_read_u64(addr: u64) -> Option<u64> {
 /// diagnostics; reject private holes and out-of-window addresses first.
 fn identity_table_readable(phys: u64) -> bool {
     phys >= 0x1000
-        && phys < 0x1_0000_0000
+        && phys < crate::memory::layout::DIRECT_MAP_LIMIT
         && phys & (PAGE_4K - 1) == 0
         && !vmm::is_private_2mb_page(phys & !(HUGE_PAGE_SIZE - 1))
         && crate::memory::is_ram_frame(phys)
@@ -2328,7 +2417,40 @@ pub unsafe fn init_custom_page_tables() {
     }
 
 
-    // Framebuffer attributes and >4 GiB mapping are applied by boot through
+    // 3b. Identity-map physical RAM above 4 GiB with supervisor-only 2 MB
+    // huge pages into the static PD_HIGH tables. Without this, frames that
+    // the buddy allocator reports above 4 GiB fault as soon as the kernel
+    // dereferences them after switching to these tables (5 GiB machines).
+    let ram_end = crate::memory::max_ram_end();
+    if ram_end > 0x1_0000_0000 {
+        let capped_end = ram_end
+            .saturating_add(HUGE_PAGE_SIZE - 1)
+            .min(HIGH_PHYS_LIMIT)
+            & !(HUGE_PAGE_SIZE - 1);
+        if capped_end > 0x1_0000_0000 {
+            let last_pdpt = ((capped_end - 1) >> 30) as usize;
+            for pdpt_idx in HIGH_PDPT_BASE..=last_pdpt.min(HIGH_PDPT_BASE + HIGH_PDPT_ENTRIES - 1) {
+                let hi = pdpt_idx - HIGH_PDPT_BASE;
+                let pd_addr = unsafe { &PD_HIGH[hi] as *const _ as u64 };
+                PDPT.0[pdpt_idx].set_addr(
+                    PhysAddr::new(pd_addr),
+                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+                );
+                for j in 0..512usize {
+                    let addr = (pdpt_idx as u64) * (1u64 << 30) + j as u64 * HUGE_PAGE_SIZE;
+                    if addr >= capped_end {
+                        break;
+                    }
+                    let entry_flags = kernel_flags | PageTableFlags::HUGE_PAGE;
+                    unsafe {
+                        PD_HIGH[hi].0[j].set_addr(PhysAddr::new(addr), entry_flags);
+                    }
+                }
+            }
+        }
+    }
+
+    // Framebuffer attributes are applied by boot through
     // `configure_framebuffer` (arch must not depend on graphics).
 
     // 5. Load our PML4 into CR3.
@@ -2364,7 +2486,7 @@ pub unsafe fn init_custom_page_tables() {
 // entries only when this registry says the frame is an owned table frame in
 // firmware RAM, preventing arbitrary RAM/heap frames from being interpreted as
 // page tables. Writes are atomic; readers need no lock or allocation.
-const PT_FRAME_MAX_PHYS: u64 = 0x1_0000_0000;
+const PT_FRAME_MAX_PHYS: u64 = crate::memory::layout::DIRECT_MAP_LIMIT;
 const PT_FRAME_WORDS: usize = (PT_FRAME_MAX_PHYS as usize / PAGE_4K as usize) / 64;
 static PAGE_TABLE_FRAMES: [core::sync::atomic::AtomicU64; PT_FRAME_WORDS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; PT_FRAME_WORDS];
@@ -2824,6 +2946,21 @@ fn load_file_mmap_page(virt: u64, region: &MmapRegion) -> bool {
 /// the new shared PT pointer to every registered process root.
 static SPLIT_LOCK: crate::hal::x64::irql::IfMutex<()> = crate::hal::x64::irql::IfMutex::new(());
 
+/// Acquire SPLIT_LOCK without creating an IPI/tlb-shootdown cycle. A CPU
+/// holding SPLIT_LOCK can be waiting for our TLB shootdown ACK; waiting for
+/// the lock with IF=0 or blindly disabling interrupts would never service
+/// that inbound shootdown. While spinning we inline-service shootdown slots
+/// and preserve caller IF/IRQL (IfMutex::try_lock restores IF on failure).
+fn lock_split() -> crate::hal::x64::irql::IfMutexGuard<'static, ()> {
+    loop {
+        if let Some(guard) = SPLIT_LOCK.try_lock() {
+            return guard;
+        }
+        crate::arch::x64::ipi::service_inbound_tlb_shootdowns_inline();
+        core::hint::spin_loop();
+    }
+}
+
 pub fn split_2mb_page(virt: u64) -> Result<(), ()> {
     let addr2m = virt & !(HUGE_PAGE_SIZE - 1);
     if vmm::is_private_virt(addr2m) {
@@ -2836,7 +2973,7 @@ pub fn split_2mb_page(virt: u64) -> Result<(), ()> {
 fn split_private_2mb_page(addr2m: u64) -> Result<(), ()> {
     // Serialize PDE observation + PT allocation; without this two CPUs can
     // both see HUGE_PAGE and leak one of the new page tables.
-    let _split = SPLIT_LOCK.lock();
+    let _split = lock_split();
     let _ptl = vmm::PAGE_TABLE_LOCK.lock();
     let root = vmm::active_root();
     let pd = vmm::private_pd_for_2mb(root, addr2m).ok_or(())?;
@@ -2883,7 +3020,7 @@ fn split_kernel_2mb_page(addr2m: u64) -> Result<(), ()> {
     // Serialize the entire publish -> remote shootdown -> commit/rollback
     // transaction so a concurrent split never observes an uncommitted PT as
     // "already split" and proceeds to mutate a table that may be rolled back.
-    let _split = SPLIT_LOCK.lock();
+    let _split = lock_split();
     let (pd, pd_idx, pde, pt, new_pde) = {
         let _ptl = vmm::PAGE_TABLE_LOCK.lock();
         let kroot = kernel_pml4();
@@ -2971,11 +3108,16 @@ fn split_kernel_2mb_page(addr2m: u64) -> Result<(), ()> {
                     "split_kernel_2mb_page shootdown timeout @ 0x{:x}; rolled back (pt_quarantined={})",
                     addr2m, !rollback_ok);
             } else {
-                // Concurrent modification won the race: leave the current
-                // entry untouched and quarantine our orphaned PT frame.
-                defer_free_table(addr2m, addr2m + HUGE_PAGE_SIZE, pt);
-                kwarn!(crate::log::LogSubsys::Memory,
-                    "split_kernel_2mb_page rollback conflict @ 0x{:x}; PT quarantined", addr2m);
+                // Concurrent modification won the race. Never quarantine/free
+                // the PT if any live root still references it.
+                if vmm::table_referenced_by_any_root(addr2m, pt) {
+                    kwarn!(crate::log::LogSubsys::Memory,
+                        "split_kernel_2mb_page rollback conflict @ 0x{:x}; PT still referenced, kept", addr2m);
+                } else {
+                    defer_free_table(addr2m, addr2m + HUGE_PAGE_SIZE, pt);
+                    kwarn!(crate::log::LogSubsys::Memory,
+                        "split_kernel_2mb_page rollback conflict @ 0x{:x}; PT quarantined", addr2m);
+                }
             }
             return Err(());
         }
@@ -3347,6 +3489,24 @@ unsafe extern "C" fn split_test_worker(_arg: u64) {
     }
 }
 
+// Shared-kernel split worker: contends for SPLIT_LOCK while the BSP holds it
+// waiting for this CPU's TLB shootdown ACK. Regression for the circular wait
+// where an IF=0 lock spinner cannot service inbound shootdowns.
+static SHARED_SPLIT_ADDR2: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SHARED_SPLIT_GO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SHARED_SPLIT_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SHARED_SPLIT_OK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+unsafe extern "C" fn shared_split_worker(_arg: u64) {
+    use core::sync::atomic::Ordering;
+    while SHARED_SPLIT_GO.load(Ordering::Acquire) == 0 {
+        core::hint::spin_loop();
+    }
+    let r = split_2mb_page(SHARED_SPLIT_ADDR2.load(Ordering::Acquire));
+    SHARED_SPLIT_OK.store(if r.is_ok() { 1 } else { 0 }, Ordering::Release);
+    SHARED_SPLIT_DONE.store(1, Ordering::Release);
+}
+
 /// Regression tests for #331: the TLB target mask must never re-acquire the
 /// scheduler lock from within the process-exit page-free path.
 pub fn register_paging_tests() {
@@ -3563,6 +3723,82 @@ pub fn register_paging_tests() {
         test_true!(vmm::walk_pte_raw_in_root(root, addr).is_some());
     });
 
+    test_case!("split_shared_kernel_tables_services_shootdown_while_locking", {
+        use core::sync::atomic::Ordering;
+        let online = crate::arch::x64::cpu_local::online_mask();
+        let remote_mask = online & !1u64;
+        if remote_mask == 0 {
+            return Ok::<(), &'static str>(());
+        }
+        let a1: u64 = 0x0C00_0000;
+        let a2: u64 = 0x0C20_0000;
+        let idx1 = ((a1 >> 21) & 0x1ff) as usize;
+        let idx2 = ((a2 >> 21) & 0x1ff) as usize;
+        let old1 = unsafe { core::ptr::read_volatile(&PD[0].0[idx1] as *const PageTableEntry as *const u64) };
+        let old2 = unsafe { core::ptr::read_volatile(&PD[0].0[idx2] as *const PageTableEntry as *const u64) };
+        if old1 & vmm::PTE_PRESENT == 0 || old1 & vmm::PTE_HUGE == 0
+            || old2 & vmm::PTE_PRESENT == 0 || old2 & vmm::PTE_HUGE == 0
+        {
+            return Ok::<(), &'static str>(());
+        }
+        SHARED_SPLIT_ADDR2.store(a2, Ordering::Release);
+        SHARED_SPLIT_GO.store(0, Ordering::Release);
+        SHARED_SPLIT_DONE.store(0, Ordering::Release);
+        SHARED_SPLIT_OK.store(0, Ordering::Release);
+        crate::scheduler::SCHED_TEST_MODE.store(true, Ordering::Relaxed);
+        let token = crate::arch::x64::ipi::call_function_async_start(
+            shared_split_worker, 0, remote_mask,
+        ).map_err(|_| "ipi start")?;
+        SHARED_SPLIT_GO.store(1, Ordering::Release);
+        let bsp_ok = split_2mb_page(a1).is_ok();
+        let wait_ok = crate::arch::x64::ipi::call_function_async_wait(token).is_ok();
+        crate::scheduler::SCHED_TEST_MODE.store(false, Ordering::Relaxed);
+        let remote_ok = SHARED_SPLIT_DONE.load(Ordering::Acquire) == 1
+            && SHARED_SPLIT_OK.load(Ordering::Acquire) == 1;
+        // Restore the shared kernel huge mappings and free the split PTs only
+        // after remote quiescence/shootdown.
+        let (pt1, pt2) = unsafe {
+            let _ptl = vmm::PAGE_TABLE_LOCK.lock();
+            let new1 = core::ptr::read_volatile(&PD[0].0[idx1] as *const PageTableEntry as *const u64);
+            let new2 = core::ptr::read_volatile(&PD[0].0[idx2] as *const PageTableEntry as *const u64);
+            core::ptr::write_volatile(&mut PD[0].0[idx1] as *mut PageTableEntry as *mut u64, old1);
+            core::ptr::write_volatile(&mut PD[0].0[idx2] as *mut PageTableEntry as *mut u64, old2);
+            vmm::propagate_kernel_pde(a1, old1);
+            vmm::propagate_kernel_pde(a2, old2);
+            (
+                if new1 & vmm::PTE_PRESENT != 0 && new1 & vmm::PTE_HUGE == 0 { vmm::entry_addr(new1) } else { 0 },
+                if new2 & vmm::PTE_PRESENT != 0 && new2 & vmm::PTE_HUGE == 0 { vmm::entry_addr(new2) } else { 0 },
+            )
+        };
+        let mask = build_tlb_target_mask();
+        let ok1 = mask == 0 || crate::arch::x64::ipi::tlb_shootdown(
+            a1, a1 + HUGE_PAGE_SIZE, mask,
+        ).is_ok();
+        let ok2 = mask == 0 || crate::arch::x64::ipi::tlb_shootdown(
+            a2, a2 + HUGE_PAGE_SIZE, mask,
+        ).is_ok();
+        if pt1 != 0 {
+            if ok1 {
+                vmm::free_table(pt1);
+            } else {
+                defer_free_table(a1, a1 + HUGE_PAGE_SIZE, pt1);
+                test_true!(false);
+            }
+        }
+        if pt2 != 0 {
+            if ok2 {
+                vmm::free_table(pt2);
+            } else {
+                defer_free_table(a2, a2 + HUGE_PAGE_SIZE, pt2);
+                test_true!(false);
+            }
+        }
+        test_true!(bsp_ok);
+        test_true!(wait_ok);
+        test_true!(remote_ok);
+        Ok::<(), &'static str>(())
+    });
+
     test_case!("mmap_concurrent_fault_allocates_one_frame_smp", {
         use core::sync::atomic::Ordering;
         struct Guards { prev: u64, root: u64 }
@@ -3627,12 +3863,17 @@ pub fn register_paging_tests() {
             let e = crate::hal::walk_ptes_4k(va).expect("leaf");
             e.set_unused();
         }
-        test_true!(shootdown_range_with_mask(va, va + PAGE_4K, 0));
+        let ok = shootdown_range_with_mask(va, va + PAGE_4K, 0);
+        test_true!(ok);
         let after = crate::hal::safe::with_user_access(|| {
             crate::arch::x64::probe::probe_read_u8(va)
         });
         test_true!(after.is_none());
-        crate::hal::free_page(phys as *mut u8);
+        if ok {
+            crate::hal::free_page(phys as *mut u8);
+        } else {
+            defer_free_frame(va, va + PAGE_4K, phys);
+        }
     });
 
     test_case!("page_table_frame_ownership_registry", {

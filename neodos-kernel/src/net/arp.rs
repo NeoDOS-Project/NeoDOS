@@ -222,11 +222,8 @@ pub fn arp_resolve_on(nic_id: u32, target_ip: Ipv4Addr) -> Option<MacAddr> {
     if let Some(mac) = arp_lookup(target_ip) {
         return Some(mac);
     }
-    let (src_mac, src_ip) = {
-        let mut registry = crate::net::nic::nic_registry();
-        let nic = registry.get_mut(nic_id)?;
-        (nic.mac_address(), nic.ip_address())
-    };
+    let src_mac = crate::net::nic::nic_mac(nic_id)?;
+    let src_ip = crate::net::nic::nic_get_ip(nic_id)?;
 
     let arp_pkt = arp_make_packet(ARP_OP_REQUEST, src_mac, src_ip, MacAddr::zero(), target_ip);
     let arp_bytes = unsafe {
@@ -251,14 +248,8 @@ pub fn arp_resolve(target_ip: Ipv4Addr) -> Option<MacAddr> {
 }
 
 pub fn send_gratuitous_arp(nic_id: u32) {
-    let mut registry = crate::net::nic::nic_registry();
-    let nic = match registry.get_mut(nic_id) {
-        Some(n) => n,
-        None => return,
-    };
-    let src_mac = nic.mac_address();
-    let src_ip = nic.ip_address();
-    drop(registry);
+    let Some(src_mac) = crate::net::nic::nic_mac(nic_id) else { return; };
+    let Some(src_ip) = crate::net::nic::nic_get_ip(nic_id) else { return; };
 
     if src_ip.is_unspecified() {
         ktrace!(crate::log::LogSubsys::Arp, "Gratuitous ARP skipped: no IP assigned");

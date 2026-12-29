@@ -553,11 +553,22 @@ indefinite).
   immediately. ObWait is also the activation hand-off for a newly created
   `Suspended` child.
 - **Pipe**: signaled when data is available (pipe read end).
-- **Event**: signaled on `set` (manual-reset stays set until cleared).
-- **Timer**: signaled on expiry. Expiry publishes a consumable pending signal
+- **Event**: signaled on `set` (manual-reset stays set until cleared). Each
+  Event wait records its exact `ObId`; destroying that object aborts only its
+  bound waiters with `WAIT_ABORT_RESULT_NOT_FOUND` (using an ObId-specific
+  deferred ring when the scheduler lock is contended). Type-level liveness is
+  reserved for direct kernel waits by event type, and post-block object lookup
+  closes the check-then-destroy race.
+- **Timer**: signaled on expiry against an absolute monotonic deadline in ms,
+  so contended/skipped ticks catch up without drift; periodic timers advance to
+  the next future period and coalesce pending. `TimerCancel` cancels only a
+  `Running` timer (returns false for Idle/Expired/free) and does not clear an
+  already-expired one-shot signal; `TimerStart` re-arms and clears it. Public
+  timer ids are never reused. Expiry publishes a consumable pending signal
   under the timer manager; `ObWait` atomically consumes it or blocks with its
   deadline armed under `SCHEDULER -> TIMER_MANAGER`, so an expiry before
-  registration is never lost and multiple waiters consume one signal each.
+  registration is never lost. Periodic expiries wake one waiter per consumable
+  signal; an expired one-shot stays latched for all waiters until Start/free.
 - **Thread**: signaled on termination (join); an already-terminated or absent
   thread returns immediately (#1138).
 - **Semaphore**: signaled when count > 0.
@@ -665,13 +676,15 @@ The following are locked decisions for the Ob architecture (archived from
   registered in the live-stack registry and allocated without large stack
   temporaries; the kernel heap range is reserved from the buddy allocator.
 - Session tokens carry a monotonic `session_generation` validated against the
-  lock-free per-slot `(generation, active)` record; destroy, logoff, lock and
-  rebind advance/invalidate it so stale or inherited tokens never revalidate
-  across session-id reuse. Legacy SYSTEM/session 0/1 tokens remain valid.
+  lock-free per-slot `(generation, active)` record; destroy, logoff and rebind
+  advance/invalidate it so stale or inherited tokens never revalidate across
+  session-id reuse. Lock clears the published Active bit (revoking tokens) for
+  the same still-bound incarnation; Unlock re-authenticates and restores Active
+  only for that exact object/generation. Legacy SYSTEM/session 0/1 tokens remain valid.
 - Page-table frames are registered in a lock-free ownership bitmap; root
   installation is serialized with teardown, map rollbacks validate current
   entries and retry shootdown before freeing, and failed shoots quarantine
   frames instead of returning them to the buddy allocator.
 - `ObCreate(Thread)` creates a single authoritative Thread object (`thread/<tid>`) with an owner/DACL, validates that the entry lies in the process code slot, allocates a distinct 64 KiB stack slice under the process stack top (initial + 3 additional threads), reserves the caller handle and only then publishes the thread Ready. Multiple user threads beyond the four slots fail with `NoMem` rather than sharing a stack.
 - User `ObCreate` rejects protected namespace paths (`\Process`, `\Ob`, `\Device`, `\Service`, `\Session`, ... except trusted internal Session/Service paths and VFS directory operations under `\Global\FileSystem`). Process image loading validates every ancestor directory for `ACCESS_EXECUTE` and the image for `ACCESS_READ|ACCESS_EXECUTE` using the caller token; a non-root caller with a vanished parent fails closed instead of inheriting SYSTEM.
-- Socket waits are level-triggered: post-block rechecks treat readiness, wait-reason change (`SocketConnect` to `SocketRead`), and socket disappearance (`Err`) as wake conditions. `socket_free` wakes every removed socket and accepted child; UDP delivery wakes readers; `socket_connect` returns failure if TCP has no connection object or `tcp_connect` fails.
+- Socket waits are level-triggered: post-block rechecks wake normally on readiness or wait-reason change (`SocketConnect` to `SocketRead`), while socket disappearance aborts with a staged `EBADF` result (never synthetic success). `ObType::Socket` objects register `SocketObOps` so final reference release (generic handle close, ObClose, or process teardown) atomically marks the socket and current accepted children closed, closes open TCP connections, frees the native sockets and aborts blocked waiters; explicit `SocketClose` uses the same destroy path and remains idempotent. `socket_free` aborts every removed socket and accepted child (deferred abort when SCHEDULER is held); UDP delivery wakes readers; `socket_connect` returns failure if TCP has no connection object or `tcp_connect` fails.

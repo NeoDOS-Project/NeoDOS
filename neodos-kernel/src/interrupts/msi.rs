@@ -367,10 +367,13 @@ pub fn run_delivery_self_check() {
     HIT.store(false, Ordering::SeqCst);
     crate::arch::x64::idt::msi_register_handler(v, probe);
 
-    // Self-IPI: delivery mode=fixed, destination shorthand=self, vector=v.
-    let base = eoi & !0xFFF;
-    unsafe {
-        crate::hal::mmio::write32((base + 0x300) as usize, (v as u32) | (1 << 18));
+    // Self-IPI through the serialized LAPIC ICR writer (delivery
+    // status wait + per-CPU lock), never direct MMIO.
+    if unsafe { crate::arch::x64::ipi::send_ipi_self(v) }.is_err() {
+        crate::arch::x64::idt::msi_unregister_handler(v);
+        msi_free_vector(v);
+        kerror!(LogSubsys::Msi, "delivery self-check: ICR send failed (vector {})", v);
+        return;
     }
     let mut ok = false;
     for _ in 0..5_000_000 {

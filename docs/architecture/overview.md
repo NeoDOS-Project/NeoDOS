@@ -668,7 +668,7 @@ Calling convention: RAX = syscall number, RBX = arg0, RCX = arg1, RDX = arg2, R8
 | 1 | sys_yield | — | Yield CPU |
 | 2 | sys_wait_alertable | — | Alertable wait (dispatch pending APC) |
 | 3 | sys_sleep_ex | — | Alertable sleep |
-| 4 | sys_set_exception_handler | RBX=handler_fn | Set SEH handler |
+| 4 | sys_set_exception_handler | RBX=handler_fn | Clear SEH chain (non-zero rejected until CPL3, #984) |
 | 10 | sys_brk | RBX=new_break | Set program break (demand-paged) |
 | 11 | sys_mmap | RBX=hint, RCX=len, RDX=prot, R8=flags, R9=fd | Lazy mapping (anonymous or file-backed) |
 | 12 | sys_munmap | RBX=addr, RCX=len | Free mmap mapping |

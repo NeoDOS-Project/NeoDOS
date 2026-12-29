@@ -10,7 +10,7 @@
 //! scheduled (see #362/#372).
 //!
 //! v1 scope: process/service identity (the kernel Service Manager launches it
-//! from `Services\Netd`), a bounded yielding main loop, and network-state
+//! from `Services\Netd`), a bounded sleeping main loop, and network-state
 //! monitoring (interface presence + link up/down edges). It never applies NIC
 //! configuration — that is the `netapplier` service (#365).
 //!
@@ -43,9 +43,10 @@ unsafe impl GlobalAlloc for SbrkAlloc {
 #[global_allocator]
 static ALLOC: SbrkAlloc = SbrkAlloc;
 
-/// Spin budget between polls (~tens of ms), mirroring `netapplier`. The loop
-/// always yields afterwards, so `netd` never holds a CPU runnable (see #355).
-const POLL_SPIN: u32 = 5_000_000;
+/// Poll interval between NIC link-state samples. A blocking sleep yields the
+/// CPU instead of burning a pause/spin budget, so `netd` never monopolizes a
+/// vCPU (see #355) or starves tests under host contention.
+const POLL_INTERVAL_MS: u64 = 50;
 const MAX_IFACES: u32 = 4;
 
 fn write_str(s: &[u8]) {
@@ -120,10 +121,13 @@ pub extern "C" fn _start() -> ! {
             }
         }
 
-        // Yield so the rest of the system (and the Ring-0 netpump) runs.
-        for _ in 0..POLL_SPIN {
-            core::hint::spin_loop();
+        // Block until the next sample; the scheduler runs other work meanwhile.
+        if syscall::sys_sleep_ms(POLL_INTERVAL_MS).is_err() {
+            // Deadline table temporarily full: yield before resampling instead
+            // of turning the polling loop into a tight retry.
+            for _ in 0..16 {
+                let _ = syscall::sys_yield();
+            }
         }
-        syscall::sys_yield();
     }
 }
