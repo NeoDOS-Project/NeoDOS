@@ -310,8 +310,9 @@ fn notify_event_destroyed(
         }.encode_magic();
         let result = crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND;
         if crate::scheduler::abort_event_waiters_for_ob(id as u64, magic, result).is_none() {
-            // Scheduler contended: fall back to the deferred magic abort.
-            crate::scheduler::abort_or_defer_wait(magic, result);
+            // Scheduler contended: defer an ObId-specific abort (never a
+            // type-wide abort that could hit another live Event object).
+            crate::scheduler::defer_event_abort(id as u64, magic, result);
         }
     }
 }

@@ -198,6 +198,14 @@ impl Scheduler {
     /// obligations. Must be called with the scheduler lock held.
     pub(crate) fn drain_deferred_wakes(&mut self) {
         loop {
+            if let Some((ob, magic, result)) = crate::scheduler::pop_deferred_event_abort() {
+                let _ = self.abort_blocked_event_ob(magic, ob, result);
+                continue;
+            }
+            if crate::scheduler::take_deferred_event_abort_overflow() {
+                self.reconcile_destroyed_waiters();
+                continue;
+            }
             let (next, overflow) = {
                 let mut q = crate::scheduler::DEFERRED_WAKES.lock();
                 let next = q.pop();

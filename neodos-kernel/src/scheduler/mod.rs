@@ -801,6 +801,62 @@ impl DeferredWakes {
 static DEFERRED_WAKES: crate::hal::x64::irql::IfMutex<DeferredWakes> =
     crate::hal::x64::irql::IfMutex::new(DeferredWakes::new());
 
+const DEFERRED_EVENT_ABORT_CAP: usize = 64;
+#[derive(Clone, Copy)]
+struct DeferredEventAbort { magic: u64, ob_id: u64, result: u64 }
+struct DeferredEventAborts {
+    entries: [DeferredEventAbort; DEFERRED_EVENT_ABORT_CAP],
+    head: usize,
+    len: usize,
+    overflow: bool,
+}
+impl DeferredEventAborts {
+    const fn new() -> Self {
+        Self {
+            entries: [DeferredEventAbort { magic: 0, ob_id: 0, result: 0 }; DEFERRED_EVENT_ABORT_CAP],
+            head: 0, len: 0, overflow: false,
+        }
+    }
+    fn push(&mut self, ob_id: u64, magic: u64, result: u64) {
+        for i in 0..self.len {
+            let idx = (self.head + i) % DEFERRED_EVENT_ABORT_CAP;
+            if self.entries[idx].magic == magic && self.entries[idx].ob_id == ob_id {
+                return;
+            }
+        }
+        if self.len >= DEFERRED_EVENT_ABORT_CAP {
+            self.overflow = true;
+            return;
+        }
+        let idx = (self.head + self.len) % DEFERRED_EVENT_ABORT_CAP;
+        self.entries[idx] = DeferredEventAbort { magic, ob_id, result };
+        self.len += 1;
+    }
+    fn pop(&mut self) -> Option<DeferredEventAbort> {
+        if self.len == 0 { return None; }
+        let e = self.entries[self.head];
+        self.head = (self.head + 1) % DEFERRED_EVENT_ABORT_CAP;
+        self.len -= 1;
+        Some(e)
+    }
+    fn is_empty(&self) -> bool { self.len == 0 && !self.overflow }
+}
+static DEFERRED_EVENT_ABORTS: crate::hal::x64::irql::IfMutex<DeferredEventAborts> =
+    crate::hal::x64::irql::IfMutex::new(DeferredEventAborts::new());
+
+pub(crate) fn defer_event_abort(ob_id: u64, magic: u64, result: u64) {
+    DEFERRED_EVENT_ABORTS.lock().push(ob_id, magic, result);
+}
+
+pub(crate) fn pop_deferred_event_abort() -> Option<(u64, u64, u64)> {
+    DEFERRED_EVENT_ABORTS.lock().pop().map(|e| (e.ob_id, e.magic, e.result))
+}
+
+pub(crate) fn take_deferred_event_abort_overflow() -> bool {
+    let mut q = DEFERRED_EVENT_ABORTS.lock();
+    core::mem::replace(&mut q.overflow, false)
+}
+
 /// Enqueue a wait-abort notification (destroyed dispatcher object). Safe from
 /// IRQ/teardown context: never blocks on SCHEDULER and allocates nothing.
 pub(crate) fn defer_wait_abort(magic: u64, result: u64) {
@@ -885,6 +941,7 @@ pub(crate) fn wake_or_defer_magic(magic: u64) {
 
 pub(crate) fn deferred_wakes_pending() -> bool {
     !DEFERRED_WAKES.lock().is_empty()
+        || !DEFERRED_EVENT_ABORTS.lock().is_empty()
 }
 
 #[doc(hidden)]

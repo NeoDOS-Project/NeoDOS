@@ -680,10 +680,13 @@ pub fn tcp_port_in_use(port: u16) -> bool {
     TCP.lock().connections.iter().flatten().any(|c| c.local.port == port)
 }
 
-/// Like `tcp_port_in_use`, ignoring the connection being bound itself.
-pub fn tcp_port_in_use_except(port: u16, exclude_id: Option<u32>) -> bool {
+/// True when another TCP TCB binds the exact same local endpoint (IP+port).
+pub fn tcp_local_in_use_except(local: SocketAddrV4, exclude_id: Option<u32>) -> bool {
     TCP.lock().connections.iter().flatten().any(|c| {
-        c.local.port == port && Some(c.id) != exclude_id
+        c.state != TcpState::Closed
+            && c.local.port == local.port
+            && c.local.ip == local.ip
+            && Some(c.id) != exclude_id
     })
 }
 

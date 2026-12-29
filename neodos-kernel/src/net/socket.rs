@@ -390,7 +390,9 @@ pub fn socket_bind(id: u32, local: SocketAddrV4) -> bool {
     } else {
         return false;
     }
-    let self_tcp = mgr.get_socket(id).and_then(|s| s.tcp_conn_id);
+    let (self_type, self_tcp) = mgr.get_socket(id)
+        .map(|s| (s.socket_type, s.tcp_conn_id))
+        .unwrap_or((SocketType::Raw, None));
     let needs_port = local.port == 0;
     let port = if needs_port {
         match mgr.allocate_ephemeral_port() {
@@ -398,11 +400,13 @@ pub fn socket_bind(id: u32, local: SocketAddrV4) -> bool {
             None => return false,
         }
     } else {
-        // Explicit bind must not duplicate another socket/TCB local port.
+        // Explicit bind rejects only the same protocol + exact local IP/port
+        // (wildcard listeners and distinct specific addresses may coexist).
         if mgr.sockets.iter().flatten().any(|s| {
-            s.id != id && !s.destroyed && s.local.port == local.port
-        }) || (mgr.get_socket(id).is_some_and(|s| s.socket_type == SocketType::Tcp)
-            && crate::net::tcp::tcp_port_in_use_except(local.port, self_tcp))
+            s.id != id && !s.destroyed && s.socket_type == self_type
+                && s.local.port == local.port && s.local.ip == local.ip
+        }) || (self_type == SocketType::Tcp
+            && crate::net::tcp::tcp_local_in_use_except(local, self_tcp))
         {
             return false;
         }
