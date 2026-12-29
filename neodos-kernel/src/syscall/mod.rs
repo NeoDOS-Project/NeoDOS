@@ -19,6 +19,7 @@ pub mod usermode;
 pub mod permission;
 mod handlers;
 mod ob;
+pub(crate) use ob::create::session::SESSION_OPS as TEST_SESSION_OPS;
 pub(crate) use ob::set::fs::revalidate_path;
 pub(crate) use ob::destroy::register_destroy_tests;
 mod cm;

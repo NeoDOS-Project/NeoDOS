@@ -286,6 +286,16 @@ pub fn register_exception_tests() {
         test_eq!(set_thread_exception_handler(Some(dummy)), -1);
     });
 
+    test_case!("seh_user_exception_terminates_without_ring0_handler", {
+        // The TEB chain is never consulted or invoked from Ring 0: a user
+        // exception is rejected (Terminated) without touching user memory.
+        let result = exception_dispatch(
+            EXCEPTION_PAGE_FAULT, 0x0040_1000, 0x0000_7fff_0000_1000,
+            0, true, 0x0040_1000, 0,
+        );
+        test_eq!(result, DispatchResult::Terminated);
+    });
+
     // test_case!("seh_dispatch_kernel_classification", {
     //     let result = exception_dispatch(
     //         EXCEPTION_DIVIDE_ERROR, 0x200042, 0x1F0000, 0, false, 0, 0,

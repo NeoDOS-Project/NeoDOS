@@ -6,6 +6,7 @@ use crate::test_eq;
 use crate::test_true;
 use alloc::sync::Arc;
 use alloc::vec;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -148,13 +149,14 @@ pub fn register() {
         for sid in &children {
             test_true!(SOCKET_MANAGER.lock().get_socket(*sid).is_none());
         }
+        let sent_before = sent.lock().len();
         rx.lock().push(tcp_frame(
             peer_mac, our_mac, peer_ip.0, our_ip.0,
             62009, local.port, 9999, 0, TCP_FLAG_SYN, 65535, &[],
         ));
         super::super::network_poll_all();
         test_eq!(SOCKET_MANAGER.lock().get_socket(listener).unwrap().accept_backlog.len(), 1);
-        test_true!(!sent.lock().is_empty());
+        test_true!(sent.lock().len() > sent_before);
         socket_free(listener);
         nic_unregister(nic_id);
     });
@@ -220,4 +222,89 @@ pub fn register() {
         socket_free(sid);
         nic_unregister(nic_id);
     });
+    test_case!("net_nic_callback_metadata_and_unregister_lifecycle", {
+        struct CallbackMetaNic {
+            mac: MacAddr,
+            ip: Ipv4Addr,
+            id: Arc<AtomicU32>,
+            dropped: Arc<AtomicUsize>,
+            seen_ip: Arc<Mutex<Option<Ipv4Addr>>>,
+            seen_default: Arc<Mutex<Option<u32>>>,
+            unregister_self: bool,
+        }
+        impl NetworkInterface for CallbackMetaNic {
+            fn mac_address(&self) -> MacAddr { self.mac }
+            fn name(&self) -> &str { "callback-meta-nic" }
+            fn description(&self) -> &str { "callback metadata regression NIC" }
+            fn send_packet(&mut self, _packet: &[u8]) -> Result<(), ()> {
+                let id = self.id.load(Ordering::Acquire);
+                if id != u32::MAX {
+                    *self.seen_ip.lock() = crate::net::nic::nic_get_ip(id);
+                    *self.seen_default.lock() = crate::net::nic::nic_default_id();
+                    if self.unregister_self {
+                        crate::net::nic::nic_unregister(id);
+                    }
+                }
+                Ok(())
+            }
+            fn poll_packet(&mut self, _buf: &mut [u8]) -> Option<usize> { None }
+            fn set_ip_address(&mut self, ip: Ipv4Addr) { self.ip = ip; }
+            fn ip_address(&self) -> Ipv4Addr { self.ip }
+        }
+        impl Drop for CallbackMetaNic {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        for unregister_self in [false, true] {
+            let id = Arc::new(AtomicU32::new(u32::MAX));
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let seen_ip = Arc::new(Mutex::new(None));
+            let seen_default = Arc::new(Mutex::new(None));
+            let ip = if unregister_self {
+                Ipv4Addr::new([10, 7, 9, 2])
+            } else {
+                Ipv4Addr::new([10, 7, 9, 1])
+            };
+            let mac = MacAddr::new([0x02, 0, 0, 0, 0x35, if unregister_self { 2 } else { 1 }]);
+            let nic_id = nic_register(alloc::boxed::Box::new(CallbackMetaNic {
+                mac,
+                ip,
+                id: id.clone(),
+                dropped: dropped.clone(),
+                seen_ip: seen_ip.clone(),
+                seen_default: seen_default.clone(),
+                unregister_self,
+            })).expect("register callback metadata NIC");
+            id.store(nic_id, Ordering::Release);
+            {
+                let mut reg = crate::net::nic::nic_registry();
+                reg.set_ip(nic_id, ip);
+                reg.set_mask(nic_id, Ipv4Addr::new([255, 255, 255, 0]));
+            }
+            let expected_default = crate::net::nic::nic_default_id();
+            test_eq!(crate::net::nic::nic_get_ip(nic_id), Some(ip));
+            test_eq!(crate::net::nic::nic_mac(nic_id), Some(mac));
+            test_true!(expected_default.is_some());
+            test_true!(crate::net::nic::nic_send_packet(nic_id, &[0xAA]).is_ok());
+            test_eq!(*seen_ip.lock(), Some(ip));
+            test_eq!(*seen_default.lock(), expected_default);
+            if unregister_self {
+                test_eq!(crate::net::nic::nic_get_ip(nic_id), None);
+                test_eq!(dropped.load(Ordering::Acquire), 1);
+                test_true!(crate::net::nic::nic_default_id() != Some(nic_id));
+                // Re-unregistering must not drop the borrowed interface twice.
+                crate::net::nic::nic_unregister(nic_id);
+                test_eq!(dropped.load(Ordering::Acquire), 1);
+            } else {
+                test_eq!(crate::net::nic::nic_get_ip(nic_id), Some(ip));
+                test_eq!(dropped.load(Ordering::Acquire), 0);
+                crate::net::nic::nic_unregister(nic_id);
+                test_eq!(crate::net::nic::nic_get_ip(nic_id), None);
+                test_eq!(dropped.load(Ordering::Acquire), 1);
+            }
+        }
+    });
+
 }

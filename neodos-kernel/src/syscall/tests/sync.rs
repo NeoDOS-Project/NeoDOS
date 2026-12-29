@@ -371,6 +371,87 @@ pub fn register_sync_tests() {
         );
     });
 
+    test_case!("rax4_seh_registration_contract_and_clear", {
+        use crate::exception::{ExceptionFrame, Teb};
+        use crate::syscall::{syscall_dispatch, err_to_u64, SyscallError};
+        extern "C" fn dummy(_: u32, _: u64, _: u64) -> u32 { 1 }
+        struct TebGuard { tid: u32, saved: u64 }
+        impl Drop for TebGuard {
+            fn drop(&mut self) {
+                crate::hal::without_interrupts(|| {
+                    let s = crate::scheduler::current_scheduler();
+                    let mut lock = s.lock();
+                    if let Some(k) = lock.find_kthread_mut(self.tid) {
+                        k.teb_base = self.saved;
+                    }
+                });
+            }
+        }
+        let marker = ExceptionFrame {
+            prev_frame: None,
+            handler_fn: Some(dummy),
+            exception_type: 0,
+        };
+        let mut fake = Teb::new();
+        fake.teb_self = &fake as *const Teb as u64;
+        fake.exception_list = Some(unsafe { &*(&marker as *const ExceptionFrame) });
+        let teb_ptr = &mut fake as *mut Teb as u64;
+        let tid = crate::scheduler::current_tid();
+        let saved = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            let k = lock.find_kthread_mut(tid).expect("current kthread");
+            let old = k.teb_base;
+            k.teb_base = teb_ptr;
+            old
+        });
+        let _guard = TebGuard { tid, saved };
+        // A non-zero handler is rejected by the real syscall and leaves the
+        // user-readable TEB chain untouched.
+        let r = syscall_dispatch(4, dummy as usize as u64, 0, 0, 0, 0);
+        test_eq!(r, err_to_u64(SyscallError::Inval));
+        test_true!(fake.exception_list.is_some());
+        // handler_fn=0 is the supported cleanup path and clears the chain via
+        // the SMAP-safe user-access window.
+        test_eq!(syscall_dispatch(4, 0, 0, 0, 0, 0), 0);
+        test_true!(fake.exception_list.is_none());
+    });
+
+    test_case!("rax61_session_logoff_last_handle_close_revokes_token", {
+        use crate::security::session::{allows_token, token_session_valid};
+        let entry = {
+            let db = crate::security::SAM_DB.lock();
+            db.find_by_username("NeoDOS").unwrap().clone()
+        };
+        let id = crate::security::SESSIONS.lock().next_free_id().unwrap();
+        let path = alloc::format!("\\Session\\{}", id);
+        let ob = crate::object::ob_create_object_path(
+            &path,
+            crate::object::ObType::Session,
+            id,
+            Some(&crate::syscall::TEST_SESSION_OPS),
+        ).expect("create session object");
+        crate::security::SESSIONS.lock().register(Some(id), ob, 0, 0).unwrap();
+        let token = crate::security::SESSIONS.lock().bind(id, &entry).unwrap();
+        test_true!(token_session_valid(&token));
+        // Transfer the creation reference into a real per-process handle and
+        // close it through the public Close syscall.
+        let fd = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            let ep = lock.current_eprocess_mut()?;
+            crate::handle::alloc_handle(
+                &mut ep.handle_table,
+                crate::handle::HandleEntry::ob_object(ob, crate::security::acl::ACCESS_ALL),
+            )
+        }).expect("allocate session handle");
+        crate::security::SESSIONS.lock().logoff(id).unwrap();
+        test_eq!(crate::syscall::syscall_dispatch(23, fd as u64, 0, 0, 0, 0), 0);
+        test_eq!(token_session_valid(&token), false);
+        test_eq!(allows_token(&token), false);
+        test_true!(crate::object::ob_lookup(ob).is_none());
+    });
+
 }
 
 // ── DOS path canonicalization tests (cd/chdir resolution) ──────────────

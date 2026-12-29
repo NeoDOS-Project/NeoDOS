@@ -21,19 +21,18 @@ pub const TCP_MAX_RETRIES: u32 = 8;
 /// Retry interval for an ACK that could not be transmitted (no next-hop MAC).
 pub const TCP_ACK_RETRY_US: u64 = 100_000;
 
-/// Last-resort nonce if the CSPRNG is unavailable.
-static RANDOM_FALLBACK: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0x9E37_79B9);
-
-/// Cryptographically random u32 for TCP ISNs (falls back to a TSC nonce only
-/// if the kernel CSPRNG cannot be read).
-pub fn tcp_random_u32() -> u32 {
+/// Cryptographically random u32 for TCP ISNs. Fails closed when the CSPRNG
+/// has no hardware-seeded entropy (never uses a predictable TSC fallback).
+pub fn tcp_random_u32() -> Option<u32> {
+    if !crate::random::cryptographically_seeded() {
+        return None;
+    }
     let mut bytes = [0u8; 4];
     if crate::random::fill(&mut bytes).is_ok() {
-        return u32::from_le_bytes(bytes);
+        Some(u32::from_le_bytes(bytes))
+    } else {
+        None
     }
-    let mix = RANDOM_FALLBACK.fetch_add(0x9E37_79B9, core::sync::atomic::Ordering::Relaxed);
-    (crate::hal::rdtsc() as u32).wrapping_mul(0x85EB_CA6B) ^ mix ^ 0xA5A5_5A5A
 }
 
 /// Disjoint ephemeral ranges prevent concurrent bind(0) vs connect port races:
@@ -44,15 +43,19 @@ pub const TCP_EPHEMERAL_PORT_START: u16 = 57344;
 pub const TCP_EPHEMERAL_PORT_END: u16 = 65535;
 
 /// Random ephemeral port in the upper half of the IANA dynamic range.
-pub fn tcp_random_port() -> u16 {
-    TCP_EPHEMERAL_PORT_START
-        + (tcp_random_u32() % (TCP_EPHEMERAL_PORT_END - TCP_EPHEMERAL_PORT_START + 1) as u32) as u16
+pub fn tcp_random_port() -> Option<u16> {
+    tcp_random_u32().map(|r| {
+        TCP_EPHEMERAL_PORT_START
+            + (r % (TCP_EPHEMERAL_PORT_END - TCP_EPHEMERAL_PORT_START + 1) as u32) as u16
+    })
 }
 
 /// Random ephemeral port in the lower half used by bind(0).
-pub fn tcp_random_bind_port() -> u16 {
-    SOCKET_EPHEMERAL_PORT_START
-        + (tcp_random_u32() % (SOCKET_EPHEMERAL_PORT_END - SOCKET_EPHEMERAL_PORT_START + 1) as u32) as u16
+pub fn tcp_random_bind_port() -> Option<u16> {
+    tcp_random_u32().map(|r| {
+        SOCKET_EPHEMERAL_PORT_START
+            + (r % (SOCKET_EPHEMERAL_PORT_END - SOCKET_EPHEMERAL_PORT_START + 1) as u32) as u16
+    })
 }
 
 #[repr(C, packed)]
@@ -283,7 +286,7 @@ impl TcpControlBlock {
         // previous port and any port held by a live TCB.
         let last = self.next_ephemeral_port;
         for _ in 0..8192u32 {
-            let port = tcp_random_port();
+            let Some(port) = tcp_random_port() else { return None; };
             if port == last {
                 continue;
             }
@@ -466,6 +469,7 @@ fn reap_orphans() {
             // the orphan briefly so a following peer FIN can be ACKed; reap on
             // a bounded timeout if the peer never closes its side.
             let reap_state = c.state == TcpState::Closed
+                || c.state == TcpState::TimeWait
                 || (c.state == TcpState::FinWait2
                     && now.wrapping_sub(c.last_tx_tsc) >= finwait2_linger);
             if c.reap_pending && c.send_buf.is_empty() && reap_state {
@@ -560,6 +564,7 @@ pub fn tcp_connect(id: u32, remote: SocketAddrV4) -> bool {
                 None => return false,
             }
         } else { None };
+        let Some(iss) = tcp_random_u32() else { return false; };
         if let Some(conn) = tcp.get_connection_mut(id) {
             if conn.state != TcpState::Closed { return false; }
             conn.remote = remote;
@@ -570,7 +575,6 @@ pub fn tcp_connect(id: u32, remote: SocketAddrV4) -> bool {
             conn.port_reserved = false;
             // Random RFC 6528-style ISN: the SYN below consumes it, so
             // send_seq points past it and the RTO clock starts now.
-            let iss = tcp_random_u32();
             conn.send_base = iss;
             conn.send_seq = iss.wrapping_add(1);
             conn.recv_seq = 0;
@@ -891,7 +895,9 @@ pub fn tcp_tick() {
                 | TcpState::SynSent
                 | TcpState::SynReceived
                 | TcpState::FinWait1
-                | TcpState::LastAck => {
+                | TcpState::Closing
+                | TcpState::LastAck
+                | TcpState::TimeWait => {
                     let in_flight =
                         conn.send_seq.wrapping_sub(conn.send_base) as usize;
                     let total = conn.send_buf.len();
@@ -950,6 +956,10 @@ pub fn tcp_tick() {
         let expired = now.wrapping_sub(job.last_tx) >= rto_ticks;
         // Bound interface for this connection (#317).
         let nic = tcp_nic_for(job.id);
+        if job.state == TcpState::TimeWait {
+            let _ = close_dead_if_unchanged(job.id, job.state, job.last_tx, job.retries);
+            continue;
+        }
         // SYN (re)transmit while unanswered.
         if job.state == TcpState::SynSent {
             if job.unacked_span > 0 && expired {
@@ -1160,35 +1170,37 @@ fn touch_tx(id: u32, now: u64, retries: u32) {
     }
 }
 
-/// Close only if the TCB still matches the snapshot that timed out; an ACK or
-/// state transition arriving between snapshot and expiry wins the race.
-fn close_dead_if_unchanged(id: u32, state: TcpState, last_tx: u64, retries: u32) -> bool {
-    let same = {
-        let tcp = TCP.lock();
-        tcp.get_connection(id).is_some_and(|c| {
-            c.state == state && c.last_tx_tsc == last_tx && c.retries == retries
-        })
-    };
-    if same {
-        close_dead(id);
-    }
-    same
-}
-
-/// Give up on an unresponsive peer: connection (and socket) to Closed.
-fn close_dead(id: u32) {
-    {
-        let mut tcp = TCP.lock();
-        if let Some(conn) = tcp.get_connection_mut(id) {
-            // Retry exhaustion discards the dead stream; clear buffered data
-            // and align sequence state so an orphan can be released/reaped.
-            conn.state = TcpState::Closed;
-            conn.send_buf.clear();
-            conn.send_base = conn.send_seq;
-            conn.fin_pending = false;
-            conn.ack_pending = false;
+/// Atomically mark a TCB closed if it still matches the optional snapshot.
+fn mark_dead(
+    id: u32,
+    expected: Option<(TcpState, u64, u32)>,
+) -> bool {
+    let mut tcp = TCP.lock();
+    let Some(conn) = tcp.get_connection_mut(id) else { return false; };
+    if let Some((state, last_tx, retries)) = expected {
+        if conn.state != state || conn.last_tx_tsc != last_tx || conn.retries != retries {
+            return false;
         }
     }
+    // Retry exhaustion discards the dead stream; clear buffered data and align
+    // sequence state so an orphan can be released/reaped.
+    conn.state = TcpState::Closed;
+    conn.send_buf.clear();
+    conn.send_base = conn.send_seq;
+    conn.fin_pending = false;
+    conn.ack_pending = false;
+    true
+}
+
+fn close_dead_if_unchanged(id: u32, state: TcpState, last_tx: u64, retries: u32) -> bool {
+    let marked = mark_dead(id, Some((state, last_tx, retries)));
+    if marked {
+        close_dead_cleanup(id);
+    }
+    marked
+}
+
+fn close_dead_cleanup(id: u32) {
     let (dropped_children, wake) = {
         let mut mgr = crate::net::socket::SOCKET_MANAGER.lock();
         let ids: alloc::vec::Vec<u32> = mgr.sockets.iter().flatten()
@@ -1448,10 +1460,7 @@ pub fn send_tcp_segment(dst_mac: [u8; 6], src_ip: [u8; 4], dst_ip: [u8; 4],
         Some(id) => id,
         None => return false,
     };
-    let mut registry = crate::net::nic::nic_registry();
-    let nic = match registry.get_mut(nic_id) { Some(n) => n, None => return false };
-    let src_mac = nic.mac_address();
-    drop(registry);
+    let Some(src_mac) = crate::net::nic::nic_mac(nic_id) else { return false; };
 
     let frame = crate::net::ethernet::build_ethernet_frame(
         crate::net::types::MacAddr(dst_mac), src_mac,
@@ -1484,7 +1493,7 @@ pub fn parse_tcp_segment(data: &[u8]) -> Option<(u16, u16, u32, u32, u8, u16, &[
 /// Caller must NOT hold SOCKET_MANAGER (briefly taken inside). Sets the
 /// connection to SynReceived; the completing ACK moves it to Established.
 pub fn tcp_send_syn_ack(socket_id: usize, src_port: u16, dst_port: u16, their_seq: u32, src_ip: [u8; 4], dst_ip: [u8; 4]) {
-    let my_seq = tcp_random_u32();
+    let Some(my_seq) = tcp_random_u32() else { return; };
     let tcp_id = {
         let mut mgr = crate::net::socket::SOCKET_MANAGER.lock();
         let sock = match mgr.sockets.get_mut(socket_id).and_then(|s| s.as_mut()) {
@@ -1582,6 +1591,7 @@ fn apply_ack_state(
         | TcpState::FinWait1
         | TcpState::FinWait2
         | TcpState::CloseWait
+        | TcpState::Closing
         | TcpState::LastAck => {
             // Wraparound-safe window check: `acked` must be in (0, in_flight].
             // Plain `>`/`<=` break once sequence numbers wrap past u32::MAX.
@@ -1599,7 +1609,9 @@ fn apply_ack_state(
             conn.window = window;
             if conn.state == TcpState::FinWait1 && their_ack == conn.send_seq {
                 conn.state = TcpState::FinWait2;
-            } else if conn.state == TcpState::LastAck && their_ack == conn.send_seq {
+            } else if (conn.state == TcpState::LastAck || conn.state == TcpState::Closing)
+                && their_ack == conn.send_seq
+            {
                 conn.state = TcpState::Closed;
             }
         }
@@ -1836,25 +1848,29 @@ pub fn tcp_handle_fin(tcp_id: u32, seq: u32, src_ip: Ipv4Addr, dst_ip: Ipv4Addr,
                 // connection: doing so discarded the retransmitted tail (#721).
                 if seq == conn.recv_seq {
                     conn.recv_seq = conn.recv_seq.wrapping_add(1);
-                    if conn.state == TcpState::FinWait1
-                        || conn.state == TcpState::FinWait2
-                    {
-                        // Our FIN and the peer FIN crossed: the connection is
-                        // done. Drop unacked local data and align sequence
-                        // state so the closed/orphan slot can be released.
-                        conn.state = TcpState::Closed;
-                        conn.send_buf.clear();
-                        conn.send_base = conn.send_seq;
-                        conn.fin_pending = false;
-                    } else {
-                        conn.state = TcpState::CloseWait;
+                    match conn.state {
+                        TcpState::FinWait1 => {
+                            // FIN crossing our in-flight FIN: keep unacked
+                            // local data for retransmission and wait for our
+                            // FIN to be acknowledged in Closing.
+                            conn.state = TcpState::Closing;
+                        }
+                        TcpState::FinWait2 => {
+                            // Our data/FIN were already acknowledged; peer FIN
+                            // completes the close (TIME_WAIT, reaped as orphan).
+                            conn.state = TcpState::TimeWait;
+                            conn.send_buf.clear();
+                            conn.send_base = conn.send_seq;
+                            conn.fin_pending = false;
+                        }
+                        _ => conn.state = TcpState::CloseWait,
                     }
                 }
                 (conn.recv_seq, conn.send_seq, window)
             }
             // Duplicate FIN after we already consumed it: re-ACK so the peer
             // stops retransmitting.
-            TcpState::CloseWait | TcpState::LastAck | TcpState::Closed => {
+            TcpState::Closing | TcpState::CloseWait | TcpState::LastAck | TcpState::Closed => {
                 (conn.recv_seq, conn.send_seq, window)
             }
             _ => return,

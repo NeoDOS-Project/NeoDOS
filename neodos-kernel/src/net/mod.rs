@@ -199,8 +199,7 @@ pub fn net_nic_mac(nic_id: u32) -> Option<crate::net::types::MacAddr> {
     if nic_id == loopback::LOOPBACK_NIC_ID {
         return Some(crate::net::types::MacAddr::loopback());
     }
-    let mut reg = nic::nic_registry();
-    reg.get(nic_id).map(|n| n.mac_address())
+    nic::nic_mac(nic_id)
 }
 
 /// IPv4 address of the interface that received a frame. Loopback is 127.0.0.1.

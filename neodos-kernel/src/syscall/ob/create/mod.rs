@@ -13,7 +13,7 @@ mod ipc;
 mod socket;
 mod service;
 mod driver;
-mod session;
+pub(crate) mod session;
 
 pub(crate) use driver::{authorize_driver_load, is_allowed_driver_path};
 

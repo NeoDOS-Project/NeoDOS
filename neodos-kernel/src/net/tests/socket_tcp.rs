@@ -503,7 +503,7 @@ pub fn register() {
         test_true!(p1 >= 49152 && p1 <= 57343);
         test_true!(p2 >= 49152 && p2 <= 57343);
         test_true!(p2 != p1);
-        let rp = crate::net::tcp::tcp_random_port();
+        let rp = crate::net::tcp::tcp_random_port().unwrap();
         test_true!(rp >= 57344 && rp <= 65535);
     });
 

@@ -87,6 +87,14 @@ NIC. `net_handle_incoming_packet(nic_id, frame)` takes the interface id (not a
 borrowed interface) and emits replies through `net_send_frame()`, which routes
 loopback frames through the loopback queue.
 
+NIC driver callbacks (`poll_packet`/`send_packet`) run with the interface
+temporarily borrowed **outside** `NIC_REGISTRY`, so callbacks can re-enter
+the network stack or unregister themselves. Metadata queries (`get_ip`,
+`default_nic_id`, next hop, MAC, counters) remain valid during the callback,
+sends serialize on the borrowed slot, and an external unregister waits for an
+in-flight callback on another CPU while a self-unregister drops the interface
+when the callback returns.
+
 ### RX validation
 
 Received IPv4 datagrams are bounded by the header's total length (so Ethernet
@@ -103,10 +111,13 @@ wildcards. Listener SYNs are deduplicated per 4-tuple before allocating a
 child, and listener backlog capacity is checked and published under a single
 `SOCKET_MANAGER` critical section. Connections accepted in `CloseWait` remain
 deliverable so a peer FIN before `accept` does not strand a backlog slot.
-RSTs are validated against the connection's state/sequence window, and SYN-SENT
-only completes on SYN|ACK. Initial sequence numbers and the first ephemeral
-port are drawn from the kernel CSPRNG (`tcp_random_u32`/`tcp_random_port`),
-then consecutive ephemeral allocations advance to avoid immediate collisions.
+RSTs require the exact expected sequence number for the matched connection,
+and SYN-SENT only completes on SYN|ACK. Initial sequence numbers and ephemeral
+ports are drawn from the kernel CSPRNG (`tcp_random_u32`/`tcp_random_port`).
+If the CSPRNG was seeded only from the non-cryptographic TSC fallback (no
+RDRAND/RDSEED), ISN/port generation fails closed instead of emitting
+predictable values. Consecutive ephemeral allocations also avoid immediate
+collisions.
 
 ### Connection teardown
 

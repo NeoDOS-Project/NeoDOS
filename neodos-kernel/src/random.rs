@@ -108,6 +108,7 @@ struct Drbg {
     block: [u8; 64],
     used: usize,
     seeded: bool,
+    hw_seeded: bool,
     bytes_since_reseed: usize,
     last_reseed_us: u64,
 }
@@ -121,14 +122,16 @@ impl Drbg {
             block: [0u8; 64],
             used: 64,
             seeded: false,
+            hw_seeded: false,
             bytes_since_reseed: 0,
             last_reseed_us: 0,
         }
     }
 
     fn seed(&mut self) {
-        fill_material(&mut self.key);
-        fill_material(&mut self.nonce);
+        let key_hw = fill_material(&mut self.key);
+        let nonce_hw = fill_material(&mut self.nonce);
+        self.hw_seeded = key_hw && nonce_hw;
         self.counter = 0;
         self.block = [0u8; 64];
         self.used = 64;
@@ -168,26 +171,37 @@ fn uptime_us() -> u64 {
     ms.saturating_mul(1000)
 }
 
-/// Fill `out` with seed material: RDSEED, else RDRAND, else TSC+counter.
-fn fill_material(out: &mut [u8]) {
+/// Fill `out` with seed material (RDSEED, else RDRAND, else TSC+counter),
+/// returning true only when every word came from hardware RDRAND/RDSEED.
+fn fill_material(out: &mut [u8]) -> bool {
     let mut i = 0usize;
     let mut mix = 0u64;
+    let mut all_hw = true;
     while i < out.len() {
-        let value = crate::hal::rdseed()
-            .or_else(crate::hal::rdrand)
-            .unwrap_or_else(|| {
-                // No hardware source: a TSC/counter mix. `RandomCaps` tells
-                // callers this is not a vetted CSPRNG seed.
-                mix = mix.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                crate::boot_benchmark::rdtsc()
-                    ^ mix
-                    ^ (i as u64).wrapping_mul(0xD1B5_4A32_D192_ED03)
-            });
+        let hw = crate::hal::rdseed().or_else(crate::hal::rdrand);
+        if hw.is_none() { all_hw = false; }
+        let value = hw.unwrap_or_else(|| {
+            // No hardware source: a TSC/counter mix. `RandomCaps` tells
+            // callers this is not a vetted CSPRNG seed.
+            mix = mix.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            crate::boot_benchmark::rdtsc()
+                ^ mix
+                ^ (i as u64).wrapping_mul(0xD1B5_4A32_D192_ED03)
+        });
         let bytes = value.to_le_bytes();
         let take = (out.len() - i).min(8);
         out[i..i + take].copy_from_slice(&bytes[..take]);
         i += take;
     }
+    all_hw
+}
+
+/// True only when the active DRBG seed was derived from hardware entropy.
+pub fn cryptographically_seeded() -> bool {
+    let mut drbg = DRBG.lock();
+    drbg.ensure_seeded();
+    drbg.reseed_if_due();
+    drbg.hw_seeded
 }
 
 /// Fill `buf` with random bytes (at most [`MAX_READ`]).
@@ -304,4 +318,25 @@ pub fn register_tests() {
         test_true!(caps.hw_rdseed <= 1);
         test_eq!(caps._pad, 0);
     });
+    test_case!("random_tcp_fails_closed_without_hardware_entropy", {
+        reset_for_test();
+        {
+            let mut drbg = DRBG.lock();
+            drbg.ensure_seeded();
+            // Simulate a pool seeded only from the non-cryptographic TSC
+            // fallback; TCP ISN/port generation must refuse it.
+            drbg.hw_seeded = false;
+            drbg.bytes_since_reseed = 0;
+            drbg.last_reseed_us = uptime_us();
+        }
+        test_eq!(crate::net::tcp::tcp_random_u32(), None);
+        test_eq!(crate::net::tcp::tcp_random_port(), None);
+        test_eq!(crate::net::tcp::tcp_random_bind_port(), None);
+        reset_for_test();
+        let caps = caps();
+        if caps.hw_rdrand != 0 || caps.hw_rdseed != 0 {
+            test_true!(crate::net::tcp::tcp_random_u32().is_some());
+        }
+    });
+
 }

@@ -433,11 +433,10 @@ pub fn register() {
         socket_free(listener);
     });
 
-    test_case!("tcp_ack_requires_exact_socket_tcp_pair", {
+    test_case!("tcp_ack_requires_exact_socket_tcp_pair_and_slot_reuse", {
         let sock_a = socket_alloc(SocketType::Tcp).unwrap();
         let tcp_a = tcp_alloc_connection().unwrap();
         socket_set_tcp_conn(sock_a, tcp_a);
-        let sock_b = socket_alloc(SocketType::Udp).unwrap();
         {
             let mut tcp = TCP.lock();
             let c = tcp.get_connection_mut(tcp_a).unwrap();
@@ -445,15 +444,49 @@ pub fn register() {
             c.send_base = 100;
             c.send_seq = 101;
         }
-        // Wrong public socket id paired with tcp_a must be ignored.
-        crate::net::tcp::tcp_handle_ack(sock_b, tcp_a, 0, 101, 65535);
-        test_eq!(tcp_get_state(tcp_a), Some(TcpState::SynSent));
-        // Correct pair completes the handshake.
-        crate::net::tcp::tcp_handle_ack(sock_a, tcp_a, 0, 101, 65535);
-        test_eq!(tcp_get_state(tcp_a), Some(TcpState::Established));
-        tcp_free_connection(tcp_a);
+        let slot_a = SOCKET_MANAGER.lock().sockets.iter()
+            .position(|s| s.as_ref().is_some_and(|s| s.id == sock_a))
+            .expect("socket A slot");
         socket_free(sock_a);
+        // Put a new TCP connection into the exact recycled slot A.
+        let mut dummies = alloc::vec::Vec::new();
+        let sock_b = loop {
+            let id = socket_alloc(SocketType::Tcp).unwrap();
+            let idx = SOCKET_MANAGER.lock().sockets.iter()
+                .position(|s| s.as_ref().is_some_and(|s| s.id == id))
+                .unwrap();
+            if idx == slot_a { break id; }
+            dummies.push(id);
+        };
+        test_true!(sock_b != sock_a);
+        let tcp_b = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sock_b, tcp_b);
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_b).unwrap();
+            c.state = TcpState::SynSent;
+            c.send_base = 200;
+            c.send_seq = 201;
+            c.send_buf.extend(b"B".iter().copied());
+        }
+        // The recycled slot must not direct A's ACK (old public id or old TCB
+        // id) onto B; B's state and buffered data stay untouched.
+        crate::net::tcp::tcp_handle_ack(sock_a, tcp_a, 0, 101, 65535);
+        crate::net::tcp::tcp_handle_ack(sock_b, tcp_a, 0, 101, 65535);
+        test_eq!(tcp_get_state(tcp_b), Some(TcpState::SynSent));
+        {
+            let tcp = TCP.lock();
+            let b = tcp.get_connection(tcp_b).unwrap();
+            test_eq!(b.send_base, 200);
+            test_eq!(b.send_buf, b"B");
+        }
+        // B's own exact pair completes its handshake normally.
+        crate::net::tcp::tcp_handle_ack(sock_b, tcp_b, 0, 201, 65535);
+        test_eq!(tcp_get_state(tcp_b), Some(TcpState::Established));
+        tcp_free_connection(tcp_a);
+        tcp_free_connection(tcp_b);
         socket_free(sock_b);
+        for id in dummies { socket_free(id); }
     });
 
     test_case!("tcp_dead_connection_releases_orphan_after_retry_exhaustion", {
@@ -616,6 +649,16 @@ pub fn register() {
             500, 100, crate::net::tcp::TCP_FLAG_FIN, 65535, &[],
         );
         crate::net::socket::tcp_dispatch(remote.ip, local.ip, &seg);
+        // Crossing FIN while local data is unacked enters Closing and keeps
+        // the data for retransmission instead of dropping it.
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::Closing));
+        test_eq!(TCP.lock().get_connection(tcp_id).unwrap().send_buf.len(), 5);
+        // Once the peer ACKs all local data/FIN, the orphan is released.
+        let ack = crate::net::tcp::build_tcp_segment(
+            remote.ip.0, local.ip.0, remote.port, local.port,
+            501, 105, crate::net::tcp::TCP_FLAG_ACK, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(remote.ip, local.ip, &ack);
         test_eq!(tcp_get_state(tcp_id), None);
         super::super::loopback::loopback_pump();
     });

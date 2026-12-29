@@ -22,6 +22,11 @@ pub trait NetworkInterface: Send + Sync {
     fn description(&self) -> &str { self.name() }
 }
 
+fn current_cpu_id() -> u32 {
+    if crate::hal::safe::GsBase::read() == 0 { return u32::MAX; }
+    unsafe { crate::arch::x64::cpu_local::this_cpu_id() }
+}
+
 struct NicSlot {
     interface: Option<Box<dyn NetworkInterface>>,
     /// True while a send/poll callback has temporarily removed `interface`
@@ -30,10 +35,14 @@ struct NicSlot {
     /// Set when unregister() arrives during callback_active; restore drops the
     /// interface instead of putting it back.
     callback_cancelled: bool,
+    /// CPU that borrowed the interface for callback_active.
+    callback_cpu: u32,
     ip: Ipv4Addr,
     mask: Ipv4Addr,
     gateway: Ipv4Addr,
     mac: MacAddr,
+    name: [u8; 16],
+    description: [u8; 48],
     vendor_id: u16,
     device_id: u16,
     /// Last link state polled by [`NicRegistry::poll_link_state`]. The
@@ -54,10 +63,13 @@ impl NicRegistry {
             interface: None,
             callback_active: false,
             callback_cancelled: false,
+            callback_cpu: u32::MAX,
             ip: Ipv4Addr::new([0; 4]),
             mask: Ipv4Addr::new([0; 4]),
             gateway: Ipv4Addr::new([0; 4]),
             mac: MacAddr::new([0; 6]),
+            name: [0u8; 16],
+            description: [0u8; 48],
             vendor_id: 0,
             device_id: 0,
             link_up: false,
@@ -75,6 +87,14 @@ impl NicRegistry {
                 let mac = interface.mac_address();
                 let vendor = interface.vendor_id();
                 let device = interface.device_id();
+                let name_str = interface.name();
+                let desc_str = interface.description();
+                let mut name = [0u8; 16];
+                let name_len = name_str.as_bytes().len().min(16);
+                name[..name_len].copy_from_slice(&name_str.as_bytes()[..name_len]);
+                let mut description = [0u8; 48];
+                let desc_len = desc_str.as_bytes().len().min(48);
+                description[..desc_len].copy_from_slice(&desc_str.as_bytes()[..desc_len]);
                 // Report the driver's real link state at registration, but do not
                 // call back into a driver that is still loading. NEM drivers are
                 // registered before their link query is available; the netd poll
@@ -85,10 +105,13 @@ impl NicRegistry {
                     interface: Some(interface),
                     callback_active: false,
                     callback_cancelled: false,
+                    callback_cpu: u32::MAX,
                     ip: Ipv4Addr::unspecified(),
                     mask: Ipv4Addr::new([255, 255, 255, 0]),
                     gateway: Ipv4Addr::unspecified(),
                     mac,
+                    name,
+                    description,
                     vendor_id: vendor,
                     device_id: device,
                     link_up,
@@ -107,6 +130,32 @@ impl NicRegistry {
                 self.nics[i].link_up = nic.is_link_up();
             }
         }
+    }
+
+    pub fn slot_present(&self, id: u32) -> bool {
+        if (id as usize) >= MAX_NICS { return false; }
+        let slot = &self.nics[id as usize];
+        slot.interface.is_some() || (slot.callback_active && !slot.callback_cancelled)
+    }
+
+    pub fn get_mac(&self, id: u32) -> Option<MacAddr> {
+        if self.slot_present(id) { Some(self.nics[id as usize].mac) } else { None }
+    }
+
+    pub fn get_vendor_id(&self, id: u32) -> Option<u16> {
+        if self.slot_present(id) { Some(self.nics[id as usize].vendor_id) } else { None }
+    }
+
+    pub fn get_device_id(&self, id: u32) -> Option<u16> {
+        if self.slot_present(id) { Some(self.nics[id as usize].device_id) } else { None }
+    }
+
+    pub fn get_name(&self, id: u32) -> Option<[u8; 16]> {
+        if self.slot_present(id) { Some(self.nics[id as usize].name) } else { None }
+    }
+
+    pub fn get_description(&self, id: u32) -> Option<[u8; 48]> {
+        if self.slot_present(id) { Some(self.nics[id as usize].description) } else { None }
     }
 
     pub fn link_up(&self, id: u32) -> bool {
@@ -146,6 +195,7 @@ impl NicRegistry {
         let nic = slot.interface.take()?;
         slot.callback_active = true;
         slot.callback_cancelled = false;
+        slot.callback_cpu = current_cpu_id();
         Some(nic)
     }
 
@@ -179,34 +229,10 @@ impl NicRegistry {
         out
     }
 
-    pub fn get(&mut self, id: u32) -> Option<&mut Box<dyn NetworkInterface>> {
-        if (id as usize) < MAX_NICS {
-            self.nics[id as usize].interface.as_mut()
-        } else {
-            None
-        }
-    }
-
-    pub fn get_mut(&mut self, id: u32) -> Option<&mut Box<dyn NetworkInterface>> {
-        if (id as usize) < MAX_NICS {
-            self.nics[id as usize].interface.as_mut()
-        } else {
-            None
-        }
-    }
-
     pub fn count(&self) -> usize { self.active_count }
 
-    pub fn for_each<F: FnMut(u32, &mut Box<dyn NetworkInterface>)>(&mut self, mut f: F) {
-        for i in 0..MAX_NICS {
-            if let Some(ref mut nic) = self.nics[i].interface {
-                f(i as u32, nic);
-            }
-        }
-    }
-
     pub fn get_ip(&self, id: u32) -> Option<Ipv4Addr> {
-        if (id as usize) < MAX_NICS && self.nics[id as usize].interface.is_some() {
+        if self.slot_present(id) {
             return Some(self.nics[id as usize].ip);
         }
         None
@@ -222,27 +248,27 @@ impl NicRegistry {
     }
 
     pub fn get_mask(&self, id: u32) -> Option<Ipv4Addr> {
-        if (id as usize) < MAX_NICS && self.nics[id as usize].interface.is_some() {
+        if self.slot_present(id) {
             return Some(self.nics[id as usize].mask);
         }
         None
     }
 
     pub fn set_mask(&mut self, id: u32, mask: Ipv4Addr) {
-        if (id as usize) < MAX_NICS && self.nics[id as usize].interface.is_some() {
+        if self.slot_present(id) {
             self.nics[id as usize].mask = mask;
         }
     }
 
     pub fn get_gateway(&self, id: u32) -> Option<Ipv4Addr> {
-        if (id as usize) < MAX_NICS && self.nics[id as usize].interface.is_some() {
+        if self.slot_present(id) {
             return Some(self.nics[id as usize].gateway);
         }
         None
     }
 
     pub fn set_gateway(&mut self, id: u32, gateway: Ipv4Addr) {
-        if (id as usize) < MAX_NICS && self.nics[id as usize].interface.is_some() {
+        if self.slot_present(id) {
             self.nics[id as usize].gateway = gateway;
         }
     }
@@ -257,7 +283,7 @@ impl NicRegistry {
             return None;
         }
         let slot = &self.nics[nic_id as usize];
-        if slot.interface.is_none() {
+        if !self.slot_present(nic_id) {
             return None;
         }
         if dest_ip.is_broadcast() {
@@ -280,16 +306,12 @@ impl NicRegistry {
         self.next_hop_ip_for(id, dest_ip)
     }
 
-    /// MAC of the next hop for `dest_ip` if it is already in the ARP cache.
-    pub fn next_hop_mac(&mut self, dest_ip: Ipv4Addr) -> Option<MacAddr> {
-        let target = self.next_hop_ip(dest_ip)?;
-        crate::net::arp::arp_lookup(target)
-    }
-
     pub fn default_nic_id(&self) -> Option<u32> {
         // Return the LAST registered NIC (prefers most recently registered NIC)
         for i in (0..MAX_NICS).rev() {
-            if self.nics[i].interface.is_some() {
+            if self.nics[i].interface.is_some()
+                || (self.nics[i].callback_active && !self.nics[i].callback_cancelled)
+            {
                 return Some(i as u32);
             }
         }
@@ -346,7 +368,26 @@ pub fn nic_register(interface: Box<dyn NetworkInterface>) -> Option<u32> {
 }
 
 pub fn nic_unregister(id: u32) {
-    nic_registry().unregister(id);
+    let (active, owner_cpu) = {
+        let mut reg = nic_registry();
+        let active = (id as usize) < MAX_NICS && reg.nics[id as usize].callback_active;
+        let owner = if active { reg.nics[id as usize].callback_cpu } else { u32::MAX };
+        reg.unregister(id);
+        (active, owner)
+    };
+    // External unload must wait for an in-flight callback on another CPU to
+    // finish before driver code can be freed. Self-unregister from inside the
+    // callback returns immediately (the callback itself is about to return).
+    if active && owner_cpu != current_cpu_id() {
+        loop {
+            let still_active = {
+                let reg = nic_registry();
+                (id as usize) < MAX_NICS && reg.nics[id as usize].callback_active
+            };
+            if !still_active { break; }
+            core::hint::spin_loop();
+        }
+    }
 }
 
 /// Poll the driver-reported link state of every registered NIC and store it in
@@ -379,7 +420,24 @@ pub fn nic_default_link_up() -> bool {
 }
 
 pub fn nic_send_packet(nic_id: u32, packet: &[u8]) -> Result<(), ()> {
-    let mut nic = nic_registry().take_for_callback(nic_id).ok_or(())?;
+    let mut nic = loop {
+        let mut reg = nic_registry();
+        if !reg.slot_present(nic_id) {
+            return Err(());
+        }
+        if (nic_id as usize) < MAX_NICS && reg.nics[nic_id as usize].callback_active {
+            if reg.nics[nic_id as usize].callback_cpu == current_cpu_id() {
+                return Err(());
+            }
+            drop(reg);
+            core::hint::spin_loop();
+            continue;
+        }
+        match reg.take_for_callback(nic_id) {
+            Some(nic) => break nic,
+            None => { drop(reg); core::hint::spin_loop(); }
+        }
+    };
     let r = nic.send_packet(packet);
     nic_registry().restore_after_callback(nic_id, nic);
     // Per-interface accounting (#373); unknown ids are never counted.
@@ -397,43 +455,19 @@ pub fn nic_count() -> usize {
 }
 
 pub fn nic_get_vendor_id(nic_id: u32) -> Option<u16> {
-    let reg = nic_registry();
-    if (nic_id as usize) < MAX_NICS && reg.nics[nic_id as usize].interface.is_some() {
-        Some(reg.nics[nic_id as usize].vendor_id)
-    } else {
-        None
-    }
+    nic_registry().get_vendor_id(nic_id)
 }
 
 pub fn nic_get_device_id(nic_id: u32) -> Option<u16> {
-    let reg = nic_registry();
-    if (nic_id as usize) < MAX_NICS && reg.nics[nic_id as usize].interface.is_some() {
-        Some(reg.nics[nic_id as usize].device_id)
-    } else {
-        None
-    }
+    nic_registry().get_device_id(nic_id)
 }
 
 pub fn nic_get_name(nic_id: u32) -> Option<[u8; 16]> {
-    let mut reg = nic_registry();
-    let nic = reg.get(nic_id)?;
-    let s = nic.name();
-    let mut buf = [0u8; 16];
-    let bytes = s.as_bytes();
-    let len = bytes.len().min(16);
-    buf[..len].copy_from_slice(&bytes[..len]);
-    Some(buf)
+    nic_registry().get_name(nic_id)
 }
 
 pub fn nic_get_description(nic_id: u32) -> Option<[u8; 48]> {
-    let mut reg = nic_registry();
-    let nic = reg.get(nic_id)?;
-    let s = nic.description();
-    let mut buf = [0u8; 48];
-    let bytes = s.as_bytes();
-    let len = bytes.len().min(48);
-    buf[..len].copy_from_slice(&bytes[..len]);
-    Some(buf)
+    nic_registry().get_description(nic_id)
 }
 
 pub fn nic_get_ip(nic_id: u32) -> Option<Ipv4Addr> {
@@ -444,7 +478,21 @@ pub fn nic_set_ip(nic_id: u32, ip: Ipv4Addr) {
     // No cross-slot propagation: each NIC owns its address (multi-NIC).
     // Registry-per-interface + per-iface apply are the source of truth.
     let send_gratuitous = !ip.is_unspecified();
-    nic_registry().set_ip(nic_id, ip);
+    // The driver callback borrows the interface outside the registry lock.
+    // Wait for that callback (unless re-entered from it) before applying.
+    loop {
+        let mut reg = nic_registry();
+        if (nic_id as usize) < MAX_NICS && reg.nics[nic_id as usize].callback_active {
+            if reg.nics[nic_id as usize].callback_cpu == current_cpu_id() {
+                return;
+            }
+            drop(reg);
+            core::hint::spin_loop();
+            continue;
+        }
+        reg.set_ip(nic_id, ip);
+        break;
+    }
     if send_gratuitous {
         crate::net::arp::send_gratuitous_arp(nic_id);
     }
@@ -480,8 +528,7 @@ pub fn nic_next_hop_for(nic_id: u32, dest_ip: Ipv4Addr) -> Option<Ipv4Addr> {
 
 /// MAC address of a specific NIC (source MAC for bound-interface sends).
 pub fn nic_mac(nic_id: u32) -> Option<MacAddr> {
-    let mut reg = nic_registry();
-    reg.get_mut(nic_id).map(|n| n.mac_address())
+    nic_registry().get_mac(nic_id)
 }
 
 /// Local routing decision for `dest_ip` (#484).

@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::scheduler::PreemptMutex;
 use crate::net::ethernet::{ETH_TYPE_IPV4, build_ethernet_frame};
 use crate::net::ipv4::{IPV4_HDR_MIN_LEN, IPV4_PROTO_UDP, build_ipv4_header, Ipv4Header};
-use crate::net::nic::{nic_default_id, nic_get_ip, nic_next_hop, nic_send_packet};
+use crate::net::nic::{nic_default_id, nic_get_ip, nic_mac, nic_next_hop, nic_send_packet};
 use crate::net::arp::arp_resolve;
 
 /// Per-socket UDP receive cap. TCP uses `TCP_RECV_BUF`; without a cap a
@@ -67,7 +67,7 @@ impl SocketManager {
     pub fn allocate_ephemeral_port(&mut self) -> Option<u16> {
         let last = self.next_ephemeral_port;
         for _ in 0..8192u32 {
-            let port = crate::net::tcp::tcp_random_bind_port();
+            let Some(port) = crate::net::tcp::tcp_random_bind_port() else { return None; };
             if port == last {
                 continue;
             }
@@ -774,7 +774,7 @@ pub fn socket_accept_incoming(
     peer_port: u16,
     their_seq: u32,
 ) -> bool {
-    let srv_iss = crate::net::tcp::tcp_random_u32();
+    let Some(srv_iss) = crate::net::tcp::tcp_random_u32() else { return false; };
     let local = SocketAddrV4::new(our_ip, our_port);
     let remote = SocketAddrV4::new(peer_ip, peer_port);
 
@@ -1133,8 +1133,8 @@ pub fn socket_get_direction(id: u32) -> Option<SocketDirection> {
 pub fn socket_set_nic(id: u32, nic_id: u32) -> bool {
     // Validate against registered NICs (loopback is not a registry NIC).
     {
-        let mut reg = crate::net::nic::nic_registry();
-        if reg.get(nic_id).is_none() {
+        let reg = crate::net::nic::nic_registry();
+        if !reg.slot_present(nic_id) {
             return false;
         }
     }
@@ -1193,10 +1193,7 @@ pub fn socket_send_udp_raw_on(
     }
     let nic_id = nic.or_else(nic_default_id).ok_or(())?;
 
-    let src_mac = {
-        let mut registry = crate::net::nic::nic_registry();
-        registry.get_mut(nic_id).ok_or(())?.mac_address()
-    };
+    let src_mac = nic_mac(nic_id).ok_or(())?;
 
     let dst_ip = remote.ip;
 
