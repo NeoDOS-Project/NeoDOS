@@ -21,8 +21,8 @@
   "counts": {
     "syscalls": 37,
     "ob_types": 24,
-    "ob_info_classes": 63,
-    "ob_set_info_classes": 66
+    "ob_info_classes": 64,
+    "ob_set_info_classes": 67
   },
   "syscalls": [
     { "rax": 0, "name": "exit", "handler": "handler_exit", "permission": "user" },
@@ -152,7 +152,8 @@
     { "value": 59, "name": "StoragePartitions" },
     { "value": 60, "name": "StorageVolumes" },
     { "value": 61, "name": "StorageMounts" },
-    { "value": 63, "name": "BootSplash" }
+    { "value": 63, "name": "BootSplash" },
+    { "value": 64, "name": "TimeZoneInfo" }
   ],
   "ob_set_info_classes": [
     { "value": 0, "name": "ProcessPriority" },
@@ -220,6 +221,7 @@
     { "value": 69, "name": "StorageFormat" },
     { "value": 70, "name": "StoragePartition" },
     { "value": 71, "name": "DismissBootSplash" },
-    { "value": 72, "name": "ProcessActivate" }
+    { "value": 72, "name": "ProcessActivate" },
+    { "value": 73, "name": "TimeZone" }
   ]
 }

@@ -9,3 +9,4 @@ name = "gen-hiv"
 path = "src/main.rs"
 
 [dependencies]
+libcrypto = { path = "../../libcrypto", features = ["ed25519"] }

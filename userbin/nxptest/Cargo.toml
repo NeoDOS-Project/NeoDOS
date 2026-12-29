@@ -1,0 +1,23 @@
+[package]
+name = "nxptest"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "nxptest"
+path = "src/main.rs"
+
+[dependencies]
+libneodos = { path = "../../libneodos" }
+libneopkg = { path = "../../libneopkg", features = ["guest"] }
+libneoutil = { path = "../../libneoutil" }
+libntargs = { path = "../../libntargs" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+debug = false

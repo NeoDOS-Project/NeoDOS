@@ -342,6 +342,12 @@ Set object info by fd and set-info class (see `ObSetInfoClass`).
 - **Returns**: `0` on success, or error code.
 - **Limit**: `size` is capped at 64 KiB (`MAX_OB_IO_BUF`); larger payloads
   return `EINVAL` before any kernel allocation (#764).
+- **Time zone**: `ObInfoClass::TimeZoneInfo = 64` returns
+  `SysTimeZoneInfo` (84 bytes: fixed config, transition hours, IANA
+  `TimeZoneKeyName`, effective offset, DST/valid flags) from
+  `\Global\Info\DateTime`. `ObSetInfoClass::TimeZone = 73` validates and
+  persists `SysTimeZoneConfig` (84 bytes) atomically (admin only). Legacy
+  `TimeZone = 40` / `LocalDateTime = 41` remain unchanged.
 - **Clock**: class `50` (`DateTime`) sets the system (RTC) clock from a
   `SysDateTime` payload on `\Global\Info\DateTime`; admin only. `ntpd` uses it
   to apply NTP-corrected time. See `docs/services/ntpd.md`.

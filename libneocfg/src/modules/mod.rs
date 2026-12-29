@@ -6,6 +6,7 @@ mod keyboard;
 mod locale;
 mod power;
 mod system;
+mod timezone;
 
 pub use about::AboutModule;
 pub use certificates::CertificatesModule;
@@ -13,6 +14,7 @@ pub use keyboard::KeyboardModule;
 pub use locale::LocaleModule;
 pub use power::PowerModule;
 pub use system::SystemModule;
+pub use timezone::TimeZoneModule;
 
 use alloc::{boxed::Box, vec, vec::Vec};
 
@@ -20,7 +22,8 @@ use crate::model::{Intent, Text, View};
 use crate::module::{ModuleSession, Transition};
 use crate::platform::CfgPlatform;
 
-/// Minimal navigable placeholder shared by the module stubs.
+/// Minimal navigable placeholder shared by the module stubs (kept for future
+/// modules).
 ///
 /// Issues #323–#326 replace the session bodies with real screens; the module
 /// registry and navigation plumbing do not change.

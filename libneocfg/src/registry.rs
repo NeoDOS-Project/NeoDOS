@@ -3,6 +3,7 @@
 use crate::module::CfgModule;
 use crate::modules::{
     AboutModule, CertificatesModule, KeyboardModule, LocaleModule, PowerModule, SystemModule,
+    TimeZoneModule,
 };
 
 /// The registered modules, in main-menu order.
@@ -16,4 +17,5 @@ pub static MODULES: &[&dyn CfgModule] = &[
     &KeyboardModule,
     &CertificatesModule,
     &AboutModule,
+    &TimeZoneModule,
 ];

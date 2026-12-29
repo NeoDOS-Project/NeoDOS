@@ -1,49 +1,158 @@
 # NeoGet — Package Manager
 
-> **Architecture:** `docs/architecture/package-manager-arch.md`
-> **Format:** `.nxp` — NeoDOS eXecutable Package (magic `b"NXP1"`)
-> **Binary:** `userbin/neoget/` → `C:\Programs\neoget.nxe`
-> **Library:** `libneopkg/` — engine shared by CLI, GUI, and services
-> **Registry root:** `\Registry\Machine\Packages\`
-> **Install root:** `C:\Programs\<name>\`
+> **Binary:** `userbin/neoget/` → `C:\NeoDOS\System\neoget.nxe` (also installed as `C:\Programs\neoget\neoget.nxe`)
+> **Library:** `libneopkg/` — `no_std` engine + optional `guest` Ring 3 backend
+> **Container:** `.nxp` (NXP1 v1.1), repository index `.nxi` (NXI1), bundle `.nxb` (NXB1)
+> **Registry DB:** `\Registry\Machine\Software\NeoDOS\Security\Packages\`
+> **Install root:** `C:\Programs\<name>\` (apps), `C:\NeoDOS\System\Globalization` (locales)
+> **Cache:** `C:\Packages\cache\` · **Recovery:** `C:\System\Recovery\`
+> **Design:** [`../architecture/package-manager-arch.md`](../architecture/package-manager-arch.md)
+
+NeoGet is an **APT-style, userland-only** package manager. It runs entirely in
+Ring 3 over the existing Object Manager, Registry (Cm) and VFS APIs; the
+kernel has no package logic and no new syscalls or ObTypes.
 
 ---
 
-## Resources
+## Architecture
 
-| Document | Contents |
-| ---------- | ---------- |
-| [`../architecture/package-manager-arch.md`](../architecture/package-manager-arch.md) | Complete architecture: format, components, Ob integration, security, transactions, CLI, API |
-| `userbin/neoget/` | CLI source (future) |
-| `libneopkg/` | Engine library source (future) |
+| Layer | Location | Notes |
+|-------|----------|-------|
+| Format/verifier | `libneopkg` | NXP/NXI/NXB1 parse/build, SHA-256, Ed25519, strict paths/limits |
+| Resolver | `libneopkg::resolve` | Semver requirements, transitive deps, conflicts, replaces, provides, optional deps |
+| Engine | `libneopkg::engine` | install/remove/repair/upgrade/verify, resolution, transactions, doctor |
+| Guest backend (`guest` feature) | `libneopkg::guest` | Registry store, VFS I/O, HTTP(S)/`file://` downloader |
+| CLI | `userbin/neoget` | NT-style switches (rule 17) |
 
-## Quick reference
+### State and paths
+
+- **Package DB / repos / keyring / history / policy** live in the Registry
+  under `\Registry\Machine\Software\NeoDOS\Security\Packages\` (already
+  protected by the existing `NeoDOS\Security` admin-write ACL):
+  - `Packages\<namespace>\<name>\...` — version, state, install path, files,
+    dependencies, conflicts, provides, release counter, Core/Boot flags
+  - `Repositories\<name>\...` — URL, priority, enabled, fingerprint, timestamps
+  - `Repositories\<name>\IndexChunk*` — synchronized `.nxi` bytes, chunked
+    into `REG_BINARY` values (no loose index files)
+  - `.Keyring\<key_id>\Key` — Ed25519 public keys; `Revoked\<key_id>` — revocations
+  - `.Config\AllowUnsigned` — `0` enforce signatures (default), `1` dev policy
+  - `.History\<id>\...` — append-only transaction log
+- **Installed payloads** live on disk under the VFS (`C:\Programs\<short>`).
+  `neoshell` resolves `<PATH>\<cmd>\<cmd>.nxe` before the flat system binary,
+  so an installed app package (`neoedit`, `datetime`, `neoget`, ...) runs
+  side-by-side until the next image rebuild.
+- **Package cache** (`C:\Packages\cache\<name>-<version>.nxp`) enables repair
+  and offline installs (`/INSTALL /OFFLINE <name>`).
+- **Transactions** back up affected files under `C:\System\Recovery\<time>-<tx>\`
+  with a manifest; staging happens in the destination directory so the
+  existing atomic same-directory `VfsRename` replaces targets and `FlushFile`
+  syncs them. Interrupted transactions are rolled back on the next `neoget`
+  run (or `/RECOVER`).
+
+### Language resources in packages
+
+Application packages include their NLT catalogs as package resources:
 
 ```text
-neoget install  <name>      # Install package
-neoget remove   <name>      # Remove package
-neoget list                 # List installed
-neoget info     <name>      # Show package details
-neoget search   <query>     # Search repositories
-neoget update               # Sync repository indexes
-neoget upgrade              # Upgrade all packages
-neoget verify   <name>      # Verify file integrity
-neoget depends  <name>      # Show dependency tree
-neoget repo list            # List repositories
-neoget history              # Show transaction history
-neoget doctor               # Diagnose issues
+resources/locale/en-US/<app>.nlt
+resources/locale/es-ES/<app>.nlt
+resources/locale/ca-ES/<app>.nlt
 ```
 
-## Implementation phases
+Installed under `C:\Programs\<app>\resources\...`, they are reachable through
+the read-only `\Resource\<app>\locale/<lang>/<app>.nlt` namespace. Apps try
+package resources first (`i18n_load_from_package`) and fall back to embedded
+catalogs when running unpackaged (e.g. directly from `/NeoDOS/System`).
 
-See [`../architecture/package-manager-arch.md`](../architecture/package-manager-arch.md) §13 for the full roadmap (v1-v5).
+---
 
-**Phase 1 — Foundation (v1 core):**
+## CLI (NT switches)
 
-- `.nxp` parser in `libneopkg`
-- `INSTALL`, `REMOVE`, `LIST`, `INFO` in `neoget`
-- Registry-backed database via Cm syscalls
-- Simple dependency resolver (linear)
-- CRC32 integrity verification
-- Kernel: `MODE_CORE` flag + delete guards
-- Recovery: file backup before mutation
+```text
+neoget /INSTALL <path|url|name>  [/REINSTALL] [/DOWNGRADE] [/OFFLINE] [/FORCE]
+neoget /REMOVE <name> [/FORCE]
+neoget /UPGRADE [/DOWNGRADE]
+neoget /UPDATE [/NAME:<repo>]
+neoget /SEARCH <query>
+neoget /LIST [/CORE]
+neoget /INFO <name|file.nxp>
+neoget /VERIFY <name> | /VERIFY /ALL
+neoget /FILES <name>
+neoget /DEPENDS <name>
+neoget /REPO /LIST
+neoget /REPO /ADD /NAME:<n> /URL:<url> [/KEY:<pubkey-hex>] [/PRIORITY:<n>]
+neoget /REPO /REMOVE /NAME:<n>
+neoget /REPO /SYNC [/NAME:<n>]
+neoget /REPO /PRIORITY /NAME:<n> /VALUE:<n>
+neoget /CACHE /CLEAN        (alias /CLEAN)
+neoget /HISTORY [/LIMIT:<n>]
+neoget /TRUST /LIST | /TRUST /ADD:<pubkey-hex> | /TRUST /REMOVE:<id> | /REVOKE:<id>
+neoget /POLICY [/ALLOW-UNSIGNED:<0|1>]
+neoget /RECOVER
+neoget /DOCTOR
+neoget /VERSION
+neoget /?
+```
+
+`/INSTALL` accepts a local `.nxp`/`.nxb` path, a `file://`/`http://`/`https://`
+URL, a repository package name, or `/OFFLINE` to use the local cache.
+
+### Signing and trust
+
+- Packages, repository indexes and bundles carry the 78-byte Ed25519 signature
+  block; v1.1 also carries SHA-256 per file and over the payload.
+- Trusted public keys are provisioned in the Registry keyring (NeoDev signs
+  packages and seeds `SOFTWARE.HIV` when `NEODOS_PACKAGE_KEY` is set) or added
+  by an administrator with `/TRUST /ADD:<hex>`.
+- Unsigned packages are rejected unless `/POLICY /ALLOW-UNSIGNED:1` is set.
+  Development images built without a package key set `AllowUnsigned=1`.
+- Release counters (`REL`) are monotonic per package; downgrades and lower
+  counters are rejected unless `/DOWNGRADE` is passed.
+
+### Build flow (NeoDev)
+
+`neodev build --image` builds `tools/nxpbuild`, packages `userbin/*` projects
+that have a `neopkg.toml` into `data/packages/<name>.nxp` (including their
+`resources/locale/<lang>/<name>.nlt` catalogs) and `packages/*` projects (such
+as `packages/tzdata`, whose `Zoneinfo/` becomes the payload of
+`org.neodos/tzdata`), signs them when `NEODOS_PACKAGE_KEY` (64-hex seed or
+`NEODOS_PACKAGE_KEY_FILE`) is present, builds the signed
+`data/packages/index.nxi`, and packs `*.nxp`/`*.nxi` into `C:\Temp\Packages`.
+Package binaries are generated artifacts and are not committed to Git.
+
+Repo index verification uses the Registry keyring; repository fingerprints
+pin a specific Ed25519 public key.
+
+### Package kinds and install roots
+
+| Kind | Install root |
+|------|--------------|
+| `app` | `C:\Programs\<short name>\` |
+| `locale` | `C:\NeoDOS\System\Globalization\` |
+| `lib` | `C:\NeoDOS\Libraries\` |
+| `data` | `C:\ProgramData\<short name>\` (`org.neodos/tzdata` installs to `C:\ProgramData\tzdata\Zoneinfo\` and overrides the image's timezone database) |
+| `trust.bundle` | signed trust-bundle payload (see #914; guest apply is planned) |
+
+---
+
+## Tests
+
+- Host: `cargo test --manifest-path libneopkg/Cargo.toml --lib`
+  (format, signatures, SHA-256, paths, resolver, index, bundle, engine
+  transactions/rollback/recovery, repository sync using Registry-index store).
+- Guest: `NXPTEST` (`userbin/nxptest`) runs self-contained build/parse/verify/
+  tamper/path-traversal/install/rollback tests plus a >64 KiB VFS round-trip,
+  and `NXPTEST /E2E` installs `neoedit.nxp` from `C:\Temp\Packages`, checks its
+  package resources, removes it, then syncs the local `file://` repository and
+  installs/removes `neoedit` from it.
+
+## Limitations
+
+- `\Package`/`\Repository`/`\Transaction` Ob namespace projection is deferred
+  (would require kernel ObType/namespace changes; kept userland-only per the
+  APT-style design).
+- `trust.bundle` guest application cannot bypass the kernel's runtime-immutable
+  `roots.der` yet (#914).
+- Compression is not implemented (rejected explicitly).
+- Package lifecycle scripts are metadata only and never executed automatically.
+- Interactive prompts / `--dry-run` preview are not implemented in the CLI yet.

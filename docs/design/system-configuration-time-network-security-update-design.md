@@ -126,10 +126,10 @@ Status vocabulary used throughout (per the task's requirement to distinguish):
 | Registry (Cm) CRUD + persistence | Implemented in memory; whole-hive serialize; `cm_flush_key` writes to `C:\System\Registry\*.hiv` | `neodos-kernel/src/syscall/cm.rs` (RAX 50–59); `cm/api.rs:167`; `cm/init.rs:66` | Durability: superblock not committed on plain write; no WAL/transactions; no ACLs; no disk round-trip test | High |
 | UTC system clock | RTC authoritative UTC; `ObInfoClass::DateTime` (9) | `neodos-kernel/src/syscall/ob/query/time.rs`; `drivers/hw/rtc.rs`; `docs/registry/registry.md` | Build date not exposed; query-path tests absent | High |
 | Time zone (`TimeZone` 40 / `LocalDateTime` 41) | Implemented in kernel: fixed offset + DST window from Registry; `SysTimeZone` 16 B | `neodos-kernel/src/cm/timezone.rs` (+8 tests); `docs/kernel/objects.md:219-220`; `#357` | No IANA identity, no transition hour, no per-year rules, no zone names; no userland wrapper; no UI | High |
-| `datetime.nxe` | Displays local (default) or UTC (`/U`); `/S` sets UTC | `userbin/datetime/src/main.rs` | Cannot choose/display time zone; formatting hardcoded `DD/MM/YY` via `libntp`, not locale | High |
+| `datetime.nxe` | Displays local (default, TZif-backed) or UTC (`/U`); `/S` sets UTC; `/TZ:<iana>` sets timezone, `/TZ` shows it, `/ZONES` lists zones | `userbin/datetime/src/main.rs` | Implemented with `libtimezone` + i18n regional formats | — |
 | `libntp` | SNTPv4 parse + RFC 5905 offset/delay + UTC↔Unix↔civil; host tests | `libntp/src/lib.rs`; 19/19 tests pass | No authentication; second resolution; no discipline | High |
 | `ntpd.nxe` | Persistent SNTP service, Registry config, backoff, status publishing | `userbin/ntpd/src/main.rs`; `docs/services/ntpd.md` | Error masking (`clock set denied`); step-only (no slew); no auth | High |
-| Locale date/time formatting | `i18n_format_date`/`i18n_format_time` + `libnlt` `[region]` engine exist | `libneodos/src/i18n.rs`; `libnlt/src/region.rs` (+tests) | No `[region]` shipped in `data/locale/*`; not called by `datetime` | High |
+| Locale date/time formatting | `i18n_format_date`/`i18n_format_time` + `libnlt` `[region]` engine exist; `data/locale/*` ship `[region]` | `libneodos/src/i18n.rs`; `libnlt/src/region.rs` (+tests) | Used by `datetime` | — |
 | DNS resolution (userland) | UDP transport + cache in `libnet`; protocol in `libdns`; **blocking wait via `ob_wait_timeout`** | `libnet/src/dns.rs`; `libdns/src/*`; 27 pass / 1 ignored | Cache entries **never expire** (TTL ignored); no TCP fallback; kernel parser retired (#312) | High |
 | Kernel TCP state machine | Handshake/ACK/FIN/RTO/buffers; loopback e2e test | `neodos-kernel/src/net/tcp.rs`; `net/tests/net.rs:513` | No OOO reassembly; no window scale/congestion; no TIME_WAIT; no writability wake | High |
 | **Userland TCP connect** | **Works** **[re-audited]**: `SocketConnect` → `socket_connect_user` → `tcp_connect` (SYN); `netcli`/`netsrv`/`tcptest` validated | `syscall/ob/set/net.rs`; `net/socket.rs`; `userbin/tcptest`; #692 | — (fixed) | High |
@@ -543,8 +543,9 @@ surface failures; where flush is not durable (see §10), the UI must say
 Storage (proposed):
 
 ```text
-C:\System\Zoneinfo\Europe\Madrid      ; TZif file (RFC 8536 v2/v3)
-C:\System\Zoneinfo\tzdata.version     ; release string + optional checksum
+C:\NeoDOS\System\Zoneinfo\Europe\Madrid   ; TZif file (RFC 8536 v2/v3), image baseline
+C:\NeoDOS\System\Zoneinfo\tzdata.version  ; release string
+C:\ProgramData\tzdata\Zoneinfo\...        ; installed org.neodos/tzdata override
 ```
 
 Versioning/update: `tzdata.version` is compared by `Tzif::tzdata_version`;
@@ -1000,14 +1001,14 @@ Issue numbers referenced: 30, 322, 323, 324, 325, 326, 327, 328, 329, 330, 98,
 > Detailed design: [`nxp-msi-package-management-design.md`](nxp-msi-package-management-design.md).
 
 This section extends the master design with the `.nxp` package format and the
-NeoDOS `.msi` installation bundle.
+NeoDOS `.nxb` installation bundle.
 
 **Audit summary.** `.nxp` is **designed and partially implemented** (host tool
 `nxpkg` in NeoTools emits a subset: magic `NXP1`, TLV manifest with only
 `NAME/VER/DESC/ARCH`, per-file CRC32; no signature, no compression, no dependency
 tags). There is **no runtime `.nxp` parser/installer** (`libneopkg`/`neoget` do
-not exist). `.msi` as an **installer format does not exist at all** — the only
-`MSI` in the repository is Message Signaled Interrupts; `.msi` must be defined
+not exist). `.nxb` as an **installer format does not exist at all** — the only
+`MSI` in the repository is Message Signaled Interrupts; `.nxb` must be defined
 here. Deployment is build-time only (`neodev/src/image.rs`); there is no runtime
 install path, and `nxverify.nxe` prints "CRC OK" without computing CRC32.
 
@@ -1015,7 +1016,7 @@ install path, and `nxverify.nxe` prints "CRC OK" without computing CRC32.
 
 - `.nxp` = **unit of software**: a completed `NXP1` container (full manifest tags,
   SHA-256, Ed25519 signature block, deterministic path validation and limits).
-- `.msi` = **unit of deployment**: a NeoDOS-specific bundle that references or
+- `.nxb` = **unit of deployment**: a NeoDOS-specific bundle that references or
   embeds `.nxp` packages plus an install plan/config. It is **not** Microsoft MSI
   and is applied by `libneopkg`, so there is a single installation engine.
 
@@ -1032,14 +1033,14 @@ neoget ──> libneopkg ──> libcrypto (SHA-256, Ed25519)
                      ──> Registry (Cm)  [package DB, keyring]
                      ──> VFS           [FileSync/FileReplace, prerequisite]
 neoupdate ──> libneopkg
-.msi bundle ──> libneopkg
+.nxb bundle ──> libneopkg
 libneopkg ──> libhttp + libtls        [repositories, later]
 ```
 
 **Test strategy added:** package fixtures (valid/invalid/truncated/unsupported
 version), hash/signature tests, path-traversal and limit tests, dependency
 (cycle/conflict) tests, disk-space, interrupted-install/reboot recovery,
-concurrent install, and `.msi` bundle tests — all deterministic and local.
+concurrent install, and `.nxb` bundle tests — all deterministic and local.
 
 **Risks added:** custom-format maintenance; treating CRC32 as security; path
 traversal; no atomicity (`FileSync`/`FileReplace` absent); unsigned local
@@ -1051,13 +1052,13 @@ packages; ObType collision (#411); executing package scripts with elevation
 | # | Decision | Rationale |
 | --- | --- | --- |
 | D13 | Keep and complete the NXP `NXP1` container; do not adopt tar/zip/cpio for M1 | Already documented + partially built; zero-copy; kernel-verifiable |
-| D14 | NeoDOS `.msi` is a bundle that references/embeds `.nxp`; not Microsoft MSI | Single installer engine; clear unit-of-software vs unit-of-deployment split |
+| D14 | NeoDOS `.nxb` is a bundle that references/embeds `.nxp`; not Microsoft MSI | Single installer engine; clear unit-of-software vs unit-of-deployment split |
 | D15 | SHA-256 for authenticity; CRC32 only as a fast corruption check | CRC32 is not cryptographic |
 | D16 | Package scripts disabled by default and never run elevated | Downloaded ≠ authorized |
 | D17 | `neoupdate` delegates installation to `libneopkg` | One authoritative installer; no duplicated resolver/rollback |
 
 **Proposed backlog additions:** PKG-1…PKG-10 (format freeze, path validation,
-parser/verifier, DB/ownership/uninstall, safe install, resolver, `.msi` format,
+parser/verifier, DB/ownership/uninstall, safe install, resolver, `.nxb` format,
 `neoupdate` delegation, ObType reconciliation, real `nxverify`).
 
 ---

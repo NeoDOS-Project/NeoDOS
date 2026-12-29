@@ -1,0 +1,8 @@
+name = "org.neodos/neoedit"
+version = "0.1.1"
+description = "Line-oriented text editor"
+author = "NeoDOS Team"
+license = "MIT"
+kind = "app"
+release = 1
+min_os = "0.56.0"

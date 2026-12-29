@@ -229,6 +229,11 @@ pub enum ObInfoClass {
     /// 0 once it has been dismissed (or was never shown). Read-only query;
     /// requires a READ handle (#1146).
     BootSplash = 63,
+    /// Full timezone configuration + current effective offset/DST state on
+    /// `\Global\Info\DateTime` (Key native_id 5). Payload: `SysTimeZoneInfo`
+    /// (84 bytes). Read-only; the legacy `TimeZone=40` and `LocalDateTime=41`
+    /// classes remain unchanged.
+    TimeZoneInfo = 64,
 }
 
 /// Info classes for sys_ob_set_info (RAX=43).
@@ -348,6 +353,10 @@ pub enum ObSetInfoClass {
     /// NeoShell to start all pipeline stages concurrently after setup; also
     /// idempotent (already-active/terminated processes are a no-op success).
     ProcessActivate = 72,
+    /// Set the validated timezone configuration (`SysTimeZoneConfig`, 84 bytes)
+    /// and persist it to the Registry. Admin-only; targets
+    /// `\Global\Info\DateTime` (Key native_id 5).
+    TimeZone = 73,
 }
 
 // ═══════════════════════════════════════════════════════════════════════

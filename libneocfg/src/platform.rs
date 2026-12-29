@@ -162,6 +162,23 @@ pub trait LocaleOps {
     }
 }
 
+/// Current timezone state exposed to the panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeZoneStatus {
+    /// IANA id (e.g. `Europe/Madrid`) or `UTC`.
+    pub name: String,
+    /// Effective UTC offset in minutes for the current instant.
+    pub offset_minutes: i32,
+    pub dst_active: bool,
+}
+
+/// Optional timezone operations. `None` while the subsystem is absent.
+pub trait TimeZoneOps {
+    fn current(&self) -> Result<TimeZoneStatus, CfgError>;
+    fn available(&self) -> Result<Vec<String>, CfgError>;
+    fn set_zone(&self, iana: &str) -> Result<(), CfgError>;
+}
+
 /// One trust anchor as the UI shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertEntry {
@@ -242,6 +259,10 @@ pub trait CfgPlatform {
     fn power(&self) -> Option<&dyn PowerOps>;
     /// Locale/i18n operations, or `None` when the runtime is not present.
     fn locale(&self) -> Option<&dyn LocaleOps>;
+    /// Timezone operations, or `None` when the timezone subsystem is absent.
+    fn timezone(&self) -> Option<&dyn TimeZoneOps> {
+        None
+    }
     /// Trust store operations, or `None` when the trust store is absent.
     fn certificates(&self) -> Option<&dyn CertOps> {
         None

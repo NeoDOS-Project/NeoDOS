@@ -2,6 +2,69 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## Unreleased — Time zones & Internet time
+
+- **Kernel timezone ABI:** `ObInfoClass::TimeZoneInfo = 64` returns the full
+  timezone state (`SysTimeZoneInfo`, 84 bytes, including effective offset,
+  DST flag, transition hours and IANA key); `ObSetInfoClass::TimeZone = 73`
+  validates, persists and flushes `SysTimeZoneConfig`. Added
+  `DaylightStartHour`/`DaylightEndHour`/`TimeZoneKeyName` Registry values and
+  hour-aware DST conversion. Legacy `TimeZone=40`/`LocalDateTime=41` unchanged.
+- **Userland time zones:** new `libtimezone` crate (TZif v1–v4 parser,
+  past/future POSIX footer rules, UTC↔local and gap/fold resolution, host
+  tests); curated tzdata (`2026f`, 52 zones including `Europe/Madrid` and
+  `UTC`) packed at `C:\NeoDOS\System\Zoneinfo`; `libneodos` wrappers
+  (`ob_get_timezone_info`, `ob_set_timezone`, `ob_get_local_datetime`);
+  `datetime /TZ:<iana>`, `/TZ`, `/ZONES` and TZif-backed local display.
+- **Internet time:** `ntpd` tolerates the 1-second RTC quantization when an
+  exchange completes within one second, publishes `State="Synced"` and trusts
+  the clock for TLS; verified over VirtualBox NAT with `pool.ntp.org`.
+- **Packaged `datetime`:** `userbin/datetime/neopkg.toml` builds
+  `org.neodos/datetime` 0.3.0 (with locale resources); `neoshell` resolves
+  installed package binaries (`<PATH>/<cmd>/<cmd>.nxe`) before the image copy,
+  enabling side-by-side updates from the repository without regenerating the
+  image.
+- **Updatable tzdata:** `packages/tzdata` builds the signed `data` package
+  `org.neodos/tzdata` (`Zoneinfo/` tree, `zones.txt` catalog and
+  `tzdata.version`, tzdata 2026f -> package 2026.6.0). It installs to
+  `C:\ProgramData\tzdata\Zoneinfo`, which `datetime`/`neocfg` consult before
+  the image copy in `C:\NeoDOS\System\Zoneinfo`; `/ZONES` and `/TZ` reflect
+  the installed package and removing it falls back to the image. `datetime /TZ`
+  now prints the active tzdata version.
+
+## Unreleased — NeoGet roadmap (#910)
+
+- **Package format:** NXP1 v1.1 footer, SHA-256 per file/payload, Ed25519
+  signature block, formal manifest tags (`KIND`, `CORE`, `BOOT`, `NOKR`,
+  `MINO`, `REL`, `DEP/DEPO/CONF/REPL/PROV`, hashes) and strict path/limit
+  validation; legacy v1.0 packages remain readable.
+- **Indexes & bundles:** signed NXI1 repository indexes (stored chunked in the
+  Registry) and NXB1 deployment bundles (`.nxb`, NeoDOS-specific).
+- **Engine:** dependency/conflict resolver (semver, provides, replaces,
+  optional), install/remove/upgrade/repair/verify, Registry package database in
+  `\Registry\Machine\Software\NeoDOS\Security\Packages`, offline cache,
+  userland transactions with same-directory staging, backup/recovery, history
+  and doctor. Pure Ring 3 — no kernel changes.
+- **NeoGet CLI:** NT-style switches; repository, trust-key, policy, history and
+  doctor commands; language catalogs shipped as package resources.
+- **Tooling:** `libneopkg` host tests, `nxpbuild` signing/index/bundle support,
+  NeoDev reproducible signed package/index generation, NeoTools `nxpkg`
+  delegates to `libneopkg`, guest `NXPTEST` probe, and `neocurl` only requires a
+  trusted clock for HTTPS/TLS (plain HTTP works without it).
+- **Network/DHCP fix (needed for the VBox update test):** connected UDP
+  sockets bound to the broadcast address now accept the server's unicast reply
+  source (DHCP OFFER/ACK from VirtualBox NAT or LAN).
+- **Package directory ACL fix:** directories created by `mkdir`/package
+  installs under image-owned parents now grant Everyone read+execute (matching
+  the default VFS descriptor), so data installed by an administrator (such as
+  `C:\ProgramData\tzdata\Zoneinfo`) is traversable/readable by regular users.
+- **Clock/HTTPS fix:** `ntpd` tolerates one second of RTC quantization when the
+  exchange fits in the same RTC second, so `State="Synced"` is published and
+  TLS/package downloads can trust the wall clock.
+- **i18n/UTF-8 binary headroom:** reduced the per-table/scratch buffers in
+  `libneodos` i18n so large userland binaries (`neoget`) fit the 1 MiB process
+  slot; fixed HTTP 2xx status classification in the package downloader.
+
 ## v0.58.0 — 2026-12-29
 
 Release de estabilidad: consolidación de correcciones de scheduler, memoria,

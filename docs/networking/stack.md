@@ -497,10 +497,12 @@ send path (both were latent because DHCP only uses broadcast):
   (`arp_resolve_on(nic_id, target)`) from the socket's bound `nic_id`
   (`ObSetInfoClass::SocketBindNic` = 29), falling back to the default NIC when
   unbound. `icmp_ping` has no socket and keeps using the default NIC.
-- **Datagram dispatch.** `udp_dispatch` matched connected sockets only by
-  `remote.port`; it now matches the socket's **local port** (`dst_port`) and,
-  when set, the remote port, so a previous socket cannot capture replies
-  addressed to a different local port.
+- **Datagram dispatch.** `udp_dispatch` matches the socket's **local port**
+  (`dst_port`) and, when set, the remote port. Connected UDP sockets match
+  `remote.ip` against the source address, except a socket connected to
+  `255.255.255.255` (DHCP clients bind `0.0.0.0:68` and connect `:67`), which
+  accepts the server's unicast reply source; local address specificity and
+  exact remote matches still win over wildcard/broadcast sockets.
 
 Because `netpump` (not the syscall) drives RX polling and there is no blocking
 socket wait syscall, the userland resolver waits for the reply with an RDTSC time

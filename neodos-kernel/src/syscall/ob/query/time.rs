@@ -2,11 +2,12 @@
 
 use crate::object::types::ObInfoClass;
 use crate::syscall::{err_to_u64, SyscallError, copy_to_user};
-use crate::syscall::ob::types::{SysDateTime, SysTimeZone};
+use crate::syscall::ob::types::{SysDateTime, SysTimeZone, SysTimeZoneInfo};
 
 pub(super) fn handles(info_class: u32) -> bool {
     info_class == ObInfoClass::DateTime as u32
         || info_class == ObInfoClass::TimeZone as u32
+        || info_class == ObInfoClass::TimeZoneInfo as u32
         || info_class == ObInfoClass::LocalDateTime as u32
         || info_class == ObInfoClass::Uptime as u32
         || info_class == ObInfoClass::HighResTime as u32
@@ -135,6 +136,58 @@ pub(super) fn dispatch(
             };
             let bytes = unsafe {
                 core::slice::from_raw_parts(&sys as *const SysTimeZone as *const u8, sz)
+            };
+            if copy_to_user(buf_ptr, bytes).is_err() {
+                return err_to_u64(SyscallError::Fault);
+            }
+            sz as u64
+        }
+        _ if info_class == ObInfoClass::TimeZoneInfo as u32 => {
+            if entry.object_id == 0 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let obj = match crate::object::ob_lookup(entry.object_id) {
+                Some(o) => o,
+                None => return err_to_u64(SyscallError::BadF),
+            };
+            if obj.obj_type != crate::object::ObType::Key || obj.native_id != 5 {
+                return err_to_u64(SyscallError::Inval);
+            }
+            let sz = core::mem::size_of::<SysTimeZoneInfo>();
+            if buf_size < sz { return err_to_u64(SyscallError::Inval); }
+            let tz = crate::cm::timezone::load();
+            let info = match crate::drivers::rtc_bridge::request_datetime() {
+                Some(d) => SysTimeZoneInfo {
+                    utc_offset_minutes: tz.utc_offset_minutes,
+                    dst_offset_minutes: tz.dst_offset_minutes,
+                    effective_offset_minutes: tz.offset_for_datetime(&d),
+                    dst_active: if tz.dst_active_at(&d) { 1 } else { 0 },
+                    valid: 1,
+                    dst_start_month: tz.dst_start_month,
+                    dst_start_day: tz.dst_start_day,
+                    dst_start_hour: tz.dst_start_hour,
+                    dst_end_month: tz.dst_end_month,
+                    dst_end_day: tz.dst_end_day,
+                    dst_end_hour: tz.dst_end_hour,
+                    key_name: tz.key_name,
+                },
+                None => SysTimeZoneInfo {
+                    utc_offset_minutes: 0,
+                    dst_offset_minutes: 0,
+                    effective_offset_minutes: 0,
+                    dst_active: 0,
+                    valid: 0,
+                    dst_start_month: 0,
+                    dst_start_day: 0,
+                    dst_start_hour: 0,
+                    dst_end_month: 0,
+                    dst_end_day: 0,
+                    dst_end_hour: 0,
+                    key_name: [0u8; 64],
+                },
+            };
+            let bytes = unsafe {
+                core::slice::from_raw_parts(&info as *const SysTimeZoneInfo as *const u8, sz)
             };
             if copy_to_user(buf_ptr, bytes).is_err() {
                 return err_to_u64(SyscallError::Fault);

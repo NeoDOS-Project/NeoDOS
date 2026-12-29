@@ -1,6 +1,9 @@
 //! Time-related Ob wrappers.
 
-use super::{sys_ob_open, sys_ob_query_info, sys_ob_set_info, sys_close, ObInfoClass, ObSetInfoClass, ob_access, DateTime};
+use super::{
+    sys_ob_open, sys_ob_query_info, sys_ob_set_info, sys_close, ObInfoClass, ObSetInfoClass,
+    ob_access, DateTime, SysTimeZone, SysTimeZoneConfig, SysTimeZoneInfo,
+};
 
 /// Monotonic system uptime in milliseconds and the tick rate in Hz (#467).
 ///
@@ -71,6 +74,67 @@ pub fn ob_datetime() -> Result<DateTime, i64> {
         return Err(super::EINVAL);
     }
     Ok(dt)
+}
+
+/// Read the kernel-derived local date/time (`ObInfoClass::LocalDateTime`).
+pub fn ob_get_local_datetime() -> Result<DateTime, i64> {
+    let fd = sys_ob_open("\\Global\\Info\\DateTime", ob_access::READ)?;
+    let mut dt = DateTime {
+        second: 0, minute: 0, hour: 0, day: 0, month: 0, year: 0, valid: 0,
+    };
+    let sz = core::mem::size_of::<DateTime>();
+    let buf = unsafe { core::slice::from_raw_parts_mut(&mut dt as *mut DateTime as *mut u8, sz) };
+    let r = sys_ob_query_info(fd, ObInfoClass::LocalDateTime, buf);
+    let _ = sys_close(fd);
+    let n = r?;
+    if n < sz {
+        return Err(super::EINVAL);
+    }
+    Ok(dt)
+}
+
+/// Read the legacy fixed timezone configuration (`ObInfoClass::TimeZone`).
+pub fn ob_get_timezone() -> Result<SysTimeZone, i64> {
+    let fd = sys_ob_open("\\Global\\Info\\DateTime", ob_access::READ)?;
+    let mut tz = SysTimeZone::default();
+    let sz = core::mem::size_of::<SysTimeZone>();
+    let buf = unsafe { core::slice::from_raw_parts_mut(&mut tz as *mut SysTimeZone as *mut u8, sz) };
+    let r = sys_ob_query_info(fd, ObInfoClass::TimeZone, buf);
+    let _ = sys_close(fd);
+    let n = r?;
+    if n < sz {
+        return Err(super::EINVAL);
+    }
+    Ok(tz)
+}
+
+/// Read the full timezone configuration and current effective state
+/// (`ObInfoClass::TimeZoneInfo`, 84 bytes).
+pub fn ob_get_timezone_info() -> Result<SysTimeZoneInfo, i64> {
+    let fd = sys_ob_open("\\Global\\Info\\DateTime", ob_access::READ)?;
+    let mut info = SysTimeZoneInfo::default();
+    let sz = core::mem::size_of::<SysTimeZoneInfo>();
+    let buf =
+        unsafe { core::slice::from_raw_parts_mut(&mut info as *mut SysTimeZoneInfo as *mut u8, sz) };
+    let r = sys_ob_query_info(fd, ObInfoClass::TimeZoneInfo, buf);
+    let _ = sys_close(fd);
+    let n = r?;
+    if n < sz {
+        return Err(super::EINVAL);
+    }
+    Ok(info)
+}
+
+/// Set and persist the timezone configuration (`ObSetInfoClass::TimeZone`).
+/// Requires administrator privileges; validation and Registry flush happen in
+/// the kernel.
+pub fn ob_set_timezone(cfg: &SysTimeZoneConfig) -> Result<(), i64> {
+    let fd = sys_ob_open("\\Global\\Info\\DateTime", ob_access::READ | ob_access::WRITE)?;
+    let sz = core::mem::size_of::<SysTimeZoneConfig>();
+    let buf = unsafe { core::slice::from_raw_parts(cfg as *const SysTimeZoneConfig as *const u8, sz) };
+    let r = sys_ob_set_info(fd, ObSetInfoClass::TimeZone, buf);
+    let _ = sys_close(fd);
+    r
 }
 
 /// Set the system (RTC) clock via ob_set_info(DateTime).

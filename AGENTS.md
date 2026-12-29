@@ -1,6 +1,6 @@
 # NeoDOS — AI Agent Context
 
-**Version:** v0.58.0 | **Tests:** 1600 (kernel) | **ABI:** v8 | **SSDT:** RAX 0-99 (37 assigned) | **Dev Server:** [neodos-dev-server](https://github.com/NeoDOS-Project/neodos-dev-server) | **NeoTools:** [NeoTools](https://github.com/NeoDOS-Project/NeoTools)
+**Version:** v0.58.0 | **Tests:** 1605 (kernel) | **ABI:** v8 | **SSDT:** RAX 0-99 (37 assigned) | **Dev Server:** [neodos-dev-server](https://github.com/NeoDOS-Project/neodos-dev-server) | **NeoTools:** [NeoTools](https://github.com/NeoDOS-Project/NeoTools)
 
 ## Permanent Rules (MUST always follow)
 
@@ -258,20 +258,33 @@ For every subsystem, consult its doc — not this file:
 | Roadmap Data | `roadmap/` | Labels, milestones, improvements.md, issue templates |
 | Docs Index | `docs/README.md` | Master documentation index |
 
-## NXP packages and `neoget` (pilot)
+## NXP packages and `neoget`
 
-- `.nxp` is the `NXP1` container implemented by `libneopkg` (header, TLV
-  manifest, file table, string pool, raw data; NXP-level signature reserved).
-- Build a generic package with `tools/nxpbuild <dir> <name> <version> <out.nxp>`;
-  a locale pack with `neolocale nxp-pack <locale-dir> <tag> <out.nxp>`.
-- Guest flow: `neocurl /OUT:<file> <url>` downloads; `neoget install <file.nxp>`
-  verifies CRCs and extracts. `app.<name>` installs under
-  `C:\Programs\<name>\`; `locale.<tag>` installs under
-  `C:\NeoDOS\System\Globalization`.
-- The image packs `data/packages/*.nxp` into `C:\Temp\Packages` (pilot).
-- Limits: unsigned NXP container (locale manifests can be Ed25519), no
-  repository/index/dependency resolution yet; base kernel/ABI updates still
-  need a reboot.
+- `libneopkg`: strict NXP1 v1.1 parser/builder (footer, SHA-256 per file +
+  payload, Ed25519 signature block, formal manifest tags, path/size limits),
+  NXI1 repository index, NXB1 bundle, dependency resolver and package engine,
+  plus the optional `guest` backend (Registry store, VFS, HTTP(S)/`file://`).
+- `neoget` (`userbin/neoget`, NT-style switches): `/INSTALL`, `/REMOVE`,
+  `/UPGRADE`, `/UPDATE`, `/SEARCH`, `/LIST`, `/INFO`, `/VERIFY`, `/FILES`,
+  `/DEPENDS`, `/REPO`, `/CACHE`, `/HISTORY`, `/TRUST`, `/POLICY`, `/DOCTOR`,
+  `/RECOVER`, `/?`. Package state lives in
+  `\Registry\Machine\Software\NeoDOS\Security\Packages`; installed apps go to
+  `C:\Programs\<name>\` with language catalogs under `resources/locale/`;
+  cache in `C:\Packages\cache`, recovery in `C:\System\Recovery`.
+- Build a generic package with `tools/nxpbuild <dir> <name> <version> <out.nxp>`
+  (options: `--kind`, `--release`, `--dep`, `--sign-key`, `--include`, `--add`,
+  `--manifest`); `nxpbuild index` and `nxpbuild bundle` build `.nxi`/`.nxb`.
+- `neodev build --image` generates and signs `data/packages/*.nxp` plus
+  `index.nxi` (set `NEODOS_PACKAGE_KEY` or `NEODOS_PACKAGE_KEY_FILE`; the
+  public key is seeded into `SOFTWARE.HIV`; without a key the image sets
+  `AllowUnsigned=1` for development). Generated packages are ignored by Git.
+- Guest flow: `neocurl /OUT:<file> <url>` downloads; `neoget /INSTALL <file.nxp>`
+  (or `/INSTALL <name>` / `/OFFLINE`) verifies, installs and records ownership;
+  `neoget /VERIFY /ALL`, `/REMOVE`, `/DOCTOR`, `/HISTORY` manage it.
+- Tests: `cargo test --manifest-path libneopkg/Cargo.toml --lib`; guest probe
+  `nxptest.nxe` (self-test + `/E2E` local/repo install) is spawned by NeoInit
+  when `EnableTests=1`. Details: `docs/userland/packages.md` and
+  `docs/userland/nxp-format.md`.
 
 ## Skills (specialized task checklists)
 

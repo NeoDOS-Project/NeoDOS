@@ -102,6 +102,12 @@ language = "ca-ES"
 "power.plan.powersaver.active" = 1096
 "power.action.failed" = 1097
 
+"module.timezone.name" = 1100
+"module.timezone.desc" = 1101
+"timezone.not.available" = 1102
+"timezone.set.failed" = 1103
+"timezone.footer" = 1104
+
 [strings]
 "neocfg.title" = "NeoCfg - Panell de Control"
 "neocfg.exit" = "Sortir"
@@ -200,3 +206,8 @@ language = "ca-ES"
 "power.plan.performance.active" = "Alt rendiment (actiu)"
 "power.plan.powersaver.active" = "Estalvi d'energia (actiu)"
 "power.action.failed" = "No s'ha pogut completar l'acció d'energia."
+"module.timezone.name" = "Zona horària"
+"module.timezone.desc" = "Configura la zona horària del sistema (IANA tzdata)"
+"timezone.not.available" = "La informació de zona horària no està disponible."
+"timezone.set.failed" = "La zona horària no es va aplicar."
+"timezone.footer" = "Selecciona una zona horària; l'horari d'estiu s'aplica automàticament"

@@ -1,0 +1,8 @@
+name = "org.neodos/neoget"
+version = "0.2.0"
+description = "NeoDOS package manager"
+author = "NeoDOS Team"
+license = "MIT"
+kind = "app"
+release = 2
+min_os = "0.56.0"

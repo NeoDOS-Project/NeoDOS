@@ -299,4 +299,23 @@ pub fn register() {
         });
         crate::kwait::cancel_deadlines_for_tid(crate::scheduler::BOOT_TID);
     });
+
+    test_case!("udp_connected_broadcast_accepts_server_reply", {
+        let sid = socket_alloc(SocketType::Udp).unwrap();
+        test_true!(socket_bind(sid, SocketAddrV4::new(Ipv4Addr::unspecified(), 68)));
+        test_true!(crate::net::socket::socket_connect_user(
+            sid,
+            SocketAddrV4::new(Ipv4Addr::broadcast(), 67),
+        ));
+        crate::net::socket::udp_dispatch(
+            Ipv4Addr::new([10, 0, 2, 2]),
+            Ipv4Addr::broadcast(),
+            67,
+            68,
+            b"offer",
+        );
+        let len = SOCKET_MANAGER.lock().get_socket(sid).unwrap().recv_buf.len();
+        test_eq!(len, 5);
+        socket_free(sid);
+    });
 }
