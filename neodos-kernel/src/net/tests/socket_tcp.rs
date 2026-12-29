@@ -492,11 +492,11 @@ pub fn register() {
         let mut mgr = SocketManager::new();
         let p1 = mgr.allocate_ephemeral_port();
         let p2 = mgr.allocate_ephemeral_port();
-        test_true!(p1 >= 49152 && p1 <= 65535);
-        test_true!(p2 >= 49152 && p2 <= 65535);
-        test_eq!(p2, if p1 == 65535 { 49152 } else { p1 + 1 });
+        test_true!(p1 >= 49152 && p1 <= 57343);
+        test_true!(p2 >= 49152 && p2 <= 57343);
+        test_eq!(p2, if p1 == 57343 { 49152 } else { p1 + 1 });
         let rp = crate::net::tcp::tcp_random_port();
-        test_true!(rp >= 49152 && rp <= 65535);
+        test_true!(rp >= 57344 && rp <= 65535);
     });
 
     test_case!("tcp_new_syn_not_suppressed_by_closed_or_closewait_tuple", {
@@ -537,5 +537,30 @@ pub fn register() {
             socket_free(old);
         }
         super::super::loopback::loopback_pump();
+    });
+
+    test_case!("tcp_close_terminal_state_clears_buffered_data", {
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tid = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tid);
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.state = TcpState::FinWait1;
+            c.send_base = 100;
+            c.send_seq = 105;
+            c.send_buf.extend(b"hello".iter().copied());
+            c.fin_pending = true;
+        }
+        tcp_close(tid);
+        let tcp = TCP.lock();
+        let c = tcp.get_connection(tid).unwrap();
+        test_eq!(c.state, TcpState::Closed);
+        test_true!(c.send_buf.is_empty());
+        test_eq!(c.send_base, c.send_seq);
+        test_true!(!c.fin_pending);
+        drop(tcp);
+        socket_free(sid);
+        test_eq!(tcp_get_state(tid), None);
     });
 }

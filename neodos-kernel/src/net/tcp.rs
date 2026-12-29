@@ -36,9 +36,23 @@ pub fn tcp_random_u32() -> u32 {
     (crate::hal::rdtsc() as u32).wrapping_mul(0x85EB_CA6B) ^ mix ^ 0xA5A5_5A5A
 }
 
-/// Random ephemeral port in the IANA dynamic range 49152..=65535.
+/// Disjoint ephemeral ranges prevent concurrent bind(0) vs connect port races:
+/// binds use the lower half, connect() allocates from the upper half.
+pub const SOCKET_EPHEMERAL_PORT_START: u16 = 49152;
+pub const SOCKET_EPHEMERAL_PORT_END: u16 = 57343;
+pub const TCP_EPHEMERAL_PORT_START: u16 = 57344;
+pub const TCP_EPHEMERAL_PORT_END: u16 = 65535;
+
+/// Random ephemeral port in the upper half of the IANA dynamic range.
 pub fn tcp_random_port() -> u16 {
-    49152 + (tcp_random_u32() % 16384) as u16
+    TCP_EPHEMERAL_PORT_START
+        + (tcp_random_u32() % (TCP_EPHEMERAL_PORT_END - TCP_EPHEMERAL_PORT_START + 1) as u32) as u16
+}
+
+/// Random ephemeral port in the lower half used by bind(0).
+pub fn tcp_random_bind_port() -> u16 {
+    SOCKET_EPHEMERAL_PORT_START
+        + (tcp_random_u32() % (SOCKET_EPHEMERAL_PORT_END - SOCKET_EPHEMERAL_PORT_START + 1) as u32) as u16
 }
 
 #[repr(C, packed)]
@@ -265,12 +279,18 @@ impl TcpControlBlock {
         // Seed the sequence from the CSPRNG on first use, then advance and
         // skip ports already held by a live TCB (listeners, handshakes or
         // established connections) so a random start never self-collides.
-        if self.next_ephemeral_port < 49152 {
+        if self.next_ephemeral_port < TCP_EPHEMERAL_PORT_START
+            || self.next_ephemeral_port > TCP_EPHEMERAL_PORT_END
+        {
             self.next_ephemeral_port = tcp_random_port();
         }
-        for _ in 0..16384u32 {
+        for _ in 0..8192u32 {
             let port = self.next_ephemeral_port;
-            self.next_ephemeral_port = if port == 65535 { 49152 } else { port + 1 };
+            self.next_ephemeral_port = if port == TCP_EPHEMERAL_PORT_END {
+                TCP_EPHEMERAL_PORT_START
+            } else {
+                port + 1
+            };
             if !self.connections.iter().flatten().any(|c| c.local.port == port) {
                 return port;
             }
@@ -736,7 +756,10 @@ pub fn tcp_close(id: u32) {
                 }
                 _ => {
                     conn.state = TcpState::Closed;
+                    conn.send_buf.clear();
+                    conn.send_base = conn.send_seq;
                     conn.fin_pending = false;
+                    conn.ack_pending = false;
                     CloseOp::None
                 }
             },

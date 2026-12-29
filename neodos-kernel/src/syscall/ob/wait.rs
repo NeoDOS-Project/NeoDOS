@@ -62,7 +62,13 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
         }
         crate::object::ObType::Pipe => {
             let pipe_id = obj.native_id as u16;
-            if wait_type == 2 {
+            let write_wait = wait_type == 2;
+            if let Some(result) = crate::object::pipe::PIPE_MANAGER
+                .wait_abort_result(pipe_id, write_wait)
+            {
+                return result;
+            }
+            if write_wait {
                 // Write-intent wait: ready when space is free or the reader
                 // closed (the subsequent write reports EPIPE).
                 if let Some(true) = crate::object::pipe::pipe_peek_write_ready(pipe_id) {

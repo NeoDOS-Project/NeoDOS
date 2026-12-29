@@ -86,11 +86,26 @@ pub unsafe extern "C" fn hst_register_network_device(
 ) -> i32 {
     let driver_id = crate::drivers::nem::driver::current_driver_id();
     if driver_id == 0 { return -1; }
+    if !valid_callback_address(send_fn as usize) || !valid_callback_address(poll_fn as usize) {
+        return -1;
+    }
+    let name_read = (name_len as usize).min(23);
+    let desc_read = (desc_len as usize).min(47);
+    if name.is_null() || name_read == 0
+        || crate::drivers::isolation::validate_export_ptr(name, name_read, false).is_err()
+        || mac_addr.is_null()
+        || crate::drivers::isolation::validate_export_ptr(mac_addr, 6, false).is_err()
+        || (desc_read > 0 && (desc.is_null()
+            || crate::drivers::isolation::validate_export_ptr(desc, desc_read, false).is_err()))
+    {
+        kerror!(LogSubsys::Isolation, "DENIED: hst_register_network_device invalid pointer from driver {}", driver_id);
+        return -1;
+    }
 
-    let name_slice = unsafe { core::slice::from_raw_parts(name, name_len as usize) };
+    let name_slice = unsafe { core::slice::from_raw_parts(name, name_read) };
     let mac_slice = unsafe { core::slice::from_raw_parts(mac_addr, 6) };
-    let desc_slice = if !desc.is_null() && desc_len > 0 {
-        unsafe { core::slice::from_raw_parts(desc, desc_len.min(47) as usize) }
+    let desc_slice = if desc_read > 0 {
+        unsafe { core::slice::from_raw_parts(desc, desc_read) }
     } else {
         &[]
     };

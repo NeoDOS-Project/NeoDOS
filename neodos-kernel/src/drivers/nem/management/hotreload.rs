@@ -26,9 +26,6 @@ use crate::log::LogSubsys;
 /// Maximum ticks to wait for a driver ACK before force-unloading.
 pub const UNLOAD_DRAIN_TIMEOUT_TICKS: u64 = 100;
 
-/// Number of hot reload tracking entries.
-const MAX_HOTRELOAD_ENTRIES: usize = 16;
-
 // ── Resource types ──
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,15 +105,12 @@ impl HotReloadRegistry {
         HotReloadRegistry { entries: Vec::new(), dropped: 0 }
     }
 
-    /// Register a load result. Returns false (and counts the drop) when the
-    /// registry is full.
+    /// Register (or replace) a load result. The registry is unbounded in
+    /// practice (drivers are bounded by DriverRuntime::MAX_DRIVERS) so unload
+    /// metadata is never dropped for a live driver.
     pub fn register(&mut self, driver_id: DriverId, result: &NemV3LoadResult) -> bool {
         // Remove old entry for same driver_id (if reloading)
         self.entries.retain(|e| e.driver_id != driver_id);
-        if self.entries.len() >= MAX_HOTRELOAD_ENTRIES {
-            self.dropped += 1;
-            return false;
-        }
         self.entries.push(HotReloadEntry {
             driver_id,
             entry_fini: result.entry_fini,
@@ -201,14 +195,9 @@ pub fn untrack_ob_entry(driver_id: DriverId, resource_id: u32) {
 
 /// Register a load result for future hot reload/unload use.
 pub fn register_load_result(driver_id: DriverId, result: &NemV3LoadResult) {
-    if HOT_RELOAD_REGISTRY.lock().register(driver_id, result) {
-        ktrace!(LogSubsys::Hotreload, "Registered load result for driver {} ({})", driver_id,
-            core::str::from_utf8(&result.name).unwrap_or("?"));
-    } else {
-        kerror!(LogSubsys::Hotreload,
-            "Hot reload registry full (max {}); load result for driver {} not stored",
-            MAX_HOTRELOAD_ENTRIES, driver_id);
-    }
+    let _ = HOT_RELOAD_REGISTRY.lock().register(driver_id, result);
+    ktrace!(LogSubsys::Hotreload, "Registered load result for driver {} ({})", driver_id,
+        core::str::from_utf8(&result.name).unwrap_or("?"));
 }
 
 /// Number of load results the hot reload registry rejected because it was full.

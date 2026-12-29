@@ -278,11 +278,26 @@ pub fn load_nem_v3(data: &[u8]) -> Result<NemV3LoadResult, &'static str> {
         }
     }
 
-    // Find entry points (first by symbol name, fallback to header offset)
-    let entry_init = find_entry_fn(parsed.symbols, parsed.strtab, "driver_init", text_base, parsed.header.entry_init);
-    let entry_event = find_entry_event(parsed.symbols, parsed.strtab, "driver_on_event", text_base, parsed.header.entry_event);
-    let entry_activate = find_entry_fn(parsed.symbols, parsed.strtab, "driver_activate", text_base, 0);
-    let entry_fini = find_entry_fn(parsed.symbols, parsed.strtab, "driver_fini", text_base, parsed.header.entry_fini);
+    // Find entry points (first by symbol name, fallback to header offset).
+    // Any entry symbol/offset must resolve inside the executable text section.
+    let entries = (|| -> Result<_, &'static str> {
+        let entry_init = find_entry_fn(parsed.symbols, parsed.strtab, "driver_init", text_base, text_size, parsed.header.entry_init)?;
+        let entry_event = find_entry_event(parsed.symbols, parsed.strtab, "driver_on_event", text_base, text_size, parsed.header.entry_event)?;
+        let entry_activate = find_entry_fn(parsed.symbols, parsed.strtab, "driver_activate", text_base, text_size, 0)?;
+        let entry_fini = find_entry_fn(parsed.symbols, parsed.strtab, "driver_fini", text_base, text_size, parsed.header.entry_fini)?;
+        Ok((entry_init, entry_event, entry_activate, entry_fini))
+    })();
+    let (entry_init, entry_event, entry_activate, entry_fini) = match entries {
+        Ok(v) => v,
+        Err(e) => {
+            if isolated {
+                isolation::free_driver_slot_at(base as u64);
+            } else {
+                unsafe { free_heap_fallback(base, total); }
+            }
+            return Err(e);
+        }
+    };
 
     Ok(NemV3LoadResult {
         base,
@@ -370,44 +385,51 @@ fn get_sym_name<'a>(sym: &NemSymbol, strtab: &'a [u8]) -> Option<&'a str> {
     core::str::from_utf8(&strtab[off..off + end]).ok()
 }
 
-fn find_entry_fn(
+fn resolve_entry_offset(
     symbols: &[NemSymbol], strtab: &[u8], name: &str,
-    text_base: *mut u8, fallback: u32,
-) -> Option<unsafe extern "C" fn() -> i32> {
+    text_size: u64, fallback: u32,
+) -> Result<Option<usize>, &'static str> {
     for sym in symbols {
         if sym.section == NEM_SECT_UNDEF { continue; }
         if get_sym_name(sym, strtab) == Some(name) {
-            let addr = unsafe { text_base.add(sym.value as usize) };
-            // SAFETY: addr points to a valid NEM driver function entry point
-            return Some(unsafe { core::mem::transmute::<*mut u8, unsafe extern "C" fn() -> i32>(addr) });
+            if sym.section != NEM_SECT_TEXT as u16 {
+                return Err("Entry symbol is not in text section");
+            }
+            if (sym.value as u64) >= text_size {
+                return Err("Entry symbol offset outside text section");
+            }
+            return Ok(Some(sym.value as usize));
         }
     }
     if fallback != 0 && fallback != 0xFFFFFFFF {
-        let addr = unsafe { text_base.add(fallback as usize) };
-        // SAFETY: addr points to a valid NEM driver function entry point (fallback offset)
-        return Some(unsafe { core::mem::transmute::<*mut u8, unsafe extern "C" fn() -> i32>(addr) });
+        if fallback as u64 >= text_size {
+            return Err("Entry fallback offset outside text section");
+        }
+        return Ok(Some(fallback as usize));
     }
-    None
+    Ok(None)
+}
+
+fn find_entry_fn(
+    symbols: &[NemSymbol], strtab: &[u8], name: &str,
+    text_base: *mut u8, text_size: u64, fallback: u32,
+) -> Result<Option<unsafe extern "C" fn() -> i32>, &'static str> {
+    Ok(resolve_entry_offset(symbols, strtab, name, text_size, fallback)?.map(|off| {
+        let addr = unsafe { text_base.add(off) };
+        // SAFETY: offset was validated inside the executable text section.
+        unsafe { core::mem::transmute::<*mut u8, unsafe extern "C" fn() -> i32>(addr) }
+    }))
 }
 
 fn find_entry_event(
     symbols: &[NemSymbol], strtab: &[u8], name: &str,
-    text_base: *mut u8, fallback: u32,
-) -> Option<unsafe extern "C" fn(*const crate::eventbus::Event) -> i32> {
-    for sym in symbols {
-        if sym.section == NEM_SECT_UNDEF { continue; }
-        if get_sym_name(sym, strtab) == Some(name) {
-            let addr = unsafe { text_base.add(sym.value as usize) };
-            // SAFETY: addr points to a valid NEM driver event handler entry point
-            return Some(unsafe { core::mem::transmute::<*mut u8, unsafe extern "C" fn(*const crate::eventbus::Event) -> i32>(addr) });
-        }
-    }
-    if fallback != 0 && fallback != 0xFFFFFFFF {
-        let addr = unsafe { text_base.add(fallback as usize) };
-        // SAFETY: addr points to a valid NEM driver event handler entry point (fallback offset)
-        return Some(unsafe { core::mem::transmute::<*mut u8, unsafe extern "C" fn(*const crate::eventbus::Event) -> i32>(addr) });
-    }
-    None
+    text_base: *mut u8, text_size: u64, fallback: u32,
+) -> Result<Option<unsafe extern "C" fn(*const crate::eventbus::Event) -> i32>, &'static str> {
+    Ok(resolve_entry_offset(symbols, strtab, name, text_size, fallback)?.map(|off| {
+        let addr = unsafe { text_base.add(off) };
+        // SAFETY: offset was validated inside the executable text section.
+        unsafe { core::mem::transmute::<*mut u8, unsafe extern "C" fn(*const crate::eventbus::Event) -> i32>(addr) }
+    }))
 }
 
 // ── Relocation ──
@@ -882,6 +904,17 @@ pub fn register_v3_loader_tests() {
         let data = [2u8; 1];
         let bss = 0x800FEu32;
         let raw = build_valid_nem_v3("ALIGNBIG", &code, &rodata, &data, bss, &[]);
+        let before = crate::drivers::isolation::iter_isolated_regions().len();
+        test_true!(load_nem_v3(&raw).is_err());
+        test_eq!(crate::drivers::isolation::iter_isolated_regions().len(), before);
+    });
+
+    test_case!("v3_reject_out_of_text_entry_offset", {
+        use crate::nem::build_valid_nem_v3;
+        let code = [0xC3u8; 32];
+        let mut raw = build_valid_nem_v3("BADENTRY", &code, &[], &[], 0, &[]);
+        let hdr = unsafe { &mut *(raw.as_mut_ptr() as *mut crate::drivers::nem::format::NemHeaderV3) };
+        hdr.entry_init = 0x200000;
         let before = crate::drivers::isolation::iter_isolated_regions().len();
         test_true!(load_nem_v3(&raw).is_err());
         test_eq!(crate::drivers::isolation::iter_isolated_regions().len(), before);

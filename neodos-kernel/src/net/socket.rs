@@ -65,12 +65,18 @@ impl SocketManager {
     /// Allocate an ephemeral port in the IANA dynamic range 49152–65535,
     /// skipping ports currently held by live sockets.
     pub fn allocate_ephemeral_port(&mut self) -> u16 {
-        if self.next_ephemeral_port < 49152 {
-            self.next_ephemeral_port = crate::net::tcp::tcp_random_port();
+        if self.next_ephemeral_port < crate::net::tcp::SOCKET_EPHEMERAL_PORT_START
+            || self.next_ephemeral_port > crate::net::tcp::SOCKET_EPHEMERAL_PORT_END
+        {
+            self.next_ephemeral_port = crate::net::tcp::tcp_random_bind_port();
         }
-        for _ in 0..16384u32 {
+        for _ in 0..8192u32 {
             let port = self.next_ephemeral_port;
-            self.next_ephemeral_port = if port == 65535 { 49152 } else { port + 1 };
+            self.next_ephemeral_port = if port == crate::net::tcp::SOCKET_EPHEMERAL_PORT_END {
+                crate::net::tcp::SOCKET_EPHEMERAL_PORT_START
+            } else {
+                port + 1
+            };
             if !self.sockets.iter().flatten().any(|s| s.local.port == port)
                 && !crate::net::tcp::tcp_port_in_use(port)
             {
@@ -1335,8 +1341,9 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
                 if !is_pure_syn {
                     match crate::net::tcp::tcp_get_state(tcp_id) {
                         Some(TcpState::Closed) => continue,
-                        Some(TcpState::Established) | Some(TcpState::SynReceived) => priority = 2,
-                        _ => {}
+                        Some(TcpState::CloseWait) => priority = 1,
+                        Some(_) => priority = 2,
+                        None => continue,
                     }
                 }
                 if out.as_ref().is_none_or(|(best, best_p, _)| (score, priority) > (*best, *best_p)) {
