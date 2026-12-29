@@ -44,6 +44,75 @@ fn socket_public_alive(socket_id: u32) -> bool {
     probe(socket_id)
 }
 
+/// Lock-free liveness registry for Event wait objects, keyed by event_type.
+/// `WaitReason::Event` only carries the type (ABI-frozen), so destroying the
+/// last live Event object of a type aborts waiters blocked on that magic.
+const EVENT_SLOT_COUNT: usize = 512;
+static EVENT_SLOTS: [core::sync::atomic::AtomicU64; EVENT_SLOT_COUNT] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; EVENT_SLOT_COUNT];
+static EVENT_SLOTS_LOCK: crate::hal::x64::irql::IfMutex<()> =
+    crate::hal::x64::irql::IfMutex::new(());
+
+fn event_slot_pack(event_type: u32, count: u32) -> u64 {
+    ((event_type as u64) << 32) | count as u64
+}
+
+pub(crate) fn event_object_registered(event_type: u32) {
+    let _guard = EVENT_SLOTS_LOCK.lock();
+    let mut empty = usize::MAX;
+    for (i, slot) in EVENT_SLOTS.iter().enumerate() {
+        let v = slot.load(core::sync::atomic::Ordering::Relaxed);
+        if v == 0 {
+            if empty == usize::MAX {
+                empty = i;
+            }
+            continue;
+        }
+        if (v >> 32) as u32 == event_type {
+            let count = (v as u32).saturating_add(1);
+            slot.store(event_slot_pack(event_type, count), core::sync::atomic::Ordering::Release);
+            return;
+        }
+    }
+    if empty != usize::MAX {
+        EVENT_SLOTS[empty].store(
+            event_slot_pack(event_type, 1),
+            core::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
+/// Returns true when the last live Event object of this type was destroyed.
+pub(crate) fn event_object_unregistered(event_type: u32) -> bool {
+    let _guard = EVENT_SLOTS_LOCK.lock();
+    for slot in EVENT_SLOTS.iter() {
+        let v = slot.load(core::sync::atomic::Ordering::Relaxed);
+        if v != 0 && (v >> 32) as u32 == event_type {
+            let count = v as u32;
+            if count <= 1 {
+                slot.store(0, core::sync::atomic::Ordering::Release);
+                return true;
+            }
+            slot.store(
+                event_slot_pack(event_type, count - 1),
+                core::sync::atomic::Ordering::Release,
+            );
+            return false;
+        }
+    }
+    false
+}
+
+fn event_type_alive(event_type: u32) -> bool {
+    for slot in EVENT_SLOTS.iter() {
+        let v = slot.load(core::sync::atomic::Ordering::Acquire);
+        if v != 0 && (v >> 32) as u32 == event_type && (v as u32) > 0 {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn wait_target_abort_result(magic: u64) -> Option<u64> {
     use crate::kwait::{WaitReason, WAIT_ABORT_RESULT_BAD_HANDLE, WAIT_ABORT_RESULT_NOT_FOUND};
     match WaitReason::decode_magic(magic)? {
@@ -75,6 +144,13 @@ pub fn wait_target_abort_result(magic: u64) -> Option<u64> {
                 None
             } else {
                 Some(WAIT_ABORT_RESULT_BAD_HANDLE)
+            }
+        }
+        WaitReason::Event { event_type } => {
+            if event_type_alive(event_type) {
+                None
+            } else {
+                Some(WAIT_ABORT_RESULT_NOT_FOUND)
             }
         }
         _ => None,

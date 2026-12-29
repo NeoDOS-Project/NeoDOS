@@ -341,10 +341,12 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
                 crate::kwait::kwait_wake(&reason);
             }
         }
-        crate::kwait::WaitReason::Event { event_type }
-            if event_type == crate::eventbus::EVENT_NET_CONFIG_CHANGED =>
-        {
-            if event_cfg_gen.is_some_and(|g| crate::net::config_changed_gen() != g) {
+        crate::kwait::WaitReason::Event { event_type } => {
+            if let Some(result) = crate::object::wait_target_abort_result(reason.encode_magic()) {
+                crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
+            } else if event_type == crate::eventbus::EVENT_NET_CONFIG_CHANGED
+                && event_cfg_gen.is_some_and(|g| crate::net::config_changed_gen() != g)
+            {
                 crate::kwait::kwait_wake(&reason);
             }
         }
@@ -620,6 +622,47 @@ pub fn register_ob_wait_tests() {
         kwait::cancel_deadline(magic);
         restore_boot_thread(orig);
         let _ = ob_destroy_object(id);
+    });
+
+    test_case!("ob_wait_event_destroyed_aborts_waiter", {
+        use crate::kwait::WaitReason;
+        let orig = boot_thread_state();
+        let id = ob_create_object(ObType::Event, "destroy_wait_evt", 0x6161, 0, None).unwrap();
+        let r = with_wait_fixture(
+            HandleEntry::ob_object(id, 1),
+            TEST_FD,
+            |ptr| handler_ob_wait(Registers::new(45, 1, ptr, 0, 0, 0)),
+        );
+        test_eq!(r, 0);
+        let magic = WaitReason::Event { event_type: 0x6161 }.encode_magic();
+        // Destroy the event object: the blocked waiter must be aborted with
+        // the staged NOT_FOUND result instead of staying blocked forever.
+        let _ = ob_destroy_object(id);
+        let (state, stored, timed_out, staged) = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let lock = s.lock();
+            let k = lock.find_kthread(0).unwrap();
+            (
+                k.state,
+                k.waiting_for,
+                k.timed_out.load(core::sync::atomic::Ordering::Relaxed),
+                k.wait_timeout_result.load(core::sync::atomic::Ordering::Relaxed),
+            )
+        });
+        test_true!(matches!(state, crate::scheduler::ThreadState::Ready
+            | crate::scheduler::ThreadState::Running));
+        test_eq!(stored, None);
+        test_true!(timed_out);
+        test_eq!(staged, crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND);
+        test_eq!(
+            crate::object::wait_target_abort_result(magic),
+            Some(crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND)
+        );
+        // Creating a fresh Event of the same type makes the wait key live again.
+        let id2 = ob_create_object(ObType::Event, "destroy_wait_evt2", 0x6161, 0, None).unwrap();
+        test_eq!(crate::object::wait_target_abort_result(magic), None);
+        restore_boot_thread(orig);
+        let _ = ob_destroy_object(id2);
     });
 
     test_case!("ob_wait_process_wake_after_block_clears_deadline", {

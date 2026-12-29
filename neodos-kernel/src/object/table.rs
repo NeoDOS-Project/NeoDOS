@@ -198,7 +198,7 @@ impl ObObjectTable {
     pub fn take_for_destroy(
         &mut self,
         id: ObId,
-    ) -> Result<(Option<&'static dyn ObOperations>, u64), ObError> {
+    ) -> Result<(Option<&'static dyn ObOperations>, u64, ObType), ObError> {
         let idx = self.index.get(id as u64).ok_or(ObError::NotFound)?;
 
         let refcount = self.slots[idx].as_ref().map_or(0, |o| o.refcount);
@@ -209,6 +209,7 @@ impl ObObjectTable {
         // Extract ops and native_id before dropping the slot.
         let ops = self.slots[idx].as_ref().and_then(|o| o.ops);
         let native_id = self.slots[idx].as_ref().map_or(0, |o| o.native_id);
+        let obj_type = self.slots[idx].as_ref().map_or(ObType::Unknown, |o| o.obj_type);
 
         self.slots[idx] = None;
         self.index.remove(id as u64);
@@ -217,7 +218,7 @@ impl ObObjectTable {
         // reused ObId (#664). Lock order: OB_TABLE -> OB_SECURITY; there is no
         // path that takes OB_SECURITY then OB_TABLE, so this cannot deadlock.
         OB_SECURITY.lock().remove(&id);
-        Ok((ops, native_id))
+        Ok((ops, native_id, obj_type))
     }
 
     pub fn len(&self) -> usize {
@@ -286,12 +287,31 @@ pub fn ob_create_object(
     flags: u32,
     ops: Option<&'static dyn ObOperations>,
 ) -> Result<ObId, ObError> {
-    OB_TABLE.lock().create(obj_type, name, native_id, flags, ops)
+    let id = OB_TABLE.lock().create(obj_type, name, native_id, flags, ops)?;
+    if obj_type == ObType::Event {
+        super::event_object_registered(native_id as u32);
+    }
+    Ok(id)
+}
+
+fn notify_event_destroyed(
+    obj_type: ObType,
+    native_id: u64,
+) {
+    if obj_type == ObType::Event && super::event_object_unregistered(native_id as u32) {
+        let magic = crate::kwait::WaitReason::Event {
+            event_type: native_id as u32,
+        }.encode_magic();
+        crate::scheduler::abort_or_defer_wait(
+            magic,
+            crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND,
+        );
+    }
 }
 
 pub fn ob_destroy_object(id: ObId) -> Result<(), ObError> {
     // Phase 1: validate + unlink under the table lock.
-    let (ops, native_id) = {
+    let (ops, native_id, obj_type) = {
         let mut table = OB_TABLE.lock();
         table.take_for_destroy(id)?
     };
@@ -302,6 +322,7 @@ pub fn ob_destroy_object(id: ObId) -> Result<(), ObError> {
     if let Some(cb) = ops {
         cb.on_destroy(id, native_id);
     }
+    notify_event_destroyed(obj_type, native_id);
     // VFS-1.3: Remove stale namespace entry for this ObId.
     let _ = crate::object::namespace::ob_remove_by_id(id);
     Ok(())
@@ -322,7 +343,7 @@ pub fn ob_close_object(id: ObId) -> Result<(), ObError> {
     // the refcount reaches 0 the object is unreachable, so a concurrent
     // reference/open cannot resurrect it and a second close/destroy cannot run
     // on_destroy again.
-    let (ops, native_id) = {
+    let (ops, native_id, obj_type) = {
         let mut table = OB_TABLE.lock();
         let cnt = table.dereference(id)?;
         if cnt > 0 {
@@ -335,6 +356,7 @@ pub fn ob_close_object(id: ObId) -> Result<(), ObError> {
     if let Some(cb) = ops {
         cb.on_destroy(id, native_id);
     }
+    notify_event_destroyed(obj_type, native_id);
     // VFS-1.3: Remove stale namespace entry for this ObId.
     let _ = crate::object::namespace::ob_remove_by_id(id);
     Ok(())
