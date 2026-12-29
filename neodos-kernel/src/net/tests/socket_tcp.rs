@@ -153,15 +153,25 @@ pub fn register() {
             let l = mgr.get_socket(listener).unwrap();
             l.accept_backlog[0]
         };
+        let child_tcp = SOCKET_MANAGER
+            .lock()
+            .get_socket(child)
+            .unwrap()
+            .tcp_conn_id
+            .unwrap();
+        let server_seq = {
+            let tcp = TCP.lock();
+            tcp.get_connection(child_tcp).unwrap().send_seq
+        };
         // Complete handshake then send FIN before accept.
         let ack = crate::net::tcp::build_tcp_segment(
             peer.ip.0, local.ip.0, peer.port, local.port,
-            501, 2001, crate::net::tcp::TCP_FLAG_ACK, 65535, &[],
+            501, server_seq, crate::net::tcp::TCP_FLAG_ACK, 65535, &[],
         );
         crate::net::socket::tcp_dispatch(peer.ip, local.ip, &ack);
         let fin = crate::net::tcp::build_tcp_segment(
             peer.ip.0, local.ip.0, peer.port, local.port,
-            501, 2001, crate::net::tcp::TCP_FLAG_FIN, 65535, &[],
+            501, server_seq, crate::net::tcp::TCP_FLAG_FIN, 65535, &[],
         );
         crate::net::socket::tcp_dispatch(peer.ip, local.ip, &fin);
         // accept must treat CloseWait children as pending (no lost wake).
@@ -358,4 +368,134 @@ pub fn register() {
         crate::kwait::cancel_deadlines_for_tid(crate::scheduler::BOOT_TID);
     });
 
+
+    test_case!("tcp_rst_window_and_synsent_forged_ack_rejected", {
+        // Established connection: out-of-window RST must not close it.
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tcp_id = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tcp_id);
+        let local = SocketAddrV4::new(Ipv4Addr::new([10, 0, 84, 2]), 48400);
+        let remote = SocketAddrV4::new(Ipv4Addr::new([10, 0, 84, 1]), 58400);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid).unwrap();
+            s.direction = SocketDirection::Connected;
+            s.local = local;
+            s.remote = remote;
+        }
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::Established;
+            c.local = local;
+            c.remote = remote;
+            c.recv_seq = 500;
+            c.send_base = 100;
+            c.send_seq = 101;
+        }
+        let bad_rst = crate::net::tcp::build_tcp_segment(
+            remote.ip.0, local.ip.0, remote.port, local.port,
+            30_500, 101, crate::net::tcp::TCP_FLAG_RST, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(remote.ip, local.ip, &bad_rst);
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::Established));
+        let good_rst = crate::net::tcp::build_tcp_segment(
+            remote.ip.0, local.ip.0, remote.port, local.port,
+            500, 101, crate::net::tcp::TCP_FLAG_RST, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(remote.ip, local.ip, &good_rst);
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::Closed));
+        socket_free(sid);
+
+        // SynSent: a plain ACK must not complete the handshake; SYN|ACK does.
+        let sid2 = socket_alloc(SocketType::Tcp).unwrap();
+        let tcp2 = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid2, tcp2);
+        let local2 = SocketAddrV4::new(Ipv4Addr::new([10, 0, 84, 2]), 48401);
+        let remote2 = SocketAddrV4::new(Ipv4Addr::new([10, 0, 84, 1]), 58401);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid2).unwrap();
+            s.direction = SocketDirection::Connecting;
+            s.local = local2;
+            s.remote = remote2;
+        }
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp2).unwrap();
+            c.state = TcpState::SynSent;
+            c.local = local2;
+            c.remote = remote2;
+            c.send_base = 1000;
+            c.send_seq = 1001;
+        }
+        let forged_ack = crate::net::tcp::build_tcp_segment(
+            remote2.ip.0, local2.ip.0, remote2.port, local2.port,
+            123, 1001, crate::net::tcp::TCP_FLAG_ACK, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(remote2.ip, local2.ip, &forged_ack);
+        test_eq!(tcp_get_state(tcp2), Some(TcpState::SynSent));
+        let synack = crate::net::tcp::build_tcp_segment(
+            remote2.ip.0, local2.ip.0, remote2.port, local2.port,
+            5000, 1001,
+            crate::net::tcp::TCP_FLAG_SYN | crate::net::tcp::TCP_FLAG_ACK,
+            65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(remote2.ip, local2.ip, &synack);
+        test_eq!(tcp_get_state(tcp2), Some(TcpState::Established));
+        socket_free(sid2);
+        super::super::loopback::loopback_pump();
+    });
+
+    test_case!("tcp_backlog_recovers_after_eight_failed_handshakes", {
+        let listener = socket_alloc(SocketType::Tcp).unwrap();
+        let ltcp = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(listener, ltcp);
+        let local = SocketAddrV4::new(Ipv4Addr::new([10, 0, 83, 2]), 48300);
+        test_true!(socket_bind(listener, local));
+        test_true!(socket_listen(listener));
+        let peer_ip = Ipv4Addr::new([10, 0, 83, 1]);
+        for i in 0..MAX_ACCEPT_BACKLOG {
+            let syn = crate::net::tcp::build_tcp_segment(
+                peer_ip.0, local.ip.0, 61000 + i as u16, local.port,
+                100 + i as u32 * 100, 0, crate::net::tcp::TCP_FLAG_SYN, 65535, &[],
+            );
+            crate::net::socket::tcp_dispatch(peer_ip, local.ip, &syn);
+        }
+        let children = SOCKET_MANAGER.lock().get_socket(listener).unwrap().accept_backlog.clone();
+        test_eq!(children.len(), MAX_ACCEPT_BACKLOG);
+        for sid in &children {
+            let tid = SOCKET_MANAGER.lock().get_socket(*sid).unwrap().tcp_conn_id.unwrap();
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tid).unwrap();
+            c.retries = crate::net::tcp::TCP_MAX_RETRIES;
+            c.last_tx_tsc = 0;
+        }
+        // All 8 half-open handshakes time out and must leave the backlog.
+        tcp_tick();
+        test_eq!(SOCKET_MANAGER.lock().get_socket(listener).unwrap().accept_backlog.len(), 0);
+        for sid in &children {
+            test_true!(SOCKET_MANAGER.lock().get_socket(*sid).is_none());
+        }
+        // The listener must accept the next SYN after the 8 failures.
+        let syn9 = crate::net::tcp::build_tcp_segment(
+            peer_ip.0, local.ip.0, 61009, local.port,
+            999, 0, crate::net::tcp::TCP_FLAG_SYN, 65535, &[],
+        );
+        crate::net::socket::tcp_dispatch(peer_ip, local.ip, &syn9);
+        test_eq!(SOCKET_MANAGER.lock().get_socket(listener).unwrap().accept_backlog.len(), 1);
+        socket_free(listener);
+        super::super::loopback::loopback_pump();
+    });
+
+    test_case!("tcp_random_ephemeral_ports_stay_in_range", {
+        let mut mgr = SocketManager::new();
+        let p1 = mgr.allocate_ephemeral_port();
+        let p2 = mgr.allocate_ephemeral_port();
+        test_true!(p1 >= 49152 && p1 <= 65535);
+        test_true!(p2 >= 49152 && p2 <= 65535);
+        test_eq!(p2, if p1 == 65535 { 49152 } else { p1 + 1 });
+        let rp = crate::net::tcp::tcp_random_port();
+        test_true!(rp >= 49152 && rp <= 65535);
+    });
 }

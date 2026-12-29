@@ -21,6 +21,26 @@ pub const TCP_MAX_RETRIES: u32 = 8;
 /// Retry interval for an ACK that could not be transmitted (no next-hop MAC).
 pub const TCP_ACK_RETRY_US: u64 = 100_000;
 
+/// Last-resort nonce if the CSPRNG is unavailable.
+static RANDOM_FALLBACK: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0x9E37_79B9);
+
+/// Cryptographically random u32 for TCP ISNs (falls back to a TSC nonce only
+/// if the kernel CSPRNG cannot be read).
+pub fn tcp_random_u32() -> u32 {
+    let mut bytes = [0u8; 4];
+    if crate::random::fill(&mut bytes).is_ok() {
+        return u32::from_le_bytes(bytes);
+    }
+    let mix = RANDOM_FALLBACK.fetch_add(0x9E37_79B9, core::sync::atomic::Ordering::Relaxed);
+    (crate::hal::rdtsc() as u32).wrapping_mul(0x85EB_CA6B) ^ mix ^ 0xA5A5_5A5A
+}
+
+/// Random ephemeral port in the IANA dynamic range 49152..=65535.
+pub fn tcp_random_port() -> u16 {
+    49152 + (tcp_random_u32() % 16384) as u16
+}
+
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct TcpHeader {
@@ -177,7 +197,7 @@ impl TcpControlBlock {
         TcpControlBlock {
             connections: Vec::new(),
             next_id: 1,
-            next_ephemeral_port: 49152,
+            next_ephemeral_port: 0,
             next_ip_id: 1,
         }
     }
@@ -242,12 +262,13 @@ impl TcpControlBlock {
     }
 
     pub fn allocate_ephemeral_port(&mut self) -> u16 {
+        // Seed the sequence from the CSPRNG on first use, then advance so
+        // consecutive allocations in the same stack do not collide.
+        if self.next_ephemeral_port < 49152 {
+            self.next_ephemeral_port = tcp_random_port();
+        }
         let port = self.next_ephemeral_port;
-        self.next_ephemeral_port = if self.next_ephemeral_port == 65535 {
-            49152
-        } else {
-            self.next_ephemeral_port.wrapping_add(1)
-        };
+        self.next_ephemeral_port = if port == 65535 { 49152 } else { port + 1 };
         port
     }
 
@@ -506,10 +527,11 @@ pub fn tcp_connect(id: u32, remote: SocketAddrV4) -> bool {
                 conn.local.port = p;
             }
             conn.state = TcpState::SynSent;
-            // ISS = 1000: the SYN below consumes it, so next = 1001 and the
-            // RTO clock starts now even if the first SYN has no route yet.
-            conn.send_seq = 1001;
-            conn.send_base = 1000;
+            // Random RFC 6528-style ISN: the SYN below consumes it, so
+            // send_seq points past it and the RTO clock starts now.
+            let iss = tcp_random_u32();
+            conn.send_base = iss;
+            conn.send_seq = iss.wrapping_add(1);
             conn.recv_seq = 0;
             conn.send_ack = 0;
             conn.retries = 0;
@@ -1355,7 +1377,7 @@ pub fn parse_tcp_segment(data: &[u8]) -> Option<(u16, u16, u32, u32, u8, u16, &[
 /// Caller must NOT hold SOCKET_MANAGER (briefly taken inside). Sets the
 /// connection to SynReceived; the completing ACK moves it to Established.
 pub fn tcp_send_syn_ack(socket_id: usize, src_port: u16, dst_port: u16, their_seq: u32, src_ip: [u8; 4], dst_ip: [u8; 4]) {
-    let my_seq = 2000u32;
+    let my_seq = tcp_random_u32();
     let tcp_id = {
         let mut mgr = crate::net::socket::SOCKET_MANAGER.lock();
         let sock = match mgr.sockets.get_mut(socket_id).and_then(|s| s.as_mut()) {

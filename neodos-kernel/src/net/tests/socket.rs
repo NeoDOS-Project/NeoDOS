@@ -241,13 +241,24 @@ pub fn register() {
     });
 
     test_case!("tcp_tick_flushes_closewait_orphan", {
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
         let tcp_id = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tcp_id);
+        let local = SocketAddrV4::new(Ipv4Addr::localhost(), 40010);
+        let remote = SocketAddrV4::new(Ipv4Addr::localhost(), 50010);
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let s = mgr.get_socket_mut(sid).unwrap();
+            s.direction = SocketDirection::Connected;
+            s.local = local;
+            s.remote = remote;
+        }
         {
             let mut tcp = TCP.lock();
             let c = tcp.get_connection_mut(tcp_id).unwrap();
             c.state = TcpState::CloseWait;
-            c.local = SocketAddrV4::new(Ipv4Addr::localhost(), 40010);
-            c.remote = SocketAddrV4::new(Ipv4Addr::localhost(), 50010);
+            c.local = local;
+            c.remote = remote;
             c.send_base = 10;
             c.send_seq = 10;
             c.send_buf.extend(b"abc".iter().copied());
@@ -255,16 +266,18 @@ pub fn register() {
         tcp_close(tcp_id);
         test_eq!(tcp_get_state(tcp_id), Some(TcpState::CloseWait));
         test_true!(TCP.lock().get_connection(tcp_id).unwrap().fin_pending);
+        // First tick flushes the accepted data; second emits the deferred FIN.
         tcp_tick();
-        // The CloseWait job was scheduled and transmitted the buffered bytes;
-        // without the snapshot fix send_seq would still be 10.
-        let tcp = TCP.lock();
-        let c = tcp.get_connection(tcp_id).unwrap();
-        test_eq!(c.send_seq, 13);
-        drop(c);
-        drop(tcp);
+        test_eq!(TCP.lock().get_connection(tcp_id).unwrap().send_seq, 13);
+        tcp_tick();
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::LastAck));
+        test_eq!(TCP.lock().get_connection(tcp_id).unwrap().send_seq, 14);
+        // Peer ACKs the FIN: LastAck -> Closed and socket_free recycles the slot.
+        crate::net::tcp::tcp_handle_ack(sid, tcp_id, 0, 14, 65535);
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::Closed));
+        socket_free(sid);
+        test_eq!(tcp_get_state(tcp_id), None);
         super::super::loopback::loopback_pump();
-        tcp_free_connection(tcp_id);
     });
 
     test_case!("tcp_tick_reaps_finwait2_orphan", {
