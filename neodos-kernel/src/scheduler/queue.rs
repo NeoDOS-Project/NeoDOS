@@ -145,6 +145,7 @@ impl Scheduler {
     /// Safe to call if thread is already Ready (no-op, avoids duplicate enqueue).
     /// Must be called under scheduler lock + interrupts disabled.
     pub fn make_thread_ready(k: &mut Kthread) {
+        k.wait_event_ob.store(0, core::sync::atomic::Ordering::Release);
         // A Terminated thread must never be revived by a late wake (#945).
         if k.state == ThreadState::Ready || k.state == ThreadState::Terminated {
             return;

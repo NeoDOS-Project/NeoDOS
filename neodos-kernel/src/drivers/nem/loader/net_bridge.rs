@@ -22,12 +22,23 @@ fn valid_network_arg_ptr(ptr: *const u8, len: usize, driver_id: u32) -> bool {
         return true;
     }
     // Drivers may pass short-lived stack buffers during init (e.g. e1000 name/
-    // MAC). Permit only the current stack window, never arbitrary kernel/user
-    // memory; copy immediately before the frame can go away.
+    // MAC). Permit only the current thread's live stack window (bounded by
+    // kernel_stack_top/16 KiB), never arbitrary kernel/user memory.
     let addr = ptr as u64;
     let Some(end) = addr.checked_add(len as u64) else { return false; };
     let rsp = unsafe { crate::hal::raw::raw_read_rsp() };
-    addr >= rsp && end <= rsp.saturating_add(64 * 1024)
+    let max_span = crate::scheduler::types::KERNEL_STACK_SIZE as u64;
+    let mut stack_top = rsp.saturating_add(max_span);
+    if crate::hal::safe::GsBase::read() != 0 {
+        let cur = unsafe { crate::arch::x64::cpu_local::this_cpu_current_thread() };
+        if !cur.is_null() {
+            let top = unsafe { (*cur).kernel_stack_top };
+            if top > rsp && top - rsp <= max_span {
+                stack_top = top;
+            }
+        }
+    }
+    addr >= rsp && end <= stack_top
 }
 
 #[repr(C)]

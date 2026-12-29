@@ -549,6 +549,7 @@ impl Scheduler {
             cpu_time_base: Kthread::CPU_TIME_UNSET,
             waiting_for: None,
             wait_generation: 0,
+            wait_event_ob: core::sync::atomic::AtomicU64::new(0),
             execution_stopped: false,
             priority: PRIORITY_NORMAL,
             base_priority: PRIORITY_NORMAL,
@@ -821,7 +822,53 @@ pub(crate) fn abort_or_defer_wait(magic: u64, result: u64) {
     }
 }
 
-/// Normal wake when the scheduler lock is uncontended, otherwise defer a
+pub(crate) fn bind_current_event_wait(ob_id: u64) {
+    let old_irql = unsafe { crate::hal::x64::irql::raise_irql(crate::hal::x64::irql::DISPATCH_LEVEL) };
+    if let Some(mut sched) = Some(current_scheduler().lock()) {
+        let tid = sched.current_tid_for_this_cpu();
+        if let Some(k) = sched.find_kthread_mut(tid) {
+            k.wait_event_ob.store(ob_id, core::sync::atomic::Ordering::Release);
+        }
+    }
+    unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+}
+
+pub(crate) fn clear_current_event_wait() {
+    let old_irql = unsafe { crate::hal::x64::irql::raise_irql(crate::hal::x64::irql::DISPATCH_LEVEL) };
+    {
+        let mut sched = current_scheduler().lock();
+        let tid = sched.current_tid_for_this_cpu();
+        if let Some(k) = sched.find_kthread_mut(tid) {
+            k.wait_event_ob.store(0, core::sync::atomic::Ordering::Release);
+        }
+    }
+    unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+}
+
+pub(crate) fn abort_event_waiters_for_ob(ob_id: u64, magic: u64, result: u64) -> Option<bool> {
+    let old_irql = unsafe { crate::hal::x64::irql::raise_irql(crate::hal::x64::irql::DISPATCH_LEVEL) };
+    if let Some(mut sched) = current_scheduler().try_lock() {
+        let matched = sched.abort_blocked_event_ob(magic, ob_id, result);
+        drop(sched);
+        unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+        Some(matched)
+    } else {
+        unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+        None
+    }
+}
+
+pub(crate) fn abort_current_waiter(result: u64) {
+    let old_irql = unsafe { crate::hal::x64::irql::raise_irql(crate::hal::x64::irql::DISPATCH_LEVEL) };
+    {
+        let mut sched = current_scheduler().lock();
+        let tid = sched.current_tid_for_this_cpu();
+        let _ = sched.abort_current_blocked(tid, result);
+    }
+    unsafe { crate::hal::x64::irql::lower_irql(old_irql) };
+}
+
+/// Normal wake when the scheduler lock is uncontended, otherwise defer a/// Normal wake when the scheduler lock is uncontended, otherwise defer a
 /// normal-wake obligation (`WAIT_RESULT_NONE` sentinel) without blocking.
 /// Safe from object destruction or paths that may already hold SCHEDULER.
 pub(crate) fn wake_or_defer_magic(magic: u64) {

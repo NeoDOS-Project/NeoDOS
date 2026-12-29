@@ -53,16 +53,7 @@ fn socket_public_alive(socket_id: u32) -> bool {
 /// numbers of distinct event types exactly.
 static EVENT_LIVE: crate::hal::x64::irql::IfMutex<alloc::vec::Vec<(u32, u32)>> =
     crate::hal::x64::irql::IfMutex::new(alloc::vec::Vec::new());
-/// Set once any Event object of the internal network-config type is created;
-/// kernel-internal direct waits on that type before any object exists are
-/// legitimate and must not be treated as destroyed-object waits.
-static NET_EVENT_OBJECT_SEEN: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
 pub(crate) fn event_object_registered(event_type: u32) {
-    if event_type == crate::eventbus::EVENT_NET_CONFIG_CHANGED {
-        NET_EVENT_OBJECT_SEEN.store(true, core::sync::atomic::Ordering::Release);
-    }
     let mut live = EVENT_LIVE.lock();
     if let Some(entry) = live.iter_mut().find(|e| e.0 == event_type) {
         entry.1 = entry.1.saturating_add(1);
@@ -94,11 +85,9 @@ fn event_type_alive(event_type: u32) -> bool {
     if live.iter().any(|e| e.0 == event_type && e.1 > 0) {
         return true;
     }
-    // Direct kernel waits on EVENT_NET_CONFIG_CHANGED (without an Event Ob)
-    // are not destroyed-object waits until an Event object of that type has
-    // actually existed.
+    // Direct kernel waits on EVENT_NET_CONFIG_CHANGED are event-type waits,
+    // not bound to an Event Ob; object-bound waits use per-Ob abort tracking.
     event_type == crate::eventbus::EVENT_NET_CONFIG_CHANGED
-        && !NET_EVENT_OBJECT_SEEN.load(core::sync::atomic::Ordering::Acquire)
 }
 
 pub fn wait_target_abort_result(magic: u64) -> Option<u64> {

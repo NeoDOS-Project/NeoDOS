@@ -315,13 +315,21 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
         }
         _ => None,
     };
-    match crate::kwait::kwait_block_with_deadline_status(
+    if obj.obj_type == crate::object::ObType::Event {
+        crate::scheduler::bind_current_event_wait(obj.id as u64);
+    }
+    let block_outcome = crate::kwait::kwait_block_with_deadline_status(
         reason,
         deadline,
         timeout_result,
-    ) {
+    );
+    match block_outcome {
         crate::kwait::KwaitBlockOutcome::DeadlineTableFull => {
+            crate::scheduler::clear_current_event_wait();
             return err_to_u64(SyscallError::NoMem);
+        }
+        outcome if !outcome.is_blocked() => {
+            crate::scheduler::clear_current_event_wait();
         }
         _ => {}
     }
@@ -349,16 +357,16 @@ pub fn handler_ob_wait(regs: crate::syscall::Registers) -> u64 {
         }
         crate::kwait::WaitReason::Event { event_type } => {
             // Destroying and recreating an Event of the same type must not let
-            // this waiter (bound to the old Ob incarnation) survive the ABA.
+            // this waiter (bound to the old Ob incarnation) survive the ABA;
+            // abort only this waiter (not other Event objects of same type).
             if crate::object::ob_lookup(obj.id).is_none() {
-                crate::scheduler::abort_or_defer_wait(
-                    reason.encode_magic(),
+                crate::scheduler::abort_current_waiter(
                     crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND,
                 );
             } else if let Some(result) =
                 crate::object::wait_target_abort_result(reason.encode_magic())
             {
-                crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
+                crate::scheduler::abort_current_waiter(result);
             } else if event_type == crate::eventbus::EVENT_NET_CONFIG_CHANGED
                 && event_cfg_gen.is_some_and(|g| crate::net::config_changed_gen() != g)
             {

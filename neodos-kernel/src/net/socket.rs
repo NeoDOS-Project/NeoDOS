@@ -381,13 +381,33 @@ pub fn socket_bind(id: u32, local: SocketAddrV4) -> bool {
     // must not be acquired after SOCKET_MANAGER — see socket_send_udp_raw).
     let default_nic = nic_default_id();
     let mut mgr = SOCKET_MANAGER.lock();
+    // Binding an already connecting/connected/listening TCP socket would
+    // silently rewire its live TCB tuple; reject it before allocating ports.
+    if let Some(s) = mgr.get_socket(id) {
+        if s.socket_type == SocketType::Tcp && s.direction != SocketDirection::None {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    let self_tcp = mgr.get_socket(id).and_then(|s| s.tcp_conn_id);
     let needs_port = local.port == 0;
     let port = if needs_port {
         match mgr.allocate_ephemeral_port() {
             Some(p) => Some(p),
             None => return false,
         }
-    } else { None };
+    } else {
+        // Explicit bind must not duplicate another socket/TCB local port.
+        if mgr.sockets.iter().flatten().any(|s| {
+            s.id != id && !s.destroyed && s.local.port == local.port
+        }) || (mgr.get_socket(id).is_some_and(|s| s.socket_type == SocketType::Tcp)
+            && crate::net::tcp::tcp_port_in_use_except(local.port, self_tcp))
+        {
+            return false;
+        }
+        None
+    };
     let socket = match mgr.get_socket_mut(id) {
         Some(s) => s,
         None => return false,

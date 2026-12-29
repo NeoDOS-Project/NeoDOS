@@ -299,17 +299,20 @@ pub fn ob_create_object(
 }
 
 fn notify_event_destroyed(
+    id: ObId,
     obj_type: ObType,
     native_id: u64,
 ) {
-    if obj_type == ObType::Event && super::event_object_unregistered(native_id as u32) {
+    if obj_type == ObType::Event {
+        let _ = super::event_object_unregistered(native_id as u32);
         let magic = crate::kwait::WaitReason::Event {
             event_type: native_id as u32,
         }.encode_magic();
-        crate::scheduler::abort_or_defer_wait(
-            magic,
-            crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND,
-        );
+        let result = crate::kwait::WAIT_ABORT_RESULT_NOT_FOUND;
+        if crate::scheduler::abort_event_waiters_for_ob(id as u64, magic, result).is_none() {
+            // Scheduler contended: fall back to the deferred magic abort.
+            crate::scheduler::abort_or_defer_wait(magic, result);
+        }
     }
 }
 
@@ -326,7 +329,7 @@ pub fn ob_destroy_object(id: ObId) -> Result<(), ObError> {
     if let Some(cb) = ops {
         cb.on_destroy(id, native_id);
     }
-    notify_event_destroyed(obj_type, native_id);
+    notify_event_destroyed(id, obj_type, native_id);
     // VFS-1.3: Remove stale namespace entry for this ObId.
     let _ = crate::object::namespace::ob_remove_by_id(id);
     Ok(())
@@ -360,7 +363,7 @@ pub fn ob_close_object(id: ObId) -> Result<(), ObError> {
     if let Some(cb) = ops {
         cb.on_destroy(id, native_id);
     }
-    notify_event_destroyed(obj_type, native_id);
+    notify_event_destroyed(id, obj_type, native_id);
     // VFS-1.3: Remove stale namespace entry for this ObId.
     let _ = crate::object::namespace::ob_remove_by_id(id);
     Ok(())

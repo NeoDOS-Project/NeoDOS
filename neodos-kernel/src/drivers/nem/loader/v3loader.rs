@@ -102,19 +102,6 @@ fn alloc_driver_memory(size: usize) -> Option<*mut u8> {
     Some(slot_base as *mut u8)
 }
 
-/// Legacy fallback for non-isolated drivers (heap allocated).
-/// Only used when isolated region is full or disabled.
-fn alloc_heap_fallback(size: usize) -> Option<*mut u8> {
-    if size == 0 || size > isolation::MAX_DRIVER_SIZE as usize {
-        return None;
-    }
-    let layout = core::alloc::Layout::from_size_align(size, 16).ok()?;
-    let ptr = unsafe { alloc::alloc::alloc(layout) };
-    if ptr.is_null() { return None; }
-    unsafe { core::ptr::write_bytes(ptr, 0, size); }
-    Some(ptr)
-}
-
 unsafe fn free_heap_fallback(ptr: *mut u8, size: usize) {
     if let Ok(layout) = core::alloc::Layout::from_size_align(size, 16) {
         alloc::alloc::dealloc(ptr, layout);
@@ -194,15 +181,9 @@ pub fn load_nem_v3(data: &[u8]) -> Result<NemV3LoadResult, &'static str> {
     if aligned_total > isolation::MAX_DRIVER_SIZE as usize {
         return Err("Aligned driver layout exceeds isolated slot size");
     }
-    let isolated_alloc = alloc_driver_memory(aligned_total);
-    let (base, isolated) = match isolated_alloc {
-        Some(ptr) => (ptr, true),
-        None => {
-            let ptr = alloc_heap_fallback(total).ok_or("Out of memory for driver")?;
-            kwarn!(LogSubsys::Nem, "Falling back to heap allocation for driver (isolated region full)");
-            (ptr, false)
-        }
-    };
+    let base = alloc_driver_memory(aligned_total)
+        .ok_or("No isolated driver slot available")?;
+    let isolated = true;
 
     let (rodata_off, data_off, bss_off) = if isolated {
         (aligned_rodata_off, aligned_data_off, aligned_bss_off)

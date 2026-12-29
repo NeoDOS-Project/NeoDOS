@@ -234,6 +234,8 @@ pub struct Kthread {
     /// generation they were armed for so a stale timeout can never terminate a
     /// later wait that reuses the same (magic, tid) pair.
     pub wait_generation: u64,
+    /// ObId of the Event object this waiter is bound to (0 = none/direct).
+    pub wait_event_ob: AtomicU64,
     /// True only after every CPU has stopped executing this KTHREAD. A thread
     /// marked `Terminated` on a remote CPU is not join-complete until the
     /// reaper confirms quiescence and sets this flag.

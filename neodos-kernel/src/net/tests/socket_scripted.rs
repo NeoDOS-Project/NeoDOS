@@ -92,6 +92,8 @@ fn tcp_frame(
 fn register_scripted_nic(
     our_mac: MacAddr,
     our_ip: Ipv4Addr,
+    peer_ip: Ipv4Addr,
+    peer_mac: MacAddr,
 ) -> (u32, Arc<Mutex<Vec<Vec<u8>>>>, Arc<Mutex<Vec<Vec<u8>>>>) {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let rx = Arc::new(Mutex::new(Vec::new()));
@@ -106,7 +108,8 @@ fn register_scripted_nic(
         reg.set_ip(nic_id, our_ip);
         reg.set_mask(nic_id, Ipv4Addr::new([255, 255, 255, 0]));
     }
-    super::super::arp::arp_insert(Ipv4Addr::new([10, 7, 0, 1]), our_mac);
+    super::super::arp::arp_insert(our_ip, our_mac);
+    super::super::arp::arp_insert(peer_ip, peer_mac);
     (nic_id, sent, rx)
 }
 
@@ -116,7 +119,7 @@ pub fn register() {
         let peer_mac = MacAddr::new([0x02, 0, 0, 0, 0x33, 2]);
         let our_ip = Ipv4Addr::new([10, 7, 0, 1]);
         let peer_ip = Ipv4Addr::new([10, 7, 0, 2]);
-        let (nic_id, _sent, rx) = register_scripted_nic(our_mac, our_ip);
+        let (nic_id, sent, rx) = register_scripted_nic(our_mac, our_ip, peer_ip, peer_mac);
         let listener = socket_alloc(SocketType::Tcp).unwrap();
         let ltcp = tcp_alloc_connection().unwrap();
         socket_set_tcp_conn(listener, ltcp);
@@ -151,6 +154,7 @@ pub fn register() {
         ));
         super::super::network_poll_all();
         test_eq!(SOCKET_MANAGER.lock().get_socket(listener).unwrap().accept_backlog.len(), 1);
+        test_true!(!sent.lock().is_empty());
         socket_free(listener);
         nic_unregister(nic_id);
     });
@@ -160,7 +164,7 @@ pub fn register() {
         let peer_mac = MacAddr::new([0x02, 0, 0, 0, 0x34, 2]);
         let our_ip = Ipv4Addr::new([10, 7, 1, 1]);
         let peer_ip = Ipv4Addr::new([10, 7, 1, 2]);
-        let (nic_id, _sent, rx) = register_scripted_nic(our_mac, our_ip);
+        let (nic_id, sent, rx) = register_scripted_nic(our_mac, our_ip, peer_ip, peer_mac);
         let sid = socket_alloc(SocketType::Tcp).unwrap();
         let tid = tcp_alloc_connection().unwrap();
         socket_set_tcp_conn(sid, tid);
@@ -212,6 +216,7 @@ pub fn register() {
         ));
         super::super::network_poll_all();
         test_eq!(tcp_get_state(tid), Some(TcpState::Closed));
+        test_true!(!sent.lock().is_empty());
         socket_free(sid);
         nic_unregister(nic_id);
     });

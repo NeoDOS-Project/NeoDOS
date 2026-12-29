@@ -680,6 +680,13 @@ pub fn tcp_port_in_use(port: u16) -> bool {
     TCP.lock().connections.iter().flatten().any(|c| c.local.port == port)
 }
 
+/// Like `tcp_port_in_use`, ignoring the connection being bound itself.
+pub fn tcp_port_in_use_except(port: u16, exclude_id: Option<u32>) -> bool {
+    TCP.lock().connections.iter().flatten().any(|c| {
+        c.local.port == port && Some(c.id) != exclude_id
+    })
+}
+
 /// Current local address/port of a TCP connection (port may have been
 /// allocated by tcp_connect or resolved during SYN transmission).
 pub fn tcp_local_addr(id: u32) -> Option<SocketAddrV4> {
