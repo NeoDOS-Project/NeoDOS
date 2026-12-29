@@ -411,20 +411,26 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
         let old_remote = socket.remote;
         let old_local = socket.local;
         let old_direction = socket.direction;
-        socket.remote = remote;
-        socket.direction = SocketDirection::Connecting;
         if socket.socket_type != SocketType::Tcp {
+            socket.remote = remote;
+            socket.direction = SocketDirection::Connecting;
             return true;
         }
-        match socket.tcp_conn_id {
-            Some(tcp_id) => (old_remote, old_local, old_direction, tcp_id),
-            None => {
-                // TCP socket without a connection object cannot handshake.
-                socket.direction = old_direction;
-                socket.remote = old_remote;
-                return false;
-            }
+        let Some(tcp_id) = socket.tcp_conn_id else {
+            // TCP socket without a connection object cannot handshake.
+            return false;
+        };
+        // Refuse connect on an already-active/established TCB before touching
+        // the socket fields, so a failed call never leaves it Connecting with
+        // a mismatched remote tuple.
+        if crate::net::tcp::tcp_get_state(tcp_id)
+            != Some(crate::net::types::TcpState::Closed)
+        {
+            return false;
         }
+        socket.remote = remote;
+        socket.direction = SocketDirection::Connecting;
+        (old_remote, old_local, old_direction, tcp_id)
     };
     // Roll back only if this call still owns the Connecting attempt; a
     // concurrent connect() on a duplicated handle may have already succeeded.
@@ -462,9 +468,9 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
     // local tuple so incoming SYN-ACK/data always matches.
     if let Some(local) = crate::net::tcp::tcp_local_addr(tcp_id) {
         if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
-            s.local = local;
+            // Never clobber a concurrent connect's tuple/local address.
             if s.remote == remote {
-                s.remote = remote;
+                s.local = local;
             }
         }
     }

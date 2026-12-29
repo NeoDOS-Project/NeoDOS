@@ -632,4 +632,37 @@ pub fn register() {
         test_eq!(tcp_get_state(tcp_id), None);
         super::super::loopback::loopback_pump();
     });
+
+    test_case!("tcp_connect_on_active_socket_preserves_state", {
+        let old_remote = SocketAddrV4::new(Ipv4Addr::new([10, 0, 80, 2]), 8080);
+        let new_remote = SocketAddrV4::new(Ipv4Addr::new([10, 0, 80, 3]), 9090);
+        let sid = socket_alloc(SocketType::Tcp).unwrap();
+        let tcp_id = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(sid, tcp_id);
+        let old_local = SocketAddrV4::new(Ipv4Addr::new([10, 0, 80, 1]), 40000);
+        {
+            let mut tcp = TCP.lock();
+            let c = tcp.get_connection_mut(tcp_id).unwrap();
+            c.local = old_local;
+            c.remote = old_remote;
+            c.state = TcpState::Established;
+        }
+        {
+            let mut mgr = SOCKET_MANAGER.lock();
+            let sock = mgr.get_socket_mut(sid).unwrap();
+            sock.local = old_local;
+            sock.remote = old_remote;
+            sock.direction = SocketDirection::Connected;
+        }
+        test_eq!(socket_connect(sid, new_remote), false);
+        {
+            let mgr = SOCKET_MANAGER.lock();
+            let sock = mgr.get_socket(sid).unwrap();
+            test_eq!(sock.local, old_local);
+            test_eq!(sock.remote, old_remote);
+            test_eq!(sock.direction, SocketDirection::Connected);
+        }
+        test_eq!(tcp_get_state(tcp_id), Some(TcpState::Established));
+        socket_free(sid);
+    });
 }
