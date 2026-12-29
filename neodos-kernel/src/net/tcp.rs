@@ -457,6 +457,26 @@ pub fn tcp_listen(id: u32) -> bool {
     false
 }
 
+/// Validate connect preconditions and reserve the local ephemeral port before
+/// the caller publishes the socket tuple / transmits SYN. This avoids losing a
+/// synchronous loopback SYN-ACK because socket.local.port was still 0.
+pub fn tcp_prepare_local_port(id: u32) -> Option<SocketAddrV4> {
+    let mut tcp = TCP.lock();
+    let needs_port = {
+        let conn = tcp.get_connection(id)?;
+        if conn.state != TcpState::Closed {
+            return None;
+        }
+        conn.local.port == 0
+    };
+    let port = if needs_port { Some(tcp.allocate_ephemeral_port()) } else { None };
+    let conn = tcp.get_connection_mut(id)?;
+    if let Some(p) = port {
+        conn.local.port = p;
+    }
+    Some(conn.local)
+}
+
 pub fn tcp_connect(id: u32, remote: SocketAddrV4) -> bool {
     let (local, syn_seq) = {
         let mut tcp = TCP.lock();
@@ -1743,7 +1763,7 @@ pub fn tcp_handle_reset_checked(
                 | TcpState::Closing
                 | TcpState::LastAck
                 | TcpState::TimeWait => {
-                    let window = (c.window as u32).max(1);
+                    let window = (adv_window(c.recv_buf.len()) as u32).max(1);
                     seq.wrapping_sub(c.recv_seq) < window
                 }
                 TcpState::Listen | TcpState::Closed => false,

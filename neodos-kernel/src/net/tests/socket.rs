@@ -772,27 +772,39 @@ pub fn register() {
             501, 2001, crate::net::tcp::TCP_FLAG_FIN, 65535, &[],
         );
         crate::net::socket::tcp_dispatch(peer.ip, local.ip, &fin);
+        // accept must treat CloseWait children as pending (no lost wake).
+        test_eq!(
+            crate::net::socket::socket_wait_reason(listener),
+            Ok(None)
+        );
         test_eq!(socket_accept_take(listener), Some(child));
         socket_free(child);
         socket_free(listener);
         super::super::loopback::loopback_pump();
     });
 
-    test_case!("tcp_connect_without_bind_publishes_local_port", {
+    test_case!("tcp_connect_without_bind_completes_loopback_handshake", {
+        let listener = socket_alloc(SocketType::Tcp).unwrap();
+        let ltcp = tcp_alloc_connection().unwrap();
+        socket_set_tcp_conn(listener, ltcp);
+        let local = SocketAddrV4::new(Ipv4Addr::localhost(), 59998);
+        test_true!(socket_bind(listener, local));
+        test_true!(socket_listen(listener));
         let sid = socket_alloc(SocketType::Tcp).unwrap();
         let tcp_id = tcp_alloc_connection().unwrap();
         socket_set_tcp_conn(sid, tcp_id);
-        let remote = SocketAddrV4::new(Ipv4Addr::localhost(), 59999);
+        let remote = SocketAddrV4::new(Ipv4Addr::localhost(), 59998);
         test_true!(socket_connect(sid, remote));
-        let (local, state) = {
+        let (sock_local, state) = {
             let mgr = SOCKET_MANAGER.lock();
             let s = mgr.get_socket(sid).unwrap();
             (s.local, crate::net::tcp::tcp_get_state(tcp_id))
         };
-        test_true!(local.port != 0);
-        test_eq!(local.ip, Ipv4Addr::localhost());
-        test_eq!(state, Some(TcpState::SynSent));
+        test_true!(sock_local.port != 0);
+        test_eq!(sock_local.ip, Ipv4Addr::localhost());
+        test_eq!(state, Some(TcpState::Established));
         socket_free(sid);
+        socket_free(listener);
         super::super::loopback::loopback_pump();
     });
 

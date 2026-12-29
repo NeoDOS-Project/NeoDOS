@@ -425,6 +425,22 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
             }
         }
     };
+    // Reserve and publish the local ephemeral port before tcp_connect sends
+    // SYN: loopback delivery is synchronous and needs the full tuple ready.
+    let Some(prepared) = crate::net::tcp::tcp_prepare_local_port(tcp_id) else {
+        if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
+            if s.direction == SocketDirection::Connecting {
+                s.direction = old_direction;
+                s.remote = old_remote;
+            }
+        }
+        return false;
+    };
+    if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
+        if s.direction == SocketDirection::Connecting {
+            s.local = prepared;
+        }
+    }
     if !crate::net::tcp::tcp_connect(tcp_id, remote) {
         if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
             // Only revert if no other transition happened while unlocked.
@@ -435,9 +451,8 @@ pub fn socket_connect(id: u32, remote: SocketAddrV4) -> bool {
         }
         return false;
     }
-    // tcp_connect may allocate the ephemeral local port and resolve the local
-    // source address; publish it on the socket so incoming SYN-ACK/data matches
-    // the tuple even when the caller did not bind first.
+    // tcp_connect may resolve the local source address; publish the final
+    // local tuple so incoming SYN-ACK/data always matches.
     if let Some(local) = crate::net::tcp::tcp_local_addr(tcp_id) {
         if let Some(s) = SOCKET_MANAGER.lock().get_socket_mut(id) {
             s.local = local;
@@ -847,11 +862,7 @@ pub fn socket_wait_reason(socket_id: u32) -> Result<Option<crate::kwait::WaitRea
                 let pending = s.accept_backlog.iter().any(|sid| {
                     mgr.sockets.iter().flatten().any(|cs| {
                         cs.id == *sid
-                            && match cs.tcp_conn_id {
-                                Some(t) => crate::net::tcp::tcp_get_state(t)
-                                    == Some(TcpState::Established),
-                                None => false,
-                            }
+                            && cs.tcp_conn_id.is_some_and(tcp_accept_ready)
                     })
                 });
                 return if pending {
