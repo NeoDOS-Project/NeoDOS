@@ -2,7 +2,14 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
-## Unreleased — User-mode display API (#465)
+## v0.59.0 — 2026-12-30
+
+Release con userland gráfico Ring 3: API de display/framebuffer, ratón,
+escritorio Win95 y NeoTop como ventana independiente. Sin cambios incompatibles
+de ABI (syscalls v8, NEM ABI sin cambios; `ObType` añade Display=24 y Mouse=25,
+`ObInfoClass` añade DisplayInfo=65 y MousePoll=66).
+
+### User-mode display API (#465)
 
 - **Ring-3 display/framebuffer:** added `\Device\Display` (`ObType::Display=24`)
   with `DisplayInfo=65`, `DisplayMapBuffer=74`, `DisplayPresent=75` and
@@ -25,7 +32,13 @@
   old hardcoded My Computer window was removed; minimized NeoTop restores from
   its taskbar button.
 
-## Unreleased — Security and bug hardening
+### Console and diagnostics
+
+- **Serial debug log:** `\Device\DebugLog` (`libneodos::debuglog`) forwards
+  diagnostics to COM1 only; NeoInit supervision heartbeats use it so the
+  interactive console/framebuffer stays clean (`neoinit 0.6.4`).
+
+### Security and bug hardening
 
 - **TLS:** reject all-zero X25519 shared secrets (`#1037`), fail closed on a
   present-but-empty `keyUsage` extension (`#1040`), and seal KeyUpdate
@@ -66,7 +79,7 @@
   `neoshell 0.4.1`, `libconsole-nxl 0.1.1`).
 - **Scheduler:** verify BSP-only aging cadence across 1/2/4 vCPUs (`#953`).
 
-## Unreleased — Time zones & Internet time
+### Time zones & Internet time
 
 - **Kernel timezone ABI:** `ObInfoClass::TimeZoneInfo = 64` returns the full
   timezone state (`SysTimeZoneInfo`, 84 bytes, including effective offset,
@@ -100,7 +113,7 @@
   the installed package and removing it falls back to the image. `datetime /TZ`
   now prints the active tzdata version.
 
-## Unreleased — NeoGet roadmap (#910)
+### NeoGet roadmap (#910)
 
 - **Recommended app packages:** `neopkg.toml` manifests for `neocfg`,
   `neotop`, `neocurl`, `nxlocale`, `certctl`, `powercfg`, `ipconfig`, `ping`,

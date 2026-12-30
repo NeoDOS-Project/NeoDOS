@@ -1,10 +1,10 @@
 name = "org.neodos/base"
-version = "0.58.0"
+version = "0.59.0"
 description = "NeoDOS kernel base (A/B slot update)"
 author = "NeoDOS Team"
 license = "MIT"
 kind = "base"
-release = 2
+release = 1
 core = true
 min_os = "0.56.0"
 artifact = "../../kernel.elf"
