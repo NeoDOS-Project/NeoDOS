@@ -283,7 +283,8 @@ pub fn irp_complete_with_apc(irp_id: IrpId, tid: u32) -> bool {
         let _ = unsafe { Box::from_raw(ctx.cast::<IrpApcResult>()) };
         return false;
     }
-    // Mark completed and release the IRP once the APC owns the result payload.
+    // Mark completed; the IRP is released when the queued APC callback runs
+    // (never before delivery, so a late completion cannot alias a reused id).
     let _ = crate::irp::with_pool(|pool| {
         if let Some(irp) = pool.get_mut(irp_id) {
             irp.status = crate::irp::IrpStatus::Completed;
@@ -291,7 +292,6 @@ pub fn irp_complete_with_apc(irp_id: IrpId, tid: u32) -> bool {
             irp.callback_ctx = core::ptr::null_mut();
         }
     });
-    irp_free(irp_id);
     true
 }
 
@@ -303,6 +303,8 @@ fn irp_apc_user_callback(ctx: *mut u8) {
     if let Some(cb) = result.callback {
         cb(result.irp_id, result.status, result.callback_ctx);
     }
+    // Delivery is complete: release the IRP slot now.
+    irp_free(result.irp_id);
 }
 
 /// Enqueue a DPC to complete an IRP via APC delivery to a user thread.
@@ -514,6 +516,38 @@ fn test_irp_completion_dispatches_apc() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn test_irp_complete_with_apc_queue_full_reclaims_and_keeps_irp() -> Result<(), &'static str> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use crate::irp::{irp_alloc, irp_get_status, IrpOp, IrpStatus};
+
+    fn dummy_callback(_ctx: *mut u8) {}
+    fn irp_callback(_id: IrpId, _status: IrpStatus, _ctx: *mut u8) {
+        static CALLED: AtomicBool = AtomicBool::new(false);
+        CALLED.store(true, Ordering::Relaxed);
+    }
+    let tid = crate::hal::without_interrupts(|| scheduler::current_tid());
+    for _ in 0..MAX_USER_APC {
+        test_true!(queue_user_apc(tid, dummy_callback, core::ptr::null_mut()));
+    }
+    let id = irp_alloc(
+        IrpOp::Read, 0, 1, core::ptr::null_mut(), 512,
+        Some(irp_callback), core::ptr::null_mut(),
+    ).ok_or("irp_alloc failed")?;
+    test_true!(!irp_complete_with_apc(id, tid));
+    test_eq!(irp_get_status(id), IrpStatus::Pending);
+    for _ in 0..MAX_USER_APC {
+        dispatch_one_user_apc();
+    }
+    // A nonexistent thread must also fail without freeing the IRP.
+    test_true!(!irp_complete_with_apc(id, u32::MAX));
+    test_eq!(irp_get_status(id), IrpStatus::Pending);
+    // Now deliver successfully and release the slot only after dispatch.
+    test_true!(irp_complete_with_apc(id, tid));
+    test_true!(dispatch_one_user_apc());
+    test_eq!(irp_get_status(id), IrpStatus::Error(1));
+    Ok(())
+}
+
 fn test_apc_stress_100_concurrent_irps() -> Result<(), &'static str> {
     use core::sync::atomic::AtomicU32;
     use crate::irp::{irp_alloc, IrpOp};
@@ -607,6 +641,9 @@ pub fn register_tests() {
     });
     test_case!("irp_completion_dispatches_apc", {
         test_irp_completion_dispatches_apc()?;
+    });
+    test_case!("irp_complete_with_apc_queue_full_reclaims_and_keeps_irp", {
+        test_irp_complete_with_apc_queue_full_reclaims_and_keeps_irp()?;
     });
     test_case!("apc_stress_100_concurrent_irps", {
         test_apc_stress_100_concurrent_irps()?;
