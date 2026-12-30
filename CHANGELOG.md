@@ -85,6 +85,11 @@
   below the firmware-reserved top of RAM, the ACPI absence test uses an
   explicit tableless RSDP, and `/BASE` preflights the candidate kernel boot
   ABI/ELF before staging.
+- **Runtime bootloader metadata (`neoupdate 0.3.0`):** the kernel records the validated BootInfo
+  release/ABI in `\Registry\Machine\Software\NeoDOS\Boot`; `neoupdate
+  /STATUS` and `/VERSION` display the running bootloader version/ABI and
+  `/BASE` validates the candidate kernel marker against that runtime ABI
+  instead of assuming the compile-time constants.
 - **NeoCfg protected package:** `org.neodos/neocfg` is marked `core = true`
   (release counter kept monotonic), so `neoget /REMOVE org.neodos/neocfg` is
   rejected with `read-only resource` unless `/FORCE` is passed.

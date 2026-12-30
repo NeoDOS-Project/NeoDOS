@@ -153,6 +153,58 @@ pub fn ensure_language_default() {
     }
 }
 
+/// Publish the running UEFI bootloader's release/ABI in the SOFTWARE hive
+/// under `\Registry\Machine\Software\NeoDOS\Boot` for userland updaters.
+/// Values are refreshed only when changed so a normal boot does not dirty the
+/// hive.
+pub fn record_bootloader_info(release_code: u32, abi_version: u32, struct_size: u32) {
+    use crate::cm::hive;
+    let Some(sw) = crate::cm::cm_hive_root_native_id("\\Registry\\Machine\\Software") else {
+        return;
+    };
+    let neo = crate::cm::cm_open_key(sw, "NeoDOS")
+        .or_else(|_| crate::cm::cm_create_key(sw, "NeoDOS"));
+    let Ok(neo) = neo else { return; };
+    let boot = crate::cm::cm_open_key(neo, "Boot")
+        .or_else(|_| crate::cm::cm_create_key(neo, "Boot"));
+    let Ok(boot) = boot else { return; };
+
+    let version = alloc::format!(
+        "{}.{}.{}",
+        (release_code >> 16) & 0xFF,
+        (release_code >> 8) & 0xFF,
+        release_code & 0xFF
+    );
+    set_boot_value(boot, "BootloaderVersion", hive::REG_SZ, version.as_bytes());
+    set_boot_value(
+        boot,
+        "BootloaderReleaseCode",
+        hive::REG_DWORD,
+        &release_code.to_le_bytes(),
+    );
+    set_boot_value(
+        boot,
+        "BootAbiVersion",
+        hive::REG_DWORD,
+        &abi_version.to_le_bytes(),
+    );
+    set_boot_value(
+        boot,
+        "BootInfoStructSize",
+        hive::REG_DWORD,
+        &struct_size.to_le_bytes(),
+    );
+}
+
+fn set_boot_value(key: u64, name: &str, value_type: u32, data: &[u8]) {
+    if let Ok(existing) = crate::cm::cm_query_value(key, name) {
+        if existing.value_type == value_type && existing.data.as_slice() == data {
+            return;
+        }
+    }
+    let _ = crate::cm::cm_set_value(key, name, value_type, data);
+}
+
 /// Ensure critical boot defaults exist in the SYSTEM hive.
 /// Called at boot to guarantee the system can start even with
 /// an empty or corrupted registry hive (tolerance policy).

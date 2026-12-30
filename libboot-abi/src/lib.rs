@@ -928,12 +928,12 @@ fn section_bytes<'a>(
     elf.get(offset..end)
 }
 
-/// Parse the ELF64 section header table and validate the `.neodos.boot`
-/// section marker required from every kernel image.
+/// Parse the ELF64 section header table and return the `.neodos.boot` marker
+/// without comparing it to this crate's compiled ABI constants.
 ///
-/// Also validates the ELF64 class/data/x86_64 machine before touching the
-/// section table, rejecting wrong-architecture or truncated images.
-pub fn validate_kernel_elf_marker(elf: &[u8]) -> Result<BootAbiMarker, MarkerError> {
+/// Used by updaters that compare the candidate marker against the running
+/// bootloader's ABI (read from runtime state) instead of their own build.
+pub fn read_kernel_elf_marker(elf: &[u8]) -> Result<BootAbiMarker, MarkerError> {
     let header = parse_elf_header(elf)?;
     let shoff = header.sh_offset;
     let shentsize = header.sh_entry_size as usize;
@@ -984,15 +984,24 @@ pub fn validate_kernel_elf_marker(elf: &[u8]) -> Result<BootAbiMarker, MarkerErr
         }
         let mut magic = [0u8; 8];
         magic.copy_from_slice(&marker_bytes[0..8]);
-        let marker = BootAbiMarker {
+        return Ok(BootAbiMarker {
             magic,
             abi_version: read_u32_le(marker_bytes, 8).ok_or(MarkerError::InvalidElf)?,
             struct_size: read_u32_le(marker_bytes, 12).ok_or(MarkerError::InvalidElf)?,
-        };
-        marker.validate()?;
-        return Ok(marker);
+        });
     }
     Err(MarkerError::MissingMarker)
+}
+
+/// Parse the ELF64 section header table and validate the `.neodos.boot`
+/// section marker against this crate's compiled boot ABI.
+///
+/// Also validates the ELF64 class/data/x86_64 machine before touching the
+/// section table, rejecting wrong-architecture or truncated images.
+pub fn validate_kernel_elf_marker(elf: &[u8]) -> Result<BootAbiMarker, MarkerError> {
+    let marker = read_kernel_elf_marker(elf)?;
+    marker.validate()?;
+    Ok(marker)
 }
 
 // ---------------------------------------------------------------------------
@@ -1538,6 +1547,19 @@ mod tests {
         let elf = build_elf_with_section(".neodos.boot", &marker_bytes(KERNEL_BOOT_MARKER));
         assert_eq!(validate_kernel_elf_marker(&elf), Ok(KERNEL_BOOT_MARKER));
         assert_eq!(KERNEL_BOOT_MARKER.validate(), Ok(()));
+    }
+
+    #[test]
+    fn read_marker_returns_fields_without_compat_check() {
+        let mut marker = BootAbiMarker::current();
+        marker.abi_version = BOOT_ABI_VERSION + 7;
+        marker.struct_size = 999;
+        let elf = build_elf_with_section(".neodos.boot", &marker_bytes(marker));
+        assert_eq!(read_kernel_elf_marker(&elf), Ok(marker));
+        assert!(matches!(
+            validate_kernel_elf_marker(&elf),
+            Err(MarkerError::UnsupportedAbiVersion { .. })
+        ));
     }
 
     #[test]

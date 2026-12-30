@@ -443,6 +443,32 @@ fn fs_verify_exact(path: &str, expected: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+const BOOT_REGISTRY_PATH: &str = "\\Registry\\Machine\\Software\\NeoDOS\\Boot";
+
+#[derive(Default)]
+struct RuntimeBoot {
+    version: Option<String>,
+    abi_version: Option<u32>,
+    struct_size: Option<u32>,
+}
+
+fn read_runtime_boot() -> RuntimeBoot {
+    let mut out = RuntimeBoot::default();
+    let Ok(key) = libneodos::registry::RegistryKey::open(BOOT_REGISTRY_PATH) else {
+        return out;
+    };
+    let mut buf = [0u8; 32];
+    let n = key.query_string("BootloaderVersion", &mut buf);
+    if n > 0 {
+        if let Ok(version) = core::str::from_utf8(&buf[..n]) {
+            out.version = Some(version.to_string());
+        }
+    }
+    out.abi_version = key.query_dword("BootAbiVersion");
+    out.struct_size = key.query_dword("BootInfoStructSize");
+    out
+}
+
 fn read_slot_state() -> libboot_abi::slot::SlotState {
     match fs_read_all(SLOT_CFG_PATH, libboot_abi::slot::SLOT_STATE_SIZE) {
         Ok(bytes) => libboot_abi::slot::SlotState::parse(&bytes)
@@ -484,15 +510,33 @@ fn stage_base_package(eng: &mut Engine<'_>) -> Result<(String, u8), Error> {
         .find(|f| f.path == "kernel.elf")
         .ok_or(Error::MissingField)?;
     out_line("Checking kernel boot ABI...");
-    let marker = libboot_abi::validate_kernel_elf_marker(file.data)
+    let marker = libboot_abi::read_kernel_elf_marker(file.data)
         .map_err(|_| Error::Incompatible)?;
-    if libboot_abi::KernelElf::parse(file.data).is_err() {
+    if marker.magic != libboot_abi::KERNEL_BOOT_MARKER_MAGIC
+        || libboot_abi::KernelElf::parse(file.data).is_err()
+    {
+        return Err(Error::Incompatible);
+    }
+    let runtime_boot = read_runtime_boot();
+    let expected_abi = runtime_boot
+        .abi_version
+        .unwrap_or(libboot_abi::BOOT_ABI_VERSION);
+    let expected_struct = runtime_boot
+        .struct_size
+        .unwrap_or(libboot_abi::BOOTINFO_STRUCT_SIZE);
+    if marker.abi_version != expected_abi || marker.struct_size != expected_struct {
         return Err(Error::Incompatible);
     }
     out_line(&format!(
         "Boot ABI v{} (struct {} bytes) compatible.",
         marker.abi_version, marker.struct_size
     ));
+    if let Some(version) = runtime_boot.version.as_deref() {
+        out_line(&format!(
+            "Running bootloader {} (boot ABI v{}) verified.",
+            version, expected_abi
+        ));
+    }
     let state = read_slot_state();
     let target_slot = 1 - state.active.min(1);
     let rel = libboot_abi::slot::SlotState::path_for(target_slot);
@@ -571,6 +615,15 @@ fn cmd_status(eng: &mut Engine<'_>) -> ! {
     let status = UpdateStatus::load(&*eng.store).unwrap_or_default();
     out_line("NeoDOS Update status");
     out_line(&format!("  OS version:        {}", os_version()));
+    let boot = read_runtime_boot();
+    match (boot.version.as_deref(), boot.abi_version, boot.struct_size) {
+        (Some(version), Some(abi), Some(size)) => out_line(&format!(
+            "  Bootloader:        {} (boot ABI v{}, struct {} bytes)",
+            version, abi, size
+        )),
+        (Some(version), _, _) => out_line(&format!("  Bootloader:        {}", version)),
+        _ => out_line("  Bootloader:        unknown"),
+    }
     out_line(&format!("  Last check:        {}", format_utc(status.last_check)));
     out_line(&format!("  Result:            {}", result_text(status.result)));
     out_line(&format!("  Available updates: {}", status.available));
@@ -666,7 +719,13 @@ pub extern "C" fn _start() -> ! {
     } else if eq_sw(first, b"/HISTORY") {
         cmd_history(&mut eng, &tokens);
     } else if eq_sw(first, b"/VERSION") {
-        out_line(&format!("neoupdate {} (NeoDOS {})", env!("CARGO_PKG_VERSION"), version));
+        let boot = read_runtime_boot();
+        out_line(&format!(
+            "neoupdate {} (NeoDOS {}, bootloader {})",
+            env!("CARGO_PKG_VERSION"),
+            version,
+            boot.version.as_deref().unwrap_or("unknown")
+        ));
         syscall::sys_exit(0);
     } else {
         usage();
