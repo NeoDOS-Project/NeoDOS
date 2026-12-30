@@ -646,14 +646,17 @@ impl<T: Transport> TlsStream<T> {
                                 }
                                 update_traffic_secret(&mut self.read_secret, &mut self.read_keys)?;
                                 if body[0] == 1 {
-                                    update_traffic_secret(
-                                        &mut self.write_secret,
-                                        &mut self.write_keys,
-                                    )?;
+                                    // RFC 8446 §4.6.3: the KeyUpdate response is
+                                    // protected with the current write keys; only
+                                    // subsequent records use the next generation.
                                     let msg = handshake_message(HS_KEY_UPDATE, &[0]);
                                     let mut out = Vec::new();
                                     self.write_keys.seal(CT_HANDSHAKE, &msg, &mut out)?;
                                     self.transport.write_all(&out)?;
+                                    update_traffic_secret(
+                                        &mut self.write_secret,
+                                        &mut self.write_keys,
+                                    )?;
                                 }
                             }
                             // Resumption is not implemented.
@@ -1016,6 +1019,54 @@ mod tests {
         let mut buf = [0u8; 32];
         assert_eq!(stream.read(&mut buf), Ok(13));
         assert_eq!(&buf[..13], b"after upgrade");
+    }
+
+    #[test]
+    fn key_update_response_uses_current_write_keys_then_rotates() {
+        let read_secret = [5u8; 32];
+        let write_secret = [7u8; 32];
+        let (read_key, read_iv) = traffic_keys(&read_secret);
+        let (write_key, write_iv) = traffic_keys(&write_secret);
+        let mut server_write = Keys::new(read_key, read_iv);
+        let mut bytes = Vec::new();
+        let update = handshake_message(HS_KEY_UPDATE, &[1]);
+        server_write.seal(CT_HANDSHAKE, &update, &mut bytes).unwrap();
+        let mut next_read = [0u8; 32];
+        hkdf_expand_label(&read_secret, b"traffic upd", &[], &mut next_read).unwrap();
+        let (next_read_key, next_read_iv) = traffic_keys(&next_read);
+        Keys::new(next_read_key, next_read_iv)
+            .seal(CT_APPLICATION_DATA, b"x", &mut bytes)
+            .unwrap();
+
+        let mut stream = TlsStream {
+            transport: ReadTransport { input: bytes, pos: 0, out: Vec::new() },
+            read_keys: Keys::new(read_key, read_iv),
+            write_keys: Keys::new(write_key, write_iv),
+            read_secret,
+            write_secret,
+            read_buf: Vec::new(),
+            closed: false,
+        };
+        let mut buf = [0u8; 32];
+        assert_eq!(stream.read(&mut buf), Ok(1));
+        assert_eq!(&buf[..1], b"x");
+        let response = stream.transport.out.clone();
+        assert!(!response.is_empty());
+        let header: [u8; 5] = response[..5].try_into().unwrap();
+        let mut server_read = Keys::new(write_key, write_iv);
+        let (ct, plain) = server_read.open(&header, &response[5..]).unwrap();
+        assert_eq!(ct, CT_HANDSHAKE);
+        assert_eq!(plain, handshake_message(HS_KEY_UPDATE, &[0]));
+        // Subsequent client records use the rotated generation.
+        stream.write_all(b"next").unwrap();
+        let rotated = &stream.transport.out[response.len()..];
+        let mut next = [0u8; 32];
+        hkdf_expand_label(&write_secret, b"traffic upd", &[], &mut next).unwrap();
+        let (next_key, next_iv) = traffic_keys(&next);
+        let header: [u8; 5] = rotated[..5].try_into().unwrap();
+        let (ct, plain) = Keys::new(next_key, next_iv).open(&header, &rotated[5..]).unwrap();
+        assert_eq!(ct, CT_APPLICATION_DATA);
+        assert_eq!(plain, b"next");
     }
 
     #[test]
