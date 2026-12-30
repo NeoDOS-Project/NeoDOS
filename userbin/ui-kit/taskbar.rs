@@ -24,13 +24,9 @@ pub fn draw(c: &mut Canvas, task: Option<(&[u8], u8, bool)>) {
     c.hline(0, ty, w, 0xFFFFFF);
     c.hline(0, ty + 1, w, 0xDFDFDF);
 
-    // Start button with four-colour flag.
+    // Start button (plain text, no trademarked logo).
     bevel_raised(c, 2, ty + 3, 74, 23);
-    c.fill(8, ty + 8, 5, 5, 0xFF0000);
-    c.fill(14, ty + 8, 5, 5, 0x00A000);
-    c.fill(8, ty + 14, 5, 5, 0x0000C0);
-    c.fill(14, ty + 14, 5, 5, 0xE0C000);
-    c.draw_text(24, ty + 6, b"Start", 0x000000, 1, false);
+    c.draw_text(17, ty + 6, b"Start", 0x000000, 1, false);
 
     c.vline(80, ty + 4, 20, 0x808080);
     c.vline(81, ty + 4, 20, 0xFFFFFF);
