@@ -277,6 +277,7 @@ pub fn register_tests() {
 
     // Repeat delay/rate bounds are enforced by the manager.
     test_case!("kbd_repeat_bounds", {
+        let saved = config::kbd_load_config();
         let mut kbd = NeoKbd::new();
         test_true!(kbd.set_repeat_delay(99).is_err());
         test_true!(kbd.set_repeat_delay(100).is_ok());
@@ -288,6 +289,8 @@ pub fn register_tests() {
         test_true!(kbd.set_repeat_rate(61).is_err());
         test_eq!(kbd.config.repeat_delay, 2000);
         test_eq!(kbd.config.repeat_rate, 60);
+        // Setters persist; restore the boot values for later tests.
+        test_true!(config::kbd_save_config(&saved).is_ok());
     });
 
     // LED state is masked to the three defined bits.

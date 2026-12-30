@@ -432,7 +432,7 @@ fn test_irp_free_stale_id_does_not_free_reused_slot() -> Result<(), &'static str
     irp_free(id1);
     let mut ids = alloc::vec::Vec::new();
     let mut reused = None;
-    for _ in 0..(IRP_POOL_SIZE - 1) {
+    for _ in 0..IRP_POOL_SIZE {
         let id = irp_alloc(IrpOp::Read, 0, 1, core::ptr::null_mut(), 512, None, core::ptr::null_mut())
             .ok_or("reuse alloc failed")?;
         if id as usize % IRP_POOL_SIZE == id1 as usize % IRP_POOL_SIZE {
