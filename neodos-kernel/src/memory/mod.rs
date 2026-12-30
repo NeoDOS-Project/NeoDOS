@@ -67,14 +67,28 @@ pub fn is_ram_range(start: u64, size: u64) -> bool {
         None => return false,
     };
     let count = RAM_REGION_COUNT.load(Ordering::Acquire).min(MAX_RAM_REGIONS);
-    for i in 0..count {
-        let lo = RAM_REGION_START[i].load(Ordering::Relaxed);
-        let hi = RAM_REGION_END[i].load(Ordering::Acquire);
-        if start >= lo && end <= hi {
+    // Firmware maps often describe one contiguous RAM span as several
+    // adjacent descriptors (loader data, boot services, conventional...).
+    // Walk coverage across all recorded ranges instead of requiring one
+    // single descriptor to cover the whole request.
+    let mut covered = start;
+    loop {
+        if covered >= end {
             return true;
         }
+        let mut next = covered;
+        for i in 0..count {
+            let lo = RAM_REGION_START[i].load(Ordering::Relaxed);
+            let hi = RAM_REGION_END[i].load(Ordering::Acquire);
+            if lo <= covered && hi > next {
+                next = hi;
+            }
+        }
+        if next == covered {
+            return false;
+        }
+        covered = next;
     }
-    false
 }
 
 /// Highest physical end of any firmware-reported RAM range. Used by the
@@ -236,7 +250,7 @@ unsafe fn reserve_firmware_paging_frames() {
 const USER_WINDOW: (u64, u64) = (0x0040_0000, 0x0240_0000);
 
 /// Per-process heap virtual range (mirror of
-/// `arch::x64::paging::PROCESS_HEAP_BASE` + 16 slots of 8 MiB).
+/// `arch::x64::paging::PROCESS_HEAP_BASE` + 16 slots of 12 MiB).
 ///
 /// `init_heap_demand_paging` splits these 2 MiB pages and marks the leaves
 /// USER_ACCESSIBLE, while `heap_alloc_page` maps arbitrary frames at those

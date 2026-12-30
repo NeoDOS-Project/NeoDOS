@@ -5,11 +5,13 @@ use crate::scheduler::types::{KERNEL_STACK_SIZE, STACK_CANARY};
 
 pub(crate) use crate::scheduler::types::IDLE_STACK_SIZE;
 
-/// Fixed BSP bootstrap stack top set by `_start` (`mov esp, 0x1FFFF000`).
+/// Fixed BSP bootstrap stack top set by `_start` (`mov esp, 0x1FFF0000`).
+/// Placed below the top 64 KiB of 512 MiB RAM that firmware commonly reports
+/// as reserved, so the whole registered stack window lies in recorded RAM.
 /// The boot stack grows down from here; memory init reserves at least 128 KiB
 /// below the current RSP, so this exact registered window is disjoint from
 /// buddy-managed frames and covers the whole boot/test call depth.
-pub const BOOT_STACK_TOP: u64 = 0x1FFF_F000;
+pub const BOOT_STACK_TOP: u64 = 0x1FFF_0000;
 pub const BOOT_STACK_REGION_SIZE: usize = 128 * 1024;
 
 // ── Lock-free live kernel-stack registry ────────────────────────────────

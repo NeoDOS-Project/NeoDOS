@@ -209,9 +209,9 @@ impl<'a> Nxp<'a> {
             if meta.payload_sha256.is_none() {
                 return Err(Error::MissingHash);
             }
-            let mut concat: Vec<u8> = Vec::new();
-            // Keep memory bounded: hash streaming-like by concatenating only
-            // through a single reusable buffer when data is contiguous.
+            // Hash incrementally so multi-MB packages do not double peak heap.
+            let mut payload_hasher = libcrypto::Sha256::new();
+            let mut total_len = 0usize;
             for file in self.files() {
                 if crc32(file.data) != file.crc32 {
                     return Err(Error::BadCrc);
@@ -222,12 +222,13 @@ impl<'a> Nxp<'a> {
                 if &sha256(file.data) != expected {
                     return Err(Error::BadHash);
                 }
-                concat.extend_from_slice(file.data);
-                if concat.len() > MAX_TOTAL_SIZE {
+                total_len = total_len.saturating_add(file.data.len());
+                if total_len > MAX_TOTAL_SIZE {
                     return Err(Error::TooLarge);
                 }
+                payload_hasher.update(file.data);
             }
-            if Some(sha256(&concat)) != meta.payload_sha256 {
+            if Some(payload_hasher.finalize()) != meta.payload_sha256 {
                 return Err(Error::PayloadHashMismatch);
             }
         } else {

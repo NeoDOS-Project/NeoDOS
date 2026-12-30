@@ -927,12 +927,13 @@ static SLOT_OWNER: [core::sync::atomic::AtomicU32; USER_SLOT_COUNT as usize] =
 static SLOT_ALLOCATED: [core::sync::atomic::AtomicBool; USER_SLOT_COUNT as usize] =
     [const { core::sync::atomic::AtomicBool::new(false) }; USER_SLOT_COUNT as usize];
 
-/// Per-process heap region: each Ring 3 process gets an 8 MB heap.
-/// 8 MB accommodates package manager self-updates (~1 MB `.nxp` plus its
-/// transaction staging copy). Region starts at 256 MB to stay clear of the
-/// kernel heap and image.
+/// Per-process heap region: each Ring 3 process gets a 12 MB heap.
+/// 12 MB accommodates package downloads plus the base-kernel package buffer
+/// (the stripped kernel `.nxp` is ~5.5 MB and the custom allocator rounds
+/// large blocks to 8 MB). Region starts at 256 MB to stay clear of the kernel
+/// heap and image.
 pub const PROCESS_HEAP_BASE: u64 = 0x1000_0000;   // 256 MB
-pub const PROCESS_HEAP_SIZE: u64 = 0x80_0000;     // 8 MB per process
+pub const PROCESS_HEAP_SIZE: u64 = 0xC0_0000;     // 12 MB per process
 pub const MAX_HEAP_SLOTS: usize = 16;
 
 static HEAP_SLOT_USED: [core::sync::atomic::AtomicBool; MAX_HEAP_SLOTS] =
@@ -1191,7 +1192,7 @@ pub fn register_slot_tests() {
         crate::test_true!(fb_mapping_plan(0x1_0000_0000, 0x20_0000).is_some());
         crate::test_true!(fb_mapping_plan(0x10_0000_0000, 0x20_0000).is_some());
         crate::test_true!(!kernel_identity_range_mapped(USER_BASE, 0x1000));
-        crate::test_true!(kernel_identity_range_mapped(0x1800_0000, 0x1000));
+        crate::test_true!(kernel_identity_range_mapped(0x1C00_0000, 0x1000));
         // An identity-mapped address outside firmware RAM (MMIO/hole) is
         // rejected by the authoritative RAM map; 1 TiB is beyond the 68 GiB
         // direct-map window even on machines with high RAM.
@@ -2655,7 +2656,7 @@ pub const PAGE_4K: u64 = 4096;
 // mmap region (file-backed + anonymous lazy mapping)
 // ─────────────────────────────────────────────────────────
 // Region: 0x2000_0000 .. 0x2200_0000 (32 MB)
-// Above heap (0x1000_0000..0x1800_0000), within identity-mapped 4 GiB.
+// Above heap (0x1000_0000..0x1C00_0000), within identity-mapped 4 GiB.
 
 pub const MMAP_BASE: u64 = 0x2000_0000;
 pub const MMAP_TOTAL_SIZE: u64 = 0x200_0000; // 32 MB
@@ -3172,15 +3173,18 @@ pub fn is_heap_virtual_addr(virt: u64) -> bool {
 }
 
 /// Initialize the heap region for on-demand 4 KB paging:
-/// split all 2 MB huge pages covering the heap slots.
+/// split every 2 MB huge page covering the heap slots (a 12 MiB slot spans
+/// six huge pages, not just its first page).
 pub fn init_heap_demand_paging() {
-    for i in 0..MAX_HEAP_SLOTS {
-        let virt = PROCESS_HEAP_BASE + i as u64 * PROCESS_HEAP_SIZE;
+    let total = MAX_HEAP_SLOTS as u64 * PROCESS_HEAP_SIZE;
+    let pages = (total + HUGE_PAGE_SIZE - 1) / HUGE_PAGE_SIZE;
+    for i in 0..pages {
+        let virt = PROCESS_HEAP_BASE + i * HUGE_PAGE_SIZE;
         if split_2mb_page(virt).is_err() {
-            kerror!(crate::log::LogSubsys::Memory, "Split heap slot {} @ 0x{:x} FAILED", i, virt);
+            kerror!(crate::log::LogSubsys::Memory, "Split heap huge page {} @ 0x{:x} FAILED", i, virt);
         }
     }
-    kdebug!(crate::log::LogSubsys::Memory, "Heap {} slots split for 4 KB demand paging", MAX_HEAP_SLOTS);
+    kdebug!(crate::log::LogSubsys::Memory, "Heap {} huge pages split for 4 KB demand paging ({} slots)", pages, MAX_HEAP_SLOTS);
 }
 
 /// Allocate a physical 4 KB page and map it as USER_ACCESSIBLE at `virt`.

@@ -21,6 +21,8 @@
 
 #![no_std]
 
+pub mod slot;
+
 #[cfg(test)]
 extern crate std;
 

@@ -277,7 +277,7 @@ heredaría.
 
 ### 7.5 Contrato de arranque implícito
 
-`arch/x64/entry.rs` fija `esp = 0x1FFFF000` y salta a `rust_start` sin pasar
+`arch/x64/entry.rs` fija `esp = 0x1FFF0000` y salta a `rust_start` sin pasar
 argumentos; `BootInfo` llega en `rdi` por convención. En aarch64 hay que
 hacerlo explícito: `BootInfo` en `x0`, pila desde un símbolo del linker y
 estado de entrada documentado.

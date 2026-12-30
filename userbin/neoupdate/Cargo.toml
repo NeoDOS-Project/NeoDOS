@@ -1,6 +1,6 @@
 [package]
 name = "neoupdate"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 
 [[bin]]
@@ -11,6 +11,7 @@ path = "src/main.rs"
 libneodos = { path = "../../libneodos" }
 libneopkg = { path = "../../libneopkg", features = ["guest"] }
 libneoutil = { path = "../../libneoutil" }
+libboot-abi = { path = "../../libboot-abi" }
 libntargs = { path = "../../libntargs" }
 libntp = { path = "../../libntp" }
 

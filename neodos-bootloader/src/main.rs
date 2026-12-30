@@ -15,8 +15,8 @@ use uefi::boot::{MemoryType, AllocateType, ScopedProtocol};
 use uefi::mem::memory_map::MemoryMap;
 
 use libboot_abi::{
-    BootConfig, BootHeader, BootInfo, FramebufferInfo, BOOT_ABI_VERSION, BOOT_CFG_MAX_SIZE,
-    BOOTINFO_STRUCT_SIZE, FB_FLAG_SPLASH_ACTIVE, NO_GOP_FALLBACK,
+    BootConfig, BootHeader, BootInfo, FramebufferInfo, BOOT_CFG_MAX_SIZE,
+    FB_FLAG_SPLASH_ACTIVE, NO_GOP_FALLBACK,
 };
 
 /// Project release code (`0x00MMmmPP`), informational only (mirrors
@@ -45,15 +45,21 @@ fn efi_main() -> Status {
         }
     };
 
-    // 2. Load kernel ELF
-    log::info!("[+] Loading kernel ELF...");
-    let kernel_data = match load_esp_file(uefi::cstr16!("EFI\\NeoDOS\\kernel.elf")) {
-        Ok(data) => data,
+    // 2. Select the A/B kernel slot (automatic fallback on invalid/missing
+    // kernel or exhausted boot attempts).
+    log::info!("[+] Selecting kernel boot slot...");
+    let (kernel_data, boot_slot) = match select_kernel_slot() {
+        Ok(selected) => selected,
         Err(e) => {
-            log::error!("[!] Failed to load kernel ELF: {}", e);
+            log::error!("[!] Failed to load a valid kernel ELF: {}", e);
             return e.status();
         }
     };
+    log::info!(
+        "[✓] Kernel slot {} selected (tries left {})",
+        if boot_slot.active == libboot_abi::slot::SLOT_A { "A" } else { "B" },
+        boot_slot.tries
+    );
     if kernel_data.len() >= 4 {
         log::info!(
             "[+] Kernel ELF loaded: {} bytes, magic={:02X}{:02X}{:02X}{:02X}",
@@ -62,23 +68,6 @@ fn efi_main() -> Status {
         );
     } else {
         log::warn!("[!] Kernel ELF too short: {} bytes", kernel_data.len());
-    }
-
-    // 2.5 Validate the kernel's required boot ABI marker BEFORE loading or
-    // jumping. Rejects an old/incompatible kernel safely.
-    match libboot_abi::validate_kernel_elf_marker(&kernel_data) {
-        Ok(marker) => log::info!(
-            "[✓] Kernel boot ABI v{} (struct {} bytes)",
-            marker.abi_version, marker.struct_size
-        ),
-        Err(e) => {
-            log::error!("[!] Kernel boot ABI marker rejected: {:?}", e);
-            log::error!(
-                "[!] Bootloader expects boot ABI v{} (struct_size {}); refusing to jump",
-                BOOT_ABI_VERSION, BOOTINFO_STRUCT_SIZE
-            );
-            return Status::ABORTED;
-        }
     }
 
     // 3. Parse and Load ELF segments
@@ -254,6 +243,161 @@ fn extract_fb_from_gop(gop: &mut GraphicsOutput) -> Option<FramebufferInfo> {
         return None;
     }
     Some(validated.framebuffer_info(base_address, capacity))
+}
+
+/// Read the optional A/B slot state (`EFI\NeoDOS\slot.cfg`); defaults to
+/// slot A with a full attempt budget when absent or malformed.
+fn load_boot_state() -> libboot_abi::slot::SlotState {
+    use libboot_abi::slot::{SlotState, SLOT_STATE_SIZE};
+    match load_esp_file_limited(
+        uefi::cstr16!("EFI\\NeoDOS\\slot.cfg"),
+        Some(SLOT_STATE_SIZE),
+    ) {
+        Ok(bytes) => match SlotState::parse(&bytes) {
+            Some(state) => state,
+            None => {
+                log::warn!("[!] slot.cfg malformed; defaulting to slot A");
+                SlotState::default()
+            }
+        },
+        Err(e) => {
+            log::warn!("[!] slot.cfg unavailable ({}); defaulting to slot A", e);
+            SlotState::default()
+        }
+    }
+}
+
+/// Persist the fixed-size 64-byte slot state back to the ESP.
+fn save_boot_state(state: &libboot_abi::slot::SlotState) -> bool {
+    let image_handle = uefi::boot::image_handle();
+    let loaded_image = match uefi::boot::open_protocol_exclusive::<LoadedImage>(image_handle) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("[!] slot.cfg save: LoadedImage unavailable ({:?})", e.status());
+            return false;
+        }
+    };
+    let Some(device_handle) = loaded_image.device() else {
+        log::warn!("[!] slot.cfg save: no device handle");
+        return false;
+    };
+    drop(loaded_image);
+    let mut fs = match uefi::boot::open_protocol_exclusive::<SimpleFileSystem>(device_handle) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("[!] slot.cfg save: SimpleFileSystem unavailable ({:?})", e.status());
+            return false;
+        }
+    };
+    let mut root = match fs.open_volume() {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("[!] slot.cfg save: open_volume failed ({:?})", e.status());
+            return false;
+        }
+    };
+    let opened = match root.open(
+        uefi::cstr16!("EFI\\NeoDOS\\slot.cfg"),
+        FileMode::ReadWrite,
+        FileAttribute::empty(),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("[!] slot.cfg save: open failed ({:?})", e.status());
+            return false;
+        }
+    };
+    let mut file = match opened.into_type() {
+        Ok(FileType::Regular(file)) => file,
+        _ => {
+            log::warn!("[!] slot.cfg save: not a regular file");
+            return false;
+        }
+    };
+    let encoded = state.encode();
+    if let Err(e) = file.set_position(0) {
+        log::warn!("[!] slot.cfg save: seek failed ({:?})", e.status());
+        return false;
+    }
+    if let Err(e) = file.write(&encoded) {
+        log::warn!("[!] slot.cfg save: write failed ({:?})", e.status());
+        return false;
+    }
+    if let Err(e) = file.flush() {
+        log::warn!("[!] slot.cfg save: flush failed ({:?})", e.status());
+        return false;
+    }
+    true
+}
+
+/// Load a slot candidate and validate the kernel boot ABI marker plus ELF
+/// structure without allocating/loading segments yet.
+fn load_valid_kernel(
+    slot: u8,
+) -> Result<alloc::vec::Vec<u8>, FileLoadError> {
+    use libboot_abi::slot::SLOT_A;
+    let path = if slot == SLOT_A {
+        uefi::cstr16!("EFI\\NeoDOS\\kernel.elf")
+    } else {
+        uefi::cstr16!("EFI\\NeoDOS\\kernelb.elf")
+    };
+    let data = load_esp_file(path)?;
+    match libboot_abi::validate_kernel_elf_marker(&data) {
+        Ok(marker) => log::info!(
+            "[✓] Slot {} kernel boot ABI v{} (struct {} bytes)",
+            if slot == SLOT_A { "A" } else { "B" },
+            marker.abi_version,
+            marker.struct_size
+        ),
+        Err(e) => {
+            log::error!("[!] Slot {} kernel boot ABI marker rejected: {:?}", if slot == SLOT_A { "A" } else { "B" }, e);
+            return Err(FileLoadError::NotRegular);
+        }
+    }
+    if let Err(e) = libboot_abi::KernelElf::parse(&data) {
+        log::error!("[!] Slot {} kernel ELF invalid: {:?}", if slot == SLOT_A { "A" } else { "B" }, e);
+        return Err(FileLoadError::NotRegular);
+    }
+    Ok(data)
+}
+
+/// Choose a valid kernel slot, consuming one boot attempt and persisting the
+/// state. Falls back to the other slot on any validation/read error.
+fn select_kernel_slot() -> Result<(alloc::vec::Vec<u8>, libboot_abi::slot::SlotState), FileLoadError> {
+    use libboot_abi::slot::SLOT_A;
+    let state = load_boot_state();
+    let (attempt, switched) = state.next_boot();
+    if switched {
+        log::warn!(
+            "[!] Slot {} exhausted its boot attempts; switching to slot {}",
+            if state.active == SLOT_A { "A" } else { "B" },
+            if attempt.active == SLOT_A { "A" } else { "B" }
+        );
+    }
+    if let Ok(data) = load_valid_kernel(attempt.active) {
+        let _ = save_boot_state(&attempt);
+        return Ok((data, attempt));
+    }
+    log::warn!(
+        "[!] Kernel slot {} is invalid or missing; falling back to slot {}",
+        if attempt.active == SLOT_A { "A" } else { "B" },
+        if attempt.active == SLOT_A { "B" } else { "A" }
+    );
+    let fallback = attempt.fallback();
+    match load_valid_kernel(fallback.active) {
+        Ok(data) => {
+            let _ = save_boot_state(&fallback);
+            log::info!(
+                "[✓] Bootloader recovery: using fallback slot {} (state persisted)",
+                if fallback.active == SLOT_A { "A" } else { "B" }
+            );
+            Ok((data, fallback))
+        }
+        Err(e) => {
+            log::error!("[!] Fallback kernel slot is also invalid: {}", e);
+            Err(e)
+        }
+    }
 }
 
 /// Load the optional ESP boot configuration (`\EFI\NeoDOS\boot.cfg`).

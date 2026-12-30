@@ -33,7 +33,7 @@ introducing leaks/corruption.
 | `kernel_heap` | 0x2400000 | 16 MB | Kernel linked-list heap |
 | `kernel_image` | 0x4000000 | ~1.2 MB | Kernel `.text/.rodata/.data/.bss` |
 | `crash_dump` | 0xF000000 | 16 MB | Panic-time crash dump |
-| `user_heap` | 0x10000000 | 32 MB | Per-process heap (16 × 2 MB) |
+| `user_heap` | 0x10000000 | 192 MB | Per-process heap (16 × 12 MB) |
 | `nxl_region` | 0x1E000000 | 2 MB | NXL user libraries |
 | `mmap_region` | 0x20000000 | 32 MB | Anonymous + file-backed mmap |
 | `driver_iso` | 0x30000000 | 16 MB | Isolated NEM driver slots |
@@ -48,7 +48,7 @@ detected physical memory.
    - **Physical init / regions**: `src/memory/mod.rs`, `src/memory/layout.rs`.
    - **Slab**: `src/memory/slab.rs` (9 size classes, per-CPU hot cache).
    - **Page tables / demand paging**: `src/arch/x64/paging.rs`.
-   - **Heap**: user heap at `0x10000000..0x18000000` (8 MB per process).
+   - **Heap**: user heap at `0x10000000..0x1C000000` (12 MB per process).
    - **Mmap**: `0x20000000..0x22000000`.
 
 2. **Read `docs/memory/memory.md`** — buddy invariants, slab hot-cache policy,

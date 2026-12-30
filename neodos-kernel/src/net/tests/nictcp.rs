@@ -967,6 +967,93 @@ pub fn register() {
         tcp_free_connection(tcp_id);
     });
 
+    test_case!("net_tcp_window_update_after_incremental_drain", {
+        // #721 follow-up: after advertising 2048 the peer can send another
+        // 2048, then the window must reopen again as the app drains further;
+        // requiring last_adv_window < MSS used to stall large transfers.
+        let tcp_id = tcp_alloc_connection().unwrap();
+        {
+            let mut tbl = super::super::tcp::TCP.lock();
+            let c = tbl.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::Established;
+            c.local = SocketAddrV4::new(Ipv4Addr::localhost(), 40223);
+            c.remote = SocketAddrV4::new(Ipv4Addr::localhost(), 50223);
+            c.recv_seq = 2000;
+            c.send_base = 20;
+            c.send_seq = 20;
+        }
+        let loop_ip = Ipv4Addr::localhost();
+        let seg = vec![0x33u8; 1024];
+        let mut seq = 2000u32;
+        let mut filled = 0usize;
+        while filled < TCP_RECV_BUF {
+            test_true!(super::super::tcp::tcp_handle_data(
+                tcp_id, seq, &seg, loop_ip, loop_ip, 50223, 40223
+            ));
+            seq += 1024;
+            filled += 1024;
+        }
+        let mut buf = [0u8; 2048];
+        test_eq!(tcp_recv(tcp_id, &mut buf), Ok(2048));
+        tcp_tick();
+        let conn = super::super::tcp::tcp_get_connection(tcp_id).unwrap();
+        test_eq!(conn.last_adv_window as usize, 2048);
+        drop(conn);
+        test_eq!(tcp_recv(tcp_id, &mut buf), Ok(2048));
+        test_true!(
+            super::super::tcp::tcp_get_connection(tcp_id)
+                .unwrap()
+                .ack_pending
+        );
+        tcp_tick();
+        let conn = super::super::tcp::tcp_get_connection(tcp_id).unwrap();
+        test_eq!(conn.last_adv_window as usize, 4096);
+        drop(conn);
+        tcp_free_connection(tcp_id);
+    });
+
+    test_case!("net_tcp_stale_ack_commit_keeps_window_update_pending", {
+        // A data ACK computed before the app drained may be transmitted after
+        // `tcp_recv` queued a window update. Committing that older window must
+        // not clear the pending update, or the peer stalls on the old window.
+        let tcp_id = tcp_alloc_connection().unwrap();
+        {
+            let mut tbl = super::super::tcp::TCP.lock();
+            let c = tbl.get_connection_mut(tcp_id).unwrap();
+            c.state = TcpState::Established;
+            c.local = SocketAddrV4::new(Ipv4Addr::localhost(), 40225);
+            c.remote = SocketAddrV4::new(Ipv4Addr::localhost(), 50225);
+            c.recv_seq = 3000;
+            c.send_base = 30;
+            c.send_seq = 30;
+        }
+        let loop_ip = Ipv4Addr::localhost();
+        let seg = vec![0x44u8; 1024];
+        let mut seq = 3000u32;
+        let mut filled = 0usize;
+        while filled < TCP_RECV_BUF {
+            test_true!(super::super::tcp::tcp_handle_data(
+                tcp_id, seq, &seg, loop_ip, loop_ip, 50225, 40225
+            ));
+            seq += 1024;
+            filled += 1024;
+        }
+        let mut buf = [0u8; 2048];
+        test_eq!(tcp_recv(tcp_id, &mut buf), Ok(2048));
+        super::super::tcp::commit_adv_window(tcp_id, 0);
+        test_true!(
+            super::super::tcp::tcp_get_connection(tcp_id)
+                .unwrap()
+                .ack_pending
+        );
+        tcp_tick();
+        let conn = super::super::tcp::tcp_get_connection(tcp_id).unwrap();
+        test_eq!(conn.last_adv_window as usize, 2048);
+        test_true!(!conn.ack_pending);
+        drop(conn);
+        tcp_free_connection(tcp_id);
+    });
+
     test_case!("net_tcp_out_of_order_fin_keeps_read_side", {
         // #721: a FIN beyond the next expected byte is a gap, not EOF. Closing
         // on it discarded the retransmitted tail of the body.

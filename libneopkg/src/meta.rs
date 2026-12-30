@@ -20,6 +20,7 @@ pub enum PackageKind {
     Library,
     Data,
     TrustBundle,
+    Base,
 }
 
 impl PackageKind {
@@ -30,6 +31,7 @@ impl PackageKind {
             PackageKind::Library => "lib",
             PackageKind::Data => "data",
             PackageKind::TrustBundle => "trust.bundle",
+            PackageKind::Base => "base",
         }
     }
 
@@ -40,6 +42,7 @@ impl PackageKind {
             "lib" => Some(PackageKind::Library),
             "data" => Some(PackageKind::Data),
             "trust.bundle" => Some(PackageKind::TrustBundle),
+            "base" => Some(PackageKind::Base),
             _ => None,
         }
     }

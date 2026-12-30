@@ -24,7 +24,20 @@ impl BodySink for BoundedSink {
         self.buf.extend_from_slice(chunk);
         Ok(())
     }
-    fn start(&mut self, _head: &ResponseHead) {}
+    fn start(&mut self, head: &ResponseHead) {
+        // Reserve the exact Content-Length up front when known: growing a
+        // multi-MB package buffer by doubling would double the peak heap use
+        // (old + new block alive during reallocation).
+        if let Some(len) = head
+            .headers
+            .get("Content-Length")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            if len <= self.max {
+                self.buf.reserve_exact(len);
+            }
+        }
+    }
 }
 
 fn file_path(url: &str) -> String {

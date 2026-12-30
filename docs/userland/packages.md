@@ -134,6 +134,7 @@ pin a specific Ed25519 public key.
 | `locale` | `C:\NeoDOS\System\Globalization\` |
 | `lib` | `C:\NeoDOS\Libraries\` (versioned NXL packages: `nxl-fs 8.0.0`, `nxl-console 3.0.0`, `nxl-i18n 1.0.0`, `nxl-net 1.0.0`, `nxl-math 4.0.0`; `neocfg` and the other apps declare matching `deps`) |
 | `data` | `C:\ProgramData\<short name>\` (`org.neodos/tzdata` installs to `C:\ProgramData\tzdata\Zoneinfo\` and overrides the image's timezone database) |
+| `base` | Kernel A/B slot via `neoupdate /BASE` only (`neoget /INSTALL` rejects it with `unsupported`) |
 | `trust.bundle` | signed trust-bundle payload (see #914; guest apply is planned) |
 
 ---
@@ -152,14 +153,16 @@ duplicate package resolution, signature checks or transactions. It exposes
 NT-style switches:
 
 ```text
-neoupdate /CHECK       Sync repositories and list available updates
-neoupdate /INSTALL     Sync and upgrade all installed packages
-neoupdate /ROLLBACK    Restore the previous upgrade transaction
-neoupdate /STATUS      Show the persisted update status (no network)
-neoupdate /RECOVER     Roll back interrupted transactions
-neoupdate /HISTORY     Show transaction history [/LIMIT:<n>]
-neoupdate /VERSION     Show app and NeoDOS versions
-neoupdate /?           Help
+neoupdate /CHECK           Sync repositories and list available updates
+neoupdate /INSTALL         Sync and upgrade all installed packages
+neoupdate /BASE            Stage the signed kernel base into the inactive A/B slot
+neoupdate /BASE /ROLLBACK  Switch back to the other A/B kernel slot
+neoupdate /ROLLBACK        Restore the previous package upgrade transaction
+neoupdate /STATUS          Show the persisted update status (no network)
+neoupdate /RECOVER         Roll back interrupted transactions
+neoupdate /HISTORY         Show transaction history [/LIMIT:<n>]
+neoupdate /VERSION         Show app and NeoDOS versions
+neoupdate /?               Help
 ```
 
 `/CHECK` and `/INSTALL` require Administrator, synchronize every enabled
@@ -169,10 +172,36 @@ files and package records in `C:\System\Recovery\` for `neoupdate /ROLLBACK`;
 only the most recent upgrade snapshot is retained. Updated NXL libraries need
 a restart to take effect, which sets `UpdateRebootRequired`.
 
+### Kernel A/B slots and recovery
+
+The image builds two preallocated 16 MiB kernel slots on the ESP:
+`EFI\NeoDOS\kernel.elf` (slot A) and `EFI\NeoDOS\kernelb.elf` (slot B),
+plus the fixed 64-byte `EFI\NeoDOS\slot.cfg` state
+(`ACTIVE=A|B`, `TRIES=0..3`). The build strips DWARF from `kernel.elf`
+(~5.5 MiB) while keeping `.neodos.boot`; the target ELF keeps symbols.
+
+`/BASE` downloads and verifies `org.neodos/base` (an NXP package with
+`kind = "base"`, populated from the stripped `kernel.elf`), checks the
+candidate's `.neodos.boot` marker and ELF structure against the running
+`BOOT_ABI_VERSION`/`BOOTINFO_STRUCT_SIZE` before touching the ESP, overwrites
+the inactive slot through the FAT32 in-place writer, reads it back to verify
+byte-for-byte, and then sets `slot.cfg` to the new slot with `TRIES=3`.
+`/BASE /ROLLBACK` selects the other slot. Restart is required.
+
+The UEFI bootloader reads `slot.cfg`, decrements the attempt budget and boots
+the selected slot. The kernel confirms a completed boot (after initialization
+and self-tests) by resetting `TRIES=3` through VFS. If the active slot is
+missing or fails the `.neodos.boot` marker/ELF validation, the bootloader
+switches to the other slot immediately; if the new kernel panics or hangs
+before confirmation, after three attempts the next boot switches to the other
+slot. Kernel/rootfs base scope: kernel `.elf` via A/B and system files on
+`C:` via signed packages. Bootloader self-update remains an image operation
+(no recovery vector yet); a full `neodos.fs` ESP mirror is not used for runtime
+boot and is not updated.
+
 The NeoCfg **Updates** module reads that status (result, last check, available
 count, last transaction/upgrade, reboot flag and details) and Enter runs
-`neoupdate /CHECK`. Kernel, bootloader and driver replacement are intentionally
-out of scope until a verified boot recovery path exists.
+`neoupdate /CHECK`.
 
 ## Tests
 

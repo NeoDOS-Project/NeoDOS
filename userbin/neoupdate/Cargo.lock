@@ -9,6 +9,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "635a2c55660028df17abb43c09bcf7b7e04cad40f7cd4c6faf2f5edc8b0b7843"
 
 [[package]]
+name = "libboot-abi"
+version = "0.1.0"
+
+[[package]]
 name = "libclock"
 version = "0.1.0"
 dependencies = [
@@ -68,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "libneopkg"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libclock",
  "libcrypto",
@@ -141,8 +145,9 @@ dependencies = [
 
 [[package]]
 name = "neoupdate"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
+ "libboot-abi",
  "libneodos",
  "libneopkg",
  "libneoutil",

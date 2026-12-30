@@ -8,7 +8,7 @@ pub const TCP_HDR_MIN_LEN: usize = 20;
 pub const TCP_DEFAULT_WINDOW: u16 = 65535;
 pub const TCP_MSS: usize = 1460;
 pub const TCP_SEND_BUF: usize = 16384;
-pub const TCP_RECV_BUF: usize = 16384;
+pub const TCP_RECV_BUF: usize = 65535;
 /// Largest receive window this stack can advertise: there is no window
 /// scaling, so it is capped by the receive buffer.
 pub const TCP_WINDOW_MAX: u16 =
@@ -748,8 +748,9 @@ pub fn tcp_recv(id: u32, buf: &mut [u8]) -> Result<usize, ()> {
     // `tcp_tick`, which sends it and retries if address resolution is not
     // ready — otherwise the peer only learns from its zero-window probe timer
     // and a bulk download stalls (#721).
-    if adv_window(conn.recv_buf.len()) >= TCP_MSS as u16
-        && conn.last_adv_window < TCP_MSS as u16
+    let current_window = adv_window(conn.recv_buf.len());
+    if current_window >= TCP_MSS as u16
+        && current_window.saturating_sub(conn.last_adv_window) >= TCP_MSS as u16
     {
         conn.ack_pending = true;
     }
@@ -1275,10 +1276,21 @@ pub(crate) fn begin_fin(
 }
 
 /// Record the receive window carried by an ACK we just transmitted.
-fn commit_adv_window(id: u32, window: u16) {
+///
+/// The application may drain more data while the ACK is being transmitted.
+/// Re-check the current receive window against the advertised one so a stale
+/// data ACK never clears a pending window update; otherwise the peer can stay
+/// parked on a small/zero window until its zero-window probe timer fires.
+pub(crate) fn commit_adv_window(id: u32, window: u16) {
     if let Some(conn) = TCP.lock().get_connection_mut(id) {
         conn.last_adv_window = window;
-        conn.ack_pending = false;
+        let current = adv_window(conn.recv_buf.len());
+        let need_update = current >= TCP_MSS as u16
+            && current.saturating_sub(window) >= TCP_MSS as u16;
+        conn.ack_pending = need_update;
+        if need_update {
+            conn.ack_retry_tsc = 0;
+        }
     }
 }
 

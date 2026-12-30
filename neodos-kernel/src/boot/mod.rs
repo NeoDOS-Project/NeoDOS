@@ -927,6 +927,10 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     };
     boot_benchmark::print_report(driver_name);
 
+    // Confirm a successful boot for the A/B kernel slot updater so the
+    // bootloader resets its remaining-attempt counter.
+    crate::infra::base_slot::confirm_boot_slot();
+
     // ── PHASE 4: NeoInit (PID 1, Ring 3) ──
     // Loads NEOINIT.NXE as the init process. NeoInit spawns NEOSHELL.NXE
     // via sys_spawn (RAX=7). When the shell exits, sys_spawn restores
