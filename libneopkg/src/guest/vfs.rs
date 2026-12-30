@@ -95,7 +95,21 @@ impl GuestFs {
 impl FileSystem for GuestFs {
     fn read(&mut self, path: &str) -> Result<Vec<u8>, Error> {
         let fd = Self::open_rw(path, syscall::ob_access::READ).map_err(|_| Error::Io)?;
-        let mut out = Vec::new();
+        // Reserve the exact file size up front: growing a 4+ MiB package by
+        // doubling while the previous buffer is still alive exhausts the
+        // 12 MiB process heap mid-install.
+        let mut info = [0u8; 32];
+        let size = match syscall::sys_ob_query_info(fd, syscall::ObInfoClass::File, &mut info) {
+            Ok(n) if n >= 8 => u64::from_le_bytes([
+                info[0], info[1], info[2], info[3], info[4], info[5], info[6], info[7],
+            ]) as usize,
+            _ => 0,
+        };
+        let mut out = if size > 0 && size <= 256 * 1024 * 1024 {
+            Vec::with_capacity(size)
+        } else {
+            Vec::new()
+        };
         let mut buf = vec![0u8; CHUNK];
         loop {
             match syscall::sys_ob_query_info(fd, syscall::ObInfoClass::ReadContent, &mut buf) {

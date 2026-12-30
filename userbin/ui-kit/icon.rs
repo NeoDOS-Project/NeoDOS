@@ -175,6 +175,15 @@ fn find_icon_tlv(note_seg: &[u8]) -> Option<&[u8]> {
     None
 }
 
+/// Decode the `NEM_ICON` TLV from an NXE `.note.neodos` PT_NOTE segment that
+/// has already been read from disk.
+pub fn extract_nxe_icon_note(note_seg: &[u8], out: &mut [u32; ICON_PIXELS]) -> bool {
+    match find_icon_tlv(note_seg) {
+        Some(icon) => decode_ico_48(icon, out),
+        None => false,
+    }
+}
+
 /// Extract and decode the 48x48 ICO stored in the NXE `NEM_ICON` metadata
 /// tag (`0x0012` inside a `PT_NOTE` `NeoDOS` note).
 pub fn extract_nxe_icon(data: &[u8], out: &mut [u32; ICON_PIXELS]) -> bool {

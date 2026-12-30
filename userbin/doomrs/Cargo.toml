@@ -1,0 +1,24 @@
+[package]
+name = "doomrs"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "doomrs"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+libneodos = { path = "../../libneodos" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+debug = false
+
+[profile.dev]
+panic = "abort"
+
+[package.metadata.nxe]
+icon = "resources/icons/app.ico"

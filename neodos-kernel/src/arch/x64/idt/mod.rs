@@ -1598,7 +1598,9 @@ extern "x86-interrupt" fn keyboard_handler(_: InterruptStackFrame) {
     let _irql = unsafe { IrqlGuard::raise(irql::dirql_for_vector(33)) };
     // Read scancode directly from PS/2 controller
     let status: u8 = crate::hal::inb(0x64);
-    let scancode = if (status & 0x01) != 0 {
+    // Only consume keyboard-port bytes; bit 5 (AUX) marks a PS/2 mouse byte
+    // owned by IRQ12. Reading it here would corrupt both streams.
+    let scancode = if (status & 0x01) != 0 && (status & 0x20) == 0 {
         Some(crate::hal::inb(0x60))
     } else {
         None

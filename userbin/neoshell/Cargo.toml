@@ -1,6 +1,6 @@
 [package]
 name = "neoshell"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 
 [[bin]]
@@ -24,3 +24,6 @@ debug = false
 
 [profile.dev]
 panic = "abort"
+
+[package.metadata.nxe]
+icon = "resources/icons/app.ico"

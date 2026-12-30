@@ -1,5 +1,5 @@
 name = "org.neodos/neoget"
-version = "0.2.3"
+version = "0.2.4"
 description = "NeoDOS package manager"
 author = "NeoDOS Team"
 license = "MIT"

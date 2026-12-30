@@ -36,8 +36,6 @@ pub struct Cursor {
     pub x: i32,
     pub y: i32,
     pub buttons: u32,
-    acc_x: i32,
-    acc_y: i32,
     backing: [u32; (CURSOR_W * CURSOR_H) as usize],
 }
 
@@ -49,8 +47,6 @@ impl Cursor {
             x,
             y,
             buttons: 0,
-            acc_x: 0,
-            acc_y: 0,
             backing: [0; (CURSOR_W * CURSOR_H) as usize],
         };
         cursor.save_background(canvas);
@@ -121,26 +117,6 @@ impl Cursor {
         }
     }
 
-    fn scale_axis(v: i32, acc: &mut i32) -> i32 {
-        if v == 0 {
-            return 0;
-        }
-        let a = v.unsigned_abs() as i32;
-        let gain = if a <= 4 {
-            4
-        } else if a <= 8 {
-            5
-        } else if a <= 14 {
-            6
-        } else {
-            8
-        };
-        let scaled = v.saturating_mul(gain).saturating_add(*acc);
-        let out = scaled / 4;
-        *acc = scaled - out * 4;
-        out
-    }
-
     /// Apply coalesced relative motion and button state. One restore/repaint
     /// is performed per frame. Returns the changed surface rectangle.
     pub fn apply_delta(
@@ -153,10 +129,10 @@ impl Cursor {
         let old_x = self.x;
         let old_y = self.y;
         let old_buttons = self.buttons;
-        let sdx = Self::scale_axis(dx, &mut self.acc_x);
-        let sdy = Self::scale_axis(dy, &mut self.acc_y);
-        let nx = self.x.saturating_add(sdx).clamp(0, (canvas.w - CURSOR_W).max(0));
-        let ny = self.y.saturating_add(sdy).clamp(0, (canvas.h - CURSOR_H).max(0));
+        // 1:1 relative motion: the RDP/VRDE path already delivers screen-pixel
+        // deltas; any extra acceleration drifts away from the host pointer.
+        let nx = self.x.saturating_add(dx).clamp(0, (canvas.w - CURSOR_W).max(0));
+        let ny = self.y.saturating_add(dy).clamp(0, (canvas.h - CURSOR_H).max(0));
         if nx == old_x && ny == old_y && buttons == old_buttons {
             return None;
         }

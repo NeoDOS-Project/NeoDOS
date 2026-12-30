@@ -96,6 +96,7 @@
 
 | Document | Description |
 |----------|-------------|
+| [DoomRS](userland/doomrs.md) | no_std Rust DOOM port and NXP package |
 | [Shell](userland/shell.md) | Commands, pipeline, TAB, user binaries |
 | [libneodos](userland/libneodos.md) | User-mode library API |
 | [NXE Format](userland/nxe-format.md) | ELF note metadata, TLV tags |

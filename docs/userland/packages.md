@@ -62,7 +62,11 @@ resources/locale/ca-ES/<app>.nlt
 Installed under `C:\Programs\<app>\resources\...`, they are reachable through
 the read-only `\Resource\<app>\locale/<lang>/<app>.nlt` namespace. Apps try
 package resources first (`i18n_load_from_package`) and fall back to embedded
-catalogs when running unpackaged (e.g. directly from `/NeoDOS/System`).
+catalogs when running unpackaged (e.g. directly from `/NeoDOS/System`). Other
+app files under `userbin/<app>/resources/**` are also added to the NXP and
+copied beside the image binary at `/NeoDOS/System[/Tools]/<app>/resources/`;
+multi-megabyte data assets (>1 MiB, such as `doomrs/resources/doom1.wad`) stay
+image-only to keep app packages small.
 
 ---
 
