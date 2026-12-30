@@ -1,10 +1,8 @@
-use crate::hal::acpi::{self, AcpiSdtHeader, Rsdp};
+use crate::hal::acpi::{self, AcpiSdtHeader};
 use crate::log::LogSubsys;
 
 // ── ACPI table signatures ──────────────────────────────────────────
 const HPET_SIGNATURE: [u8; 4] = *b"HPET";
-const RSDT_SIGNATURE: [u8; 4] = *b"RSDT";
-const XSDT_SIGNATURE: [u8; 4] = *b"XSDT";
 const MCFG_SIGNATURE: [u8; 4] = *b"MCFG";
 const APIC_SIGNATURE: [u8; 4] = *b"APIC";
 
@@ -80,38 +78,8 @@ struct McfgEntry {
 /// Find the MCFG table by scanning RSDP → RSDT/XSDT.
 fn find_mcfg_table() -> Option<&'static AcpiMcfg> {
     let rsdp = acpi::find_rsdp(unsafe { crate::timers::BOOT_RSDP_ADDR })?;
-    let sdt: Option<&'static AcpiSdtHeader>;
-
-    if rsdp.revision >= 2 && rsdp.xsdt_addr != 0 {
-        let xsdt_ptr = rsdp.xsdt_addr as *const AcpiSdtHeader;
-        unsafe {
-            let sig = core::ptr::read_unaligned(core::ptr::addr_of!((*xsdt_ptr).signature));
-            if sig != XSDT_SIGNATURE { return None; }
-            let len = core::ptr::read_unaligned(core::ptr::addr_of!((*xsdt_ptr).length)) as usize;
-            let entry_count = (len - core::mem::size_of::<AcpiSdtHeader>()) / 8;
-            let entries = core::slice::from_raw_parts(
-                (rsdp.xsdt_addr + core::mem::size_of::<AcpiSdtHeader>() as u64) as *const u64,
-                entry_count,
-            );
-            sdt = acpi::find_table_in_xsdt(entries, &MCFG_SIGNATURE);
-        }
-    } else {
-        let rsdt_ptr = rsdp.rsdt_addr as u64 as *const AcpiSdtHeader;
-        unsafe {
-            let sig = core::ptr::read_unaligned(core::ptr::addr_of!((*rsdt_ptr).signature));
-            if sig != RSDT_SIGNATURE { return None; }
-            let len = core::ptr::read_unaligned(core::ptr::addr_of!((*rsdt_ptr).length)) as usize;
-            let entry_count = (len - core::mem::size_of::<AcpiSdtHeader>()) / 4;
-            let entries = core::slice::from_raw_parts(
-                (rsdp.rsdt_addr as u64 + core::mem::size_of::<AcpiSdtHeader>() as u64) as *const u32,
-                entry_count,
-            );
-            sdt = acpi::find_table_in_rsdt(entries, &MCFG_SIGNATURE);
-        }
-    }
-
+    let header = acpi::find_table_in_rsdp(rsdp, &MCFG_SIGNATURE)?;
     unsafe {
-        let header = sdt?;
         Some(&*(header as *const AcpiSdtHeader as *const AcpiMcfg))
     }
 }
@@ -176,38 +144,8 @@ struct MadtIsoOverride {
 /// Find the MADT table.
 fn find_madt_table() -> Option<&'static AcpiMadt> {
     let rsdp = acpi::find_rsdp(unsafe { crate::timers::BOOT_RSDP_ADDR })?;
-    let sdt: Option<&'static AcpiSdtHeader>;
-
-    if rsdp.revision >= 2 && rsdp.xsdt_addr != 0 {
-        let xsdt_ptr = rsdp.xsdt_addr as *const AcpiSdtHeader;
-        unsafe {
-            let sig = core::ptr::read_unaligned(core::ptr::addr_of!((*xsdt_ptr).signature));
-            if sig != XSDT_SIGNATURE { return None; }
-            let len = core::ptr::read_unaligned(core::ptr::addr_of!((*xsdt_ptr).length)) as usize;
-            let entry_count = (len - core::mem::size_of::<AcpiSdtHeader>()) / 8;
-            let entries = core::slice::from_raw_parts(
-                (rsdp.xsdt_addr + core::mem::size_of::<AcpiSdtHeader>() as u64) as *const u64,
-                entry_count,
-            );
-            sdt = acpi::find_table_in_xsdt(entries, &APIC_SIGNATURE);
-        }
-    } else {
-        let rsdt_ptr = rsdp.rsdt_addr as u64 as *const AcpiSdtHeader;
-        unsafe {
-            let sig = core::ptr::read_unaligned(core::ptr::addr_of!((*rsdt_ptr).signature));
-            if sig != RSDT_SIGNATURE { return None; }
-            let len = core::ptr::read_unaligned(core::ptr::addr_of!((*rsdt_ptr).length)) as usize;
-            let entry_count = (len - core::mem::size_of::<AcpiSdtHeader>()) / 4;
-            let entries = core::slice::from_raw_parts(
-                (rsdp.rsdt_addr as u64 + core::mem::size_of::<AcpiSdtHeader>() as u64) as *const u32,
-                entry_count,
-            );
-            sdt = acpi::find_table_in_rsdt(entries, &APIC_SIGNATURE);
-        }
-    }
-
+    let header = acpi::find_table_in_rsdp(rsdp, &APIC_SIGNATURE)?;
     unsafe {
-        let header = sdt?;
         Some(&*(header as *const AcpiSdtHeader as *const AcpiMadt))
     }
 }
@@ -380,44 +318,8 @@ pub fn get_isa_overrides() -> alloc::vec::Vec<(u8, u32, u16)> {
 /// Find the HPET ACPI table by scanning RSDP → RSDT/XSDT → HPET.
 fn find_hpet_table() -> Option<&'static AcpiHpet> {
     let rsdp = acpi::find_rsdp(unsafe { crate::timers::BOOT_RSDP_ADDR })?;
-    let hpetsdt: Option<&'static AcpiSdtHeader>;
-
-    if rsdp.revision >= 2 && rsdp.xsdt_addr != 0 {
-        // Use XSDT (64-bit table pointers)
-        let xsdt_ptr = rsdp.xsdt_addr as *const AcpiSdtHeader;
-        unsafe {
-            let sig = core::ptr::read_unaligned(core::ptr::addr_of!((*xsdt_ptr).signature));
-            if sig != XSDT_SIGNATURE {
-                return None;
-            }
-            let len = core::ptr::read_unaligned(core::ptr::addr_of!((*xsdt_ptr).length)) as usize;
-            let entry_count = (len - core::mem::size_of::<AcpiSdtHeader>()) / 8;
-            let entries = core::slice::from_raw_parts(
-                (rsdp.xsdt_addr + core::mem::size_of::<AcpiSdtHeader>() as u64) as *const u64,
-                entry_count,
-            );
-            hpetsdt = acpi::find_table_in_xsdt(entries, &HPET_SIGNATURE);
-        }
-    } else {
-        // Use RSDT (32-bit table pointers)
-        let rsdt_ptr = rsdp.rsdt_addr as u64 as *const AcpiSdtHeader;
-        unsafe {
-            let sig = core::ptr::read_unaligned(core::ptr::addr_of!((*rsdt_ptr).signature));
-            if sig != RSDT_SIGNATURE {
-                return None;
-            }
-            let len = core::ptr::read_unaligned(core::ptr::addr_of!((*rsdt_ptr).length)) as usize;
-            let entry_count = (len - core::mem::size_of::<AcpiSdtHeader>()) / 4;
-            let entries = core::slice::from_raw_parts(
-                (rsdp.rsdt_addr as u64 + core::mem::size_of::<AcpiSdtHeader>() as u64) as *const u32,
-                entry_count,
-            );
-            hpetsdt = acpi::find_table_in_rsdt(entries, &HPET_SIGNATURE);
-        }
-    }
-
+    let header = acpi::find_table_in_rsdp(rsdp, &HPET_SIGNATURE)?;
     unsafe {
-        let header = hpetsdt?;
         Some(&*(header as *const AcpiSdtHeader as *const AcpiHpet))
     }
 }

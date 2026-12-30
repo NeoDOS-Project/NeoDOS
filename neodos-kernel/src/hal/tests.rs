@@ -35,4 +35,5 @@ pub fn register_hal_tests() {
     });
 
     crate::hal::mmio::register_tests();
+    crate::hal::acpi::register_tests();
 }

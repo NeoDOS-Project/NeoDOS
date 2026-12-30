@@ -9,6 +9,7 @@ pub mod msr;
 pub mod smp;
 pub mod cpu_local;
 pub mod ipi;
+pub mod ap_stop;
 pub mod features;
 pub mod fpu;
 pub mod probe;

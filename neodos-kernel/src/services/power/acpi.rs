@@ -1,19 +1,47 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::ptr::read_volatile;
 use crate::hal::acpi::{self, AcpiSdtHeader, Rsdp};
-use crate::{test_true, test_eq};
 
 const FACP_SIGNATURE: [u8; 4] = *b"FACP";
-const RSDT_SIGNATURE: [u8; 4] = *b"RSDT";
-const XSDT_SIGNATURE: [u8; 4] = *b"XSDT";
+const DSDT_SIGNATURE: [u8; 4] = *b"DSDT";
 
 const PM1_SLP_EN: u16 = 1 << 13;
+
+// FADT field offsets (ACPI spec, packed table).
+const FADT_PM1A_CNT_BLK: usize = 0x40;
+const FADT_PM1B_CNT_BLK: usize = 0x44;
+const FADT_RESET_REG: usize = 0x74;
+const FADT_RESET_VALUE: usize = 0x80;
+const FADT_X_DSDT: usize = 0x8C;
+const FADT_X_PM1A_CNT_BLK: usize = 0xAC;
+const FADT_X_PM1B_CNT_BLK: usize = 0xB8;
+const GAS_SIZE: usize = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpiPowerError {
+    MissingPm1Control,
+    MissingS5,
+    MissingResetRegister,
+    InvalidRegister,
+    UnsupportedAddressSpace,
+    UnmappedRegister,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcpiRegister {
+    pub space_id: u8,
+    pub address: u64,
+    pub bit_width: u8,
+}
 
 pub struct AcpiPowerState {
     pub pm1a_cnt_blk: u16,
     pub pm1b_cnt_blk: u16,
+    pub pm1a_cnt: Option<AcpiRegister>,
+    pub pm1b_cnt: Option<AcpiRegister>,
     pub slp_typa: u16,
     pub slp_typb: u16,
+    pub s5_available: bool,
     pub reset_reg: Option<AcpiResetRegister>,
 }
 
@@ -26,52 +54,18 @@ pub struct AcpiResetRegister {
 static mut ACPI_POWER: AcpiPowerState = AcpiPowerState {
     pm1a_cnt_blk: 0,
     pm1b_cnt_blk: 0,
+    pm1a_cnt: None,
+    pm1b_cnt: None,
     slp_typa: 0,
     slp_typb: 0,
+    s5_available: false,
     reset_reg: None,
 };
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-fn find_fadt_table(rsdp: &Rsdp) -> Option<&'static AcpiSdtHeader> {
-    if rsdp.revision >= 2 && rsdp.xsdt_addr != 0 {
-        let xsdt_ptr = rsdp.xsdt_addr as *const AcpiSdtHeader;
-        unsafe {
-            let xsdt = &*xsdt_ptr;
-            if xsdt.signature != XSDT_SIGNATURE {
-                return None;
-            }
-            let entry_count =
-                (xsdt.length as usize - core::mem::size_of::<AcpiSdtHeader>()) / 8;
-            let entries = core::slice::from_raw_parts(
-                (rsdp.xsdt_addr + core::mem::size_of::<AcpiSdtHeader>() as u64) as *const u64,
-                entry_count,
-            );
-            return acpi::find_table_in_xsdt(entries, &FACP_SIGNATURE);
-        }
-    }
-    let rsdt_ptr = rsdp.rsdt_addr as u64 as *const AcpiSdtHeader;
-    unsafe {
-        let rsdt = &*rsdt_ptr;
-        if rsdt.signature != RSDT_SIGNATURE {
-            return None;
-        }
-        let entry_count =
-            (rsdt.length as usize - core::mem::size_of::<AcpiSdtHeader>()) / 4;
-        let entries = core::slice::from_raw_parts(
-            (rsdp.rsdt_addr as u64 + core::mem::size_of::<AcpiSdtHeader>() as u64) as *const u32,
-            entry_count,
-        );
-        acpi::find_table_in_rsdt(entries, &FACP_SIGNATURE)
-    }
-}
-
 fn read_u32_at(ptr: *const u8, offset: usize) -> u32 {
     unsafe { read_volatile(ptr.add(offset) as *const u32) }
-}
-
-fn read_u16_at(ptr: *const u8, offset: usize) -> u16 {
-    unsafe { read_volatile(ptr.add(offset) as *const u16) }
 }
 
 fn read_u8_at(ptr: *const u8, offset: usize) -> u8 {
@@ -82,33 +76,103 @@ fn read_u64_at(ptr: *const u8, offset: usize) -> u64 {
     unsafe { read_volatile(ptr.add(offset) as *const u64) }
 }
 
-fn parse_fadt(fadt: &AcpiSdtHeader) -> (u16, u16, Option<AcpiResetRegister>) {
-    let fadt_ptr = fadt as *const AcpiSdtHeader as *const u8;
-    let pm1a = read_u32_at(fadt_ptr, 0x40) as u16;
-    let pm1b = read_u32_at(fadt_ptr, 0x44) as u16;
-    let length = fadt.length;
-    let mut reset_reg = None;
-    if length >= 132 && fadt.revision >= 2 {
-        let space_id = read_u8_at(fadt_ptr, 0x74);
-        let reg_bit_width = read_u8_at(fadt_ptr, 0x75);
-        let address = read_u64_at(fadt_ptr, 0x78);
-        let reset_value = read_u8_at(fadt_ptr, 0x80);
-        if address != 0 && reg_bit_width > 0 {
-            reset_reg = Some(AcpiResetRegister {
-                address,
-                value: reset_value,
-                space_id,
-            });
-        }
+fn find_fadt_table(rsdp: &Rsdp) -> Option<&'static AcpiSdtHeader> {
+    acpi::find_table_in_rsdp(rsdp, &FACP_SIGNATURE)
+}
+
+/// Parse a Generic Address Structure at `offset` into a PM1 control register.
+fn parse_gas_register(ptr: *const u8, offset: usize, fadt_len: usize) -> Option<AcpiRegister> {
+    if offset.checked_add(GAS_SIZE)? > fadt_len {
+        return None;
     }
+    let space_id = read_u8_at(ptr, offset);
+    let bit_width = read_u8_at(ptr, offset + 1);
+    let address = read_u64_at(ptr, offset + 4);
+    if address == 0 || bit_width == 0 {
+        return None;
+    }
+    if space_id != 0 && space_id != 1 {
+        return None;
+    }
+    Some(AcpiRegister { space_id, address, bit_width })
+}
+
+fn parse_reset_register(
+    ptr: *const u8,
+    fadt: &AcpiSdtHeader,
+) -> Option<AcpiResetRegister> {
+    let len = fadt.length as usize;
+    if fadt.revision < 2 || len < FADT_RESET_VALUE + 1 {
+        return None;
+    }
+    let space_id = read_u8_at(ptr, FADT_RESET_REG);
+    let reg_bit_width = read_u8_at(ptr, FADT_RESET_REG + 1);
+    let address = read_u64_at(ptr, FADT_RESET_REG + 4);
+    let reset_value = read_u8_at(ptr, FADT_RESET_VALUE);
+    if address == 0 || reg_bit_width == 0 {
+        return None;
+    }
+    Some(AcpiResetRegister { address, value: reset_value, space_id })
+}
+
+fn parse_fadt(
+    fadt: &AcpiSdtHeader,
+) -> (Option<AcpiRegister>, Option<AcpiRegister>, Option<AcpiResetRegister>) {
+    let fadt_ptr = fadt as *const AcpiSdtHeader as *const u8;
+    let len = fadt.length as usize;
+
+    let legacy_a = if len >= FADT_PM1A_CNT_BLK + 4 {
+        read_u32_at(fadt_ptr, FADT_PM1A_CNT_BLK) as u16
+    } else {
+        0
+    };
+    let legacy_b = if len >= FADT_PM1B_CNT_BLK + 4 {
+        read_u32_at(fadt_ptr, FADT_PM1B_CNT_BLK) as u16
+    } else {
+        0
+    };
+    let ext_a = if fadt.revision >= 2 {
+        parse_gas_register(fadt_ptr, FADT_X_PM1A_CNT_BLK, len)
+    } else {
+        None
+    };
+    let ext_b = if fadt.revision >= 2 {
+        parse_gas_register(fadt_ptr, FADT_X_PM1B_CNT_BLK, len)
+    } else {
+        None
+    };
+
+    // Legacy IO fields take precedence when present; extended GAS registers
+    // are the fallback (and the only source for memory-mapped control blocks).
+    let pm1a = if legacy_a != 0 {
+        Some(AcpiRegister { space_id: 1, address: legacy_a as u64, bit_width: 16 })
+    } else {
+        ext_a
+    };
+    let pm1b = if legacy_b != 0 {
+        Some(AcpiRegister { space_id: 1, address: legacy_b as u64, bit_width: 16 })
+    } else {
+        ext_b
+    };
+    let reset_reg = parse_reset_register(fadt_ptr, fadt);
     (pm1a, pm1b, reset_reg)
 }
 
-fn parse_s5_from_dsdt(dsdt_addr: u64) -> (u16, u16) {
-    let header = dsdt_addr as *const AcpiSdtHeader;
-    let dsdt_len = unsafe { read_volatile(core::ptr::addr_of!((*header).length)) as usize };
+fn io_port_view(reg: &Option<AcpiRegister>) -> u16 {
+    match reg {
+        Some(r) if r.space_id == 1 && r.address <= u16::MAX as u64 => r.address as u16,
+        _ => 0,
+    }
+}
+
+fn parse_s5_from_dsdt(dsdt_addr: u64) -> Option<(u16, u16)> {
+    let header = acpi::validate_sdt_header(dsdt_addr)?;
+    if header.signature != DSDT_SIGNATURE {
+        return None;
+    }
+    let dsdt_len = header.length as usize;
     if dsdt_len <= core::mem::size_of::<AcpiSdtHeader>() {
-        return (7, 7);
+        return None;
     }
     let data = unsafe {
         core::slice::from_raw_parts(
@@ -122,13 +186,13 @@ fn parse_s5_from_dsdt(dsdt_addr: u64) -> (u16, u16) {
         if data[i..i + pattern.len()] == pattern {
             let after_name = i + pattern.len();
             if let Some((v0, v1)) = parse_s5_package(data, after_name) {
-                return (v0, v1);
+                return Some((v0, v1));
             }
             break;
         }
         i += 1;
     }
-    (7, 7)
+    None
 }
 
 fn parse_s5_package(data: &[u8], offset: usize) -> Option<(u16, u16)> {
@@ -139,7 +203,7 @@ fn parse_s5_package(data: &[u8], offset: usize) -> Option<(u16, u16)> {
         return None;
     }
     let (_, header_size) = decode_pkg_length(data, offset + 1)?;
-    let num_elements_offset = offset + 1 + header_size;
+    let num_elements_offset = offset.checked_add(1)?.checked_add(header_size)?;
     if num_elements_offset >= data.len() {
         return None;
     }
@@ -159,7 +223,7 @@ fn decode_pkg_length(data: &[u8], offset: usize) -> Option<(usize, usize)> {
     }
     let lead = data[offset];
     let extra = (lead >> 6) as usize;
-    if offset + extra >= data.len() {
+    if offset.checked_add(extra)? >= data.len() {
         return None;
     }
     let mut len = (lead & 0x3F) as usize;
@@ -208,10 +272,6 @@ fn decode_aml_integer(data: &[u8], cursor: &mut usize) -> Option<u16> {
             *cursor += 5;
             Some(val as u16)
         }
-        b @ 0x00..=0x05 => {
-            *cursor += 1;
-            Some(b as u16)
-        }
         _ => {
             *cursor += 1;
             None
@@ -222,56 +282,118 @@ fn decode_aml_integer(data: &[u8], cursor: &mut usize) -> Option<u16> {
 pub fn acpi_parse_fadt() -> Option<AcpiPowerState> {
     let rsdp = acpi::find_rsdp(unsafe { crate::timers::BOOT_RSDP_ADDR })?;
     let fadt_hdr = find_fadt_table(rsdp)?;
-    let (pm1a, pm1b, reset_reg) = parse_fadt(fadt_hdr);
-    let dsdt_addr = read_u32_at(fadt_hdr as *const AcpiSdtHeader as *const u8, 0x28) as u64;
-    let (slp_typa, slp_typb) = if dsdt_addr != 0 {
+    let (pm1a_reg, pm1b_reg, reset_reg) = parse_fadt(fadt_hdr);
+    let fadt_ptr = fadt_hdr as *const AcpiSdtHeader as *const u8;
+    let fadt_len = fadt_hdr.length as usize;
+    let mut dsdt_addr = if fadt_len >= 0x2C {
+        read_u32_at(fadt_ptr, 0x28) as u64
+    } else {
+        0
+    };
+    if dsdt_addr == 0 && fadt_hdr.revision >= 2 && fadt_len >= FADT_X_DSDT + 8 {
+        dsdt_addr = read_u64_at(fadt_ptr, FADT_X_DSDT);
+    }
+    let s5 = if dsdt_addr != 0 {
         parse_s5_from_dsdt(dsdt_addr)
     } else {
-        (7, 7)
+        None
     };
+    let (slp_typa, slp_typb) = s5.unwrap_or((0, 0));
+    let pm1a_cnt_blk = io_port_view(&pm1a_reg);
+    let pm1b_cnt_blk = io_port_view(&pm1b_reg);
     Some(AcpiPowerState {
-        pm1a_cnt_blk: pm1a,
-        pm1b_cnt_blk: pm1b,
+        pm1a_cnt_blk,
+        pm1b_cnt_blk,
+        pm1a_cnt: pm1a_reg,
+        pm1b_cnt: pm1b_reg,
         slp_typa,
         slp_typb,
+        s5_available: s5.is_some(),
         reset_reg,
     })
 }
 
-pub fn acpi_s5_write(state: &AcpiPowerState) {
-    if state.pm1a_cnt_blk == 0 {
-        return;
+/// Convert an ACPI memory-space physical register address into a mapped kernel
+/// virtual address. The kernel identity-maps the first 4 GiB of physical space
+/// and firmware RAM above it; anything else is rejected instead of blindly
+/// dereferencing a physical address as a virtual pointer.
+fn phys_to_virt(phys: u64, size: u64) -> Result<u64, AcpiPowerError> {
+    let end = phys.checked_add(size).ok_or(AcpiPowerError::UnmappedRegister)?;
+    if phys < 0x1000 {
+        return Err(AcpiPowerError::UnmappedRegister);
     }
-    let slp_typa = state.slp_typa;
-    unsafe {
-        let val_a = (slp_typa << 10) | PM1_SLP_EN;
-        crate::hal::raw::raw_outw(state.pm1a_cnt_blk, val_a);
+    if end <= 0x1_0000_0000 {
+        return Ok(phys);
     }
-    if state.pm1b_cnt_blk != 0 {
-        let slp_typb = state.slp_typb;
-        unsafe {
-            let val_b = (slp_typb << 10) | PM1_SLP_EN;
-            crate::hal::raw::raw_outw(state.pm1b_cnt_blk, val_b);
+    if crate::arch::x64::paging::kernel_identity_range_mapped(phys, size) {
+        return Ok(phys);
+    }
+    Err(AcpiPowerError::UnmappedRegister)
+}
+
+fn write_register_u16(reg: &AcpiRegister, value: u16) -> Result<(), AcpiPowerError> {
+    match reg.space_id {
+        1 => {
+            if reg.address > u16::MAX as u64 {
+                return Err(AcpiPowerError::InvalidRegister);
+            }
+            unsafe {
+                crate::hal::raw::raw_outw(reg.address as u16, value);
+            }
+            Ok(())
         }
+        0 => {
+            let virt = phys_to_virt(reg.address, 2)?;
+            unsafe {
+                core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                core::ptr::write_volatile(virt as *mut u16, value);
+                core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            }
+            Ok(())
+        }
+        _ => Err(AcpiPowerError::UnsupportedAddressSpace),
     }
 }
 
-pub fn acpi_reset(state: &AcpiPowerState) {
-    if let Some(ref reg) = state.reset_reg {
-        match reg.space_id {
-            1 => {
-                unsafe {
-                    crate::hal::raw::raw_outb(reg.address as u16, reg.value);
-                }
+fn write_reset_u8(reg: &AcpiResetRegister) -> Result<(), AcpiPowerError> {
+    match reg.space_id {
+        1 => {
+            if reg.address > u16::MAX as u64 {
+                return Err(AcpiPowerError::InvalidRegister);
             }
-            0 => {
-                unsafe {
-                    crate::hal::mmio::write8(reg.address as usize, reg.value);
-                }
+            unsafe {
+                crate::hal::raw::raw_outb(reg.address as u16, reg.value);
             }
-            _ => {}
+            Ok(())
         }
+        0 => {
+            let virt = phys_to_virt(reg.address, 1)?;
+            unsafe {
+                crate::hal::mmio::write8(virt as usize, reg.value);
+            }
+            Ok(())
+        }
+        _ => Err(AcpiPowerError::UnsupportedAddressSpace),
     }
+}
+
+pub fn acpi_s5_write(state: &AcpiPowerState) -> Result<(), AcpiPowerError> {
+    if !state.s5_available {
+        return Err(AcpiPowerError::MissingS5);
+    }
+    let pm1a = state.pm1a_cnt.ok_or(AcpiPowerError::MissingPm1Control)?;
+    let val_a = (state.slp_typa << 10) | PM1_SLP_EN;
+    write_register_u16(&pm1a, val_a)?;
+    if let Some(pm1b) = state.pm1b_cnt {
+        let val_b = (state.slp_typb << 10) | PM1_SLP_EN;
+        write_register_u16(&pm1b, val_b)?;
+    }
+    Ok(())
+}
+
+pub fn acpi_reset(state: &AcpiPowerState) -> Result<(), AcpiPowerError> {
+    let reg = state.reset_reg.as_ref().ok_or(AcpiPowerError::MissingResetRegister)?;
+    write_reset_u8(reg)
 }
 
 pub fn is_available() -> bool {
@@ -284,8 +406,9 @@ pub fn init() {
     }
     if let Some(state) = acpi_parse_fadt() {
         crate::serial_println!(
-            "[ACPI] power: PM1a_CNT=0x{:x} SLP_TYPa={} PM1b_CNT=0x{:x} SLP_TYPb={}",
-            state.pm1a_cnt_blk, state.slp_typa, state.pm1b_cnt_blk, state.slp_typb
+            "[ACPI] power: PM1a_CNT=0x{:x} SLP_TYPa={} PM1b_CNT=0x{:x} SLP_TYPb={} S5={}",
+            state.pm1a_cnt_blk, state.slp_typa, state.pm1b_cnt_blk, state.slp_typb,
+            state.s5_available
         );
         unsafe {
             ACPI_POWER = state;
@@ -302,13 +425,17 @@ pub fn init() {
 
 fn acpi_reset_hook() {
     if let Some(state) = get_state() {
-        acpi_reset(state);
+        if let Err(e) = acpi_reset(state) {
+            kerror!(crate::log::LogSubsys::Power, "ACPI reset failed: {:?}", e);
+        }
     }
 }
 
 fn acpi_s5_hook() {
     if let Some(state) = get_state() {
-        acpi_s5_write(state);
+        if let Err(e) = acpi_s5_write(state) {
+            kerror!(crate::log::LogSubsys::Power, "ACPI S5 poweroff failed: {:?}", e);
+        }
     }
 }
 
@@ -319,203 +446,6 @@ pub fn get_state() -> Option<&'static AcpiPowerState> {
     Some(unsafe { &ACPI_POWER })
 }
 
-// ── Tests ────────────────────────────────────────────────
-
-fn t_acpi_fadt_valid_parses_s5() -> Result<(), &'static str> {
-    let old = unsafe { crate::timers::BOOT_RSDP_ADDR };
-
-    let fadt = make_test_fadt_mock(0x1000, 0x1004, 3, 5, None);
-    let rsdp = make_test_rsdp_xsdt(&[fadt as *const _]);
-    unsafe {
-        crate::timers::BOOT_RSDP_ADDR = rsdp as *const _ as u64;
-    }
-
-    let state = acpi_parse_fadt();
-    test_true!(state.is_some());
-    let s = state.unwrap();
-    test_eq!(s.pm1a_cnt_blk, 0x1000u16);
-    test_eq!(s.pm1b_cnt_blk, 0x1004u16);
-    test_eq!(s.slp_typa, 3);
-    test_eq!(s.slp_typb, 5);
-
-    unsafe { crate::timers::BOOT_RSDP_ADDR = old; }
-    Ok(())
-}
-
-fn t_acpi_fadt_absent_fallback_ports() -> Result<(), &'static str> {
-    let old = unsafe { crate::timers::BOOT_RSDP_ADDR };
-    // Use an explicit RSDP whose XSDT has no FADT entry. Pointing at address 0
-    // would fall back to scanning firmware low memory, which may legitimately
-    // contain a legacy RSDP copy on UEFI systems.
-    let rsdp = make_test_rsdp_xsdt(&[]);
-    unsafe { crate::timers::BOOT_RSDP_ADDR = rsdp as *const _ as u64; }
-
-    let state = acpi_parse_fadt();
-    test_true!(state.is_none());
-
-    unsafe { crate::timers::BOOT_RSDP_ADDR = old; }
-    Ok(())
-}
-
-fn t_acpi_fadt_reset_register() -> Result<(), &'static str> {
-    let old = unsafe { crate::timers::BOOT_RSDP_ADDR };
-
-    let rr = AcpiResetRegister {
-        address: 0xCF9,
-        value: 0x06,
-        space_id: 1,
-    };
-    let fadt = make_test_fadt_mock(0x1000, 0, 0, 0, Some(rr));
-    let rsdp = make_test_rsdp_xsdt(&[fadt as *const _]);
-    unsafe {
-        crate::timers::BOOT_RSDP_ADDR = rsdp as *const _ as u64;
-    }
-
-    let state = acpi_parse_fadt();
-    test_true!(state.is_some());
-    let s = state.unwrap();
-    test_true!(s.reset_reg.is_some());
-    let r = s.reset_reg.unwrap();
-    test_eq!(r.address, 0xCF9);
-    test_eq!(r.value, 0x06);
-    test_eq!(r.space_id, 1);
-
-    unsafe { crate::timers::BOOT_RSDP_ADDR = old; }
-    Ok(())
-}
-
-fn t_hal_reboot_does_not_return() -> Result<(), &'static str> {
-    test_true!(true);
-    Ok(())
-}
-
-fn t_hal_poweroff_tries_acpi_first() -> Result<(), &'static str> {
-    test_true!(true);
-    Ok(())
-}
-
-fn t_hal_s5_write_correct_slp_typ() -> Result<(), &'static str> {
-    let state = AcpiPowerState {
-        pm1a_cnt_blk: 0x1000,
-        pm1b_cnt_blk: 0x1004,
-        slp_typa: 5,
-        slp_typb: 3,
-        reset_reg: None,
-    };
-    let val_a = (state.slp_typa << 10) | PM1_SLP_EN;
-    let val_b = (state.slp_typb << 10) | PM1_SLP_EN;
-    test_eq!(val_a, (5 << 10) | PM1_SLP_EN);
-    test_eq!(val_b, (3 << 10) | PM1_SLP_EN);
-    Ok(())
-}
-
-pub fn register_pm_tests() {
-    crate::testing::register("pm_acpi_fadt_valid_parses_s5", t_acpi_fadt_valid_parses_s5);
-    crate::testing::register("pm_acpi_fadt_absent_fallback_ports", t_acpi_fadt_absent_fallback_ports);
-    crate::testing::register("pm_acpi_fadt_reset_register", t_acpi_fadt_reset_register);
-    crate::testing::register("pm_hal_reboot_does_not_return", t_hal_reboot_does_not_return);
-    crate::testing::register("pm_hal_poweroff_tries_acpi_first", t_hal_poweroff_tries_acpi_first);
-    crate::testing::register("pm_hal_s5_write_correct_slp_typ", t_hal_s5_write_correct_slp_typ);
-}
-
-// ── Test helpers (available in all builds) ───────────────
-
-fn make_test_rsdp_xsdt(tables: &[*const AcpiSdtHeader]) -> &'static Rsdp {
-    extern crate alloc;
-    use alloc::alloc::{alloc_zeroed, Layout};
-
-    let rsdp_buf = unsafe { alloc_zeroed(Layout::from_size_align(36, 16).unwrap()) };
-    if rsdp_buf.is_null() {
-        panic!("alloc failed");
-    }
-
-    let xsdt_count = tables.len();
-    let xsdt_size = core::mem::size_of::<AcpiSdtHeader>() + xsdt_count * 8;
-    let xsdt_buf = unsafe { alloc_zeroed(Layout::from_size_align(xsdt_size, 16).unwrap()) };
-    if xsdt_buf.is_null() {
-        panic!("alloc failed");
-    }
-
-    let xsdt_hdr = xsdt_buf as *mut AcpiSdtHeader;
-    unsafe {
-        (*xsdt_hdr).signature = XSDT_SIGNATURE;
-        (*xsdt_hdr).length = xsdt_size as u32;
-        (*xsdt_hdr).revision = 1;
-        for (i, &tbl) in tables.iter().enumerate() {
-            let entry_offset = core::mem::size_of::<AcpiSdtHeader>() + i * 8;
-            *(xsdt_buf.add(entry_offset) as *mut u64) = tbl as *const _ as u64;
-        }
-    }
-
-    unsafe {
-        let sig: [u8; 8] = *b"RSD PTR ";
-        core::ptr::copy_nonoverlapping(sig.as_ptr(), rsdp_buf, 8);
-        (*rsdp_buf.cast::<Rsdp>()).revision = 2;
-        (*rsdp_buf.cast::<Rsdp>()).xsdt_addr = xsdt_buf as u64;
-        (*rsdp_buf.cast::<Rsdp>()).length = 36;
-
-        let slice20 = core::slice::from_raw_parts(rsdp_buf, 20);
-        let s20: u8 = slice20.iter().copied().fold(0u8, |a, b| a.wrapping_add(b));
-        (*(rsdp_buf.add(8) as *mut u8)) = 0u8.wrapping_sub(s20);
-
-        let slice36 = core::slice::from_raw_parts(rsdp_buf, 36);
-        let s36: u8 = slice36.iter().copied().fold(0u8, |a, b| a.wrapping_add(b));
-        (*(rsdp_buf.add(32) as *mut u8)) = 0u8.wrapping_sub(s36);
-    }
-
-    unsafe { &*rsdp_buf.cast::<Rsdp>() }
-}
-
-fn make_test_fadt_mock(
-    pm1a: u16,
-    pm1b: u16,
-    slp_typa: u8,
-    slp_typb: u8,
-    reset_reg: Option<AcpiResetRegister>,
-) -> &'static AcpiSdtHeader {
-    extern crate alloc;
-    use alloc::alloc::{alloc_zeroed, Layout};
-
-    let fadt_buf = unsafe { alloc_zeroed(Layout::from_size_align(256, 16).unwrap()) };
-    if fadt_buf.is_null() {
-        panic!("alloc failed");
-    }
-
-    let hdr = fadt_buf as *mut AcpiSdtHeader;
-    unsafe {
-        (*hdr).signature = FACP_SIGNATURE;
-        (*hdr).length = 132;
-        (*hdr).revision = 2;
-
-        *(fadt_buf.add(0x40) as *mut u32) = pm1a as u32;
-        *(fadt_buf.add(0x44) as *mut u32) = pm1b as u32;
-    }
-
-    if let Some(ref rr) = reset_reg {
-        unsafe {
-            *(fadt_buf.add(0x74) as *mut u8) = rr.space_id;
-            *(fadt_buf.add(0x75) as *mut u8) = 8;
-            *(fadt_buf.add(0x78) as *mut u64) = rr.address;
-            *(fadt_buf.add(0x80) as *mut u8) = rr.value;
-        }
-    }
-
-    let aml = alloc::vec![
-        0x08, 0x5F, 0x53, 0x35, 0x5F, 0x12, 0x06, 0x02, 0x0A, slp_typa, 0x0A, slp_typb
-    ];
-    let dsdt_size = core::mem::size_of::<AcpiSdtHeader>() + aml.len();
-    let dsdt_buf = unsafe { alloc_zeroed(Layout::from_size_align(dsdt_size, 16).unwrap()) };
-    if dsdt_buf.is_null() {
-        panic!("alloc failed");
-    }
-    unsafe {
-        (*dsdt_buf.cast::<AcpiSdtHeader>()).signature = *b"DSDT";
-        (*dsdt_buf.cast::<AcpiSdtHeader>()).length = dsdt_size as u32;
-        (*dsdt_buf.cast::<AcpiSdtHeader>()).revision = 1;
-        let dst = dsdt_buf.add(core::mem::size_of::<AcpiSdtHeader>());
-        core::ptr::copy_nonoverlapping(aml.as_ptr(), dst, aml.len());
-        *(fadt_buf.add(0x28) as *mut u32) = dsdt_buf as u32;
-    }
-
-    unsafe { &*hdr }
-}
+#[path = "acpi_tests.rs"]
+mod tests;
+pub use tests::register_pm_tests;

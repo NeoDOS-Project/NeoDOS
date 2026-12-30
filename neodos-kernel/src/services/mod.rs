@@ -286,4 +286,58 @@ fn force_terminate_pending(pid: u32) {
 }
 
 mod tests;
-pub use tests::register_service_tests;
+mod cycle_tests;
+
+/// Register Service Manager tests (including dependency-cycle regressions).
+pub fn register_service_tests() {
+    tests::register_service_tests();
+    cycle_tests::register_dependency_tests();
+}
+
+/// Best-effort stop of every service and its process for system shutdown.
+///
+/// Marks remaining services stopped so restart policies/exit handling cannot
+/// respawn them, then terminates live PIDs outside the Service Manager lock.
+/// Returns the number of processes the scheduler accepted for termination.
+pub fn stop_all_services_for_shutdown() -> usize {
+    let pids: alloc::vec::Vec<u32> = {
+        let mut sm = SERVICE_MANAGER.lock();
+        let mut pids = alloc::vec::Vec::new();
+        for svc in &mut sm.services {
+            if svc.pid != 0 {
+                pids.push(svc.pid);
+                svc.pid = 0;
+            }
+            if matches!(
+                svc.state,
+                ServiceState::Running
+                    | ServiceState::Starting
+                    | ServiceState::Stopping
+                    | ServiceState::StopPending
+            ) {
+                svc.state = ServiceState::Stopped;
+            }
+            svc.shutdown_requested = false;
+            svc.shutdown_notified = false;
+            svc.stop_deadline = 0;
+        }
+        pids
+    };
+    let mut stopped = 0usize;
+    for pid in pids {
+        let killed = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            if lock.kill_pid(pid) {
+                lock.wake_waiters(pid);
+                true
+            } else {
+                false
+            }
+        });
+        if killed {
+            stopped += 1;
+        }
+    }
+    stopped
+}
