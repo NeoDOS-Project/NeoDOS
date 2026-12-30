@@ -65,6 +65,11 @@
     MUST contain at most 800 lines. If a change would push a code file over
     the limit, refactor/split it first (or in the same task) before committing;
     never suppress the limit by adding exemptions.
+20. **Generar iconos y assets con Codex CLI.** Para crear o editar iconos,
+    sprites, ilustraciones u otros assets gráficos, usa la CLI de Codex
+    (`codex exec ...`) para diseñar el asset y guarda la fuente (SVG) y el
+    formato runtime (ICO/BMP/etc.) bajo el directorio `resources/` del
+    proyecto.
 
 ## Quick Reference
 

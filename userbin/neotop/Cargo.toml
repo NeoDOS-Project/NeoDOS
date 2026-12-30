@@ -1,6 +1,6 @@
 [package]
 name = "neotop"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 
 [[bin]]
@@ -21,3 +21,6 @@ debug = false
 
 [profile.dev]
 panic = "abort"
+
+[package.metadata.nxe]
+icon = "resources/icons/app.ico"

@@ -17,6 +17,7 @@ fn noop_test_runner(_tests: &[&dyn Fn()]) {
 
 #[path = "../../ui-kit/cursor.rs"] mod cursor;
 #[path = "../../ui-kit/font.rs"] mod font;
+#[path = "../../ui-kit/icon.rs"] mod icon;
 #[path = "../../ui-kit/gfx.rs"] mod gfx;
 #[path = "../../ui-kit/present.rs"] mod present;
 #[path = "../../ui-kit/taskbar.rs"] mod taskbar;
@@ -110,6 +111,7 @@ pub extern "C" fn _start() -> ! {
     let mut canvas = Canvas::new(pixels, surface.width, surface.height);
     let mut selected_icon: Option<usize> = None;
     let mut wm = wm::WindowManager::new();
+    ui::load_neotop_icon();
     ui::draw_desktop(&mut canvas, selected_icon, None);
     let mut pointer = cursor::Cursor::spawn(&mut canvas, 512, 384);
 
@@ -129,6 +131,8 @@ pub extern "C" fn _start() -> ! {
     let mut last_buttons = 0u32;
     let mut last_click_icon: Option<usize> = None;
     let mut last_click_ms: u64 = 0;
+    let mut last_clock = taskbar::current_time();
+    let mut clock_poll_ticks = 0u32;
     loop {
         let mut total_dx = 0i32;
         let mut total_dy = 0i32;
@@ -260,6 +264,17 @@ pub extern "C" fn _start() -> ! {
             }
             if was_left && (final_buttons & 1 == 0) {
                 wm.end_drag();
+            }
+        }
+
+        // Refresh the taskbar clock once per second even while idle.
+        clock_poll_ticks = clock_poll_ticks.wrapping_add(1);
+        if clock_poll_ticks >= 125 {
+            clock_poll_ticks = 0;
+            let clock = taskbar::current_time();
+            if clock != last_clock {
+                last_clock = clock;
+                full_redraw = true;
             }
         }
 

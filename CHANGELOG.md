@@ -37,6 +37,18 @@
   `NoMemory`/no-leak, stack layout/guard and reclaim regressions; updated
   NXE/address-space/design docs and ABI-unchanged manifest check.
 
+### Desktop / Application icons
+
+- **Real NeoTop icon embedded in NXE:** added a designed 48x48 32-bpp Windows
+  ICO (`userbin/neotop/resources/icons/app.ico`, SVG source alongside) and a
+  48x48 ICO/NXE metadata decoder in `ui-kit/icon.rs`. NeoDev reads
+  `[package.metadata.nxe] icon = "..."` and embeds it as the `NEM_ICON`
+  (`0x0012`) ELF-note TLV, so the icon travels inside `neotop.nxe`; `desktop`
+  extracts it from the NXE metadata and falls back to the procedural glyph.
+  The taskbar clock now reads the system RTC/local time (`HH:MM`, refreshed
+  every second) instead of the hardcoded `12:34`. Bumped `desktop 0.4.0` /
+  `neotop 0.2.2`.
+
 ## v0.59.0 — 2026-12-30
 
 Release con userland gráfico Ring 3: API de display/framebuffer, ratón,
