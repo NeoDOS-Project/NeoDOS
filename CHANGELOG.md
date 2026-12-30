@@ -18,6 +18,30 @@
 - **Drivers:** fix virtio legacy vring layout/qsize (`#972`), e1000 TX
   descriptor backpressure (`#962`), AHCI count/tag completion (`#980`), PS/2
   mouse config byte (`#978`) and PCI ECAM bounds validation (`#1011`).
+- **Registry/Cm:** reject duplicate/invalid cells and cyclic traversals on hive
+  load/enumeration/delete (`#1018`), pass enum buffer lengths through RAX 54/55
+  (`#1015`), generation-checked flush (`#983`), stable hive ids with core-hive
+  unmount guards (`#982`) and validated `set_value` targets (`#976`).
+- **NEM/lifecycle:** allocate real handles for `ObCreate(Driver)` (`#1014`),
+  unload/reload Faulted drivers releasing all resources (`#1009`), route Ring-0
+  isolation page faults through a boot-installed hook with real driver
+  categories (`#1008`), direct 1-vCPU unload ACK draining (`#990`), plus HST
+  network/entry validation regression coverage (`#1007`, `#1010`).
+- **Exceptions/IPC:** preserve IF and cover `#GP` diagnostics with scheduler
+  locks held (`#998`), add NMI/#MC IST delivery, invalid-RSP and AP tests
+  (`#999`), test manipulated `iretq`/Ring-0 user-window `#GP` (`#1000`),
+  SEH cleanup/no-Ring-0-dispatch (`#984`), and IRP slot/APC cleanup (`#989`).
+- **Power/services:** parse extended ACPI GAS registers and validate table
+  headers/checksums (`#1012`, `#979`), serialize shutdown/services/APs with
+  final flush (`#1006`), bound service dependency cycles (`#1005`) and write
+  watchdog dumps to the created timestamped inode (`#1013`).
+- **Console/VT/keyboard:** per-VT cursor/ANSI/UTF-8/color state and stdout
+  routing (`#992`, `#993`, `#1026`, `#1027`), bounded CSI parameters/CUP
+  (`#1028`), MPSC VT input queue (`#994`), IF-safe Ctrl+Alt+V diagnostics
+  (`#995`), shadow scroll/clear parity (`#991`), extended E0 keys/history in
+  NeoShell/readline (`#391`) and Registry-persisted keyboard defaults (`#388`,
+  `neoshell 0.4.1`, `libconsole-nxl 0.1.1`).
+- **Scheduler:** verify BSP-only aging cadence across 1/2/4 vCPUs (`#953`).
 
 ## Unreleased — Time zones & Internet time
 

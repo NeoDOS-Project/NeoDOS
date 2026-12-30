@@ -333,6 +333,7 @@ pub fn register_tests() {
     crate::fs::vfs::gpt::register_gpt_tests();
     crate::fs::vfs::partition::register_partition_tests();
     crate::fs::vfs::register_lookup_cache_tests();
+    crate::fs::crash_dump::register_crash_dump_tests();
     crate::fs::writeback::register_tests();
     crate::fs::overlay::register_tests();
     crate::fs::notify::register_tests();

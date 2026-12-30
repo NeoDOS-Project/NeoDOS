@@ -647,6 +647,7 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     // ============================================
     println!("[+] Initializing Driver Isolation Layer...");
     drivers::isolation::init_isolated_region();
+    crate::arch::x64::idt::set_isolation_pf_hook(drivers::isolation::handle_isolated_page_fault);
 
     // ============================================
     // PHASE 3.85: Boot Driver Loader

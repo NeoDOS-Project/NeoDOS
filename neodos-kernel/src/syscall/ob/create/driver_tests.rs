@@ -115,7 +115,7 @@ pub fn register_driver_create_tests() {
 
     test_case!("ob_create_driver_returns_handle_query_info_and_destroy", {
         write_test_driver();
-        let regions_before = crate::drivers::isolation::iter_isolated_regions().len();
+        let regions_before = crate::drivers::nem::isolated_region_count();
         let _ = EVENT_BUS.register_handler(
             EVENT_DRIVER_UNLOAD,
             test_unload_ack_handler,
@@ -172,7 +172,7 @@ pub fn register_driver_create_tests() {
         test_true!(!crate::syscall::current_handle_entry(fd).is_open());
         test_true!(crate::drivers::driver_runtime::get_driver_by_name(DRIVER_NAME).is_none());
         test_eq!(
-            crate::drivers::isolation::iter_isolated_regions().len(),
+            crate::drivers::nem::isolated_region_count(),
             regions_before
         );
 

@@ -380,6 +380,28 @@ pub fn disable() {
     crate::hal::without_interrupts(|| *RENDERER.lock() = None);
 }
 
+/// Configure a temporary framebuffer as ConsoleReady for console-layer tests
+/// (avoids graphics -> console/input dependencies from a test in this module).
+#[allow(dead_code)]
+pub(crate) fn with_test_console_renderer<R>(
+    fb: FramebufferInfo,
+    f: impl FnOnce() -> R,
+) -> R {
+    let saved_state = DISPLAY_STATE.load(Ordering::Acquire);
+    let saved_ready = RENDERER_READY.load(Ordering::Acquire);
+    let saved_renderer = crate::hal::without_interrupts(|| RENDERER.lock().take());
+    crate::hal::without_interrupts(|| {
+        *RENDERER.lock() = Some(Renderer::new(fb));
+    });
+    RENDERER_READY.store(true, Ordering::Release);
+    DISPLAY_STATE.store(SplashState::ConsoleReady as u8, Ordering::Release);
+    let out = f();
+    crate::hal::without_interrupts(|| *RENDERER.lock() = saved_renderer);
+    RENDERER_READY.store(saved_ready, Ordering::Release);
+    DISPLAY_STATE.store(saved_state, Ordering::Release);
+    out
+}
+
 pub fn register_tests() {
     use crate::{test_case, test_eq, test_true};
 
@@ -631,59 +653,6 @@ pub fn register_tests() {
         DISPLAY_STATE.store(saved_state, Ordering::Release);
     });
 
-    // #1027: redraw_from_shadow_unlocked must honor each cell's stored
-    // fg/bg attributes instead of the fixed ANSI_COLORS[7]/[0] pair.
-    test_case!("console_redraw_uses_per_cell_shadow_attrs", {
-        use crate::input::vt::{VtCellAttr, VtShadowBuffer};
-        #[repr(align(64))]
-        struct RedrawFb([u32; 16 * 16]);
-        static mut REDRAW_FB: RedrawFb = RedrawFb([0; 16 * 16]);
-        let frame = unsafe { core::ptr::addr_of_mut!(REDRAW_FB.0) as u64 };
-        unsafe { core::ptr::write_bytes(frame as *mut u8, 0, 16 * 16 * 4); }
-        let saved_state = DISPLAY_STATE.load(Ordering::Acquire);
-        let saved_ready = RENDERER_READY.load(Ordering::Acquire);
-        let saved_renderer = crate::hal::without_interrupts(|| RENDERER.lock().take());
-        let fb = FramebufferInfo {
-            base_address: frame, size: 16 * 16 * 4, width: 16, height: 16,
-            stride: 16, bpp: 32, format: FB_FORMAT_BGR, flags: 0, _reserved: [0; 5],
-        };
-        crate::hal::without_interrupts(|| {
-            *RENDERER.lock() = Some(Renderer::new(fb));
-        });
-        RENDERER_READY.store(true, Ordering::Release);
-        DISPLAY_STATE.store(SplashState::ConsoleReady as u8, Ordering::Release);
-
-        let mut shadow = VtShadowBuffer::new();
-        shadow.chars[0][0] = b'A';
-        shadow.attrs[0][0] = VtCellAttr { fg: 0xFF0000, bg: 0x0000FF, bold: true };
-        shadow.chars[0][1] = b'B';
-        shadow.attrs[0][1] = VtCellAttr { fg: 0x00FF00, bg: 0x000001, bold: false };
-        crate::console::with_console_lock(|| {
-            crate::console::redraw_from_shadow_unlocked(&shadow);
-        });
-
-        let mut saw_fg_a = false;
-        let mut saw_bg_a = false;
-        let mut saw_fg_b = false;
-        let mut saw_bg_b = false;
-        for y in 0..16 {
-            for x in 0..16 {
-                let pixel = unsafe { *((frame as *const u32).add(y * 16 + x)) };
-                if x < 8 {
-                    if pixel == 0xFF0000 { saw_fg_a = true; }
-                    if pixel == 0x0000FF { saw_bg_a = true; }
-                } else if x < 16 {
-                    if pixel == 0x00FF00 { saw_fg_b = true; }
-                    if pixel == 0x000001 { saw_bg_b = true; }
-                }
-            }
-        }
-        test_true!(saw_fg_a && saw_bg_a && saw_fg_b && saw_bg_b);
-
-        crate::hal::without_interrupts(|| *RENDERER.lock() = saved_renderer);
-        RENDERER_READY.store(saved_ready, Ordering::Release);
-        DISPLAY_STATE.store(saved_state, Ordering::Release);
-    });
 }
 
 /// Framebuffer physical range for the paging layer (avoids arch -> graphics).
