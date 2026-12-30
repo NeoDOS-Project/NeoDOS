@@ -39,14 +39,20 @@ fn mount_user_hive() {
     let name = "USER";
     let mount_path = "\\Registry\\User";
 
+    let reservation = match CM_MANAGER.lock().reserve_mount(mount_path) {
+        Some(r) => r,
+        None => return,
+    };
     let hive = load_hive_from_vfs(name).unwrap_or_else(|| Hive::new(name));
-    let hive_idx = CM_MANAGER.lock().hive_count() as u32;
-    let encoded = encode_cell(hive_idx, 0);
-    if let Ok(ob_id) = object::ob_create_object(ObType::Key, "User", encoded, 0, None) {
-        let _ = namespace::ob_create_directory(mount_path);
-        let _ = namespace::ob_insert_object(mount_path, ob_id);
-        let mut cm = CM_MANAGER.lock();
-        cm.mount(name, mount_path, hive, ob_id);
+    let encoded = encode_cell(reservation.id, 0);
+    match object::ob_create_object(ObType::Key, "User", encoded, 0, None) {
+        Ok(ob_id) => {
+            let _ = namespace::ob_create_directory(mount_path);
+            let _ = namespace::ob_insert_object(mount_path, ob_id);
+            let mut cm = CM_MANAGER.lock();
+            cm.complete_mount(reservation, name, hive, ob_id);
+        }
+        Err(_) => CM_MANAGER.lock().cancel_mount(&reservation),
     }
 }
 
@@ -54,14 +60,20 @@ fn mount_software_hive() {
     let name = "SOFTWARE";
     let mount_path = "\\Registry\\Machine\\Software";
 
+    let reservation = match CM_MANAGER.lock().reserve_mount(mount_path) {
+        Some(r) => r,
+        None => return,
+    };
     let hive = load_hive_from_vfs(name).unwrap_or_else(|| Hive::new(name));
-    let hive_idx = CM_MANAGER.lock().hive_count() as u32;
-    let encoded = encode_cell(hive_idx, 0);
-    if let Ok(ob_id) = object::ob_create_object(ObType::Key, "Software", encoded, 0, None) {
-        let _ = namespace::ob_create_directory(mount_path);
-        let _ = namespace::ob_insert_object(mount_path, ob_id);
-        let mut cm = CM_MANAGER.lock();
-        cm.mount(name, mount_path, hive, ob_id);
+    let encoded = encode_cell(reservation.id, 0);
+    match object::ob_create_object(ObType::Key, "Software", encoded, 0, None) {
+        Ok(ob_id) => {
+            let _ = namespace::ob_create_directory(mount_path);
+            let _ = namespace::ob_insert_object(mount_path, ob_id);
+            let mut cm = CM_MANAGER.lock();
+            cm.complete_mount(reservation, name, hive, ob_id);
+        }
+        Err(_) => CM_MANAGER.lock().cancel_mount(&reservation),
     }
 }
 
@@ -69,21 +81,27 @@ fn mount_system_hive() {
     let name = "SYSTEM";
     let mount_path = "\\Registry\\Machine\\System";
 
+    let reservation = match CM_MANAGER.lock().reserve_mount(mount_path) {
+        Some(r) => r,
+        None => return,
+    };
     let hive = load_hive_from_vfs(name).unwrap_or_else(|| Hive::new(name));
-    let hive_idx = CM_MANAGER.lock().hive_count() as u32;
-    let encoded = encode_cell(hive_idx, 0);
-    if let Ok(ob_id) = object::ob_create_object(
+    let encoded = encode_cell(reservation.id, 0);
+    match object::ob_create_object(
         ObType::Key,
         "System",
         encoded,
         0,
         None,
     ) {
-        let _ = namespace::ob_create_directory("\\Registry\\Machine\\System");
-        let _ = namespace::ob_insert_object("\\Registry\\Machine\\System", ob_id);
+        Ok(ob_id) => {
+            let _ = namespace::ob_create_directory("\\Registry\\Machine\\System");
+            let _ = namespace::ob_insert_object("\\Registry\\Machine\\System", ob_id);
 
-        let mut cm = CM_MANAGER.lock();
-        cm.mount(name, mount_path, hive, ob_id);
+            let mut cm = CM_MANAGER.lock();
+            cm.complete_mount(reservation, name, hive, ob_id);
+        }
+        Err(_) => CM_MANAGER.lock().cancel_mount(&reservation),
     }
 }
 

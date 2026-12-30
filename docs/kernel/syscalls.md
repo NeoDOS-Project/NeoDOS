@@ -530,8 +530,8 @@ before reporting success/clean.
 | 51 | `sys_cm_create_key` | Create or open registry key |
 | 52 | `sys_cm_query_value` | Read a registry value |
 | 53 | `sys_cm_set_value` | Write a registry value |
-| 54 | `sys_cm_enum_key` | Enumerate subkeys |
-| 55 | `sys_cm_enum_value` | Enumerate values in a key |
+| 54 | `sys_cm_enum_key` | Enumerate subkeys: `rbx=fd, rcx=index, rdx=buf, r8=buf_len` |
+| 55 | `sys_cm_enum_value` | Enumerate values: `rbx=fd, rcx=index, rdx=buf, r8=buf_len` |
 | 56 | `sys_cm_delete_key` | Delete a key and its subkeys |
 | 57 | `sys_cm_flush_key` | Flush key to persistent storage |
 | 58 | `sys_cm_load_hive` (admin) | Load a hive file |
@@ -540,6 +540,12 @@ before reporting success/clean.
 Mutating calls (51, 53, 56 and the `ob_set_info` registry classes) enforce the
 per-key DACL in `cm/security.rs`; a denial is returned as `EPERM`. Reads remain
 available to unprivileged callers. No ABI/SSDT change is involved.
+
+`sys_cm_enum_key` and `sys_cm_enum_value` write the NUL-terminated name into
+the user buffer `buf` after checking `buf_len` (`r8`, same argument slot as
+`sys_cm_query_value`). They return the length including the NUL, `0` when
+`index` is past the last entry, and `EINVAL` without writing anything when the
+buffer is too small. The libneodos wrappers always pass `buf.len()`.
 
 ### Debug (RAX 99)
 

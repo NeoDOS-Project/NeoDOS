@@ -2,10 +2,14 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 use self::super::hive::{self, Hive, NULL_CELL};
 
+mod regressions;
+
 pub fn register_cm_tests() {
     use crate::test_case;
     use crate::test_eq;
     use crate::test_true;
+
+    regressions::register_cm_regression_tests();
 
     test_case!("cm_create_key_ob", {
         let mut hive = Hive::new("TestHive");
@@ -971,11 +975,8 @@ pub fn register_cm_tests() {
 
         let hive_idx = {
             let mut cm = CM_MANAGER.lock();
-            let idx = cm.hives.len() as u32;
-            test_true!(cm
-                .mount("TrustTest", TRUST_STORE_KEY, Hive::new("TrustTest"), 0)
-                .is_some());
-            idx
+            cm.mount("TrustTest", TRUST_STORE_KEY, Hive::new("TrustTest"), 0)
+                .expect("mount TrustTest hive")
         };
         let _mount = TestMount;
         let root = encode_cell(hive_idx, 0);
@@ -1086,11 +1087,8 @@ pub fn register_cm_tests() {
 
         let hive_idx = {
             let mut cm = crate::cm::CM_MANAGER.lock();
-            let idx = cm.hives.len() as u32;
-            crate::test_true!(cm
-                .mount("TrustSmp", crate::cm::security::TRUST_STORE_KEY, Hive::new("TrustSmp"), 0)
-                .is_some());
-            idx
+            cm.mount("TrustSmp", crate::cm::security::TRUST_STORE_KEY, Hive::new("TrustSmp"), 0)
+                .expect("mount TrustSmp hive")
         };
         let _mount = TestMount;
         ROOT.store(crate::cm::encode_cell(hive_idx, 0), Ordering::Relaxed);
@@ -1209,17 +1207,18 @@ pub fn register_cm_tests() {
         crate::cm::init::flush_hive_to_vfs(&snapshot).expect("cleanup flush");
         let mut cm = crate::cm::CM_MANAGER.lock();
         if let Some(hm) = cm.find_hive_by_path_mut(MOUNT) {
-            hm.hive.mark_clean();
+            let gen = hm.hive.generation();
+            hm.hive.mark_clean(gen);
         }
     });
 
     test_case!("cm_mount_objects_point_at_their_hive", {
         use crate::cm::decode_cell;
         let cm = crate::cm::CM_MANAGER.lock();
-        for (idx, hm) in cm.hives.iter().enumerate() {
+        for hm in cm.hives.iter() {
             if let Some(obj) = crate::object::ob_lookup(hm.ob_id) {
-                // The mount object must encode its own hive index, not always 0.
-                crate::test_eq!(decode_cell(obj.native_id).0 as usize, idx);
+                // The mount object must encode its own stable hive id, not 0.
+                crate::test_eq!(decode_cell(obj.native_id).0, hm.id);
             }
         }
     });

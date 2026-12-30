@@ -42,7 +42,7 @@ pub use permission::SyscallPermission;
 use self::handlers::*;
 use self::ob::*;
 use self::cm::*;
-pub use self::tests::{register_syscall_table_tests, register_sync_tests, register_path_tests};
+pub use self::tests::{register_syscall_table_tests, register_sync_tests, register_path_tests, register_cm_syscall_tests};
 pub use self::ob::register_ob_stats_tests;
 pub use self::ob::register_ob_set_tests;
 pub use self::ob::query::register_ob_query_tests;
