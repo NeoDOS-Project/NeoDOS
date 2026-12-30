@@ -220,4 +220,87 @@ pub fn register_isolation_tests() {
         test_eq!(isolation_mode_str(IsolationMode::Basic), "BASIC");
         test_eq!(isolation_mode_str(IsolationMode::Sandbox), "SANDBOX");
     });
+
+    test_case!("iso_fault_violation_marks_sandbox_driver_faulted", {
+        use crate::drivers::driver_runtime::{self, DriverState};
+        let id = driver_runtime::register_driver_ext(
+            "ISO1008", crate::nem::NemDriverType::Null, 1, 0, 1, 1, 1,
+            crate::nem::DriverCategory::Demand,
+        ).expect("register");
+        let base = allocate_driver_slot(id, 0x4000).expect("slot");
+        test_true!(set_driver_layout_at(base, 0x1000, 0x1000, 0x2000, 0));
+        test_true!(alloc_isolated_page(base, 0x2).is_some());
+        test_true!(set_rx_permissions(base, PAGE_4K));
+        unsafe { crate::drivers::nem::driver::set_current_driver(id); }
+        let handled = handle_isolated_page_fault(base, false, true);
+        unsafe { crate::drivers::nem::driver::clear_current_driver(); }
+        test_eq!(handled, false);
+        let drv = driver_runtime::get_driver(id).expect("driver");
+        test_eq!(drv.state, DriverState::Faulted);
+        test_eq!(drv.last_error, driver_runtime::ERR_POLICY_VIOLATION);
+        test_true!(free_driver_slot_at(base));
+        driver_runtime::DRIVER_RUNTIME.lock().remove(id);
+    });
+
+    test_case!("iso_fault_violation_uses_real_driver_category", {
+        use crate::drivers::driver_runtime::{self, DriverState};
+        let id = driver_runtime::register_driver_ext(
+            "ISO1008S", crate::nem::NemDriverType::Null, 1, 0, 1, 1, 1,
+            crate::nem::DriverCategory::System,
+        ).expect("register");
+        let base = allocate_driver_slot(id, 0x4000).expect("slot");
+        test_true!(set_driver_layout_at(base, 0x1000, 0x1000, 0x2000, 0));
+        test_true!(alloc_isolated_page(base, 0x2).is_some());
+        test_true!(set_rx_permissions(base, PAGE_4K));
+        unsafe { crate::drivers::nem::driver::set_current_driver(id); }
+        let handled = handle_isolated_page_fault(base, false, true);
+        unsafe { crate::drivers::nem::driver::clear_current_driver(); }
+        test_eq!(handled, false);
+        let drv = driver_runtime::get_driver(id).expect("driver");
+        test_ne!(drv.state, DriverState::Faulted);
+        test_eq!(drv.last_error, driver_runtime::ERR_NONE);
+        test_true!(free_driver_slot_at(base));
+        driver_runtime::DRIVER_RUNTIME.lock().remove(id);
+    });
+
+    test_case!("iso_fault_outside_slot_marks_sandbox_driver_faulted", {
+        use crate::drivers::driver_runtime::{self, DriverState};
+        let id = driver_runtime::register_driver_ext(
+            "ISO1008C", crate::nem::NemDriverType::Null, 1, 0, 1, 1, 1,
+            crate::nem::DriverCategory::Demand,
+        ).expect("register");
+        let base = allocate_driver_slot(id, 0x2000).expect("slot");
+        unsafe { crate::drivers::nem::driver::set_current_driver(id); }
+        // Adjacent slot/guard page is outside this driver's region.
+        let handled = handle_isolated_page_fault(base + 0x5000, false, true);
+        unsafe { crate::drivers::nem::driver::clear_current_driver(); }
+        test_eq!(handled, false);
+        let drv = driver_runtime::get_driver(id).expect("driver");
+        test_eq!(drv.state, DriverState::Faulted);
+        test_eq!(drv.last_error, driver_runtime::ERR_POLICY_VIOLATION);
+        test_true!(free_driver_slot_at(base));
+        driver_runtime::DRIVER_RUNTIME.lock().remove(id);
+    });
+
+    test_case!("iso_fault_demand_alloc_recovers", {
+        use crate::drivers::driver_runtime::{self, DriverState};
+        let id = driver_runtime::register_driver_ext(
+            "ISO1008D", crate::nem::NemDriverType::Null, 1, 0, 1, 1, 1,
+            crate::nem::DriverCategory::Demand,
+        ).expect("register");
+        let base = allocate_driver_slot(id, 0x4000).expect("slot");
+        test_true!(set_driver_layout_at(base, 0x1000, 0x1000, 0x2000, 0));
+        let data_page = base + 0x2000;
+        unsafe { crate::drivers::nem::driver::set_current_driver(id); }
+        let handled = handle_isolated_page_fault(data_page, false, true);
+        unsafe { crate::drivers::nem::driver::clear_current_driver(); }
+        test_true!(handled);
+        let pte = hal::walk_ptes_4k(data_page).expect("demand pte");
+        test_true!(pte.flags().contains(PageTableFlags::PRESENT));
+        test_true!(pte.flags().contains(PageTableFlags::WRITABLE));
+        let drv = driver_runtime::get_driver(id).expect("driver");
+        test_ne!(drv.state, DriverState::Faulted);
+        test_true!(free_driver_slot_at(base));
+        driver_runtime::DRIVER_RUNTIME.lock().remove(id);
+    });
 }

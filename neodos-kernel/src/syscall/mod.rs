@@ -23,6 +23,7 @@ mod ob;
 pub(crate) use ob::create::session::SESSION_OPS as TEST_SESSION_OPS;
 pub(crate) use ob::set::fs::revalidate_path;
 pub(crate) use ob::destroy::register_destroy_tests;
+pub(crate) use ob::create::register_driver_create_tests;
 mod cm;
 mod tests;
 pub mod util;

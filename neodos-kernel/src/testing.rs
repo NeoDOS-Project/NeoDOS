@@ -309,6 +309,7 @@ pub fn register_tests() {
     crate::syscall::register_ob_set_tests();
     crate::syscall::register_ob_query_tests();
     crate::syscall::register_destroy_tests();
+    crate::syscall::register_driver_create_tests();
     crate::syscall::register_ob_boundary_tests();
     crate::syscall::register_ob_wait_tests();
     crate::syscall::register_mmap_tests();
@@ -323,6 +324,7 @@ pub fn register_tests() {
     crate::drivers::driver_runtime::register_driver_certification_tests();
     crate::drivers::boot_loader::register_boot_loader_tests();
     crate::drivers::nem::v3loader::register_v3_loader_tests();
+    crate::drivers::nem::net_bridge::register_net_bridge_tests();
     crate::drivers::abi::register_abi_tests();
     crate::drivers::dependency::register_dependency_tests();
     crate::drivers::pci::register_tests();

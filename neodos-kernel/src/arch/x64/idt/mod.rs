@@ -746,6 +746,16 @@ extern "x86-interrupt" fn page_fault_handler(
     let rip = stack_frame.instruction_pointer.as_u64();
     let rsp = stack_frame.stack_pointer.as_u64();
 
+    // #1008: Ring-0 faults inside the NEM isolation window. Demand paging can
+    // recover transparently; protection/ownership violations mark Sandbox
+    // drivers Faulted before falling through to the fatal kernel fault path.
+    if !is_user
+        && crate::drivers::isolation::is_in_isolated_region(virt)
+        && crate::drivers::isolation::handle_isolated_page_fault(virt, is_user, is_write)
+    {
+        return;
+    }
+
     // A3.4: Try user-mode SEH dispatch before panic
     if is_user {
         let fault_code = if is_not_present { 0u64 } else { 1u64 }; // 0=not-present, 1=protection

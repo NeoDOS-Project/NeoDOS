@@ -283,7 +283,15 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
                 kinfo!(LogSubsys::Hotreload, "Received DRIVER_UNLOAD_ACK from {}", name);
                 break;
             }
-            // Yield to allow driver to process the event
+            // Drain the Event Bus while we wait: on a single vCPU this syscall
+            // context is the only consumer, so relying on another CPU's
+            // syscall-return/idle drain would always hit the timeout (#990).
+            let dispatched = crate::eventbus::EVENT_BUS.dispatch_pending();
+            if dispatched > 0 && UNLOAD_ACK_FLAG.load(Ordering::SeqCst) {
+                kinfo!(LogSubsys::Hotreload, "Received DRIVER_UNLOAD_ACK from {}", name);
+                break;
+            }
+            // Yield to allow the driver/timer to run
             crate::hal::hlt_once();
         }
     }

@@ -159,6 +159,8 @@ Source: `src/drivers/nem/runtime/mod.rs`. Every driver follows an 8-state lifecy
               │          └> Loaded    │
               │                       │
               └── Any → Faulted ──────┘
+                      │
+                      └── unload/reload → Unloading → Unloaded → Loaded
 ```
 
 Error tracking:
@@ -236,7 +238,10 @@ Source: `src/drivers/nem/management/isolation.rs`. Dedicated 16 MB region at
 `DRIVER_ISO_BASE` (0x30000000) with 16 slots of 1 MB each. All unassigned
 leaves are unmapped at init (including identity leaves; reserved physical
 frames are not freed) and protected pages are updated through the
-locked/shootdown-safe kernel mapping path. Isolated sections get page-aligned
+locked/shootdown-safe kernel mapping path. Ring-0 page faults inside this
+window are routed from the x64 page-fault handler to
+`handle_isolated_page_fault`, which uses the driver's real runtime category
+and marks only `Sandbox` (DEMAND) drivers `Faulted` on violations (#1008). Isolated sections get page-aligned
 bases and W^X roles (text RX, rodata R/NX, data/bss RW/NX); failed unmap/TLB
 invalidation quarantines the slot instead of freeing a possibly-live frame.
 
@@ -256,7 +261,7 @@ pub fn free_driver_slot(base: u64);
 pub fn alloc_isolated_page(virt: u64, flags: u64) -> bool;
 pub fn free_isolated_page(virt: u64);
 pub fn validate_driver_ptr(ptr: u64, size: u64) -> bool;
-pub fn handle_isolated_page_fault(virt: u64) -> bool;
+pub fn handle_isolated_page_fault(virt: u64, user: bool, write: bool) -> bool;
 ```
 
 `validate_driver_ptr()` accepts: driver slot region, kernel heap, .rodata/.text,

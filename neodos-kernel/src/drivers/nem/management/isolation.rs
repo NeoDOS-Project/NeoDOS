@@ -652,64 +652,9 @@ pub fn iter_isolated_regions() -> Vec<(u32, u64, u64)> {
 
 // ── Page fault integration for sandbox mode ──
 
-/// Handle a page fault in the isolated region.
-/// For sandboxed drivers, this marks the driver as FAULTED if the access is invalid.
-/// Returns true if the fault was handled (page was on-demand allocated).
-pub fn handle_isolated_page_fault(virt: u64, _user: bool, _write: bool) -> bool {
-    if !is_in_isolated_region(virt) {
-        return false;
-    }
-
-    // Find which driver this address belongs to
-    let driver_id = match driver_id_for_address(virt) {
-        Some(id) => id,
-        None => {
-            kinfo!(LogSubsys::Isolation, "Page fault in isolated region at 0x{:x} — no owning driver", virt);
-            return false;
-        }
-    };
-
-    let aligned = virt & !(PAGE_4K - 1);
-
-    // If the page is not yet allocated, this is an on-demand allocation
-    // for a legitimate driver access (code fetch or data access).
-    if hal::walk_ptes_4k(aligned).is_none() ||
-        !hal::walk_ptes_4k(aligned).unwrap().flags().contains(PageTableFlags::PRESENT)
-    {
-        // Check which section this address falls in
-        let is_code = ISOLATED_REGIONS.lock().iter().any(|r| {
-            r.in_use && r.driver_id == driver_id
-                && aligned >= r.base
-                && aligned < r.base + r.text_size
-        });
-
-        let flags = if is_code { 0x0 } else { 0x2 }; // RX for code, RW for data
-        match alloc_isolated_page(aligned, flags) {
-            Some(phys) => {
-                kinfo!(LogSubsys::Isolation, "demand-alloc isolated 4K @ 0x{:x} → phys 0x{:x} (driver {}, {})", aligned, phys, driver_id, if is_code { "code" } else { "data" }
-                );
-                true
-            }
-            None => {
-                kerror!(LogSubsys::Isolation, "OOM allocating isolated page @ 0x{:x}", aligned);
-                false
-            }
-        }
-    } else {
-        // Page is present but access was denied (e.g., write to RX page)
-        kwarn!(LogSubsys::Isolation, "Access violation in isolated region @ 0x{:x} (driver {})", aligned, driver_id
-        );
-
-        // In sandbox mode, mark the driver as FAULTED
-        let mode = isolation_mode_for_category(crate::nem::DriverCategory::Demand);
-        if mode == IsolationMode::Sandbox {
-            kinfo!(LogSubsys::Isolation, "→ sandbox: marking driver {} FAULTED", driver_id);
-            crate::drivers::driver_runtime::DRIVER_RUNTIME.lock()
-                .set_error(driver_id, crate::drivers::driver_runtime::ERR_POLICY_VIOLATION, true);
-        }
-        false
-    }
-}
+#[path = "isolation_fault.rs"]
+mod fault;
+pub use fault::handle_isolated_page_fault;
 
 // ── Export table argument validation wrappers ──
 

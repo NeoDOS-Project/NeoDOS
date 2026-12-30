@@ -318,6 +318,9 @@ Create an Ob object. Types: 1=Process, 2=Driver, 4=Pipe, 11=Directory,
 - Kernel-created (NOT user-creatable): `PowerManager(21)`, `KeyboardDevice(22)`.
 - **Args**: `RBX`=path_ptr, `RCX`=type, `RDX`=fds_out, `R8`=attrs.
 - **Returns**: fd, or error code.
+- **Driver**: returns a process handle for the created `Driver` object; `Close`
+  releases the handle, `ObQueryInfo(Drivers)` reports the loaded driver, and
+  `ObDestroy` unloads it (#1014).
 - **Process**: children start `Suspended` with argv copied from `0x41F000`
   before creation (`EFAULT` if invalid, never an empty-arg child), inherited
   streams duplicated with their own refs, token installed, and are activated

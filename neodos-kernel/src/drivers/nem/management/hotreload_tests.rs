@@ -1,11 +1,57 @@
 use super::*;
 
+fn test_load_result(name: &[u8], base: *mut u8, total_size: usize, isolated: bool) -> NemV3LoadResult {
+    NemV3LoadResult {
+        base,
+        total_size,
+        text_base: core::ptr::null_mut(),
+        rodata_base: core::ptr::null_mut(),
+        data_base: core::ptr::null_mut(),
+        text_size: 0,
+        rodata_size: 0,
+        data_size: 0,
+        bss_size: 0,
+        entry_init: None,
+        entry_event: None,
+        entry_activate: None,
+        entry_fini: None,
+        name: name.to_vec(),
+        category: nem::DriverCategory::Demand,
+        isolated,
+        driver_id: 0,
+    }
+}
+
+fn write_temp_nem(path: &str, name: &str) {
+    use crate::nem::build_valid_nem_v3;
+    let raw = build_valid_nem_v3(name, &[0x31, 0xC0, 0xC3], &[], &[], 0, &[]);
+    crate::globals::with_vfs(|vfs| {
+        let _ = vfs.mkdir("C:\\Temp");
+        let _ = vfs.remove_file(path);
+        vfs.create(path).map_err(|_| "create")?;
+        let (drive, node) = vfs.resolve_path(path).map_err(|_| "resolve")?;
+        let mut written = 0usize;
+        while written < raw.len() {
+            let n = vfs
+                .write(drive, node.inode, written as u64, &raw[written..])
+                .map_err(|_| "write")?;
+            if n == 0 {
+                return Err("short write");
+            }
+            written += n;
+        }
+        Ok::<(), &'static str>(())
+    })
+    .expect("write temp nem");
+}
+
 // ── Tests ──
 
 pub fn register_hotreload_tests() {
     use crate::test_case;
     use crate::test_eq;
     use crate::test_true;
+    use crate::test_ne;
 
     test_case!("hotreload_resource_track_untrack", {
         let mut registry = ResourceRegistry::new();
@@ -227,5 +273,138 @@ pub fn register_hotreload_tests() {
     test_case!("hotreload_pipeline_step_unloading", {
         test_eq!(PipelineStep::Unloading as u8, 6);
         test_eq!(PipelineStep::Unloading.to_str(), "UNLOAD");
+    });
+
+    static TEST_ACK_TARGET: AtomicU32 = AtomicU32::new(0);
+
+    fn test_ordered_ack_emitter(ev: &Event) {
+        if ev.event_type != EVENT_DRIVER_UNLOAD {
+            return;
+        }
+        let target = TEST_ACK_TARGET.load(Ordering::SeqCst);
+        if target != 0 && ev.data0 as u32 == target {
+            let _ = crate::eventbus::EVENT_BUS.push_event(
+                EVENT_DRIVER_UNLOAD_ACK,
+                SOURCE_KERNEL,
+                0,
+                ev.data0,
+                0,
+                0,
+            );
+        }
+    }
+
+    test_case!("hotreload_state_faulted_to_unloading", {
+        let mut rt = driver_runtime::DriverRuntime::new();
+        let id = rt.register("HRFLTST", crate::nem::NemDriverType::Null, 1, 0).unwrap();
+        rt.try_transition(id, DriverState::Faulted).unwrap();
+        test_true!(rt.try_transition(id, DriverState::Unloading).is_ok());
+        test_eq!(rt.get(id).unwrap().state, DriverState::Unloading);
+        test_true!(rt.try_transition(id, DriverState::Unloaded).is_ok());
+        test_eq!(rt.get(id).unwrap().state, DriverState::Unloaded);
+        rt.remove(id);
+    });
+
+    test_case!("hotreload_unload_faulted_releases_all_resources", {
+        let regions_before = crate::drivers::isolation::iter_isolated_regions().len();
+        let id = driver_runtime::register_driver_ext(
+            "HRFLT",
+            crate::nem::NemDriverType::Null,
+            1, 0, 1, 1, 1,
+            nem::DriverCategory::Demand,
+        ).expect("register");
+        {
+            let mut rt = driver_runtime::DRIVER_RUNTIME.lock();
+            rt.try_transition(id, DriverState::Initialized).unwrap();
+            rt.try_transition(id, DriverState::Registered).unwrap();
+            rt.try_transition(id, DriverState::Bound).unwrap();
+            rt.try_transition(id, DriverState::Active).unwrap();
+            rt.set_error(id, driver_runtime::ERR_INIT_FAILED, true);
+            test_eq!(rt.get(id).unwrap().state, DriverState::Faulted);
+        }
+        let base = crate::drivers::isolation::allocate_driver_slot(id, 0x4000).expect("slot");
+        test_true!(crate::drivers::isolation::alloc_isolated_page(base, 0x2).is_some());
+        let result = test_load_result(b"HRFLT", base as *mut u8, 0x4000, true);
+        register_load_result(id, &result);
+        let tracked_ob = crate::object::ob_create_object(
+            crate::object::ObType::Directory, "HRFLT_OBJ", 0, 0, None,
+        ).expect("tracked ob");
+        let ns_path = "\\Global\\HRFLT_OBJ";
+        let _ = crate::object::namespace::ob_create_directory_tree(ns_path);
+        test_true!(crate::object::namespace::ob_insert_object(ns_path, tracked_ob).is_ok());
+        test_true!(crate::object::namespace::ob_lookup_path(ns_path).is_ok());
+        track_resource(id, ResourceType::ObNamespace, tracked_ob as u32);
+
+        let r = unload_driver("HRFLT", true);
+        test_true!(r.is_ok());
+        test_true!(driver_runtime::get_driver(id).is_none());
+        test_true!(crate::drivers::isolation::driver_base(id).is_none());
+        test_eq!(crate::drivers::isolation::iter_isolated_regions().len(), regions_before);
+        test_true!(HOT_RELOAD_REGISTRY.lock().get(id).is_none());
+        test_eq!(RESOURCE_REGISTRY.lock().resources_for(id).len(), 0);
+        test_true!(crate::object::namespace::ob_lookup_path(ns_path).is_err());
+        let _ = crate::object::ob_destroy_object(tracked_ob);
+    });
+
+    test_case!("hotreload_reload_faulted_driver_replaces_it", {
+        let path = "C:\\Temp\\HRRLD.NEM";
+        write_temp_nem(path, "HRRLD");
+        let old_id = driver_runtime::register_driver_ext(
+            "HRRLD",
+            crate::nem::NemDriverType::Null,
+            1, 0, 1, 1, 1,
+            nem::DriverCategory::Demand,
+        ).expect("register");
+        {
+            let mut rt = driver_runtime::DRIVER_RUNTIME.lock();
+            rt.try_transition(old_id, DriverState::Initialized).unwrap();
+            rt.try_transition(old_id, DriverState::Registered).unwrap();
+            rt.try_transition(old_id, DriverState::Bound).unwrap();
+            rt.try_transition(old_id, DriverState::Active).unwrap();
+            rt.set_error(old_id, driver_runtime::ERR_INIT_FAILED, true);
+        }
+        let old_base = crate::drivers::isolation::allocate_driver_slot(old_id, 0x4000).expect("slot");
+        let old_result = test_load_result(b"HRRLD", old_base as *mut u8, 0x4000, true);
+        register_load_result(old_id, &old_result);
+
+        let r = reload_driver(path);
+        test_true!(r.is_ok());
+        test_true!(driver_runtime::get_driver(old_id).is_none());
+        test_true!(crate::drivers::isolation::driver_base(old_id).is_none());
+        let new_drv = driver_runtime::get_driver_by_name("HRRLD").expect("reloaded driver");
+        test_ne!(new_drv.id, old_id);
+        test_eq!(new_drv.state, DriverState::Active);
+        test_true!(crate::drivers::isolation::driver_base(new_drv.id).is_some());
+        test_true!(unload_driver("HRRLD", true).is_ok());
+        let _ = crate::globals::with_vfs(|vfs| vfs.remove_file(path));
+    });
+
+    test_case!("hotreload_unload_ordered_ack_on_single_cpu", {
+        let id = driver_runtime::register_driver("HRACK", crate::nem::NemDriverType::Null, 1, 0)
+            .expect("register");
+        {
+            let mut rt = driver_runtime::DRIVER_RUNTIME.lock();
+            rt.try_transition(id, DriverState::Initialized).unwrap();
+            rt.try_transition(id, DriverState::Registered).unwrap();
+            rt.try_transition(id, DriverState::Bound).unwrap();
+            rt.try_transition(id, DriverState::Active).unwrap();
+        }
+        TEST_ACK_TARGET.store(id, Ordering::SeqCst);
+        let registered = crate::eventbus::EVENT_BUS.register_handler(
+            EVENT_DRIVER_UNLOAD,
+            test_ordered_ack_emitter,
+            "hr990_ack",
+        );
+        test_true!(registered.is_ok());
+        UNLOAD_ACK_FLAG.store(false, Ordering::SeqCst);
+        let start = crate::hal::get_ticks();
+        let r = unload_driver("HRACK", false);
+        let elapsed = crate::hal::get_ticks().wrapping_sub(start);
+        let _ = crate::eventbus::EVENT_BUS.unregister_handler(test_ordered_ack_emitter);
+        TEST_ACK_TARGET.store(0, Ordering::SeqCst);
+        test_true!(r.is_ok());
+        test_true!(UNLOAD_ACK_FLAG.load(Ordering::SeqCst));
+        test_true!(elapsed < UNLOAD_DRAIN_TIMEOUT_TICKS);
+        test_true!(driver_runtime::get_driver(id).is_none());
     });
 }

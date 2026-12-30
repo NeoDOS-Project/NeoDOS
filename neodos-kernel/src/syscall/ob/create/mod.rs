@@ -16,6 +16,7 @@ mod driver;
 pub(crate) mod session;
 
 pub(crate) use driver::{authorize_driver_load, is_allowed_driver_path};
+pub use driver::register_driver_create_tests;
 
 /// Map a user-supplied object-type discriminant (`ob_create` RCX) to a concrete
 /// `ObType`. Only these types may be created from user mode.
