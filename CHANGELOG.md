@@ -2,6 +2,23 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## Unreleased — Security and bug hardening
+
+- **TLS:** reject all-zero X25519 shared secrets (`#1037`), fail closed on a
+  present-but-empty `keyUsage` extension (`#1040`), and seal KeyUpdate
+  responses with the current write keys before rotating (`#1039`).
+- **DNS/DHCP:** validate echoed DNS Questions, use CSPRNG transaction IDs and
+  reject cyclic compression pointers (`#1032`, `#1030`); `dhcpd` uses random
+  XIDs and validates `chaddr`/server/address state, with host tests (`#1029`,
+  `dhcpd 0.1.2`).
+- **Network/IPC:** validate IPv4/UDP destination, source and declared length
+  (`#1031`, `#963`), enforce the peer TCP window (`#961`), validate IRP slot
+  identity and APC delivery cleanup (`#989`), and isolate scheduler aging to
+  BSP ticks with 1/2/4-vCPU coverage (`#953`).
+- **Drivers:** fix virtio legacy vring layout/qsize (`#972`), e1000 TX
+  descriptor backpressure (`#962`), AHCI count/tag completion (`#980`), PS/2
+  mouse config byte (`#978`) and PCI ECAM bounds validation (`#1011`).
+
 ## Unreleased — Time zones & Internet time
 
 - **Kernel timezone ABI:** `ObInfoClass::TimeZoneInfo = 64` returns the full
