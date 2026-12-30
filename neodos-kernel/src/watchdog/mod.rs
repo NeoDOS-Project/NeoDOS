@@ -502,8 +502,8 @@ pub fn register_watchdog_tests() {
         let mut vfs = crate::fs::vfs::Vfs::new_test();
         vfs.mount('C', Box::new(fs)).unwrap();
 
-        // Snapshot volume root inode (drive 2, inode 1) metadata.
-        let root_before = vfs.stat(2, 1).unwrap();
+        // Snapshot volume root inode (drive 2, inode 0) metadata.
+        let root_before = vfs.stat(2, 0).unwrap();
 
         let mut header = crate::crash::CrashDumpHeader::new_zeroed();
         header.timestamp = 0x1234_ABCD;
@@ -528,11 +528,11 @@ pub fn register_watchdog_tests() {
         test_eq!(ts, 0x1234_ABCD);
 
         // Root inode must not have been overwritten.
-        let root_after = vfs.stat(2, 1).unwrap();
+        let root_after = vfs.stat(2, 0).unwrap();
         test_eq!(root_after.size, root_before.size);
         test_eq!(root_after.mode, root_before.mode);
         let mut root_bytes = [0u8; 4];
-        if let Ok(n) = vfs.read(2, 1, 0, &mut root_bytes) {
+        if let Ok(n) = vfs.read(2, 0, 0, &mut root_bytes) {
             test_true!(n == 0 || root_bytes != crate::crash::CRASH_DUMP_MAGIC);
         }
 

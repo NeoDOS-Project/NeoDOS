@@ -71,6 +71,7 @@ pub fn register_tests() {
     // Layout switching: lookup is case-insensitive, switching updates the
     // active index and canonicalises the persisted config name.
     test_case!("kbd_switch_layout_by_name", {
+        let saved_config = config::kbd_load_config();
         let mut kbd = NeoKbd::new();
         let mk = |name: &str| {
             let mut lay = KbdLayout {
@@ -100,6 +101,8 @@ pub fn register_tests() {
         test_eq!(kbd.state.active_layout_index, 1);
         test_eq!(kbd.active_layout().map(|l| l.name_str()), Some("es-ES"));
         test_eq!(kbd.config.layout_name.as_str(), "es-ES");
+        // set_layout_by_name persists; restore the boot defaults for later tests.
+        test_true!(config::kbd_save_config(&saved_config).is_ok());
     });
 
     // Both locale-tagged layouts must be present (disk image provides them).
