@@ -322,7 +322,7 @@ pub fn ensure_boot_defaults() {
     };
     if crate::cm::cm_query_value(svc, "DefaultShell").is_err() {
         let _ = crate::cm::cm_set_value(svc, "DefaultShell", hive::REG_SZ,
-            b"C:\\NeoDOS\\System\\neoshell.nxe");
+            b"C:\\NeoDOS\\System\\desktop.nxe");
     }
     if crate::cm::cm_query_value(svc, "EnableVT").is_err() {
         let _ = crate::cm::cm_set_value(svc, "EnableVT", hive::REG_DWORD,

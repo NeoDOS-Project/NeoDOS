@@ -5,18 +5,39 @@ use crate::widgets::{bevel_raised, bevel_sunken};
 
 /// Height reserved at the bottom of the desktop for the taskbar.
 pub const TASKBAR_H: i32 = 28;
+const TASK_X: i32 = 86;
+const TASK_GAP: i32 = 4;
 
-pub fn task_button_rect(c: &Canvas, title: &[u8]) -> (i32, i32, i32, i32) {
-    let w = (title.len() as i32 * 8 + 40).max(120);
-    (86, c.h - TASKBAR_H + 3, w, 23)
+#[derive(Clone, Copy)]
+pub struct Task<'a> {
+    pub title: &'a [u8],
+    pub kind: u8,
+    pub pressed: bool,
+    pub icon: Option<&'a [u32]>,
 }
 
-pub fn hit_task_button(c: &Canvas, title: &[u8], px: i32, py: i32) -> bool {
-    let (x, y, w, h) = task_button_rect(c, title);
-    px >= x && px < x + w && py >= y && py < y + h
+fn task_width(title: &[u8]) -> i32 {
+    (title.len() as i32 * 8 + 40).max(120)
 }
 
-pub fn draw(c: &mut Canvas, task: Option<(&[u8], u8, bool)>, icon_pixels: Option<&[u32]>) {
+fn task_rect_at(c: &Canvas, x: i32, title: &[u8]) -> (i32, i32, i32, i32) {
+    (x, c.h - TASKBAR_H + 3, task_width(title), 23)
+}
+
+/// Hit-test the visible task buttons (in draw order).
+pub fn hit_task(c: &Canvas, titles: &[&[u8]], px: i32, py: i32) -> Option<usize> {
+    let mut x = TASK_X;
+    for (i, title) in titles.iter().enumerate() {
+        let (bx, by, bw, bh) = task_rect_at(c, x, title);
+        if px >= bx && px < bx + bw && py >= by && py < by + bh {
+            return Some(i);
+        }
+        x += bw + TASK_GAP;
+    }
+    None
+}
+
+pub fn draw(c: &mut Canvas, tasks: &[Task<'_>]) {
     let w = c.w;
     let h = c.h;
     let ty = h - TASKBAR_H;
@@ -31,20 +52,22 @@ pub fn draw(c: &mut Canvas, task: Option<(&[u8], u8, bool)>, icon_pixels: Option
     c.vline(80, ty + 4, 20, 0x808080);
     c.vline(81, ty + 4, 20, 0xFFFFFF);
 
-    if let Some((title, kind, pressed)) = task {
-        let (bx, by, bw, bh) = task_button_rect(c, title);
-        if pressed {
+    let mut x = TASK_X;
+    for task in tasks {
+        let (bx, by, bw, bh) = task_rect_at(c, x, task.title);
+        if task.pressed {
             bevel_sunken(c, bx, by, bw, bh);
             c.fill(bx + 1, by + 1, bw - 2, bh - 2, 0xD4D0C8);
         } else {
             bevel_raised(c, bx, by, bw, bh);
         }
-        if let Some(pixels) = icon_pixels {
+        if let Some(pixels) = task.icon {
             c.draw_argb_icon(bx + 4, by + 3, 16, pixels);
         } else {
-            c.draw_icon(bx + 4, by + 3, 16, kind);
+            c.draw_icon(bx + 4, by + 3, 16, task.kind);
         }
-        c.draw_text(bx + 24, by + 3, title, 0x000000, 1, false);
+        c.draw_text(bx + 24, by + 3, task.title, 0x000000, 1, false);
+        x += bw + TASK_GAP;
     }
 
     // System tray clock: local wall-clock time from the RTC/Registry.

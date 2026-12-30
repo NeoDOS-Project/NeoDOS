@@ -271,7 +271,7 @@ fn build_default_system_hive(
     let svc_start: u32 = if enable_durability { 4 } else { 2 };
 
     // NeoInit values chain: EnableNetworkTest → EnableTests → AutoStartServices → EnableVT → DefaultShell
-    let shell_path = default_shell.unwrap_or("C:\\Programs\\neoshell.nxe");
+    let shell_path = default_shell.unwrap_or("C:\\Programs\\desktop.nxe");
     let mut shell_value = Vec::with_capacity(shell_path.len() + 1);
     shell_value.extend_from_slice(shell_path.as_bytes());
     shell_value.push(0);

@@ -69,6 +69,19 @@ fn ps2_read_ack() -> bool {
     ps2_read_data() == Some(0xFA)
 }
 
+/// Wait for an ACK, skipping unrelated bytes left over from the other PS/2
+/// port (for example keyboard command ACKs still draining).
+fn ps2_wait_ack_skip_other() -> bool {
+    for _ in 0..16 {
+        match ps2_read_data() {
+            Some(0xFA) => return true,
+            Some(_) => continue,
+            None => return false,
+        }
+    }
+    false
+}
+
 pub fn init_ps2() {
     if !ps2_wait_input() { return; }
     crate::hal::outb(0x64, 0xADu8);           // Disable keyboard port
@@ -125,35 +138,63 @@ pub fn init_ps2() {
 ///   - Set defaults
 ///   - Enable data reporting
 fn init_mouse() {
-    // Reset mouse
-    if !ps2_write_mouse(0xFF) { return; }
-    // Expect ACK (0xFA) then self-test (0xAA) then device ID (0x00/0x03)
-    if !ps2_read_ack() {
+    // Discard any leftover keyboard ACKs before talking to the mouse. Early
+    // boot LED commands (sent before controller init) can still be draining,
+    // and a stray 0xFA would otherwise be mistaken for the mouse's response.
+    ps2_flush_output();
+
+    // Reset mouse: ACK (0xFA), self-test pass (0xAA), device ID (0x00/0x03).
+    // Tolerate interleaved stray 0xFA bytes from the keyboard port.
+    if !ps2_write_mouse(0xFF) {
+        kwarn!(LogSubsys::Ps2, "Mouse reset write failed");
+        return;
+    }
+    let mut saw_ack = false;
+    let mut saw_selftest = false;
+    let mut id_ok = false;
+    for _ in 0..16 {
+        let Some(byte) = ps2_read_data() else { break; };
+        match byte {
+            0xFA => saw_ack = true,
+            0xAA => saw_selftest = true,
+            0x00 | 0x03 if saw_selftest => {
+                id_ok = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if !saw_ack {
         kwarn!(LogSubsys::Ps2, "Mouse reset ACK failed");
         return;
     }
-    if ps2_read_data() != Some(0xAA) {
+    if !saw_selftest {
         kwarn!(LogSubsys::Ps2, "Mouse self-test failed");
         return;
     }
-    match ps2_read_data() {
-        Some(0x00) | Some(0x03) => {}
-        _ => {
-            kwarn!(LogSubsys::Ps2, "Mouse device ID not supported");
-            return;
-        }
+    if !id_ok {
+        kwarn!(LogSubsys::Ps2, "Mouse device ID not supported");
+        return;
     }
 
     // Set default parameters
-    if !ps2_write_mouse(0xF6) { return; }
-    if !ps2_read_ack() {
+    ps2_flush_output();
+    if !ps2_write_mouse(0xF6) {
+        kwarn!(LogSubsys::Ps2, "Mouse set-defaults write failed");
+        return;
+    }
+    if !ps2_wait_ack_skip_other() {
         kwarn!(LogSubsys::Ps2, "Mouse set-defaults ACK failed");
         return;
     }
 
     // Enable data reporting (stream mode)
-    if !ps2_write_mouse(0xF4) { return; }
-    if !ps2_read_ack() {
+    ps2_flush_output();
+    if !ps2_write_mouse(0xF4) {
+        kwarn!(LogSubsys::Ps2, "Mouse enable-reporting write failed");
+        return;
+    }
+    if !ps2_wait_ack_skip_other() {
         kwarn!(LogSubsys::Ps2, "Mouse enable-reporting ACK failed");
         return;
     }

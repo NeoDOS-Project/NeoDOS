@@ -14,7 +14,7 @@ bootloader_target = "x86_64-unknown-uefi"
 # goes to /NeoDOS/System/Tools automatically, so adding a new tool does not
 # require touching NeoDev.
 system_bins = [
-    "neoshell", "neoinit", "cmdtest", "cd", "corehelp",
+    "desktop", "neoshell", "neoinit", "cmdtest", "cd", "corehelp",
     "datetime", "neomem", "echo", "label",
     "coretype", "corecls", "corecopy", "coredel",
     "coreren", "coremd", "corerd", "drives", "ps", "coredir",
