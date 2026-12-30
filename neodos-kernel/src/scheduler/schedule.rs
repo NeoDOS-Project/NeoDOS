@@ -2,7 +2,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use crate::log::LogSubsys;
-use crate::scheduler::types::{Kthread, ThreadState, BOOT_TID, PRIORITY_COUNT, IDLE_TIME_SLICE, TIME_SLICES, AGING_INTERVAL_TICKS, MAX_STARVATION_TICKS};
+use crate::scheduler::types::{Kthread, ThreadState, BOOT_TID, PRIORITY_COUNT, IDLE_TIME_SLICE, TIME_SLICES, MAX_STARVATION_TICKS};
 use crate::arch::x64::cpu_local::MAX_CPUS;
 use crate::scheduler::Scheduler;
 use crate::scheduler::lifecycle::reap_pending_zombies;
@@ -1007,22 +1007,31 @@ impl Scheduler {
     /// (`is_kernel_thread`); they keep the historical behaviour. Unit tests pass
     /// the CS of the context they simulate.
     pub fn on_timer_tick(&mut self, current_rsp: u64, interrupted_cs: u64) {
+        let this_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
+        self.on_timer_tick_for_cpu(this_cpu, current_rsp, interrupted_cs);
+    }
+
+    /// Timer tick with an explicit CPU id (#953).
+    ///
+    /// Production enters through `on_timer_tick`, which reads the id from GS.
+    /// Tests use this entry point to drive BSP and AP ticks on the single-CPU
+    /// kernel test harness without needing live APs.
+    pub(crate) fn on_timer_tick_for_cpu(
+        &mut self,
+        this_cpu: u32,
+        current_rsp: u64,
+        interrupted_cs: u64,
+    ) {
         if crate::scheduler::SCHED_TEST_MODE.load(core::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let this_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
         if crate::scheduler::deferred_wakes_pending() {
             self.drain_deferred_wakes();
         }
         // Global aging cadence is owned by the BSP: every CPU runs the timer
         // tick, but a shared counter would otherwise multiply the aging rate
         // by the number of online CPUs.
-        if this_cpu == 0 {
-            self.timer_ticks += 1;
-            if self.timer_ticks.is_multiple_of(AGING_INTERVAL_TICKS) {
-                self.apply_aging();
-            }
-        }
+        self.advance_aging_clock(this_cpu);
 
         let _tid = if self.kprcb_thread_in_self() {
             crate::arch::x64::cpu_local::try_per_cpu_tid().unwrap_or(self.current_tid)
