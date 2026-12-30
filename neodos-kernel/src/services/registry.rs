@@ -40,14 +40,13 @@ pub fn sm_init() {
 
     // Build dependency order
     let mut sm = SERVICE_MANAGER.lock();
-    match sm.build_dependency_order() {
-        Ok(order) => {
-            let len = order.len();
-            sm.dependency_order = order;
+    match sm.resolve_dependency_graph() {
+        Ok(()) => {
+            let len = sm.dependency_order.len();
             kinfo!(LogSubsys::Services, "Dependency order resolved ({} services)", len);
         }
         Err(e) => {
-            kerror!(LogSubsys::Services, "Dependency resolution failed: {:?}", e);
+            kerror!(LogSubsys::Services, "Dependency resolution failed: {:?}; auto-start blocked", e);
         }
     }
 }
@@ -93,10 +92,14 @@ fn sm_reg_load_all() -> usize {
 
 /// Start all auto-start and system services in dependency order.
 pub fn sm_start_auto_services() {
-    let order = {
+    let (order, resolved) = {
         let sm = SERVICE_MANAGER.lock();
-        sm.dependency_order.clone()
+        (sm.dependency_order.clone(), sm.dependency_resolved)
     };
+    if !resolved {
+        kerror!(LogSubsys::Services, "Dependency graph unresolved; refusing to start services");
+        return;
+    }
 
     if !order.is_empty() {
         kinfo!(LogSubsys::Services, "Starting auto/system services...");

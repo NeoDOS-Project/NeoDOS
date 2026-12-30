@@ -8,6 +8,12 @@ impl Hive {
         if data.len() > super::types::MAX_VALUE_DATA {
             return None;
         }
+        // #976: never allocate a value for a deleted or non-key target. Check
+        // the cell type up front so a failed write leaves no orphan cell.
+        match self.slot(key_idx) {
+            Some(Cell::Key(_)) => {}
+            _ => return None,
+        }
         let existing = self.find_value(key_idx, name);
         if let Some(val_idx) = existing {
             if let Some(Cell::Value(ref mut v)) = self.slot_mut(val_idx) {
@@ -33,7 +39,10 @@ impl Hive {
             _ => return None,
         };
         let mut curr = head;
-        while curr != NULL_CELL {
+        let mut steps = 0usize;
+        let max_steps = self.cells.len();
+        while curr != NULL_CELL && steps < max_steps {
+            steps += 1;
             if let Some(Cell::Value(v)) = self.slot(curr) {
                 if v.name.eq_ignore_ascii_case(name) {
                     return Some(curr);
@@ -59,7 +68,10 @@ impl Hive {
         };
         let mut curr = head;
         let mut prev = NULL_CELL;
-        while curr != NULL_CELL {
+        let mut steps = 0usize;
+        let max_steps = self.cells.len();
+        while curr != NULL_CELL && steps < max_steps {
+            steps += 1;
             let next = match self.slot(curr) {
                 Some(Cell::Value(v)) => {
                     if v.name.eq_ignore_ascii_case(name) {
@@ -99,7 +111,10 @@ impl Hive {
         };
         let mut curr = head;
         let mut i = 0u32;
-        while curr != NULL_CELL {
+        let mut steps = 0usize;
+        let max_steps = self.cells.len();
+        while curr != NULL_CELL && steps < max_steps {
+            steps += 1;
             if i == index {
                 if let Some(Cell::Value(v)) = self.slot(curr) {
                     return Some(v.name.clone());
@@ -121,7 +136,10 @@ impl Hive {
         };
         let mut n = 0;
         let mut curr = head;
-        while curr != NULL_CELL {
+        let mut steps = 0usize;
+        let max_steps = self.cells.len();
+        while curr != NULL_CELL && steps < max_steps {
+            steps += 1;
             n += 1;
             if let Some(Cell::Value(v)) = self.slot(curr) {
                 curr = v.next;

@@ -257,18 +257,35 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
         }
     }
 
-    // Step 3: Send EVENT_DRIVER_UNLOAD
+    // Step 3: Send EVENT_DRIVER_UNLOAD. Drain stale queued events first so a
+    // full queue never drops the unload notification silently.
+    let _ = crate::eventbus::EVENT_BUS.dispatch_pending();
     UNLOAD_ACK_FLAG.store(false, Ordering::SeqCst);
     UNLOAD_ACK_DRIVER.store(id, Ordering::SeqCst);
-    let _ = crate::eventbus::EVENT_BUS.push_event(
-        EVENT_DRIVER_UNLOAD,
-        SOURCE_KERNEL,
-        0,
-        id as u64,
-        name.len() as u64,
-        0,
-    );
-    kinfo!(LogSubsys::Hotreload, "Sent EVENT_DRIVER_UNLOAD to {}", name);
+    let mut pushed = crate::eventbus::EVENT_BUS
+        .push_event(
+            EVENT_DRIVER_UNLOAD,
+            SOURCE_KERNEL,
+            0,
+            id as u64,
+            name.len() as u64,
+            0,
+        )
+        .is_ok();
+    if !pushed {
+        let _ = crate::eventbus::EVENT_BUS.dispatch_pending();
+        pushed = crate::eventbus::EVENT_BUS
+            .push_event(
+                EVENT_DRIVER_UNLOAD,
+                SOURCE_KERNEL,
+                0,
+                id as u64,
+                name.len() as u64,
+                0,
+            )
+            .is_ok();
+    }
+    kinfo!(LogSubsys::Hotreload, "Sent EVENT_DRIVER_UNLOAD to {} (pushed={})", name, pushed);
 
     // Step 4: Wait for ack (unless force)
     if !force {
@@ -283,7 +300,21 @@ pub fn unload_driver(name: &str, force: bool) -> Result<alloc::string::String, &
                 kinfo!(LogSubsys::Hotreload, "Received DRIVER_UNLOAD_ACK from {}", name);
                 break;
             }
-            // Yield to allow driver to process the event
+            // Drain the Event Bus while we wait: on a single vCPU this syscall
+            // context is the only consumer, so relying on another CPU's
+            // syscall-return/idle drain would always hit the timeout (#990).
+            let _dispatched = crate::eventbus::EVENT_BUS.dispatch_pending();
+            if UNLOAD_ACK_FLAG.load(Ordering::SeqCst) {
+                kinfo!(LogSubsys::Hotreload, "Received DRIVER_UNLOAD_ACK from {}", name);
+                break;
+            }
+            if !pushed || !crate::hal::x64::interrupts_enabled() {
+                // No notification was queued or interrupts are masked: waiting
+                // for a timer or another CPU would spin forever (also true in
+                // the kernel test harness).
+                break;
+            }
+            // Yield to allow the driver/timer to run
             crate::hal::hlt_once();
         }
     }

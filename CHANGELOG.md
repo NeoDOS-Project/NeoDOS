@@ -2,6 +2,70 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## Unreleased — User-mode display API (#465)
+
+- **Ring-3 display/framebuffer:** added `\Device\Display` (`ObType::Display=24`)
+  with `DisplayInfo=65`, `DisplayMapBuffer=74`, `DisplayPresent=75` and
+  `DisplayFreeBuffer=76`; surfaces are XRGB8888 back buffers mapped into the
+  process mmap window and scaled nearest-neighbour into the GOP framebuffer.
+- Per-VT graphics ownership suppresses text console output/cursor/redraws
+  (shadow buffers stay coherent), re-presents on VT switch, and releases on
+  free or process exit; added `libneodos::display` (`Display`, `Surface`,
+  `blit_indexed8`), ABI manifest update and kernel regression tests.
+- **Mouse pointer:** added `\Device\Mouse` (`ObType::Mouse=25`,
+  `MousePoll=66`), direct IRQ12 PS/2 packet decoding into a lock-free per-VT
+  ring (with HST injection for NEM input drivers), `libneodos::mouse`, and a
+  software arrow cursor in the desktop demo with per-frame event coalescing,
+  pointer acceleration, shadowed sprite, damage-rectangle present and
+  click-to-select icons.
+- **Independent window app:** desktop double-click launches `neotop.nxe` as a
+  separate process with stdout on a pipe; the shared Win95 window protocol
+  streams RLE client frames, and the shared `ui-kit/window` library drives the
+  frame, caption buttons, dragging, minimize, maximize/restore and close. The
+  old hardcoded My Computer window was removed; minimized NeoTop restores from
+  its taskbar button.
+
+## Unreleased — Security and bug hardening
+
+- **TLS:** reject all-zero X25519 shared secrets (`#1037`), fail closed on a
+  present-but-empty `keyUsage` extension (`#1040`), and seal KeyUpdate
+  responses with the current write keys before rotating (`#1039`).
+- **DNS/DHCP:** validate echoed DNS Questions, use CSPRNG transaction IDs and
+  reject cyclic compression pointers (`#1032`, `#1030`); `dhcpd` uses random
+  XIDs and validates `chaddr`/server/address state, with host tests (`#1029`,
+  `dhcpd 0.1.2`).
+- **Network/IPC:** validate IPv4/UDP destination, source and declared length
+  (`#1031`, `#963`), enforce the peer TCP window (`#961`), validate IRP slot
+  identity and APC delivery cleanup (`#989`), and isolate scheduler aging to
+  BSP ticks with 1/2/4-vCPU coverage (`#953`).
+- **Drivers:** fix virtio legacy vring layout/qsize (`#972`), e1000 TX
+  descriptor backpressure (`#962`), AHCI count/tag completion (`#980`), PS/2
+  mouse config byte (`#978`) and PCI ECAM bounds validation (`#1011`).
+- **Registry/Cm:** reject duplicate/invalid cells and cyclic traversals on hive
+  load/enumeration/delete (`#1018`), pass enum buffer lengths through RAX 54/55
+  (`#1015`), generation-checked flush (`#983`), stable hive ids with core-hive
+  unmount guards (`#982`) and validated `set_value` targets (`#976`).
+- **NEM/lifecycle:** allocate real handles for `ObCreate(Driver)` (`#1014`),
+  unload/reload Faulted drivers releasing all resources (`#1009`), route Ring-0
+  isolation page faults through a boot-installed hook with real driver
+  categories (`#1008`), direct 1-vCPU unload ACK draining (`#990`), plus HST
+  network/entry validation regression coverage (`#1007`, `#1010`).
+- **Exceptions/IPC:** preserve IF and cover `#GP` diagnostics with scheduler
+  locks held (`#998`), add NMI/#MC IST delivery, invalid-RSP and AP tests
+  (`#999`), test manipulated `iretq`/Ring-0 user-window `#GP` (`#1000`),
+  SEH cleanup/no-Ring-0-dispatch (`#984`), and IRP slot/APC cleanup (`#989`).
+- **Power/services:** parse extended ACPI GAS registers and validate table
+  headers/checksums (`#1012`, `#979`), serialize shutdown/services/APs with
+  final flush (`#1006`), bound service dependency cycles (`#1005`) and write
+  watchdog dumps to the created timestamped inode (`#1013`).
+- **Console/VT/keyboard:** per-VT cursor/ANSI/UTF-8/color state and stdout
+  routing (`#992`, `#993`, `#1026`, `#1027`), bounded CSI parameters/CUP
+  (`#1028`), MPSC VT input queue (`#994`), IF-safe Ctrl+Alt+V diagnostics
+  (`#995`), shadow scroll/clear parity (`#991`), extended E0 keys/history in
+  NeoShell/readline (`#391`) and Registry-persisted keyboard defaults (`#388`,
+  `neoshell 0.4.1`, `libconsole-nxl 0.1.1`).
+- **Scheduler:** verify BSP-only aging cadence across 1/2/4 vCPUs (`#953`).
+
 ## Unreleased — Time zones & Internet time
 
 - **Kernel timezone ABI:** `ObInfoClass::TimeZoneInfo = 64` returns the full

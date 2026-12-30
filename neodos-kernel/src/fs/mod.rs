@@ -1,4 +1,5 @@
 pub mod async_io;
+pub mod crash_dump;
 pub mod crc32;
 pub mod fat32;
 pub(crate) mod fat32_write;

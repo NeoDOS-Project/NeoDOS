@@ -9,6 +9,8 @@ pub struct NetCounters {
     pub icmp_replies_tx: AtomicU64,
     pub rx_bytes: AtomicU64,
     pub tx_bytes: AtomicU64,
+    /// IPv4 datagrams dropped because their destination was not local (#1031).
+    pub ipv4_dst_drops: AtomicU64,
 }
 
 impl NetCounters {
@@ -22,6 +24,7 @@ impl NetCounters {
             icmp_replies_tx: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
+            ipv4_dst_drops: AtomicU64::new(0),
         }
     }
 }

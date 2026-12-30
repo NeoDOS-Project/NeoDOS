@@ -4,6 +4,7 @@
 //! itself remain here.
 
 use lazy_static::lazy_static;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 use crate::scheduler::{current_scheduler, ThreadState};
 use crate::panic_classification::PanicClass;
@@ -19,6 +20,15 @@ use crate::hal::x64::irql::{
     self, IrqlGuard, CLOCK_LEVEL, HIGH_LEVEL, IPI_LEVEL, PROFILE_LEVEL,
 };
 
+
+/// Hook installed by the driver isolation layer for Ring-0 page faults inside
+/// the NEM isolation window (#1008). The arch layer must not depend on drivers;
+/// `boot` registers the handler after initializing isolation.
+static ISOLATION_PF_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_isolation_pf_hook(hook: fn(u64, bool, bool) -> bool) {
+    ISOLATION_PF_HOOK.store(hook as usize, Ordering::Release);
+}
 
 /// Exception/panic-safe CPU id: returns 0 before per-CPU GS is programmed so
 /// an early exception handler never dereferences a null GS base.
@@ -745,6 +755,19 @@ extern "x86-interrupt" fn page_fault_handler(
 
     let rip = stack_frame.instruction_pointer.as_u64();
     let rsp = stack_frame.stack_pointer.as_u64();
+
+    // #1008: Ring-0 faults inside the NEM isolation window. Demand paging can
+    // recover transparently; protection/ownership violations mark Sandbox
+    // drivers Faulted before falling through to the fatal kernel fault path.
+    if !is_user {
+        let hook = ISOLATION_PF_HOOK.load(Ordering::Acquire);
+        if hook != 0 {
+            let handler: fn(u64, bool, bool) -> bool = unsafe { core::mem::transmute(hook) };
+            if handler(virt, is_user, is_write) {
+                return;
+            }
+        }
+    }
 
     // A3.4: Try user-mode SEH dispatch before panic
     if is_user {
@@ -1622,17 +1645,15 @@ extern "x86-interrupt" fn serial_handler(_: InterruptStackFrame) {
 
 extern "x86-interrupt" fn mouse_handler(_: InterruptStackFrame) {
     let _irql = unsafe { IrqlGuard::raise(irql::dirql_for_vector(44)) };
-    let status: u8 = crate::hal::inb(0x64);
-    if (status & 0x01) != 0 {
+    // Decode PS/2 mouse bytes directly in the IRQ path into the lock-free
+    // per-VT mouse ring. Avoids EventBus queue pressure/desync on fast motion.
+    for _ in 0..16 {
+        let status: u8 = crate::hal::inb(0x64);
+        if (status & 0x21) != 0x21 {
+            break;
+        }
         let byte = crate::hal::inb(0x60);
-        let _ = crate::eventbus::EVENT_BUS.push_event(
-            crate::eventbus::EVENT_MOUSE_INPUT,
-            crate::eventbus::SOURCE_HAL,
-            4,
-            byte as u64,
-            0,
-            0,
-        );
+        crate::input::mouse::ps2_byte(byte);
     }
     crate::hal::ack_irq(44);
 }

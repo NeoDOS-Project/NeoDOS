@@ -122,6 +122,19 @@
         assert_eq!(next, 15);
     }
 
+    #[test]
+    fn decode_name_rejects_compression_cycles_and_oob() {
+        let mut self_ptr = vec![0u8; 12];
+        self_ptr.extend_from_slice(&[0xC0, 0x0C]);
+        assert_eq!(decode_name(&self_ptr, 12), Err(DnsError::MalformedResponse));
+        let forward = vec![0u8; 12];
+        let mut fwd = forward;
+        fwd.extend_from_slice(&[0xC0, 0x14]);
+        assert_eq!(decode_name(&fwd, 12), Err(DnsError::MalformedResponse));
+        let oob = vec![0xC0, 0xFF];
+        assert_eq!(decode_name(&oob, 0), Err(DnsError::MalformedResponse));
+    }
+
     // ── Query construction ──
 
     #[test]
@@ -193,6 +206,25 @@
     fn parse_no_a_record() {
         let resp = response_with_a("empty.example.com", &[], 4, 0, false);
         assert_eq!(parse_response(&resp, 4), Err(DnsError::NoARecord));
+    }
+
+    #[test]
+    fn parse_response_for_rejects_mismatched_question() {
+        let resp = response_with_a("evil.example.com", &[[1, 2, 3, 4]], 12, 0, false);
+        assert_eq!(
+            parse_response_for(&resp, 12, "example.com"),
+            Err(DnsError::MalformedResponse)
+        );
+        let resp = response_with_a("Example.COM.", &[[1, 2, 3, 4]], 12, 0, false);
+        assert!(parse_response_for(&resp, 12, "example.com").is_ok());
+        // A non-A query type in the echoed Question is rejected.
+        let mut wrong_type = response_with_a("example.com", &[[1, 2, 3, 4]], 12, 0, false);
+        let qname_len = encode_name("example.com").len();
+        wrong_type[12 + qname_len + 1] = 28; // AAAA
+        assert_eq!(
+            parse_response_for(&wrong_type, 12, "example.com"),
+            Err(DnsError::MalformedResponse)
+        );
     }
 
     // ── CNAME chain ──
@@ -300,6 +332,41 @@
         assert_eq!(answer.addresses, vec![[8, 8, 4, 4]]);
         assert_eq!(t.last_server, Some([10, 0, 1, 1]));
         assert_eq!(t.calls, 1);
+    }
+
+    #[test]
+    fn resolver_uses_transport_supplied_ids() {
+        struct FixedIdTransport {
+            ids: Vec<u16>,
+            response: Vec<u8>,
+        }
+        impl DnsTransport for FixedIdTransport {
+            fn exchange(
+                &mut self,
+                _server: [u8; 4],
+                query: &[u8],
+                resp: &mut [u8],
+            ) -> Result<usize, DnsError> {
+                let id = u16::from_be_bytes([query[0], query[1]]);
+                assert_eq!(Some(&id), self.ids.last());
+                let mut r = self.response.clone();
+                r[0..2].copy_from_slice(&id.to_be_bytes());
+                let len = r.len().min(resp.len());
+                resp[..len].copy_from_slice(&r[..len]);
+                Ok(len)
+            }
+            fn next_query_id(&mut self) -> u16 {
+                let id = [0xBEEF, 0x1234][self.ids.len() % 2];
+                self.ids.push(id);
+                id
+            }
+        }
+        let mut t = FixedIdTransport {
+            ids: Vec::new(),
+            response: response_with_a("example.com", &[[9, 9, 9, 9]], 0, 0, false),
+        };
+        query_server_with_retries(&mut t, "example.com", [10, 0, 0, 1], 0).unwrap();
+        assert_eq!(t.ids, vec![0xBEEF]);
     }
 
     #[test]

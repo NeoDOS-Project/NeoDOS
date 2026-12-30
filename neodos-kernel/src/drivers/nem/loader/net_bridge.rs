@@ -247,3 +247,7 @@ pub extern "C" fn hst_set_network_link_state(link_up: u32) {
     }
     NEM_NIC_LINK_UP.store(link_up != 0, Ordering::Release);
 }
+
+#[path = "net_bridge_tests.rs"]
+mod tests;
+pub use tests::register_net_bridge_tests;

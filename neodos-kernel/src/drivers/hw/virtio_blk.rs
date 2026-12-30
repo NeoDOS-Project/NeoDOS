@@ -46,10 +46,26 @@ const MAX_SECTORS_PER_IO: u8 = 8;
 const DMA_ORDER: usize = 1;
 const DMA_BYTES: u64 = PAGE_SIZE_4K << DMA_ORDER;
 const DMA_DATA_OFFSET: u64 = 512;
-// Vring size: QEMU defaults to 256 entries for virtio-blk.
-// The vring needs 3 contiguous pages for 256 entries.
-const QUEUE_SIZE: u16 = 256;
-const VRING_NPAGES: u64 = 3; // 12 KB contiguous
+// Largest modern queue size we request. Legacy uses whatever fixed size the
+// device reports via QueueNum (QEMU defaults to 256).
+pub const MAX_QUEUE_SIZE: u16 = 256;
+
+/// Pick the vring size to use from the device-reported queue size.
+///
+/// Legacy devices expose a read-only fixed size and the ring must match it.
+/// Modern devices expose the maximum size; we request our preferred cap (a
+/// power of two no larger than the device maximum).
+pub fn negotiate_queue_size(device_size: u16, modern: bool) -> Option<u16> {
+    if device_size < 2 || !device_size.is_power_of_two() {
+        return None;
+    }
+    if modern {
+        Some(device_size.min(MAX_QUEUE_SIZE))
+    } else {
+        Some(device_size)
+    }
+}
+
 pub struct VirtIoBlk {
     transport: VirtioTransport,
     vring: SplitVring,
@@ -58,6 +74,7 @@ pub struct VirtIoBlk {
     supports_flush: bool,
     base_lba: u64,
     queue_phys: u64,
+    queue_order: usize,
     dma_phys: u64,
 }
 
@@ -89,69 +106,84 @@ impl VirtIoBlk {
         let modern = transport.is_modern();
         kinfo!(LogSubsys::Virtio, "Found at PCI {:02x}:{:02x}.{:01x} ({})", bus, dev, func, if modern { "modern" } else { "legacy" });
 
-        // Allocate contiguous pages for vring (QUEUE_SIZE=256 needs 3 pages, alloc 4)
-        // QEMU expects the vring num to match its internal default (256).
-        let queue_phys = Self::alloc_contig(2)?; // order 2 = 4 pages = 16 KB
-        let dma_phys = Self::alloc_contig(DMA_ORDER)?;
-        kinfo!(LogSubsys::Virtio, "queue=0x{:x} dma=0x{:x}", queue_phys, dma_phys);
-
-        let mut drv = VirtIoBlk {
-            transport,
-            vring: SplitVring::new(QUEUE_SIZE, queue_phys, !modern),
-            num_sectors: 0,
-            block_size: SECTOR_SIZE,
-            supports_flush: false,
-            base_lba: 0,
-            queue_phys,
-            dma_phys,
-        };
-
-        // Init device
-        let guest_features = match drv.transport.standard_init(BLK_ACCEPTED_FEATURES) {
+        // Init device before touching feature-dependent config/queue registers.
+        let guest_features = match transport.standard_init(BLK_ACCEPTED_FEATURES) {
             Ok(f) => f,
             Err(()) => {
                 kerror!(LogSubsys::Virtio, "Init failed");
-                Self::free_contig(queue_phys, 2);
-                Self::free_contig(dma_phys, DMA_ORDER);
                 return None;
             }
         };
 
-        drv.supports_flush = (guest_features & BLK_F_FLUSH) != 0;
-
         // Read capacity
-        drv.num_sectors = drv.transport.read_config64(0);
-        if drv.num_sectors == 0 {
+        let num_sectors = transport.read_config64(0);
+        if num_sectors == 0 {
             kerror!(LogSubsys::Virtio, "Zero capacity");
-            Self::free_contig(queue_phys, 2);
-            Self::free_contig(dma_phys, DMA_ORDER);
             return None;
         }
 
         // Read block size if offered
+        let mut block_size = SECTOR_SIZE;
         if guest_features & BLK_F_BLK_SIZE != 0 {
-            let bs = drv.transport.read_config32(20);
-            if bs > 0 && bs <= 4096 { drv.block_size = bs; }
+            let bs = transport.read_config32(20);
+            if bs > 0 && bs <= 4096 { block_size = bs; }
         }
 
-        // Setup queue
-        let ok = drv.transport.setup_queue(
+        // Negotiate the queue size with the device instead of assuming 256.
+        let device_qsize = transport.queue_size(0);
+        let qsize = match negotiate_queue_size(device_qsize, modern) {
+            Some(q) => q,
+            None => {
+                kerror!(LogSubsys::Virtio, "Invalid device queue size {}", device_qsize);
+                return None;
+            }
+        };
+        let queue_order = SplitVring::allocation_order(qsize);
+        let queue_phys = Self::alloc_contig(queue_order)?;
+        let dma_phys = match Self::alloc_contig(DMA_ORDER) {
+            Some(p) => p,
+            None => {
+                Self::free_contig(queue_phys, queue_order);
+                return None;
+            }
+        };
+        kinfo!(
+            LogSubsys::Virtio,
+            "qsize={} queue=0x{:x} dma=0x{:x}",
+            qsize, queue_phys, dma_phys
+        );
+
+        let vring = SplitVring::new(qsize, queue_phys, !modern);
+
+        // Setup queue using the negotiated size and matching ring layout.
+        let ok = transport.setup_queue(
             0,
-            drv.vring.desc_phys,
-            drv.vring.avail_phys,
-            drv.vring.used_phys,
-            QUEUE_SIZE,
+            vring.desc_phys,
+            vring.avail_phys,
+            vring.used_phys,
+            qsize,
         );
         if !ok {
-            kerror!(LogSubsys::Virtio, "Queue setup failed");
-            Self::free_contig(queue_phys, 2);
+            kerror!(LogSubsys::Virtio, "Queue setup failed (qsize={})", qsize);
+            Self::free_contig(queue_phys, queue_order);
             Self::free_contig(dma_phys, DMA_ORDER);
             return None;
         }
 
         // DRIVER_OK
-        drv.transport.finalize_init();
+        transport.finalize_init();
 
+        let drv = VirtIoBlk {
+            transport,
+            vring,
+            num_sectors,
+            block_size,
+            supports_flush: (guest_features & BLK_F_FLUSH) != 0,
+            base_lba: 0,
+            queue_phys,
+            queue_order,
+            dma_phys,
+        };
         kinfo!(LogSubsys::Virtio, "Ready: {} sectors x {}B", drv.num_sectors, drv.block_size);
         Some(drv)
     }
@@ -258,7 +290,7 @@ impl VirtIoBlk {
 
 impl Drop for VirtIoBlk {
     fn drop(&mut self) {
-        if self.queue_phys != 0 { Self::free_contig(self.queue_phys, 2); }
+        if self.queue_phys != 0 { Self::free_contig(self.queue_phys, self.queue_order); }
         if self.dma_phys != 0 { Self::free_contig(self.dma_phys, DMA_ORDER); }
     }
 }
@@ -330,13 +362,68 @@ pub fn register_tests() {
 
     test_case!("virtio_pci_constants", {
         test_eq!(crate::drivers::virtio::transport::VIRTIO_VENDOR, 0x1AF4);
-        // QUEUE_SIZE must match QEMU's default queue num for virtio-blk
-        test_eq!(QUEUE_SIZE, 256);
+        // Modern newly-created queues are capped at 256; legacy uses the
+        // device-reported size instead.
+        test_eq!(MAX_QUEUE_SIZE, 256);
     });
 
     test_case!("virtio_virtqueue_layout", {
         test_eq!(core::mem::size_of::<VirtioBlkReq>(), 16);
         test_eq!(core::mem::size_of::<crate::drivers::virtio::vring::VringDesc>(), 16);
+    });
+
+    test_case!("virtio_vring_legacy_offsets", {
+        use crate::drivers::virtio::vring::SplitVring;
+        // 128-entry legacy queue: desc=2048, avail=4+256+2(used_event)=262.
+        // Used ring starts on the next 4096 boundary => 4096.
+        test_eq!(SplitVring::desc_size(128), 2048);
+        test_eq!(SplitVring::avail_size(128), 262);
+        test_eq!(SplitVring::legacy_used_offset(128), 4096);
+        // 256-entry legacy queue: desc=4096, avail=518 (includes used_event),
+        // used ring starts at 8192 (page-aligned, not the old 2048 alignment).
+        test_eq!(SplitVring::desc_size(256), 4096);
+        test_eq!(SplitVring::avail_size(256), 518);
+        test_eq!(SplitVring::legacy_used_offset(256), 8192);
+        test_eq!(SplitVring::legacy_used_offset(256) % 4096, 0);
+        // Total footprint includes avail_event in the used ring and fits the
+        // buddy order used to allocate it.
+        test_eq!(SplitVring::used_size(256), 2054);
+        test_eq!(SplitVring::total_size(256), 8192 + 2054);
+        test_eq!(SplitVring::allocation_order(256), 2);
+        test_eq!(SplitVring::allocation_order(128), 1);
+    });
+
+    test_case!("virtio_vring_addresses", {
+        use crate::drivers::virtio::vring::SplitVring;
+        let base = 0x100000u64;
+        let legacy = SplitVring::new(256, base, true);
+        test_eq!(legacy.desc_phys, base);
+        test_eq!(legacy.avail_phys, base + 4096);
+        test_eq!(legacy.used_phys, base + 8192);
+        test_eq!(legacy.avail_used_event_phys(), base + 4096 + 516);
+        test_eq!(legacy.used_avail_event_phys(), base + 8192 + 2052);
+        // Modern uses the same aligned layout but passes explicit addresses
+        // to the transport.
+        let modern = SplitVring::new(128, base, false);
+        test_eq!(modern.desc_phys, base);
+        test_eq!(modern.avail_phys, base + 2048);
+        test_eq!(modern.used_phys, base + 4096);
+        test_eq!(modern.used_phys % 4096, 0);
+    });
+
+    test_case!("virtio_vring_queue_size_negotiation", {
+        // Legacy fixed size is honored verbatim.
+        test_eq!(negotiate_queue_size(128, false), Some(128));
+        test_eq!(negotiate_queue_size(256, false), Some(256));
+        // Modern caps at MAX_QUEUE_SIZE.
+        test_eq!(negotiate_queue_size(128, true), Some(128));
+        test_eq!(negotiate_queue_size(256, true), Some(256));
+        test_eq!(negotiate_queue_size(512, true), Some(MAX_QUEUE_SIZE));
+        // Invalid sizes are rejected.
+        test_eq!(negotiate_queue_size(0, false), None);
+        test_eq!(negotiate_queue_size(0, true), None);
+        test_eq!(negotiate_queue_size(100, true), None);
+        test_eq!(negotiate_queue_size(1, false), None);
     });
 
     test_case!("virtio_blk_request_size", {

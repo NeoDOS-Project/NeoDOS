@@ -1,11 +1,14 @@
 # Display / Framebuffer User-Mode API — Design Document
 
 > **Version:** v0.1-draft
-> **Status:** Design
+> **Status:** Implemented (v1: `\Device\Display`, surfaces, present/scaling, VT graphics mode; #465)
 > **Target Release:** v0.52+
 > **Issue:** [#465](https://github.com/NeoDOS-Project/NeoDOS/issues/465)
-> **ABI Impact:** New `ObType::Display` (23), new `ObInfoClass` (43), new
-> `ObSetInfoClass` (52–54)
+> **ABI Impact:** New `ObType::Display` (24), new `ObInfoClass::DisplayInfo`
+> (65), new `ObSetInfoClass::DisplayMapBuffer` (74), `DisplayPresent` (75),
+> `DisplayFreeBuffer` (76). The original draft numbers (23/43/52-54) were
+> already allocated before implementation; the implemented values are listed
+> in `object/types.rs` and `abi/kernel-abi.json`.
 
 ---
 
@@ -136,14 +139,17 @@ A single kernel-created singleton object:
 | Property | Value |
 |----------|-------|
 | Path | `\Device\Display` |
-| `ObType` | `Display = 23` |
+| `ObType` | `Display = 24` |
 | Created | `display::init()` at boot, after GOP info is available (Phase 3.86) |
 | User-creatable | No (`ob_create` rejects it) |
 | Open access | READ (info) / WRITE (map + present) |
 
-> **Type-number allocation (resolved).** `ObType::Display = 23`. The Font
-> Manager draft (`docs/design/font-manager-design.md`) has been renumbered to
-> `ObType::Font = 24`. The authoritative registry remains `object/types.rs`.
+> **Type-number allocation (resolved at implementation).** `ObType::Display`
+> is **24** (`Sam = 23` was already allocated). The authoritative registry is
+> `object/types.rs` / `abi/kernel-abi.json`. `ObInfoClass::DisplayInfo = 65`
+> and `ObSetInfoClass::DisplayMapBuffer/Present/FreeBuffer = 74/75/76` are the
+> current values (the old 43/52-54 slots were already taken by
+> `SocketAccept` and `FileSeek`).
 
 ### 2.3 Back Buffer (Surface)
 
@@ -288,21 +294,23 @@ pub static DISPLAY_OPS: DisplayObOps = DisplayObOps;
 
 ### 2.7 New ObInfoClass / ObSetInfoClass
 
-Current highest `ObInfoClass` is `42`; highest `ObSetInfoClass` is `51`.
+Implemented values: `ObInfoClass::DisplayInfo = 65`;
+`ObSetInfoClass::DisplayMapBuffer = 74`, `DisplayPresent = 75`,
+`DisplayFreeBuffer = 76`.
 
 #### ObInfoClass
 
 | Value | Name | Direction | Payload |
 |-------|------|-----------|---------|
-| 43 | `DisplayInfo` | out | `DisplayInfo` (32 bytes) |
+| 65 | `DisplayInfo` | out | `DisplayInfo` (32 bytes) |
 
 #### ObSetInfoClass
 
 | Value | Name | Admin? | Payload |
 |-------|------|--------|---------|
-| 52 | `DisplayMapBuffer` | No | `DisplayMap` (in); returns surface VA |
-| 53 | `DisplayPresent` | No | `DisplayPresent` (in); returns 0 |
-| 54 | `DisplayFreeBuffer` | No | none; returns 0 |
+| 74 | `DisplayMapBuffer` | No | `DisplayMap` (in); returns surface VA |
+| 75 | `DisplayPresent` | No | `DisplayPresent` (in); returns 0 |
+| 76 | `DisplayFreeBuffer` | No | none; returns 0 |
 
 `DisplayMapBuffer`/`DisplayFreeBuffer` are idempotent per handle: mapping twice
 returns the existing VA; freeing twice is a no-op. `present` before mapping
@@ -426,13 +434,13 @@ with the VirtIO block (`VIO-*`) and is post-1.0 (`ROADMAP.md` v1.3).
 
 | Subsystem | Change | Impact |
 |-----------|--------|--------|
-| Object Manager (`object/`) | `ObType::Display=23`; register `\Device\Display`; `DisplayObOps` | Moderate |
+| Object Manager (`object/`) | `ObType::Display=24`; register `\Device\Display`; `DisplayObOps` | Moderate |
 | Display (`display/` — NEW) | `mod.rs`, `surface.rs`, `present.rs`, `object/display.rs` | New subsystem |
 | Graphics (`graphics.rs`) | Expose `FramebufferInfo` accessors; no pixel path change | Low |
 | Console (`console/`) | Skip physical text draw when VT mode is Graphics | Moderate |
 | VT/Input (`input/vt.rs`, `input/manager.rs`) | `VtMode`, per-VT graphics owner | Moderate |
 | Paging (`arch/x64/paging.rs`) | Map owned frames into mmap region as user-writable | Moderate |
-| Syscall (`syscall/handlers.rs`, `ob/query`, `ob/set`) | Dispatch `DisplayInfo` (43), `DisplayMapBuffer/Present/FreeBuffer` (52–54) | Moderate |
+| Syscall (`syscall/handlers.rs`, `ob/query`, `ob/set`) | Dispatch `DisplayInfo` (65), `DisplayMapBuffer/Present/FreeBuffer` (74–76) | Moderate |
 | `object/types.rs` | New ObType + info classes | Low |
 | `libneodos` | New `display.rs`, export table entry | Moderate |
 | Boot (`main.rs`) | `display::init()` at Phase 3.86 | Low |
@@ -452,7 +460,7 @@ with the VirtIO block (`VIO-*`) and is post-1.0 (`ROADMAP.md` v1.3).
 | Returns | fd to a `ObType::Display` object |
 | Errors | `-NoDev` if the display is not initialized, `-NotFound` if path invalid |
 
-### 5.2 `ob_query_info` — DisplayInfo (class=43)
+### 5.2 `ob_query_info` — DisplayInfo (class=65)
 
 | Aspect | Detail |
 |--------|--------|
@@ -462,17 +470,17 @@ with the VirtIO block (`VIO-*`) and is post-1.0 (`ROADMAP.md` v1.3).
 | Preconditions | fd from `ob_open` on `\Device\Display` |
 | Postconditions | `buf` contains `DisplayInfo` |
 
-### 5.3 `ob_set_info` — DisplayMapBuffer (class=52)
+### 5.3 `ob_set_info` — DisplayMapBuffer (class=74)
 
 | Aspect | Detail |
 |--------|--------|
-| Args | `fd`, `class=52`, `buf` (`DisplayMap`), `size` |
+| Args | `fd`, `class=74`, `buf` (`DisplayMap`), `size` |
 | Returns | Surface base VA (≥ 1) in the caller's mmap region |
 | Errors | `-InvalidParam` (bad size/format), `-NoMem` (allocation failed), `-Busy` (VT owned by another PID), `-NoDev` (no FB), `-Perm` (no WRITE access) |
 | Preconditions | Caller has WRITE; size in `1..=1024×768`; format `Xrgb8888` |
 | Postconditions | Frames allocated and mapped user-writable; VT claimed for caller |
 
-### 5.4 `ob_set_info` — DisplayPresent (class=53)
+### 5.4 `ob_set_info` — DisplayPresent (class=75)
 
 | Aspect | Detail |
 |--------|--------|
@@ -483,7 +491,7 @@ with the VirtIO block (`VIO-*`) and is post-1.0 (`ROADMAP.md` v1.3).
 | Postconditions | Surface blitted (converted/scaled) to the active FB, or no-op if VT inactive |
 | Notes | Never blocks on IRQ/alloc; runs to completion in syscall context |
 
-### 5.5 `ob_set_info` — DisplayFreeBuffer (class=54)
+### 5.5 `ob_set_info` — DisplayFreeBuffer (class=76)
 
 | Aspect | Detail |
 |--------|--------|
@@ -580,7 +588,7 @@ cleanup as `DisplayFreeBuffer`: unmap, free frames, release the VT
 
 | Path | Change |
 |------|--------|
-| `neodos-kernel/src/object/types.rs` | `ObType::Display=23`; `ObInfoClass::DisplayInfo=43`; `ObSetInfoClass::DisplayMapBuffer=52`, `DisplayPresent=53`, `DisplayFreeBuffer=54` |
+| `neodos-kernel/src/object/types.rs` | `ObType::Display=24`; `ObInfoClass::DisplayInfo=65`; `ObSetInfoClass::DisplayMapBuffer=74`, `DisplayPresent=75`, `DisplayFreeBuffer=76` |
 | `neodos-kernel/src/syscall/handlers.rs` | Dispatch new info/set classes |
 | `neodos-kernel/src/syscall/ob/query/mod.rs` | `DisplayInfo` query |
 | `neodos-kernel/src/syscall/ob/set/mod.rs` | Map/Present/Free handlers |
@@ -602,7 +610,7 @@ cleanup as `DisplayFreeBuffer`: unmap, free frames, release the VT
 
 ### Step 1 — Display object skeleton
 
-- Add `ObType::Display = 23` and the info/set class variants.
+- Add `ObType::Display = 24` and the info/set class variants (65, 74-76).
 - Create `display/mod.rs` with `DisplayInfo`, `DisplayMap`, `DisplayPresent`,
   `DisplayError`.
 - `display_init(fb)`: store FB info, create `\Device\Display` via
@@ -624,8 +632,8 @@ cleanup as `DisplayFreeBuffer`: unmap, free frames, release the VT
 
 ### Step 4 — Syscall classes
 
-- Wire `DisplayInfo` (43), `DisplayMapBuffer` (52), `DisplayPresent` (53),
-  `DisplayFreeBuffer` (54).
+- Wire `DisplayInfo` (65), `DisplayMapBuffer` (74), `DisplayPresent` (75),
+  `DisplayFreeBuffer` (76).
 - Handle cleanup on `close`/exit via `DisplayObOps::on_destroy`.
 - Tests from §6.1/6.5.
 

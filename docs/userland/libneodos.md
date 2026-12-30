@@ -244,6 +244,59 @@ pub fn kbd_set_repeat(delay: u32, rate: u32) -> Result<(), i64>;
 Modifier constants: `KBD_SHIFT`, `KBD_CTRL`, `KBD_ALT`, `KBD_ALTGR`,
 `KBD_CAPS`, `KBD_NUMLOCK`, `KBD_SCROLLLOCK`.
 
+### Display (`src/display.rs`, #465)
+
+User-mode framebuffer API over `\Device\Display`:
+
+```rust
+let display = libneodos::display::Display::open()?;
+let info = display.info()?;          // DisplayInfo: fb/surface geometry + format
+let surface = display.map(320, 200)?; // XRGB8888 0x00RRGGBB surface in mmap window
+// write surface.base[row * surface.stride + col]
+display.present(None)?;              // full-frame nearest-neighbour scale + format convert
+display.present(Some((x, y, w, h)))?; // optional destination damage rect
+display.free_buffer()?;              // unmap and return the VT to text mode
+```
+
+`Surface` exposes `base: *mut u32`, `width`, `height`, `stride` and `format`.
+`libneodos::display::blit_indexed8(&palette, &src, &mut dst, count)` expands an
+8-bit indexed software framebuffer (e.g. Doom) to XRGB8888. `Display::map(0, 0)`
+maps a surface matching the native GOP mode; unsupported formats or oversized
+surfaces fail closed. While a surface is mapped the caller's VT enters graphics
+mode: text output updates the VT shadow buffer but does not overwrite the
+framebuffer, and `present` is a no-op while that VT is inactive.
+
+### Mouse (`src/mouse.rs`)
+
+Relative mouse input over `\Device\Mouse`:
+
+```rust
+let mouse = libneodos::mouse::Mouse::open()?;
+let mut events = [libneodos::mouse::MouseEvent::NONE; 16];
+let n = mouse.poll(&mut events)?;
+for ev in &events[..n] {
+    // ev.dx / ev.dy are relative screen deltas (+right, +down)
+    // ev.left(), ev.right(), ev.middle() expose button state
+}
+```
+
+`MousePoll` (class 66) is non-blocking and per-VT; when the ring is empty
+`poll` returns 0. Button bits are `MOUSE_BUTTON_LEFT` (1), `RIGHT` (2) and
+`MIDDLE` (4).
+
+### DebugLog (`src/debuglog.rs`)
+
+Serial-only diagnostic log over `\Device\DebugLog`:
+
+```rust
+let log = libneodos::debuglog::DebugLog::open()?;
+log.write(b"[component] heartbeat\r\n")?; // COM1 only; never drawn on screen
+log.close();
+```
+
+Use this for high-frequency diagnostics that must appear in the serial log
+without disturbing interactive console output.
+
 ### i18n (`src/i18n.rs`)
 
 Internationalization runtime. Loads NLTv2/v3 tables and looks up translated

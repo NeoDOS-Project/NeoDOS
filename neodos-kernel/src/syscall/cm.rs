@@ -351,12 +351,54 @@ pub(super) fn handler_cm_set_value(regs: Registers) -> u64 {
     }
 }
 
-/// RAX 54: cm_enum_key(fd, index, buf_ptr) -> 0 or error
-/// Enumerate subkeys of the key referenced by fd.
+/// Length in bytes required to return an enumeration name (capped at 255
+/// bytes plus the trailing NUL).
+pub(crate) fn enum_name_len(name: &str) -> usize {
+    core::cmp::min(name.len(), 255) + 1
+}
+
+/// Write a NUL-terminated enumeration name into `buf`. A short buffer returns
+/// `Inval` and is left untouched, so callers never see a partial name (#1015).
+pub(crate) fn write_enum_name(name: &str, buf: &mut [u8]) -> Result<usize, SyscallError> {
+    let len = core::cmp::min(name.len(), 255);
+    let needed = len + 1;
+    if buf.len() < needed {
+        return Err(SyscallError::Inval);
+    }
+    buf[..len].copy_from_slice(&name.as_bytes()[..len]);
+    buf[len] = 0;
+    Ok(needed)
+}
+
+/// Copy an enumeration result to the user buffer, enforcing `buf_len` before
+/// any write so adjacent user bytes are never overwritten.
+fn enum_name_to_user(name: &str, buf_ptr: u64, buf_len: usize) -> u64 {
+    let needed = enum_name_len(name);
+    if buf_len < needed {
+        return err_to_u64(SyscallError::Inval);
+    }
+    if !is_user_ptr_valid(buf_ptr, needed as u64) {
+        return err_to_u64(SyscallError::Fault);
+    }
+    let mut out = [0u8; 256];
+    let n = match write_enum_name(name, &mut out[..needed]) {
+        Ok(n) => n,
+        Err(e) => return err_to_u64(e),
+    };
+    if copy_to_user(buf_ptr, &out[..n]).is_err() {
+        return err_to_u64(SyscallError::Fault);
+    }
+    n as u64
+}
+
+/// RAX 54: cm_enum_key(fd, index, buf_ptr, buf_len) -> length incl. NUL, 0 at end
+/// Enumerate subkeys of the key referenced by fd. Returns `EINVAL` when the
+/// user buffer is too small for the NUL-terminated key name.
 pub(super) fn handler_cm_enum_key(regs: Registers) -> u64 {
     let fd = regs.rbx as u8;
     let index = regs.rcx as u32;
     let buf_ptr = regs.rdx;
+    let buf_len = regs.r8 as usize;
 
     let entry = current_handle_entry(fd);
     if !entry.is_open() {
@@ -369,31 +411,19 @@ pub(super) fn handler_cm_enum_key(regs: Registers) -> u64 {
     };
 
     match cm::cm_enum_key(native_id, index) {
-        Ok(name) => {
-            let bytes = name.as_bytes();
-            let len = bytes.len().min(255);
-            if buf_ptr != 0 {
-                if is_user_ptr_valid(buf_ptr, (len + 1) as u64) {
-                    let mut out = [0u8; 256];
-                    out[..len].copy_from_slice(bytes);
-                    if copy_to_user(buf_ptr, &out[..len + 1]).is_err() {
-                        return err_to_u64(SyscallError::Fault);
-                    }
-                    return (len + 1) as u64;
-                }
-            }
-            0
-        }
+        Ok(name) => enum_name_to_user(&name, buf_ptr, buf_len),
         Err(_) => 0, // No more entries
     }
 }
 
-/// RAX 55: cm_enum_value(fd, index, buf_ptr) -> 0 or error
-/// Enumerate values of the key referenced by fd.
+/// RAX 55: cm_enum_value(fd, index, buf_ptr, buf_len) -> length incl. NUL, 0 at end
+/// Enumerate values of the key referenced by fd. Returns `EINVAL` when the
+/// user buffer is too small for the NUL-terminated value name.
 pub(super) fn handler_cm_enum_value(regs: Registers) -> u64 {
     let fd = regs.rbx as u8;
     let index = regs.rcx as u32;
     let buf_ptr = regs.rdx;
+    let buf_len = regs.r8 as usize;
 
     let entry = current_handle_entry(fd);
     if !entry.is_open() {
@@ -406,21 +436,7 @@ pub(super) fn handler_cm_enum_value(regs: Registers) -> u64 {
     };
 
     match cm::cm_enum_value(native_id, index) {
-        Ok(name) => {
-            let bytes = name.as_bytes();
-            let len = bytes.len().min(255);
-            if buf_ptr != 0 {
-                if is_user_ptr_valid(buf_ptr, (len + 1) as u64) {
-                    let mut out = [0u8; 256];
-                    out[..len].copy_from_slice(bytes);
-                    if copy_to_user(buf_ptr, &out[..len + 1]).is_err() {
-                        return err_to_u64(SyscallError::Fault);
-                    }
-                    return (len + 1) as u64;
-                }
-            }
-            0
-        }
+        Ok(name) => enum_name_to_user(&name, buf_ptr, buf_len),
         Err(_) => 0,
     }
 }

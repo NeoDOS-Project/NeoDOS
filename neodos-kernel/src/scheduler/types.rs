@@ -147,6 +147,11 @@ impl fmt::Display for KernelName {
     }
 }
 
+/// MmapRegion flags: anonymous lazy mapping.
+pub const MMAP_FLAG_ANON: u16 = 1;
+/// MmapRegion flags: display-owned surface mapping (not user-munmap-able).
+pub const MMAP_FLAG_DISPLAY: u16 = 0x8000;
+
 // MmapRegion
 #[repr(C)]
 #[derive(Clone, Copy)]

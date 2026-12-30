@@ -1,11 +1,12 @@
 [package]
 name = "libconsole-nxl"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "NeoDOS console library (NXL) — progress bars and console utilities at 0x1e080000"
 
 [dependencies]
 libconsole-abi = { path = "../libconsole-abi" }
+libneoutil = { path = "../libneoutil" }
 
 [[bin]]
 name = "libconsole-nxl"

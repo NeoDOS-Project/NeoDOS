@@ -21,7 +21,8 @@ use libdns::AnswerCache;
 use libnet_config::{build_interface_path, VALUE_DNS1, VALUE_DNS2, VALUE_DNS3};
 
 pub use libdns::{
-    build_query, decode_name, encode_name, parse_dotted_ip, parse_response, query_server,
+    build_query, decode_name, encode_name, parse_dotted_ip, parse_response, parse_response_for,
+    query_server,
     query_server_with_retries, resolve_with_servers, DnsAnswer, DnsError, DnsTransport,
     DNS_CLASS_IN, DNS_MAX_CNAME_HOPS, DNS_PORT, DNS_TYPE_A, DNS_TYPE_CNAME,
 };
@@ -95,6 +96,20 @@ impl DnsTransport for NetTransport {
             Err(UdpError::Timeout) => Err(DnsError::Timeout),
             Err(_) => Err(DnsError::ServerUnreachable),
         }
+    }
+
+    fn next_query_id(&mut self) -> u16 {
+        let mut bytes = [0u8; 2];
+        if syscall::ob_random(&mut bytes).is_ok() {
+            let id = u16::from_be_bytes(bytes);
+            if id != 0 {
+                return id;
+            }
+        }
+        // Kernel CSPRNG unavailable: still avoid a predictable constant.
+        let mut fallback = [0u8; 2];
+        let _ = syscall::ob_random(&mut fallback);
+        u16::from_be_bytes(fallback).max(1)
     }
 }
 

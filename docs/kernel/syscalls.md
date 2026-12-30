@@ -313,11 +313,14 @@ Open an Ob namespace object by path. Security access check, allocates handle.
 
 Create an Ob object. Types: 1=Process, 2=Driver, 4=Pipe, 11=Directory,
 13=Event, 14=Semaphore, 15=Timer, 16=Thread, 17=Section, 18=Socket,
-21=PowerManager, 22=KeyboardDevice.
+21=PowerManager, 22=KeyboardDevice, 24=Display, 25=Mouse.
 
-- Kernel-created (NOT user-creatable): `PowerManager(21)`, `KeyboardDevice(22)`.
+- Kernel-created (NOT user-creatable): `PowerManager(21)`, `KeyboardDevice(22)`, `Display(24)`, `Mouse(25)`.
 - **Args**: `RBX`=path_ptr, `RCX`=type, `RDX`=fds_out, `R8`=attrs.
 - **Returns**: fd, or error code.
+- **Driver**: returns a process handle for the created `Driver` object; `Close`
+  releases the handle, `ObQueryInfo(Drivers)` reports the loaded driver, and
+  `ObDestroy` unloads it (#1014).
 - **Process**: children start `Suspended` with argv copied from `0x41F000`
   before creation (`EFAULT` if invalid, never an empty-arg child), inherited
   streams duplicated with their own refs, token installed, and are activated
@@ -342,6 +345,20 @@ Set object info by fd and set-info class (see `ObSetInfoClass`).
 - **Returns**: `0` on success, or error code.
 - **Limit**: `size` is capped at 64 KiB (`MAX_OB_IO_BUF`); larger payloads
   return `EINVAL` before any kernel allocation (#764).
+- **Display (#465)**: `\Device\Display` is kernel-created (`ObType::Display=24`).
+  `ObInfoClass::DisplayInfo = 65` returns `DisplayInfo` (32 bytes);
+  `ObSetInfoClass::DisplayMapBuffer = 74` maps a writable surface and returns
+  its VA; `DisplayPresent = 75` presents/scales it to the GOP framebuffer;
+  `DisplayFreeBuffer = 76` releases it and the VT. Requires READ for info and
+  WRITE for map/present/free. While a VT has a graphics owner the text console
+  shadows writes but does not touch the framebuffer; `DisplayPresent` is a
+  no-op on inactive VTs.
+- **Mouse**: `\Device\Mouse` is kernel-created (`ObType::Mouse=25`).
+  `ObInfoClass::MousePoll = 66` drains pending 16-byte `MouseEvent` records
+  (`dx: i32`, `dy: i32`, `buttons: u32`, `flags: u32`) from the caller VT
+  ring and returns bytes written (0 when empty). Requires READ access. PS/2
+  bytes are decoded directly in the IRQ12 path; `libneodos::mouse` wraps the
+  open/poll/drop lifecycle.
 - **Time zone**: `ObInfoClass::TimeZoneInfo = 64` returns
   `SysTimeZoneInfo` (84 bytes: fixed config, transition hours, IANA
   `TimeZoneKeyName`, effective offset, DST/valid flags) from
@@ -530,8 +547,8 @@ before reporting success/clean.
 | 51 | `sys_cm_create_key` | Create or open registry key |
 | 52 | `sys_cm_query_value` | Read a registry value |
 | 53 | `sys_cm_set_value` | Write a registry value |
-| 54 | `sys_cm_enum_key` | Enumerate subkeys |
-| 55 | `sys_cm_enum_value` | Enumerate values in a key |
+| 54 | `sys_cm_enum_key` | Enumerate subkeys: `rbx=fd, rcx=index, rdx=buf, r8=buf_len` |
+| 55 | `sys_cm_enum_value` | Enumerate values: `rbx=fd, rcx=index, rdx=buf, r8=buf_len` |
 | 56 | `sys_cm_delete_key` | Delete a key and its subkeys |
 | 57 | `sys_cm_flush_key` | Flush key to persistent storage |
 | 58 | `sys_cm_load_hive` (admin) | Load a hive file |
@@ -540,6 +557,12 @@ before reporting success/clean.
 Mutating calls (51, 53, 56 and the `ob_set_info` registry classes) enforce the
 per-key DACL in `cm/security.rs`; a denial is returned as `EPERM`. Reads remain
 available to unprivileged callers. No ABI/SSDT change is involved.
+
+`sys_cm_enum_key` and `sys_cm_enum_value` write the NUL-terminated name into
+the user buffer `buf` after checking `buf_len` (`r8`, same argument slot as
+`sys_cm_query_value`). They return the length including the NUL, `0` when
+`index` is past the last entry, and `EINVAL` without writing anything when the
+buffer is too small. The libneodos wrappers always pass `buf.len()`.
 
 ### Debug (RAX 99)
 

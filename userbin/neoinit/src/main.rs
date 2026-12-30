@@ -109,15 +109,20 @@ fn push_dec(buf: &mut [u8], pos: &mut usize, mut v: u64) {
     }
 }
 
-/// Emit `<prefix><decimal>\r\n` as one atomic console write.
-fn write_dec_line(prefix: &[u8], value: u64) {
+/// Emit `<prefix><decimal>\r\n` to a specific file descriptor.
+fn write_dec_line_fd(fd: u8, prefix: &[u8], value: u64) {
     let mut buf = [0u8; 160];
     let mut n = prefix.len().min(buf.len() - 24);
     buf[..n].copy_from_slice(&prefix[..n]);
     push_dec(&mut buf, &mut n, value);
     buf[n] = b'\r';
     buf[n + 1] = b'\n';
-    write_str(&buf[..n + 2]);
+    let _ = syscall::sys_write(fd, &buf[..n + 2]);
+}
+
+/// Emit `<prefix><decimal>\r\n` as one atomic console write.
+fn write_dec_line(prefix: &[u8], value: u64) {
+    write_dec_line_fd(1, prefix, value);
 }
 
 fn emit_readiness_outcome(outcome: &ShellOutcome) {
@@ -253,11 +258,19 @@ fn wait_after_readiness(fd: u8, outcome: ShellOutcome) -> Result<ShellOutcome, i
     // Bounded slices with periodic child_alive heartbeats while the
     // supervised app remains alive (lets readiness E2E verify liveness across
     // its observation window without blocking mute forever).
+    let log = libneodos::debuglog::DebugLog::open().ok();
+    let log_fd = log.as_ref().map(|l| l.fd());
     let mut elapsed: u64 = 0;
     let mut next_hb: u64 = 0;
     loop {
         if elapsed >= next_hb {
-            write_dec_line(b"[neoinit] supervise child_alive=1 elapsed_ms=", elapsed);
+            if let Some(fd) = log_fd {
+                write_dec_line_fd(
+                    fd,
+                    b"[neoinit] supervise child_alive=1 elapsed_ms=",
+                    elapsed,
+                );
+            }
             next_hb = if elapsed < 30_000 { elapsed + 1_000 } else { elapsed + 30_000 };
         }
         match syscall::sys_ob_wait_timeout(fd, 250) {

@@ -113,6 +113,10 @@ pub enum ObInfoClass {
     /// Full timezone configuration + current effective offset/DST state on
     /// `\Global\Info\DateTime`. Payload: `SysTimeZoneInfo` (84 bytes).
     TimeZoneInfo = 64,
+    /// User-mode display/framebuffer info (#465): 32-byte `DisplayInfo`.
+    DisplayInfo = 65,
+    /// Non-blocking relative mouse event poll: array of 16-byte `MouseEvent`.
+    MousePoll = 66,
 }
 
 pub mod ob_type {
@@ -125,6 +129,8 @@ pub mod ob_type {
     pub const SOCKET: u32 = 18;
     pub const SESSION: u32 = 19;
     pub const SERVICE: u32 = 20;
+    pub const DISPLAY: u32 = 24;
+    pub const MOUSE: u32 = 25;
 }
 
 /// Well-known kernel event types (mirror of `eventbus`).
@@ -252,6 +258,14 @@ pub enum ObSetInfoClass {
     /// and persist it to the Registry. Admin-only; targets
     /// `\Global\Info\DateTime`.
     TimeZone = 73,
+    /// Map a writable display surface into the caller's mmap region (#465).
+    /// Payload: 16-byte `DisplayMap`; returns the surface base VA in RAX.
+    DisplayMapBuffer = 74,
+    /// Present the caller's mapped surface to the framebuffer (#465).
+    /// Payload: 24-byte `DisplayPresent`.
+    DisplayPresent = 75,
+    /// Release the caller's display surface and release its VT (#465).
+    DisplayFreeBuffer = 76,
 }
 
 /// Backward-compatible constants for `ObSetInfoClass`.
@@ -573,12 +587,19 @@ pub fn sys_ob_query_info(fd: u8, info_class: ObInfoClass, buf: &mut [u8]) -> Res
     ret(r).map(|v| v as usize)
 }
 
-/// sys_ob_set_info (RAX=63): set metadata for an object by fd.
-pub fn sys_ob_set_info(fd: u8, info_class: ObSetInfoClass, buf: &[u8]) -> Result<(), i64> {
-    let ptr = buf.as_ptr() as u64;
+/// sys_ob_set_info (RAX=63): set metadata for an object by fd, returning the
+/// raw non-negative RAX value (used by operations such as DisplayMapBuffer that
+/// return a value rather than a status).
+pub fn sys_ob_set_info_raw(fd: u8, info_class: ObSetInfoClass, buf: &[u8]) -> Result<i64, i64> {
+    let ptr = if buf.is_empty() { 0 } else { buf.as_ptr() as u64 };
     let len = buf.len() as u64;
     let r = unsafe { ob_syscall_4!(43, fd as u64, info_class as u32 as u64, ptr, len) };
-    if r < 0 { Err(r) } else { Ok(()) }
+    if r < 0 { Err(r) } else { Ok(r) }
+}
+
+/// sys_ob_set_info (RAX=63): set metadata for an object by fd.
+pub fn sys_ob_set_info(fd: u8, info_class: ObSetInfoClass, buf: &[u8]) -> Result<(), i64> {
+    sys_ob_set_info_raw(fd, info_class, buf).map(|_| ())
 }
 
 /// Query NT security metadata (owner/group/security_id) for a file or

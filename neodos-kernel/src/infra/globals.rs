@@ -333,6 +333,18 @@ where
     res
 }
 
+
+/// Best-effort non-blocking crash-dump write used by the watchdog IRQ path
+/// (no watchdog -> fs dependency; VFS comes from globals).
+pub fn try_write_crash_dump(
+    timestamp: u64,
+    header_bytes: &[u8],
+) -> Result<Result<(), &'static str>, ()> {
+    try_with_vfs(|vfs| {
+        crate::fs::crash_dump::write_crash_dump_to_vfs(vfs, timestamp, header_bytes)
+    })
+}
+
 pub fn with_page_cache<F, R>(f: F) -> R
 where
     F: FnOnce(&mut PageCache) -> R

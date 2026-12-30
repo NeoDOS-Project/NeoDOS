@@ -380,6 +380,28 @@ pub fn disable() {
     crate::hal::without_interrupts(|| *RENDERER.lock() = None);
 }
 
+/// Configure a temporary framebuffer as ConsoleReady for console-layer tests
+/// (avoids graphics -> console/input dependencies from a test in this module).
+#[allow(dead_code)]
+pub(crate) fn with_test_console_renderer<R>(
+    fb: FramebufferInfo,
+    f: impl FnOnce() -> R,
+) -> R {
+    let saved_state = DISPLAY_STATE.load(Ordering::Acquire);
+    let saved_ready = RENDERER_READY.load(Ordering::Acquire);
+    let saved_renderer = crate::hal::without_interrupts(|| RENDERER.lock().take());
+    crate::hal::without_interrupts(|| {
+        *RENDERER.lock() = Some(Renderer::new(fb));
+    });
+    RENDERER_READY.store(true, Ordering::Release);
+    DISPLAY_STATE.store(SplashState::ConsoleReady as u8, Ordering::Release);
+    let out = f();
+    crate::hal::without_interrupts(|| *RENDERER.lock() = saved_renderer);
+    RENDERER_READY.store(saved_ready, Ordering::Release);
+    DISPLAY_STATE.store(saved_state, Ordering::Release);
+    out
+}
+
 pub fn register_tests() {
     use crate::{test_case, test_eq, test_true};
 
@@ -630,9 +652,15 @@ pub fn register_tests() {
         RENDERER_READY.store(saved_ready, Ordering::Release);
         DISPLAY_STATE.store(saved_state, Ordering::Release);
     });
+
 }
 
 /// Framebuffer physical range for the paging layer (avoids arch -> graphics).
+/// Current committed framebuffer geometry, if a valid renderer exists.
+pub fn framebuffer_info() -> Option<FramebufferInfo> {
+    crate::hal::without_interrupts(|| RENDERER.lock().as_ref().map(|r| r.fb))
+}
+
 pub fn framebuffer_range() -> Option<(u64, u64)> {
     crate::hal::without_interrupts(|| {
         RENDERER.lock().as_ref().map(|r| (r.fb.base_address, r.fb.size as u64))

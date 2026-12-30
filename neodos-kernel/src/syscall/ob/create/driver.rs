@@ -79,7 +79,30 @@ pub(super) fn dispatch(
                     };
                     let ns_path = alloc::format!("\\Driver\\{}", driver_id);
                     let _ = crate::object::namespace::ob_insert_object(&ns_path, ob_id);
-                    ob_id as u64
+                    // #1014: return a real process handle for the Driver object,
+                    // not the raw ObId. The handle owns the object's initial
+                    // reference, so close/ObQueryInfo/ObDestroy act on the Driver.
+                    let entry = crate::handle::HandleEntry::ob_object(
+                        ob_id,
+                        crate::security::acl::ACCESS_ALL,
+                    );
+                    let fd = crate::hal::without_interrupts(|| {
+                        let s = crate::scheduler::current_scheduler();
+                        let mut lock = s.lock();
+                        if let Some(ep) = lock.current_eprocess_mut() {
+                            crate::handle::alloc_handle(&mut ep.handle_table, entry)
+                        } else {
+                            None
+                        }
+                    });
+                    match fd {
+                        Some(fd) => fd as u64,
+                        None => {
+                            let _ = crate::object::ob_close_object(ob_id);
+                            let _ = crate::syscall::unload_driver_by_id(driver_id, true);
+                            err_to_u64(SyscallError::NoMem)
+                        }
+                    }
                 }
                 Err(_) => err_to_u64(SyscallError::Io),
             }
@@ -87,3 +110,7 @@ pub(super) fn dispatch(
         _ => err_to_u64(SyscallError::Inval),
     }
 }
+
+#[path = "driver_tests.rs"]
+mod tests;
+pub use tests::register_driver_create_tests;

@@ -626,6 +626,7 @@ Matches `NemHeaderV3` in `neodos-kernel/src/drivers/nem/format.rs` (80-byte head
 ```text
 Loaded ──→ Initialized ──→ Registered ──→ Bound ──→ Active
 Active ──→ Unloading ──→ Unloaded ──→ Loaded (reload loop)
+Faulted ──→ Unloading ──→ Unloaded ──→ Loaded (cleanup/reload)
 Any ──→ Faulted
 Any ──→ Unloaded
 ```
@@ -894,8 +895,11 @@ together with a real HST event path and no duplicate decoding.
 `\Device\Keyboard` with a layout name string (e.g., "es-ES", "en-US"). The `neokey.nxe`
 binary provides the user interface: `NEOKEY layout <name>`, `NEOKEY layouts`, `NEOKEY show`.
 
-**Rule 11.6.4**: Keyboard configuration (active layout, repeat delay/rate, NumLock/CapsLock
-on boot) is persisted in `\Registry\Machine\System\Keyboard\*` and applied at boot.
+**Rule 11.6.4**: Keyboard configuration (active layout, repeat delay/rate,
+NumLock/CapsLock/ScrollLock on boot) is persisted in
+`\Registry\Machine\System\Keyboard\*` through Cm key APIs (`Layout`,
+`RepeatDelay`, `RepeatRate`, `NumLockOnBoot`, `CapsLockOnBoot`,
+`ScrollLockOnBoot`) and applied at boot after `ensure_boot_defaults`.
 
 ---
 
@@ -1066,17 +1070,22 @@ or any other exception:
 4. The scheduler slot is recycled.
 
 **Rule 14.1.2**: An exception in Ring 0 is always a kernel panic.
-**Rule 14.1.3**: The only exception to 14.1.2 is a page fault in the driver isolation region
-with `Sandbox` mode — the driver is marked `Faulted` but the kernel continues.
+**Rule 14.1.3**: A Ring-0 page fault inside the driver isolation region is offered to
+`handle_isolated_page_fault` before the kernel panic path. A recoverable demand-paged
+access returns `true` and resumes. A protection/ownership violation in `Sandbox` mode
+marks the faulting driver `Faulted` (`ERR_POLICY_VIOLATION`) before the fault remains
+fatal (the faulting instruction cannot safely resume).
 
 ### 14.2 Driver Failure
 
 **Rule 14.2.1**: If a driver crashes (page fault, GPF) in its isolation slot:
 
-- `Sandbox` mode: driver → `Faulted`, `handle_isolated_page_fault` returns true.
+- `Sandbox` mode: driver → `Faulted`; `handle_isolated_page_fault` returns true only
+  when it demand-mapped the page and recovered the fault.
 - `Basic` or `None` mode: kernel panics.
 
-**Rule 14.2.2**: A `Faulted` driver can only transition to `Unloaded`.
+**Rule 14.2.2**: A `Faulted` driver can transition to `Unloading` (cleanup/reload) and
+then `Unloaded`.
 **Rule 14.2.3**: Unloading a Faulted driver cleans up its isolation slot, unregisters
 it from the event bus, and marks it `Unloaded`.
 

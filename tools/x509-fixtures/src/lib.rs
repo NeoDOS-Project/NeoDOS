@@ -28,6 +28,7 @@ pub struct Fixtures {
     pub ca_p384: Vec<u8>,
     pub ca_no_key_usage: Vec<u8>,
     pub ca_bad_key_usage: Vec<u8>,
+    pub ca_empty_key_usage: Vec<u8>,
     pub ca_expired: Vec<u8>,
     pub ca_not_yet_valid: Vec<u8>,
     pub ca_other_rsa: Vec<u8>,
@@ -51,6 +52,8 @@ pub struct Fixtures {
     pub leaf_valid_expired_root: Vec<u8>,
     pub leaf_other_ca: Vec<u8>,
     pub leaf_bad_ku: Vec<u8>,
+    pub leaf_empty_key_usage: Vec<u8>,
+    pub leaf_empty_key_usage_ca: Vec<u8>,
     pub leaf_ca: Vec<u8>,
     pub leaf_must_staple: Vec<u8>,
     pub leaf_via_client_eku: Vec<u8>,
@@ -313,6 +316,15 @@ fn generate() -> Result<Fixtures, Box<dyn std::error::Error>> {
          authorityKeyIdentifier=keyid:always\n",
     )?;
     w.write(
+        "leaf_empty_key_usage.ext",
+        "basicConstraints=critical,CA:FALSE\n\
+         2.5.29.15=critical,DER:030100\n\
+         extendedKeyUsage=serverAuth\n\
+         subjectAltName=DNS:test.homelab.arpa\n\
+         subjectKeyIdentifier=hash\n\
+         authorityKeyIdentifier=keyid:always\n",
+    )?;
+    w.write(
         "leaf_wrong_host.ext",
         "basicConstraints=critical,CA:FALSE\n\
          keyUsage=critical,digitalSignature\n\
@@ -459,6 +471,29 @@ fn generate() -> Result<Fixtures, Box<dyn std::error::Error>> {
         w.path("ca_bad_key_usage.pem").to_str().unwrap(),
     ]);
 
+    // CA whose keyUsage extension is present but an empty BIT STRING.
+    w.genrsa("ca_empty_key_usage.key");
+    w.openssl(&[
+        "req",
+        "-x509",
+        "-new",
+        "-key",
+        w.path("ca_empty_key_usage.key").to_str().unwrap(),
+        "-sha256",
+        "-not_before",
+        VALID_NB,
+        "-not_after",
+        VALID_NA,
+        "-subj",
+        "/CN=NeoDOS Test Empty KeyUsage CA/O=NeoDOS Tests/C=ES",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "2.5.29.15=critical,DER:030100",
+        "-out",
+        w.path("ca_empty_key_usage.pem").to_str().unwrap(),
+    ]);
+
     // RSA-PSS root.
     w.genrsa("ca_rsa_pss.key");
     w.openssl(&[
@@ -520,6 +555,14 @@ fn generate() -> Result<Fixtures, Box<dyn std::error::Error>> {
     w.genrsa("leaf_rsa_bad_ku.key");
     w.csr("leaf_rsa_bad_ku", leaf_subject);
     w.sign("leaf_rsa_bad_ku", "ca_bad_key_usage", "-sha256", VALID_NB, VALID_NA, "leaf.ext", false);
+
+    w.genrsa("leaf_rsa_empty_key_usage.key");
+    w.csr("leaf_rsa_empty_key_usage", leaf_subject);
+    w.sign("leaf_rsa_empty_key_usage", "ca_rsa_sha256", "-sha256", VALID_NB, VALID_NA, "leaf_empty_key_usage.ext", false);
+
+    w.genrsa("leaf_rsa_empty_key_usage_ca.key");
+    w.csr("leaf_rsa_empty_key_usage_ca", leaf_subject);
+    w.sign("leaf_rsa_empty_key_usage_ca", "ca_empty_key_usage", "-sha256", VALID_NB, VALID_NA, "leaf.ext", false);
 
     // P-256 / P-384 leaves.
     w.genec("leaf_p256.key", "prime256v1");
@@ -611,6 +654,7 @@ fn generate() -> Result<Fixtures, Box<dyn std::error::Error>> {
         ca_p384: w.der("ca_p384"),
         ca_no_key_usage: w.der("ca_no_key_usage"),
         ca_bad_key_usage: w.der("ca_bad_key_usage"),
+        ca_empty_key_usage: w.der("ca_empty_key_usage"),
         ca_expired: w.der("ca_expired"),
         ca_not_yet_valid: w.der("ca_not_yet_valid"),
         ca_other_rsa: w.der("ca_other_rsa"),
@@ -634,6 +678,8 @@ fn generate() -> Result<Fixtures, Box<dyn std::error::Error>> {
         leaf_valid_expired_root: w.der("leaf_rsa_valid_expired_root"),
         leaf_other_ca: w.der("leaf_rsa_other_ca"),
         leaf_bad_ku: w.der("leaf_rsa_bad_ku"),
+        leaf_empty_key_usage: w.der("leaf_rsa_empty_key_usage"),
+        leaf_empty_key_usage_ca: w.der("leaf_rsa_empty_key_usage_ca"),
         leaf_ca: w.der("leaf_rsa_ca"),
         leaf_must_staple: w.der("leaf_rsa_must_staple"),
         leaf_via_client_eku: w.der("leaf_rsa_via_client_eku"),

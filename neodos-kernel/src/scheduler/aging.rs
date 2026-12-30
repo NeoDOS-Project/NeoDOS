@@ -50,6 +50,22 @@ impl Scheduler {
 
     // ── Aging ──
 
+    /// Advance the BSP-owned global aging clock for one timer tick.
+    ///
+    /// Every CPU runs the timer tick, but only the BSP counts it; AP ticks
+    /// must not accelerate the shared aging clock (#953). The CPU id is
+    /// explicit so SMP regression tests on the single-CPU kernel test harness
+    /// can drive BSP and AP ticks deterministically.
+    pub(crate) fn advance_aging_clock(&mut self, this_cpu: u32) {
+        if this_cpu != 0 {
+            return;
+        }
+        self.timer_ticks += 1;
+        if self.timer_ticks.is_multiple_of(AGING_INTERVAL_TICKS) {
+            self.apply_aging();
+        }
+    }
+
     pub(crate) fn apply_aging(&mut self) {
         for k in self.kthreads.iter_mut().flatten() {
             if !k.is_idle && k.state == ThreadState::Ready {

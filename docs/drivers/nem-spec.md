@@ -124,7 +124,7 @@ and driver lifecycle.
 ```text
 Unloaded → Loaded → Initialized → Registered → Bound → Active
                              ↓                        ↓
-                          Faulted                 Unloading → Unloaded
+                          Faulted ──────────────> Unloading → Unloaded
 ```
 
 ## Security Model

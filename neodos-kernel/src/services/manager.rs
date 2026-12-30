@@ -147,6 +147,9 @@ impl Service {
 pub struct ServiceManager {
     pub services: Vec<Service>,
     pub dependency_order: Vec<usize>,
+    /// True once `resolve_dependency_graph` validated the full dependency
+    /// graph. Auto-start refuses to run while this is false.
+    pub dependency_resolved: bool,
 }
 
 impl ServiceManager {
@@ -154,6 +157,7 @@ impl ServiceManager {
         ServiceManager {
             services: Vec::new(),
             dependency_order: Vec::new(),
+            dependency_resolved: false,
         }
     }
 
@@ -361,8 +365,44 @@ impl ServiceManager {
         Ok(order)
     }
 
+    /// Validate and store the topological dependency order. On failure the
+    /// graph remains unresolved so auto-start is blocked rather than starting
+    /// services in an inconsistent order.
+    pub fn resolve_dependency_graph(&mut self) -> Result<(), SmError> {
+        match self.build_dependency_order() {
+            Ok(order) => {
+                self.dependency_order = order;
+                self.dependency_resolved = true;
+                Ok(())
+            }
+            Err(e) => {
+                self.dependency_order.clear();
+                self.dependency_resolved = false;
+                Err(e)
+            }
+        }
+    }
+
     /// Start a service by index. Spawns the process and transitions state.
+    ///
+    /// Dependency traversal carries an explicit visiting stack so cyclic graphs
+    /// return `CycleDetected` instead of overflowing the kernel stack.
     pub fn start_service(&mut self, idx: usize) -> Result<(), SmError> {
+        let mut visiting = Vec::new();
+        self.start_service_inner(idx, &mut visiting)
+    }
+
+    fn start_service_inner(
+        &mut self,
+        idx: usize,
+        visiting: &mut Vec<usize>,
+    ) -> Result<(), SmError> {
+        if idx >= self.services.len() {
+            return Err(SmError::NotFound);
+        }
+        if visiting.contains(&idx) {
+            return Err(SmError::CycleDetected);
+        }
         let (name, binary_path) = {
             let svc = &self.services[idx];
             if svc.start_type == ServiceStartType::Disabled {
@@ -377,23 +417,25 @@ impl ServiceManager {
             (svc.name.clone(), svc.binary_path.clone())
         };
 
-        // Dependencies must be running first
-        {
-            let deps = self.services[idx].dependencies.clone();
-            for dep in &deps {
-                if let Some(dep_idx) = self.find_by_name(dep) {
-                    let dep_state = self.services[dep_idx].state;
-                    if dep_state != ServiceState::Running {
-                        // Start it first (recursive)
-                        // To avoid infinite recursion in case of cycles, the
-                        // dependency graph should already have been resolved.
-                        self.start_service(dep_idx)?;
+        // Dependencies must be running first. Mark this node before recursing
+        // so a cycle of any length is detected deterministically.
+        visiting.push(idx);
+        let deps = self.services[idx].dependencies.clone();
+        for dep in &deps {
+            if let Some(dep_idx) = self.find_by_name(dep) {
+                let dep_state = self.services[dep_idx].state;
+                if dep_state != ServiceState::Running {
+                    if let Err(e) = self.start_service_inner(dep_idx, visiting) {
+                        visiting.pop();
+                        return Err(e);
                     }
-                } else {
-                    return Err(SmError::DependencyFailed);
                 }
+            } else {
+                visiting.pop();
+                return Err(SmError::DependencyFailed);
             }
         }
+        visiting.pop();
 
         // Transition to Starting
         self.services[idx].state = ServiceState::Starting;

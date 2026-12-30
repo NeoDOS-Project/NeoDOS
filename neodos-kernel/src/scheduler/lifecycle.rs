@@ -473,6 +473,10 @@ fn free_eprocess_resources(
                 "pid {} address space became active during teardown; deferring", eproc.pid);
             return false;
         }
+        // Display surfaces are owned by this root: their frames were just
+        // released with the address space, so only metadata/VT claims remain.
+        crate::display::release_for_root(root);
+        crate::display::release_for_pid(eproc.pid);
         eproc.address_space.root = 0;
         eproc.address_space.loaded_segments.clear();
     } else {
@@ -490,6 +494,7 @@ fn free_eprocess_resources(
         for r in eproc.mmap_regions.iter() {
             crate::arch::x64::paging::mmap_free_range(r.base, r.base + r.len);
         }
+        crate::display::release_for_pid(eproc.pid);
     }
     if let Some(slot) = eproc.user_slot.take() {
         crate::arch::x64::paging::free_user_slot(slot);

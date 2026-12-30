@@ -82,6 +82,12 @@ pub unsafe extern "C" fn hst_push_input_byte(byte: u8) {
     let _ = input::push_byte(byte);
     wake_blocked_readers_hook();
 }
+pub unsafe extern "C" fn hst_push_mouse_event(dx: i32, dy: i32, buttons: u32) {
+    if !check_cap(CAP_INPUT) { return; }
+    input::manager::push_mouse_event(input::mouse::MouseEvent {
+        dx, dy, buttons: buttons & input::mouse::MOUSE_BTN_MASK, flags: 0,
+    });
+}
 pub unsafe extern "C" fn hst_get_ticks() -> u64 {
     if !check_cap(CAP_TIMING) { return 0; }
     hal::get_ticks()
@@ -110,18 +116,22 @@ pub unsafe extern "C" fn hst_ecam_is_active() -> u64 {
 
 pub unsafe extern "C" fn hst_ecam_read_dword(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     if !check_cap(CAP_MMIO) { return 0xFFFFFFFF; }
-    if hal::pci::ecam_is_active() {
-        hal::pci::ecam_read_config_dword(bus, dev, func, offset)
-    } else {
-        0xFFFFFFFF
+    if !hal::pci::ecam_is_active() { return 0xFFFFFFFF; }
+    if !hal::pci::ecam_access_is_valid(bus, dev, func, (offset & 0xFC) as u16) {
+        kerror!(LogSubsys::Driver, "DENIED: hst_ecam_read_dword out of MCFG window bus={} dev={} func={} offset=0x{:x}", bus, dev, func, offset);
+        return 0xFFFFFFFF;
     }
+    hal::pci::ecam_read_config_dword(bus, dev, func, offset)
 }
 
 pub unsafe extern "C" fn hst_ecam_write_dword(bus: u8, dev: u8, func: u8, offset: u8, value: u32) {
     if !check_cap(CAP_MMIO) { return; }
-    if hal::pci::ecam_is_active() {
-        hal::pci::ecam_write_config_dword(bus, dev, func, offset, value);
+    if !hal::pci::ecam_is_active() { return; }
+    if !hal::pci::ecam_access_is_valid(bus, dev, func, (offset & 0xFC) as u16) {
+        kerror!(LogSubsys::Driver, "DENIED: hst_ecam_write_dword out of MCFG window bus={} dev={} func={} offset=0x{:x}", bus, dev, func, offset);
+        return;
     }
+    hal::pci::ecam_write_config_dword(bus, dev, func, offset, value);
 }
 
 pub unsafe extern "C" fn hst_virt_to_phys(virt: u64) -> u64 {

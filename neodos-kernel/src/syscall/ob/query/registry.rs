@@ -25,13 +25,12 @@ pub(super) fn dispatch(
                 Some(id) => id,
                 None => return err_to_u64(SyscallError::BadF),
             };
-            // Decode hive and cell, query key info via cm
-            let (hive_idx, cell_idx) = crate::cm::decode_cell(native_id);
+            // Decode stable hive id and cell, query key info via cm
+            let (hive_id, cell_idx) = crate::cm::decode_cell(native_id);
             let cm_lock = crate::cm::CM_MANAGER.lock();
-            if (hive_idx as usize) >= cm_lock.hives.len() {
+            let Some(hm) = cm_lock.find_hive_by_id(hive_id) else {
                 return err_to_u64(SyscallError::NoEnt);
-            }
-            let hm = &cm_lock.hives[hive_idx as usize];
+            };
             let subkey_count = hm.hive.key_count(cell_idx) as u32;
             let value_count = hm.hive.value_count(cell_idx) as u32;
             drop(cm_lock);

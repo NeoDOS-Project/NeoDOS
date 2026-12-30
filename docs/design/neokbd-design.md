@@ -18,6 +18,12 @@
 > identifican por locale tag — `en-US` y `es-ES` (ficheros `en-US.kbd`/`es-ES.kbd`),
 > ya no `US`/`SP`. Las referencias a `userbin/keyb` y a los nombres `US`/`Spanish`
 > más abajo son históricas (plan de diseño original).
+>
+> **Cola VT (#994):** `VtInputQueue` ya no es SPSC lock-free. La ruta de teclado
+> (IRQ1) y `hst_push_input_byte()` (helper NEM) pueden ser productores
+> concurrentes, así que la cola es MPSC serializada con un spinlock IRQ-safe
+> (IF deshabilitado antes de adquirirlo, INV-3). El anillo de diagnóstico
+> `VT_DIAG_RING` también está protegido por un mutex corto IRQ-safe.
 
 ---
 
@@ -55,7 +61,7 @@ PS/2 IRQ (IDT handler)
 | `neodos-kernel/src/drivers/nem/loader/hst.rs:78-82` | `hst_push_input_byte()`: capability check → input::push_byte | 4 |
 | `neodos-kernel/src/eventbus/mod.rs` | `EVENT_KEYBOARD_INPUT=1`, `EVENT_KEYB_LAYOUT=9` | 548 |
 | `neodos-kernel/src/input/manager.rs` | `InputManager`: 4 VT queues, dispatch | 78 |
-| `neodos-kernel/src/input/vt.rs` | `VtInputQueue`: ring buffer 4096 bytes, lock-free SPSC | 66 |
+| `neodos-kernel/src/input/vt.rs` | `VtInputQueue`: ring buffer 4096 bytes, MPSC con lock IRQ-safe (#994) | 66 |
 | `neodos-kernel/src/syscall/handlers.rs:441-507` | `handler_read()`: stdin → VT queue pop, bloqueo | 66 |
 | `neodos-kernel/src/syscall/ob/query/` | `ob_query_info(KeyboardLayout)`: lee KEYBOARD_LAYOUT | 6 |
 | `neodos-kernel/src/syscall/ob/set/` | `ob_set_info(KeyboardLayout)`: escribe KEYBOARD_LAYOUT, push EVENT_KEYB_LAYOUT | 15 |

@@ -33,6 +33,10 @@ pub enum ObType {
     /// Security Accounts Manager object (`\Global\Security\Sam`). Account
     /// creation is an admin-only `ObSetInfo` operation.
     Sam = 23,
+    /// Singleton user-mode display/framebuffer device (`\Device\Display`, #465).
+    Display = 24,
+    /// Kernel-created mouse input device (`\Device\Mouse`).
+    Mouse = 25,
 }
 
 impl ObType {
@@ -62,6 +66,8 @@ impl ObType {
             ObType::PowerManager => "POWERMANAGER",
             ObType::KeyboardDevice => "KEYBOARD",
             ObType::Sam => "SAM",
+            ObType::Display => "DISPLAY",
+            ObType::Mouse => "MOUSE",
         }
     }
 }
@@ -234,6 +240,10 @@ pub enum ObInfoClass {
     /// (84 bytes). Read-only; the legacy `TimeZone=40` and `LocalDateTime=41`
     /// classes remain unchanged.
     TimeZoneInfo = 64,
+    /// User-mode display/framebuffer info (#465): 32-byte `DisplayInfo`.
+    DisplayInfo = 65,
+    /// Non-blocking relative mouse event poll: out array of 16-byte `MouseEvent`.
+    MousePoll = 66,
 }
 
 /// Info classes for sys_ob_set_info (RAX=43).
@@ -357,6 +367,14 @@ pub enum ObSetInfoClass {
     /// and persist it to the Registry. Admin-only; targets
     /// `\Global\Info\DateTime` (Key native_id 5).
     TimeZone = 73,
+    /// Map a writable display surface into the caller's mmap region (#465).
+    /// Payload: 16-byte `DisplayMap`; returns the surface base VA in RAX.
+    DisplayMapBuffer = 74,
+    /// Present the caller's mapped surface to the framebuffer (#465).
+    /// Payload: 24-byte `DisplayPresent`; no-op when the VT is inactive.
+    DisplayPresent = 75,
+    /// Release the caller's display surface and release its VT (#465).
+    DisplayFreeBuffer = 76,
 }
 
 // ═══════════════════════════════════════════════════════════════════════

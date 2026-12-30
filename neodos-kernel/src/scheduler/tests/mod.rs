@@ -12,6 +12,7 @@ mod regressions;
 mod mmap;
 mod threads;
 mod misc;
+mod aging_smp;
 
 // Shared test helpers (module-level so the group files can call them).
 pub(crate) fn add_test_thread(sched: &mut Scheduler, tid: u32, pid: u32, entry: u64, priority: u8, state: ThreadState) {
@@ -276,4 +277,5 @@ pub fn register_tests() {
     mmap::register();
     threads::register();
     misc::register();
+    aging_smp::register();
 }

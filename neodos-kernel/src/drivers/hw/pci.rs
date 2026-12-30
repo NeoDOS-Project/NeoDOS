@@ -121,7 +121,7 @@ pub fn init_ecam() {
             }
         }
 
-        crate::hal::pci::set_ecam_base(base);
+        crate::hal::pci::set_ecam_range(base, start_bus, end_bus);
         kinfo!(LogSubsys::Pci, "ECAM active: 0x{:x} ({} MB mapped, UC-)", base, size_to_map / 0x100000
         );
     } else {
@@ -314,11 +314,12 @@ pub fn register_tests() {
     test_case!("ecam_read_match_legacy_pio", {
         if crate::hal::pci::ecam_is_active() {
             let saved_base = crate::hal::pci::ecam_base();
+            let (saved_start, saved_end) = crate::hal::pci::ecam_bus_range();
             let ecam_vendor = unsafe { crate::hal::pci::ecam_read_config_word(0, 0, 0, 0) };
             crate::hal::pci::ecam_deactivate();
             let pio_vendor = pci_config_read_word(0, 0, 0, 0);
             test_eq!(ecam_vendor, pio_vendor);
-            crate::hal::pci::set_ecam_base(saved_base);
+            crate::hal::pci::set_ecam_range(saved_base, saved_start, saved_end);
         }
     });
 }
