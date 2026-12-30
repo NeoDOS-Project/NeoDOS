@@ -180,11 +180,19 @@ plus the fixed 64-byte `EFI\NeoDOS\slot.cfg` state
 (`ACTIVE=A|B`, `TRIES=0..3`). The build strips DWARF from `kernel.elf`
 (~5.5 MiB) while keeping `.neodos.boot`; the target ELF keeps symbols.
 
+The kernel publishes the running bootloader metadata in
+`\Registry\Machine\Software\NeoDOS\Boot` (`BootloaderVersion`,
+`BootloaderReleaseCode`, `BootAbiVersion`, `BootInfoStructSize`), refreshed
+from the validated `BootInfo` header on every boot. `/STATUS` and `/VERSION`
+show the running bootloader version/ABI.
+
 `/BASE` downloads and verifies `org.neodos/base` (an NXP package with
-`kind = "base"`, populated from the stripped `kernel.elf`), checks the
-candidate's `.neodos.boot` marker and ELF structure against the running
-`BOOT_ABI_VERSION`/`BOOTINFO_STRUCT_SIZE` before touching the ESP, overwrites
-the inactive slot through the FAT32 in-place writer, reads it back to verify
+`kind = "base"`, populated from the stripped `kernel.elf`), reads the
+candidate's `.neodos.boot` marker and validates its ELF structure, then checks
+the marker's ABI version/struct size against the running bootloader metadata
+(falling back to the compiled `BOOT_ABI_VERSION`/`BOOTINFO_STRUCT_SIZE` if the
+registry values are absent) before touching the ESP. It overwrites the
+inactive slot through the FAT32 in-place writer, reads it back to verify
 byte-for-byte, and then sets `slot.cfg` to the new slot with `TRIES=3`.
 `/BASE /ROLLBACK` selects the other slot. Restart is required.
 

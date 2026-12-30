@@ -89,6 +89,13 @@ Root path: `\Registry\Machine` maps to an `ObType::Key` object in the Ob namespa
       \Interfaces
         \0
           DHCPEnabled
+    \Software
+      \NeoDOS
+        \Boot
+          BootloaderVersion      (REG_SZ, written at boot from BootInfo)
+          BootloaderReleaseCode  (REG_DWORD, 0x00MMmmPP)
+          BootAbiVersion         (REG_DWORD)
+          BootInfoStructSize     (REG_DWORD)
     \Control
       \ComputerName
         \ComputerName

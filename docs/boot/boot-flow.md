@@ -122,10 +122,12 @@ assertions and host tests (`cargo test --manifest-path libboot-abi/Cargo.toml`).
 - An invalid or missing selected kernel falls back to the other slot
   immediately. A crashing/hanging kernel that never reaches confirmation
   exhausts the attempts and falls back on the next reset.
-- `neoupdate /BASE` stages a signed `kind = "base"` kernel package into the
-  inactive slot, verifies readback byte-for-byte, then switches `ACTIVE` with a
-  fresh attempt budget. `/BASE /ROLLBACK` switches back. Bootloader
-  self-update and full `neodos.fs` replacement remain outside this mechanism.
+- `neoupdate /BASE` checks the candidate kernel's `.neodos.boot` ABI marker
+  against the running bootloader runtime ABI (and validates the ELF), stages
+  the signed `kind = "base"` package into the inactive slot, verifies readback
+  byte-for-byte, then switches `ACTIVE` with a fresh attempt budget.
+  `/BASE /ROLLBACK` switches back. Bootloader self-update and full
+  `neodos.fs` replacement remain outside this mechanism.
 
 ## Graphical Boot Splash Lifecycle
 
@@ -319,6 +321,11 @@ warning; binary compatibility is decided by magic, `BOOT_ABI_VERSION` and
   bytes as `TruncatedHeader`.
 - **Release version:** `BootHeader::release_version` vs `KERNEL_VERSION_CODE`
   mismatch is logged as an informational warning (`kwarn!`) after serial init.
+- **Runtime metadata for updaters:** the kernel writes the validated
+  bootloader release code/version, `BootAbiVersion` and `BootInfoStructSize`
+  to `\Registry\Machine\Software\NeoDOS\Boot`; `neoupdate /STATUS` displays
+  them and `/BASE` compares the candidate kernel's `.neodos.boot` marker
+  against the running bootloader ABI before staging a slot.
 
 ### Validation procedure
 
