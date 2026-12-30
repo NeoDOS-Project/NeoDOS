@@ -43,7 +43,7 @@ use crate::drivers::nem::hst::{
     hst_ack_irq, hst_ecam_is_active, hst_ecam_read_dword, hst_ecam_write_dword,
     hst_get_ticks, hst_inb, hst_inl, hst_inw,
     hst_log, hst_outb, hst_outl, hst_outw,
-    hst_push_event, hst_push_input_byte,
+    hst_push_event, hst_push_input_byte, hst_push_mouse_event,
     hst_register_block_device, hst_unregister_block_device,
     hst_virt_to_phys,
 };
@@ -53,6 +53,7 @@ use crate::drivers::nem::net_bridge::{
 
 static KERNEL_EXPORTS: &[KernelExport] = &[
     export_entry!(hst_push_input_byte),
+    export_entry!(hst_push_mouse_event),
     export_entry!(hst_log),
     export_entry!(hst_get_ticks),
     export_entry!(hst_ack_irq),

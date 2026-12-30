@@ -20,8 +20,8 @@
   },
   "counts": {
     "syscalls": 37,
-    "ob_types": 25,
-    "ob_info_classes": 65,
+    "ob_types": 26,
+    "ob_info_classes": 66,
     "ob_set_info_classes": 70
   },
   "syscalls": [
@@ -88,7 +88,8 @@
     { "value": 21, "name": "PowerManager" },
     { "value": 22, "name": "KeyboardDevice" },
     { "value": 23, "name": "Sam" },
-    { "value": 24, "name": "Display" }
+    { "value": 24, "name": "Display" },
+    { "value": 25, "name": "Mouse" }
   ],
   "ob_info_classes": [
     { "value": 0, "name": "Basic" },
@@ -155,7 +156,8 @@
     { "value": 61, "name": "StorageMounts" },
     { "value": 63, "name": "BootSplash" },
     { "value": 64, "name": "TimeZoneInfo" },
-    { "value": 65, "name": "DisplayInfo" }
+    { "value": 65, "name": "DisplayInfo" },
+    { "value": 66, "name": "MousePoll" }
   ],
   "ob_set_info_classes": [
     { "value": 0, "name": "ProcessPriority" },

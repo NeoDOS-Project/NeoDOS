@@ -726,12 +726,14 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     // PHASE 3.875: Keyboard Manager (NeoKBD). Runs after Cm so the persisted
     // Keyboard configuration and boot defaults are available (#388).
     kbd::kbd_init();
+    crate::input::mouse::init();
 
     // PHASE 3.876: User-mode display device (\Device\Display, #465). The
     // renderer was committed after paging setup; the object is queried by
     // Ring 3 after splash dismissal.
     println!("[+] Initializing Display subsystem...");
     crate::display::init(boot_info.fb_info);
+    crate::debuglog::init();
 
     cm::init::record_bootloader_info(
         boot_info.header.release_version,

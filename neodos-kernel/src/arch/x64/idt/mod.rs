@@ -1645,17 +1645,15 @@ extern "x86-interrupt" fn serial_handler(_: InterruptStackFrame) {
 
 extern "x86-interrupt" fn mouse_handler(_: InterruptStackFrame) {
     let _irql = unsafe { IrqlGuard::raise(irql::dirql_for_vector(44)) };
-    let status: u8 = crate::hal::inb(0x64);
-    if (status & 0x01) != 0 {
+    // Decode PS/2 mouse bytes directly in the IRQ path into the lock-free
+    // per-VT mouse ring. Avoids EventBus queue pressure/desync on fast motion.
+    for _ in 0..16 {
+        let status: u8 = crate::hal::inb(0x64);
+        if (status & 0x21) != 0x21 {
+            break;
+        }
         let byte = crate::hal::inb(0x60);
-        let _ = crate::eventbus::EVENT_BUS.push_event(
-            crate::eventbus::EVENT_MOUSE_INPUT,
-            crate::eventbus::SOURCE_HAL,
-            4,
-            byte as u64,
-            0,
-            0,
-        );
+        crate::input::mouse::ps2_byte(byte);
     }
     crate::hal::ack_irq(44);
 }

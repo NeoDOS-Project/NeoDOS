@@ -266,6 +266,37 @@ surfaces fail closed. While a surface is mapped the caller's VT enters graphics
 mode: text output updates the VT shadow buffer but does not overwrite the
 framebuffer, and `present` is a no-op while that VT is inactive.
 
+### Mouse (`src/mouse.rs`)
+
+Relative mouse input over `\Device\Mouse`:
+
+```rust
+let mouse = libneodos::mouse::Mouse::open()?;
+let mut events = [libneodos::mouse::MouseEvent::NONE; 16];
+let n = mouse.poll(&mut events)?;
+for ev in &events[..n] {
+    // ev.dx / ev.dy are relative screen deltas (+right, +down)
+    // ev.left(), ev.right(), ev.middle() expose button state
+}
+```
+
+`MousePoll` (class 66) is non-blocking and per-VT; when the ring is empty
+`poll` returns 0. Button bits are `MOUSE_BUTTON_LEFT` (1), `RIGHT` (2) and
+`MIDDLE` (4).
+
+### DebugLog (`src/debuglog.rs`)
+
+Serial-only diagnostic log over `\Device\DebugLog`:
+
+```rust
+let log = libneodos::debuglog::DebugLog::open()?;
+log.write(b"[component] heartbeat\r\n")?; // COM1 only; never drawn on screen
+log.close();
+```
+
+Use this for high-frequency diagnostics that must appear in the serial log
+without disturbing interactive console output.
+
 ### i18n (`src/i18n.rs`)
 
 Internationalization runtime. Loads NLTv2/v3 tables and looks up translated

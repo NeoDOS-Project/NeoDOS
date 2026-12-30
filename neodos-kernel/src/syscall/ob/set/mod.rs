@@ -355,7 +355,7 @@ pub fn register_ob_set_tests() {
         for c in 0..=crate::object::types::ObInfoClass::PowerPlanInfo as u32 {
             test_true!(crate::syscall::ob::query::info_class_handled(c));
         }
-        for c in (55..=61u32).chain([63, 64, 65]) {
+        for c in (55..=61u32).chain([63, 64, 65, 66]) {
             test_true!(crate::syscall::ob::query::info_class_handled(c));
         }
         // Every defined ObSetInfoClass variant must be routed.

@@ -313,9 +313,9 @@ Open an Ob namespace object by path. Security access check, allocates handle.
 
 Create an Ob object. Types: 1=Process, 2=Driver, 4=Pipe, 11=Directory,
 13=Event, 14=Semaphore, 15=Timer, 16=Thread, 17=Section, 18=Socket,
-21=PowerManager, 22=KeyboardDevice, 24=Display.
+21=PowerManager, 22=KeyboardDevice, 24=Display, 25=Mouse.
 
-- Kernel-created (NOT user-creatable): `PowerManager(21)`, `KeyboardDevice(22)`, `Display(24)`.
+- Kernel-created (NOT user-creatable): `PowerManager(21)`, `KeyboardDevice(22)`, `Display(24)`, `Mouse(25)`.
 - **Args**: `RBX`=path_ptr, `RCX`=type, `RDX`=fds_out, `R8`=attrs.
 - **Returns**: fd, or error code.
 - **Driver**: returns a process handle for the created `Driver` object; `Close`
@@ -353,6 +353,12 @@ Set object info by fd and set-info class (see `ObSetInfoClass`).
   WRITE for map/present/free. While a VT has a graphics owner the text console
   shadows writes but does not touch the framebuffer; `DisplayPresent` is a
   no-op on inactive VTs.
+- **Mouse**: `\Device\Mouse` is kernel-created (`ObType::Mouse=25`).
+  `ObInfoClass::MousePoll = 66` drains pending 16-byte `MouseEvent` records
+  (`dx: i32`, `dy: i32`, `buttons: u32`, `flags: u32`) from the caller VT
+  ring and returns bytes written (0 when empty). Requires READ access. PS/2
+  bytes are decoded directly in the IRQ12 path; `libneodos::mouse` wraps the
+  open/poll/drop lifecycle.
 - **Time zone**: `ObInfoClass::TimeZoneInfo = 64` returns
   `SysTimeZoneInfo` (84 bytes: fixed config, transition hours, IANA
   `TimeZoneKeyName`, effective offset, DST/valid flags) from

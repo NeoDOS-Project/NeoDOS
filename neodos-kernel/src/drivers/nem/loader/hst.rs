@@ -82,6 +82,12 @@ pub unsafe extern "C" fn hst_push_input_byte(byte: u8) {
     let _ = input::push_byte(byte);
     wake_blocked_readers_hook();
 }
+pub unsafe extern "C" fn hst_push_mouse_event(dx: i32, dy: i32, buttons: u32) {
+    if !check_cap(CAP_INPUT) { return; }
+    input::manager::push_mouse_event(input::mouse::MouseEvent {
+        dx, dy, buttons: buttons & input::mouse::MOUSE_BTN_MASK, flags: 0,
+    });
+}
 pub unsafe extern "C" fn hst_get_ticks() -> u64 {
     if !check_cap(CAP_TIMING) { return 0; }
     hal::get_ticks()

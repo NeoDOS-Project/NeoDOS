@@ -1,0 +1,21 @@
+[package]
+name = "desktop"
+version = "0.2.0"
+edition = "2021"
+
+[[bin]]
+name = "desktop"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+libneodos = { path = "../../libneodos" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+debug = false
+
+[profile.dev]
+panic = "abort"

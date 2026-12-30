@@ -35,6 +35,8 @@ pub enum ObType {
     Sam = 23,
     /// Singleton user-mode display/framebuffer device (`\Device\Display`, #465).
     Display = 24,
+    /// Kernel-created mouse input device (`\Device\Mouse`).
+    Mouse = 25,
 }
 
 impl ObType {
@@ -65,6 +67,7 @@ impl ObType {
             ObType::KeyboardDevice => "KEYBOARD",
             ObType::Sam => "SAM",
             ObType::Display => "DISPLAY",
+            ObType::Mouse => "MOUSE",
         }
     }
 }
@@ -239,6 +242,8 @@ pub enum ObInfoClass {
     TimeZoneInfo = 64,
     /// User-mode display/framebuffer info (#465): 32-byte `DisplayInfo`.
     DisplayInfo = 65,
+    /// Non-blocking relative mouse event poll: out array of 16-byte `MouseEvent`.
+    MousePoll = 66,
 }
 
 /// Info classes for sys_ob_set_info (RAX=43).

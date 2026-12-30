@@ -1,5 +1,6 @@
 use crate::input::vt::{VtInputQueue, VtShadowBuffer, VtCellAttr, ConsoleState, VtMode, VT_COUNT};
 use crate::input::kbd::ring::{KeyEvent, KeyEventRing};
+use crate::input::mouse::{MouseEvent, MouseEventRing};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 pub struct InputManager {
@@ -13,6 +14,8 @@ pub struct InputManager {
     vt_foreground_pid: [AtomicU32; VT_COUNT],
     /// Raw keyboard event ring per VT (#466), drained by the foreground client.
     key_rings: [KeyEventRing; VT_COUNT],
+    /// Normalized relative mouse event ring per VT, drained by MousePoll.
+    mouse_rings: [MouseEventRing; VT_COUNT],
     /// Per-VT raw mode: when on, scancodes go to `key_rings` instead of cooked
     /// bytes on stdin (#466).
     raw_mode: [AtomicBool; VT_COUNT],
@@ -50,6 +53,12 @@ impl InputManager {
                 KeyEventRing::new(),
                 KeyEventRing::new(),
                 KeyEventRing::new(),
+            ],
+            mouse_rings: [
+                MouseEventRing::new(),
+                MouseEventRing::new(),
+                MouseEventRing::new(),
+                MouseEventRing::new(),
             ],
             raw_mode: [const { AtomicBool::new(false) }; VT_COUNT],
             graphics_owner: [const { AtomicU32::new(0) }; VT_COUNT],
@@ -193,6 +202,17 @@ impl InputManager {
 
     pub fn key_ring(&self, vt: usize) -> Option<&KeyEventRing> {
         if vt < VT_COUNT { Some(&self.key_rings[vt]) } else { None }
+    }
+
+    /// Push a decoded mouse event to VT `vt`.
+    pub fn push_mouse_event_to(&self, vt: usize, ev: MouseEvent) {
+        if vt < VT_COUNT {
+            self.mouse_rings[vt].push(ev);
+        }
+    }
+
+    pub fn mouse_ring(&self, vt: usize) -> Option<&MouseEventRing> {
+        if vt < VT_COUNT { Some(&self.mouse_rings[vt]) } else { None }
     }
 
     pub fn set_raw_mode(&self, vt: usize, on: bool) {
@@ -375,6 +395,17 @@ pub fn push_key_event(ev: KeyEvent) {
 /// Raw event ring for `vt` (None when out of range).
 pub fn key_ring_for(vt: usize) -> Option<&'static KeyEventRing> {
     unsafe { INPUT_MANAGER.key_ring(vt) }
+}
+
+/// Push a normalized mouse event to the active VT.
+pub fn push_mouse_event(ev: MouseEvent) {
+    let vt = active_vt();
+    unsafe { INPUT_MANAGER.push_mouse_event_to(vt, ev) };
+}
+
+/// Mouse event ring for `vt` (None when out of range).
+pub fn mouse_ring_for(vt: usize) -> Option<&'static MouseEventRing> {
+    unsafe { INPUT_MANAGER.mouse_ring(vt) }
 }
 
 /// Enable/disable raw mode for `vt` (#466). Idempotent.

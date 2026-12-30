@@ -115,6 +115,7 @@ ID; pipes keep their per-entry refcount/KOBJ lifecycle inside the slot table.
 | 22 | KeyboardDevice | Keyboard device — NeoKBD (kernel-created, `\Device\Keyboard`) |
 | 23 | Sam | Security Accounts Manager (`\Security\Sam`; account CRUD via `ObSetInfo`, admin-only) |
 | 24 | Display | User-mode display/framebuffer device (`\Device\Display`, kernel-created, #465) |
+| 25 | Mouse | Relative mouse input device (`\Device\Mouse`, kernel-created) |
 
 ## Namespace Hierarchy
 
@@ -143,6 +144,8 @@ ID; pipes keep their per-entry refcount/KOBJ lifecycle inside the slot table.
 │   ├── Keyboard                   — keyboard device (NeoKBD, ObType::KeyboardDevice)
 │   ├── Random                     — kernel CSPRNG (query classes 48/49, #712/M8)
 │   ├── Display                    — user-mode framebuffer API (ObType::Display, query 65; set 74-76, #465)
+│   ├── Mouse                      — relative mouse input (ObType::Mouse, query 66)
+│   ├── DebugLog                   — serial-only diagnostic log device (write forwards to COM1, never to the VT)
 │   └── ...
 ├── \Driver\                       — NEM driver objects
 │   ├── Ahci                       — AHCI NEM driver
@@ -213,7 +216,7 @@ enumerating `\Resource\<app>` is not implemented.
 1. Validate ObType — only user-creatable types: Process(1), Driver(2), Pipe(4),
    Directory(11), Event(13), Semaphore(14), Timer(15), Thread(16), Section(17),
    Service(20).
-   PowerManager(21), KeyboardDevice(22) and Display(24) are kernel-created only.
+   PowerManager(21), KeyboardDevice(22), Display(24) and Mouse(25) are kernel-created only.
 2. Call `ob_create_object()` in the global table with given name + type
 3. Insert into namespace at the given path
 4. Allocate handle entries for any returned fds (pipe creates bidirectional pair)
@@ -286,6 +289,7 @@ Supports the following info classes:
 | 50 | FileSecurity | `ObFileSecurity` (88 bytes: security_id, owner/group length, flags, owner/group SID bytes) for files/directories. Additive ABI extension; `security_id=0` reports the default descriptor (SYSTEM/Administrators). |
 | 63 | BootSplash | 1 byte on `\Global\Info\VtInfo` (Key `native_id = 11`): `1` while the bootloader splash is active, `0` when dismissed or never shown. Requires a handle opened with READ access and revalidates the current DACL/token like DismissBootSplash (#1146). |
 | 65 | DisplayInfo | `DisplayInfo` (32 bytes: `fb_width`, `fb_height`, `fb_stride`, `fb_format`, `surface_width`, `surface_height`, `flags`, pad) — `\Device\Display`; requires READ access (#465). |
+| 66 | MousePoll | Non-blocking drain of 16-byte `MouseEvent` records (`dx: i32`, `dy: i32`, `buttons: u32`, `flags: u32`) from the caller VT mouse ring — `\Device\Mouse`; requires READ access. Returns bytes written (0 when empty). |
 
 ### SMP observability (CpuStats = 24, ThreadStats = 25)
 
@@ -636,6 +640,20 @@ exposes a user-mode software surface and presenter:
   graphics mode the text console updates its shadow buffer but suppresses
   framebuffer output, cursor blinking and text redraws; switching back redraws
   from the shadow buffer.
+
+## Mouse Input Object (`\Device\Mouse`)
+
+`\Device\Mouse` is a kernel-created input device (`ObType::Mouse = 25`).
+PS/2 mouse packets are decoded directly from the IRQ12 path (like the keyboard
+IRQ path) into a bounded per-VT lock-free ring drained by `MousePoll`
+(class 66). NEM input drivers may also inject normalized events via the HST
+`hst_push_mouse_event` bridge:
+
+- `dx`/`dy` are relative screen deltas (positive right/down), `buttons` is a
+  bitmask (`1` left, `2` right, `4` middle), `flags` is reserved (0).
+- `MousePoll` drains up to `buf_size / 16` events and returns bytes written,
+  or 0 when the ring is empty. It is non-blocking and requires a READ handle
+  on `\Device\Mouse`; events go to the caller's active VT.
 
 ## ObError Codes
 

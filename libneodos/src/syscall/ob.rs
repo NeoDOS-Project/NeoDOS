@@ -115,6 +115,8 @@ pub enum ObInfoClass {
     TimeZoneInfo = 64,
     /// User-mode display/framebuffer info (#465): 32-byte `DisplayInfo`.
     DisplayInfo = 65,
+    /// Non-blocking relative mouse event poll: array of 16-byte `MouseEvent`.
+    MousePoll = 66,
 }
 
 pub mod ob_type {
@@ -128,6 +130,7 @@ pub mod ob_type {
     pub const SESSION: u32 = 19;
     pub const SERVICE: u32 = 20;
     pub const DISPLAY: u32 = 24;
+    pub const MOUSE: u32 = 25;
 }
 
 /// Well-known kernel event types (mirror of `eventbus`).

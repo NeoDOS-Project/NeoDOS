@@ -12,6 +12,18 @@
   (shadow buffers stay coherent), re-presents on VT switch, and releases on
   free or process exit; added `libneodos::display` (`Display`, `Surface`,
   `blit_indexed8`), ABI manifest update and kernel regression tests.
+- **Mouse pointer:** added `\Device\Mouse` (`ObType::Mouse=25`,
+  `MousePoll=66`), direct IRQ12 PS/2 packet decoding into a lock-free per-VT
+  ring (with HST injection for NEM input drivers), `libneodos::mouse`, and a
+  software arrow cursor in the desktop demo with per-frame event coalescing,
+  pointer acceleration, shadowed sprite, damage-rectangle present and
+  click-to-select icons.
+- **Independent window app:** desktop double-click launches `neotop.nxe` as a
+  separate process with stdout on a pipe; the shared Win95 window protocol
+  streams RLE client frames, and the shared `ui-kit/window` library drives the
+  frame, caption buttons, dragging, minimize, maximize/restore and close. The
+  old hardcoded My Computer window was removed; minimized NeoTop restores from
+  its taskbar button.
 
 ## Unreleased — Security and bug hardening
 

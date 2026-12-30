@@ -65,6 +65,7 @@ mod net;
 mod cm;
 mod paths;
 mod random;
+mod debuglog;
 mod services;
 // Keyboard now lives under `input/kbd`; keep the historical `crate::kbd`.
 pub use input::kbd;
