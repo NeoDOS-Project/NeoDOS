@@ -141,9 +141,12 @@ el teardown de la raíz libera ownership y omite las páginas inmutables de NXL
 compartidas. El heap y el mmap validan `heap_base..heap_break` / VMA y las
 copias de syscalls recorren todos los niveles (`PRESENT` + `USER` + `WRITE` para
 escrituras) antes de copiar, incluyendo el último byte del rango para no cruzar
-límites de ownership dentro de una misma página. El slot 0 queda reservado
-para la página legacy de argumentos `0x41F000`; los slots 1..24 son asignables.
-Las páginas de pila dejan una página de guarda no presente en su base.
+límites de ownership dentro de una misma página. El slot lógico 0
+(`0x400000..0x600000`) queda reservado para la página legacy de argumentos
+`0x41F000`; los slots 1..24 son asignables. El código NXE usa un rango
+dinámico (`0x700000..0x23C0000`) dimensionado por el span ELF y la pila inicial
+es fija y separada en `0x23C0000..0x2400000`. Las páginas de pila dejan una
+página de guarda no presente en su base.
 
 Las páginas no ejecutables (pila, TEB, heap, mmap y datos) llevan NX. Los
 scripts de enlazador alinean los segmentos R/RX/RW a 4 KiB y el loader rechaza

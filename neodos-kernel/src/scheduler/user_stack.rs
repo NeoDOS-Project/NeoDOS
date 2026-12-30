@@ -62,9 +62,10 @@ impl UserStackTable {
         Self { regions: [StackRegion::empty(); MAX_USER_STACK_REGIONS] }
     }
 
-    /// Initial process table: region 0 owns the legacy slot stack window and
-    /// stays active until that initial thread is quiescent. Additional regions
-    /// are disjoint fixed arena slots independent of `thread_count`.
+    /// Initial process table: region 0 owns the fixed `USER_STACK_TOP` stack
+    /// window and stays active until that initial thread is quiescent.
+    /// Additional regions are disjoint fixed arena slots independent of
+    /// `thread_count`.
     pub fn for_process(slot_idx: Option<u8>) -> Self {
         let mut t = Self::empty();
         if let Some(slot) = slot_idx {

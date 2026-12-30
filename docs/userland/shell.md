@@ -212,15 +212,16 @@ All 42 user-mode binaries, each a standalone `.NXE` ELF file in `userbin/<name>/
 
 ## User Window Layout
 
-Address range `0x400000..0x2400000` (32 MB total). Divided into 128 slots of 256 KB each (192 KB binary + 64 KB stack).
+Address range `0x400000..0x2400000` (32 MiB total).
 
-ASLR v1: Random slot selection via `RDRAND` instruction with `RDTSC` fallback if RDRAND unavailable. The slot index determines code base address: `0x400000 + slot * 0x40000`.
+- `0x400000..0x600000`: reserved slot 0 (legacy `0x41F000` arguments page and test page).
+- `0x600000..0x700000`: fixed 1 MiB thread-stack arena (64 KiB stack + 4 KiB guard per extra thread).
+- `0x700000..0x23C0000`: dynamic NXE code/data range, sized from the ELF `PT_LOAD` span (`elf::image_span`) with no fixed per-binary cap; max contiguous span 28.75 MiB.
+- `0x23C0000..0x2400000`: per-process initial stack (256 KiB, first 4 KiB guard, 252 KiB usable).
 
-Each slot layout:
+ASLR v1: random page-aligned image base within the dynamic code range (RDRAND with RDTSC fallback); logical slot ids 1..24 track process-slot ownership/geometry. Every process has a private PML4 root, so code ranges can overlap safely across processes.
 
-- Code section at slot base
-- Stack grows downward from slot top
-- Heap region within slot boundaries
+Heap lives separately at `0x10000000` (12 MiB per process).
 
 ## User Heap
 

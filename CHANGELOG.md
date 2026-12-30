@@ -22,6 +22,21 @@
   Registry defaults, system font loading from the image, and hive-generator
   FontManager coverage.
 
+### Kernel / NXE memory layout (#470)
+
+- **No fixed NXE size cap:** removed `MAX_BIN_SIZE`/`MAX_PROCESS_BIN` and the
+  fixed 1 MiB slot grid. Boot and process creation read the exact inode size,
+  compute the ELF `PT_LOAD` span (`elf::image_span`) and allocate a dynamic,
+  randomized code/data range inside `0x700000..0x23C0000` (private PML4 roots
+  allow overlap; bounded only by the 32 MiB user window and free memory).
+- **Decoupled user stack:** every process keeps a fixed 256 KiB stack at the
+  top of the user window with a 4 KiB guard page; additional thread stacks
+  live in a separate 1 MiB arena (`0x600000..0x700000`). User pointer
+  validation and thread entry checks use per-slot dynamic geometry.
+- **Tests/docs:** added dynamic-slot/large-ELF (3 MiB) load, oversized-image
+  `NoMemory`/no-leak, stack layout/guard and reclaim regressions; updated
+  NXE/address-space/design docs and ABI-unchanged manifest check.
+
 ## v0.59.0 — 2026-12-30
 
 Release con userland gráfico Ring 3: API de display/framebuffer, ratón,

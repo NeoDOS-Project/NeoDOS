@@ -72,30 +72,31 @@ fn user_byte_allowed(sched: &Scheduler, p: u64, write: bool) -> bool {
         return false;
     }
 
-    // Additional thread stacks live in the per-process arena; only regions
-    // currently owned/Active in this process's table are valid user pointers.
-    if crate::arch::x64::paging::is_thread_stack_arena(p) {
-        if ep.user_stacks.contains_active(p) {
-            return page_effective(p, write);
-        }
-        return false;
+    // User stacks (initial at USER_STACK_TOP and additional thread stacks in
+    // the fixed arena) are decoupled from the code range; only Active regions
+    // currently owned by this process are valid pointers. The guard page is
+    // outside every Active region and therefore denied.
+    if crate::arch::x64::paging::is_thread_stack_arena(p)
+        || crate::arch::x64::paging::is_user_stack_virtual_addr(p)
+    {
+        return ep.user_stacks.contains_active(p) && page_effective(p, write);
     }
 
-    // User slot code+stack, args page, TEB and loaded NXL slots only exist in
-    // this root if they belong to this process.  Range checks keep stale PTEs
-    // (if any) from authorizing unrelated addresses.
-    let own_slot = ep.user_slot.map(|s| {
+    // Dynamically sized user code/data range, args page, TEB and loaded NXL
+    // slots only exist in this root if they belong to this process. Range
+    // checks keep stale PTEs (if any) from authorizing unrelated addresses.
+    let own_code = ep.user_slot.map(|s| {
         let base = crate::arch::x64::paging::user_slot_code_base(s);
-        let top = crate::arch::x64::paging::user_slot_stack_top(s);
-        (base, top)
+        let size = crate::arch::x64::paging::user_slot_code_size(s);
+        (base, base.saturating_add(size))
     });
-    let in_own_slot = own_slot
-        .map(|(b, t)| p >= b && p < t)
+    let in_own_code = own_code
+        .map(|(b, e)| p >= b && p < e)
         .unwrap_or(false);
     let in_args = (0x41F000..0x420000).contains(&p);
     let in_teb = (0x7000..0x8000).contains(&p);
     let in_nxl = (0x1e00_0000..0x1e20_0000).contains(&p);
-    if in_own_slot || in_args || in_teb || in_nxl {
+    if in_own_code || in_args || in_teb || in_nxl {
         return page_effective(p, write);
     }
     false
