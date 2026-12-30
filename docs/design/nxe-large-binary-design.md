@@ -1,219 +1,109 @@
 # Large NXE Binaries / User Stack — Design Document
 
-> **Version:** v0.1-draft
-> **Status:** Design
-> **Target Release:** v0.52+
+> **Version:** v1.0
+> **Status:** Implemented
 > **Issue:** [#470](https://github.com/NeoDOS-Project/NeoDOS/issues/470)
 > **Related:** [#397](https://github.com/NeoDOS-Project/NeoDOS/issues/397),
 > [#396](https://github.com/NeoDOS-Project/NeoDOS/issues/396)
-> **ABI Impact:** None (pool sizes are non-breaking; see source-of-truth
-> Rule 16.2.4)
+> **ABI Impact:** None (address-space policy; see source-of-truth Rule 4.3.1)
 
 ---
 
-## 1. Problem Analysis
+## 1. Goal
 
-### 1.1 Current Limitation
+NXE images must not be limited by a fixed per-binary byte cap. The kernel reads
+the exact inode, derives the required contiguous span from the ELF `PT_LOAD`
+segments (`elf::image_span`) and places the image dynamically inside the user
+window. The user stack is decoupled from the code range and keeps a dedicated
+guard page.
 
-The userland loader imposes a hard per-binary cap and a fixed small stack:
+The only bound is the available user virtual window (`USER_BASE..USER_LIMIT`,
+32 MiB) and free physical memory; an image that does not fit fails cleanly with
+`NoMemory` before any partial mapping is published.
 
-```rust
-// neodos-kernel/src/arch/x64/paging.rs
-pub const USER_BASE:  u64 = 0x0040_0000;   // 4 MB
-pub const USER_LIMIT: u64 = 0x0240_0000;   // 36 MB (32 MB window)
-pub const MAX_BIN_SIZE: u64 = 192 * 1024;  // 192 KB per user binary
-pub const USER_STACK_SIZE: u64 = 64 * 1024; // 64 KB
-pub const USER_SLOT_SIZE: u64 = MAX_BIN_SIZE + USER_STACK_SIZE; // 256 KB
-pub const USER_SLOT_COUNT: u64 = (USER_LIMIT - USER_BASE) / USER_SLOT_SIZE; // 128
-```
+## 2. Implemented Layout
 
-> **Actualizado (v0.52.x, #755):** el límite subió a **512 KB** (slot de
-> 576 KB, 56 slots) cuando `neocurl.nxe` (cripto + TLS + trust store) pasó de
-> 192 KB y el loader lo truncaba en silencio. El resto de este documento sigue
-> siendo el plan a largo plazo.
+| Region | Range | Purpose |
+| --- | --- | --- |
+| Legacy slot 0 | `0x0040_0000..0x0060_0000` | Reserved; `0x41F000` arguments page and user-pointer test page. Never handed to a process. |
+| Thread-stack arena | `0x0060_0000..0x0070_0000` | 1 MiB fixed arena for additional thread stacks (64 KiB usable + 4 KiB guard each; 15 regions). |
+| Dynamic NXE code/data | `0x0070_0000..0x023C_0000` | Per-process image range sized from `elf::image_span`; randomized page-aligned base (ASLR); max contiguous span **28.75 MiB**. |
+| Initial user stack | `0x023C_0000..0x0240_0000` | Fixed 256 KiB stack per process; first 4 KiB page is an unmapped guard, usable stack is 252 KiB. |
 
-`usermode::MAX_PROCESS_BIN` mirrors the cap. Any `.NXE` larger than 192 KB is
-rejected. The per-process heap is now 12 MB (`PROCESS_HEAP_SIZE = 12 MB`,
-`MAX_HEAP_SLOTS = 16`), with the mmap region (32 MB) as the overflow path.
+- `USER_SLOT_COUNT = 25` is now a logical process-slot table (ids `1..24`);
+  each slot records its dynamically assigned `code_base` and `code_size`.
+  Because every process has its own PML4 root, code ranges may overlap across
+  processes safely; no cross-process address-space fragmentation occurs.
+- `USER_STACK_TOP = USER_LIMIT` and `USER_STACK_BASE = USER_STACK_TOP -
+  USER_STACK_SIZE` are fixed virtual addresses (process-private roots). Slot 0
+  keeps the fixed legacy test geometry (`USER_BASE`, 2 MiB).
+- Constants removed: `MAX_BIN_SIZE`, `MAX_PROCESS_BIN`, `USER_SLOT_SIZE`.
+  `USER_MAX_IMAGE_SPAN = USER_STACK_BASE - USER_CODE_BASE` is only the window
+  boundary, not a per-binary policy cap.
 
-### 1.2 Why It Matters
+## 3. Loader Changes
 
-A Doom port exceeds 192 KB almost certainly (the game logic + renderer alone
-are hundreds of KB, before data). The cap blocks "run Doom" even after
-graphics/input/time exist. It also limits every substantial userland program.
+### 3.1 Exact-size reads
 
-### 1.3 Constraints
+Both boot (`boot::load_boot_image`) and process creation
+(`usermode::create_process_from_ob_path_with_token`) read exactly `node.size`
+bytes from VFS (fallible `try_reserve_exact` for `NoMemory`) instead of a fixed
+buffer, so no truncation or artificial read limit exists.
 
-- `USER_BASE..USER_LIMIT` is only 36 MB total for **all** process slots.
-- Source-of-truth Rule 4.3.1 states the max binary is the entire user window.
-  Moving `USER_BASE`/`USER_LIMIT` is a **breaking** memory-layout change
-  (Rule 16.2.1 / table in §15.2) and is avoided.
-- The loader runs at boot Phase 4 from the filesystem (`C:\Programs\...`), so
-  VFS is already available.
+### 3.2 Dynamic placement
 
----
+1. Validate NXE headers/metadata and signature as before.
+2. Compute `span = elf::image_span(&bytes)` (max `p_vaddr + p_memsz` across
+   `PT_LOAD`; malformed/no segments → `InvalidElf`).
+3. `alloc_user_slot_for_span(span)`:
+   - aligns span to 4 KiB and rejects only when `span > USER_MAX_IMAGE_SPAN`;
+   - claims a free logical slot id;
+   - picks a randomized page-aligned base in
+     `[USER_CODE_BASE, USER_STACK_BASE - span]` (RDRAND with TSC fallback);
+   - stores geometry in per-slot tables and returns
+     `UserSlot { code_base, code_size, stack_top, slot_idx }`.
+4. Create the private root, map the fixed stack (`map_user_stack_in_root`),
+   args page and TEB, then call `load_elf_in_root` with
+   `LoadRegion::new(slot.code_base, slot.code_size)` and `load_offset =
+   slot.code_base`.
+5. Any failure frees the slot and destroys the root; nothing is published.
 
-## 2. Design
+`UserSlot` carries `code_size` so callers no longer use a global cap. Entry
+validation for new threads uses `user_slot_code_size(slot_idx)`, and user
+pointer validation (`syscall::util::user_byte_allowed`) checks each process's
+dynamic `[code_base, code_base + code_size)` range plus its active stack
+regions.
 
-### 2.1 Phase 1 — Raise the Cap, Separate the Stack
+### 3.3 Stack and guard checks
 
-Low-risk, unblocks large binaries immediately:
+- Initial stack: `USER_STACK_SIZE = 256 KiB`; `map_user_stack_in_root` leaves
+  the first page (`USER_STACK_BASE`) unmapped as a guard and maps
+  `USER_STACK_BASE + 4 KiB..USER_STACK_TOP` RW+NX.
+- `UserStackTable` region 0 uses the fixed stack geometry; additional thread
+  stacks live in the separate 1 MiB arena with their own guard pages.
+- `syscall::util::user_byte_allowed` accepts stack addresses only while their
+  `StackRegion` is `Active` in the current process, so the guard page and
+  unowned regions are rejected.
 
-- Raise `MAX_BIN_SIZE` to **2 MB**.
-- Introduce `USER_STACK_DEFAULT = 256 KB` and allow a per-binary override
-  (see 2.3).
-- Decouple stack from the code slot: a slot holds code only; the stack lives in
-  its own allocation. `USER_SLOT_SIZE` then tracks `MAX_BIN_SIZE` granularity,
-  and `USER_SLOT_COUNT` shrinks accordingly (2 MB → 15 slots in a 32 MB
-  window). Fewer simultaneous processes, far larger binaries.
-- Update `usermode::MAX_PROCESS_BIN` to match.
+## 4. Tests
 
-Trade-off: raising the cap to 2 MB with slot granularity wastes space for small
-binaries (a 20 KB tool still occupies a 2 MB slot). See 2.2 to avoid that.
+- `paging_dynamic_nxe_slots_no_fixed_cap`: layout invariants, multi-megabyte
+  allocation, full-window boundary, clean rejection above window, slot reclaim.
+- `elf_image_span_large_pie_no_fixed_cap`: 3 MiB bss span reported correctly;
+  malformed input rejected.
+- `elf_large_pie_loads_dynamically_in_root`: 3 MiB image loads into a private
+  root, entry/base and RW+NX bss pages verified, root destruction reclaims.
+- `process_create_oversized_image_rejected_no_slot_leak`: image larger than
+  the user window fails with `NoMemory` and no slot leak.
+- `process_create_malicious_elf_rejects_and_frees_slot` and
+  `process_create_loads_real_userbin_image` cover malformed and real NXE loads.
+- `address_space_stack_has_guard_and_wx_pages` verifies the guard page and W^X
+  stack permissions; `user_stack_regions_are_disjoint_with_guards` verifies
+  stack/arena layout disjointness.
 
-### 2.2 Phase 1b — Variable-Size Slots
+## 5. Future Work
 
-Instead of fixed slots, track a **bump/allocator over the user window**:
-
-- Each process reserves `align_up(bin_size, 2 MB) + stack_size` starting at a
-  free base.
-- A small free-list (reuse of `Slab`-style logic) hands out and reclaims
-  ranges on process exit.
-
-This preserves many concurrent processes while allowing large binaries. It is
-more code than fixed slots but avoids the 2 MB minimum footprint.
-
-### 2.3 Phase 2 — ELF Segments + File-Backed Demand Paging
-
-The real long-term fix:
-
-- Load ELF `PT_LOAD` segments at their `p_vaddr` (already planned in
-  `elf.rs`; `ELF_ERR_MMAP_COLLISION` guard exists for `0x2000_0000`).
-- Map text read-only **file-backed**, demand-paged from the NXE in NeoFS
-  (reuse the mmap demand-paging machinery). Only touched pages consume frames,
-  so a binary's resident set is proportional to use, not file size.
-- Zero-fill `.bss` on fault.
-- No 192 KB (or 2 MB) cap; bounded only by the user window and free frames.
-
-This removes the copy-into-slot model entirely, but requires file-backed VMA
-support in the mmap region (the display design, `#465`, also needs to map
-frames into mmap, so the paging work is shared).
-
-### 2.4 User Stack
-
-- Default 256 KB, guard page below (unmapped → clean fault on overflow).
-- Optional per-binary stack size encoded in the NXE ELF note metadata
-  (`docs/userland/nxe-format.md`); kernel reads it at load time.
-- Stack memory is lazily demand-paged like the heap; only touched pages are
-  backed.
-
-### 2.5 User Heap
-
-- Keep `PROCESS_HEAP_SIZE` configurable; raise to 4 MB or keep 2 MB and steer
-  large allocations to mmap (already 32 MB).
-- Add a per-process `MmUsage` query class (tracked separately by `#274`) so
-  clients can size themselves; not required for v1.
-
-### 2.6 Migration
-
-1. **v1:** Phase 1 (2 MB cap + 256 KB stack + guard). Unblocks Doom.
-2. **v1.x:** Phase 1b (variable slots) to restore process concurrency.
-3. **v2:** Phase 2 (file-backed segments), removing the cap for good.
-
----
-
-## 3. Alternatives Considered
-
-- **Split the window / move `USER_BASE` to 1 GB**: breaking layout change
-  (Rule 16.2.1) and touches paging/memory-layout tests. Avoided.
-- **Raise the cap to 36 MB with one slot**: kills concurrency. Rejected.
-- **Compress/decompress the binary at load**: still needs the whole image
-  resident; does not solve the cap, only the file size. Rejected.
-- **Load only `.text` and fault in the rest**: this is Phase 2.
-
----
-
-## 4. Affected Components
-
-| Subsystem | Change | Impact |
-|-----------|--------|--------|
-| `arch/x64/paging.rs` | `MAX_BIN_SIZE`, stack constants, variable slots | Moderate |
-| `usermode` | `MAX_PROCESS_BIN`, slot allocator/reclaim | Moderate |
-| `elf.rs` | Per-segment `p_vaddr` load (Phase 2) | High |
-| `mmap` / page fault | File-backed VMAs (Phase 2) | High |
-| `docs/architecture/source-of-truth.md` | Note non-breaking size increase | Low |
-| `docs/userland/nxe-format.md` | Stack-size metadata (2.4) | Low |
-| NeoDev | Optionally emit stack metadata | Low |
-
----
-
-## 5. API / Contracts
-
-| Contract | Value |
-|----------|-------|
-| Max binary (v1) | 2 MB (raised from 192 KB) |
-| Default stack (v1) | 256 KB + guard page |
-| Slot model | Fixed 2 MB (v1) → variable (v1b) → segments (v2) |
-| Failure | Binary > cap → spawn fails with `-NoMem`; no partial load (INV-6) |
-
----
-
-## 6. Test Plan
-
-| Test | Expected |
-|------|----------|
-| `userbin_192k_still_loads` | Existing binaries unaffected |
-| `userbin_2mb_loads` | A 2 MB `.NXE` loads and runs |
-| `userbin_over_cap_rejected` | > cap → clean spawn failure, no half-init slot |
-| `userbin_stack_256k` | Deep recursion uses the larger stack |
-| `userbin_stack_guard_fault` | Overflow hits the guard page, process dies cleanly |
-| `userbin_many_small_slots` | Concurrency restored by variable slots (1b) |
-| `userbin_file_backed_text` | Touching one page faults in only that page (2) |
-| `userbin_bss_zeroed` | `.bss` is zero on first touch (2) |
-| `userbin_reclaim_on_exit` | Slot/range reclaimed and reusable |
-
----
-
-## 7. Files and Modules
-
-### Modified
-
-| Path | Change |
-|------|--------|
-| `neodos-kernel/src/arch/x64/paging.rs` | Cap/stack/slot constants + allocator |
-| `neodos-kernel/src/infra/usermode.rs` | `MAX_PROCESS_BIN`, load path, reclaim |
-| `neodos-kernel/src/infra/elf.rs` | Segment loading (Phase 2) |
-| `neodos-kernel/src/scheduler/*` | Stack allocation per process |
-| `docs/userland/libneodos.md`, `nxe-format.md` | Document limits/metadata |
-
----
-
-## 8. Implementation Plan
-
-1. Raise `MAX_BIN_SIZE` to 2 MB; decouple stack; 256 KB default + guard.
-2. Update `MAX_PROCESS_BIN` and the slot allocator; add tests.
-3. Implement variable slots (1b) and reclaim on exit.
-4. Add NXE stack-size metadata (optional).
-5. Phase 2: `p_vaddr` segment loading + file-backed demand paging.
-6. Docs + `neodev test` + markdownlint.
-
----
-
-## 9. Open Questions
-
-1. Cap value: 2 MB (proposed) vs 4 MB? Affects slot count.
-2. Do we need variable slots, or is a smaller fixed slot (e.g. 512 KB) with a
-   separate large-binary path enough for v1?
-3. Should the stack live in the mmap region (demand-paged) rather than the user
-   window? (Proposed: mmap region for lazy backing.)
-4. Is per-binary stack metadata worth the NXE format bump, or is a global
-   default enough?
-
----
-
-## 10. Dependencies
-
-- Paging / user window (`arch/x64/paging.rs`).
-- Userland loader (`usermode.rs`, `elf.rs`).
-- VFS (Phase 2 read of NXE segments).
-- Shared with the display design's mmap frame-mapping work (`#465`).
+- File-backed demand paging for NXE segments (`PT_LOAD` mapped on fault) to
+  remove even the user-window bound and reduce resident memory.
+- Optional per-binary stack size metadata in the NXE note.
+- Variable thread-stack sharing once file-backed VMAs are available.

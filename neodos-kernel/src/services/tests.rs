@@ -465,13 +465,12 @@ pub fn register_service_tests() {
     });
 
     test_case!("process_create_malicious_elf_rejects_and_frees_slot", {
-        // #762: a PT_LOAD that leaves the process slot must be rejected and the
-        // reserved user slot released — no Ring 0 write, no slot leak.
+        // #762: a malformed ELF (entry outside PT_LOAD) must be rejected and
+        // never leak a user slot.
         if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
         let test_file = "C:\\Temp\\_BADELF.NXE";
-        let vaddr = crate::arch::x64::paging::USER_BASE
-            + crate::arch::x64::paging::MAX_BIN_SIZE - 8;  // ends in the stack
-        let elf = crate::elf::build_valid_elf(vaddr, vaddr, &[0x90u8; 16]);
+        let mut elf = crate::elf::build_valid_elf(0x1000, 0, &[0x90u8; 16]);
+        elf[64 + 4..64 + 8].copy_from_slice(&5u32.to_ne_bytes()); // RX
         let written = crate::globals::with_vfs(|vfs| -> Result<(), crate::fs::vfs::VfsError> {
             let (drive, _) = vfs.resolve_path("C:\\")?;
             let _ = vfs.remove_file(test_file);  // leftover from an aborted run
@@ -493,6 +492,32 @@ pub fn register_service_tests() {
         test_eq!(after, before);
     });
 
+    test_case!("process_create_oversized_image_rejected_no_slot_leak", {
+        // No fixed binary-size cap: an image that cannot fit the user window
+        // fails cleanly with NoMemory before any slot/resource leak.
+        if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
+        let test_file = "C:\\Temp\\_HUGE.NXE";
+        let elf = crate::elf::build_large_pie_elf(
+            crate::arch::x64::paging::USER_MAX_IMAGE_SPAN + 0x1000,
+        );
+        let written = crate::globals::with_vfs(|vfs| -> Result<(), crate::fs::vfs::VfsError> {
+            let (drive, _) = vfs.resolve_path("C:\\")?;
+            let _ = vfs.remove_file(test_file);
+            let node = vfs.create(test_file)?;
+            vfs.write(drive, node.inode, 0, &elf)?;
+            Ok(())
+        });
+        test_true!(written.is_ok());
+        let before = crate::arch::x64::paging::used_user_slots();
+        let r = crate::usermode::create_process_from_ob_path(
+            "\\Global\\FileSystem\\C:\\Temp\\_HUGE.NXE", 2, "\\", 0, "huge",
+        );
+        let after = crate::arch::x64::paging::used_user_slots();
+        let _ = crate::globals::with_vfs(|vfs| vfs.remove_file(test_file));
+        test_true!(matches!(r, Err(crate::usermode::CreateProcessError::NoMemory)));
+        test_eq!(after, before);
+    });
+
     test_case!("process_create_loads_real_userbin_image", {
         // #762 regression: a real Ring 3 image still loads into its process
         // slot with the region-bounded loader (copy only, no Ring 3 execution).
@@ -510,13 +535,15 @@ pub fn register_service_tests() {
             None => return Ok(()),  // image without userbin: nothing to check
         };
 
-        let slot = match crate::arch::x64::paging::alloc_user_slot() {
+        let span = match crate::elf::image_span(&bytes) {
+            Ok(s) if s > 0 => s,
+            _ => return Ok(()),
+        };
+        let slot = match crate::arch::x64::paging::alloc_user_slot_for_span(span) {
             Some(s) => s,
             None => return Ok(()),
         };
-        let region = crate::elf::LoadRegion::new(
-            slot.code_base, crate::usermode::MAX_PROCESS_BIN as u64,
-        );
+        let region = crate::elf::LoadRegion::new(slot.code_base, slot.code_size);
         let result = crate::elf::load_elf(&bytes, region, None, slot.code_base);
         crate::arch::x64::paging::free_user_slot(slot.slot_idx);
         test_true!(result.is_ok());

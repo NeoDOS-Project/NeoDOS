@@ -14,30 +14,29 @@ use crate::fs::vfs::partition::{PartitionInfo, PART_TYPE_NEODOS, PART_TYPE_ESP};
 use crate::fs::vfs::io::{IoStack, PageCacheLevel};
 use crate::log::LogSubsys;
 
+/// A boot program loaded into a freshly allocated dynamic user slot.
+pub(crate) struct BootImage {
+    pub entry: u64,
+    pub addr_space: memory::address_space::AddressSpace,
+    pub root: u64,
+    pub slot: arch::x64::paging::UserSlot,
+}
+
 /// Try to load one boot image (NeoInit or fallback NeoShell) into a fresh
-/// process root sized by the real inode (#977).  Returns `(entry, addr_space,
-/// root)`; any failure destroys the root before returning `None`.
-pub(crate) fn load_boot_image(
-    path: &str,
-    slot: &arch::x64::paging::UserSlot,
-) -> Option<(u64, memory::address_space::AddressSpace, u64)> {
-    let max = arch::x64::paging::MAX_BIN_SIZE as usize;
-    let loaded = crate::globals::with_vfs(|vfs| {
+/// process root and a dynamically sized user code range derived from the ELF
+/// image span. Any failure frees the slot and destroys the root.
+pub(crate) fn load_boot_image(path: &str) -> Option<BootImage> {
+    let bin_buf = crate::globals::with_vfs(|vfs| {
         let (drive_idx, node) = vfs.resolve_path(path).ok()?;
         if (node.mode & fs::vfs::MODE_FILE) == 0 { return None; }
-        if node.size as usize > max {
-            crate::serial_println!(
-                "[INIT] binary '{}' is {} bytes, over the {}-byte slot limit",
-                path, node.size, max);
-            return None;
-        }
-        // Never truncate: size the buffer from the inode itself (#977).
-        let mut bin_buf = alloc::vec![0u8; node.size as usize];
+        let size = usize::try_from(node.size).ok()?;
+        let mut bin_buf = alloc::vec::Vec::new();
+        bin_buf.try_reserve_exact(size).ok()?;
+        bin_buf.resize(size, 0);
         let n = vfs.read(drive_idx, node.inode, 0, &mut bin_buf).ok()?;
         bin_buf.truncate(n);
         Some(bin_buf)
-    });
-    let bin_buf = loaded?;
+    })?;
     if bin_buf.len() < 4 { return None; }
     let data = &bin_buf;
     if crate::nxe::validate_nxe_and_report(data, path).is_err() {
@@ -47,53 +46,66 @@ pub(crate) fn load_boot_image(
         kerror!(LogSubsys::Security, "boot NXE '{}' rejected: {}", path, reason.as_str());
         return None;
     }
+    let span = match crate::elf::image_span(data) {
+        Ok(s) if s > 0 => s,
+        _ => return None,
+    };
+    let slot = arch::x64::paging::alloc_user_slot_for_span(span)?;
 
     // Fresh root per attempt: a late ELF failure must not poison the
     // fallback image (#977).
-    let root = arch::x64::paging::create_address_space()?;
+    let root = match arch::x64::paging::create_address_space() {
+        Some(r) => r,
+        None => {
+            arch::x64::paging::free_user_slot(slot.slot_idx);
+            return None;
+        }
+    };
     let ok_stack = arch::x64::paging::map_user_stack_in_root(root, slot.stack_top)
         && arch::x64::paging::map_user_args_page_in_root(root)
         && arch::x64::paging::setup_teb_in_root(root, 0, 0);
     if !ok_stack {
         arch::x64::paging::destroy_address_space(root);
+        arch::x64::paging::free_user_slot(slot.slot_idx);
         return None;
     }
     let mut addr = memory::address_space::AddressSpace::new();
     addr.attach_root(root);
     match elf::load_elf_in_root(
         data,
-        elf::LoadRegion::new(slot.code_base, arch::x64::paging::MAX_BIN_SIZE),
+        elf::LoadRegion::new(slot.code_base, slot.code_size),
         Some(&mut addr),
         slot.code_base,
         root,
     ) {
         Ok(r) => {
             kinfo!(LogSubsys::Init, "ELF load OK: entry=0x{:x}", r.entry);
-            Some((r.entry, addr, root))
+            Some(BootImage { entry: r.entry, addr_space: addr, root, slot })
         }
         Err(_) => {
             arch::x64::paging::destroy_address_space(root);
+            arch::x64::paging::free_user_slot(slot.slot_idx);
             None
         }
     }
 }
 
-/// Select the primary boot image or its fallback, each with a clean root.
+/// Select the primary boot image or its fallback, each with a clean root and
+/// its own dynamically allocated user slot.
 pub(crate) fn load_boot_program(
-    slot: &arch::x64::paging::UserSlot,
     primary_path: &str,
     fallback_path: &str,
     primary_name: &'static str,
     fallback_name: &'static str,
-) -> (u64, bool, &'static str, memory::address_space::AddressSpace, u64) {
-    if let Some((entry, addr, root)) = load_boot_image(primary_path, slot) {
-        (entry, true, primary_name, addr, root)
+) -> (u64, bool, &'static str, memory::address_space::AddressSpace, u64, Option<arch::x64::paging::UserSlot>) {
+    if let Some(img) = load_boot_image(primary_path) {
+        (img.entry, true, primary_name, img.addr_space, img.root, Some(img.slot))
     } else {
         kinfo!(LogSubsys::Init, "{} not found, trying {} as fallback...", primary_path, fallback_path);
-        if let Some((entry, addr, root)) = load_boot_image(fallback_path, slot) {
-            (entry, true, fallback_name, addr, root)
+        if let Some(img) = load_boot_image(fallback_path) {
+            (img.entry, true, fallback_name, img.addr_space, img.root, Some(img.slot))
         } else {
-            (0, false, fallback_name, memory::address_space::AddressSpace::new(), 0)
+            (0, false, fallback_name, memory::address_space::AddressSpace::new(), 0, None)
         }
     }
 }
@@ -956,23 +968,8 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     println!("[+] Loading NeoInit (PID 1, Ring 3)...");
 
 
-    // Allocate random slot first (ASLR v0.44)
-    let slot = match arch::x64::paging::alloc_user_slot() {
-        Some(s) => s,
-        None => {
-            crate::console::dismiss_boot_splash();
-            println!("[!] No free user slots for NeoInit.");
-            println!("[!] All {} user slots are exhausted.", arch::x64::paging::USER_SLOT_COUNT);
-            println!("[!] Cannot continue without Ring 3 process space. Halting.");
-            crate::hal::halt();
-        }
-    };
-    kinfo!(LogSubsys::Init, "allocated slot {} at code_base=0x{:x}",
-        slot.slot_idx, slot.code_base);
-
-    let (entry, loaded, boot_name, addr_space, init_root) =
+    let (entry, loaded, boot_name, addr_space, init_root, boot_slot) =
         load_boot_program(
-            &slot,
             "C:\\NeoDOS\\System\\neoinit.nxe",
             "C:\\NeoDOS\\System\\neoshell.nxe",
             "neoinit",
@@ -985,6 +982,17 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         println!("[!] Ring 3 shell required to boot. Halting.");
         crate::hal::halt();
     }
+    let slot = match boot_slot {
+        Some(s) => s,
+        None => {
+            crate::console::dismiss_boot_splash();
+            println!("[!] No free user slot for NeoInit.");
+            println!("[!] Cannot continue without Ring 3 process space. Halting.");
+            crate::hal::halt();
+        }
+    };
+    kinfo!(LogSubsys::Init, "allocated slot {} at code_base=0x{:x} size=0x{:x}",
+        slot.slot_idx, slot.code_base, slot.code_size);
 
     crate::serial_println!("[BOOT_PROGRESS] SPAWN_USERMODE");
     crate::serial_println!("[INIT_DEBUG] before process create");
@@ -1145,12 +1153,7 @@ pub fn register_boot_tests() {
 
     test_case!("boot_fallback_loads_neoshell_without_neoinit", {
         if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
-        let slot = match arch::x64::paging::alloc_user_slot() {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-        let (entry, loaded, name, addr, root) = load_boot_program(
-            &slot,
+        let (entry, loaded, name, addr, root, slot) = load_boot_program(
             "C:\\NeoDOS\\System\\__missing_neoinit__.nxe",
             "C:\\NeoDOS\\System\\neoshell.nxe",
             "neoinit",
@@ -1160,31 +1163,23 @@ pub fn register_boot_tests() {
             && name == "neoshell"
             && root != 0
             && addr.root == root
-            && entry >= slot.code_base
-            && entry < slot.code_base + arch::x64::paging::MAX_BIN_SIZE;
+            && slot.as_ref().is_some_and(|s| entry >= s.code_base && entry < s.code_base + s.code_size);
         if root != 0 {
             arch::x64::paging::destroy_address_space(root);
         }
-        arch::x64::paging::free_user_slot(slot.slot_idx);
+        if let Some(s) = slot {
+            arch::x64::paging::free_user_slot(s.slot_idx);
+        }
         test_true!(result_ok);
     });
 
     test_case!("boot_fallback_uses_fresh_root_after_primary_failure", {
         if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
-        let slot = match arch::x64::paging::alloc_user_slot() {
-            Some(s) => s,
-            None => return Ok(()),
-        };
         let temp_path = "C:\\Temp\\_BADBOOTENTRY.NXE";
-        // Valid NXE/ELF header, RX segment, but e_entry outside every PT_LOAD:
-        // load_elf adds segments then fails EntryNotInSegment.  The fallback
-        // must start with a fresh AddressSpace/root and succeed.
-        let mut elf = crate::elf::build_valid_elf(
-            slot.code_base + arch::x64::paging::MAX_BIN_SIZE + 0x1000,
-            slot.code_base,
-            &[0x90u8; 16],
-        );
-        elf[64 + 4..64 + 8].copy_from_slice(&5u32.to_ne_bytes()); // RX
+        // Passes NXE header validation but fails the root loader (RWX segment
+        // is rejected by W^X). The fallback must start with a fresh
+        // AddressSpace/root and succeed.
+        let elf = crate::elf::build_valid_elf(0, 0, &[0x90u8; 16]);
         let written = crate::globals::with_vfs(|vfs| -> Result<(), fs::vfs::VfsError> {
             let (drive, _) = vfs.resolve_path("C:\\")?;
             let _ = vfs.remove_file(temp_path);
@@ -1194,8 +1189,7 @@ pub fn register_boot_tests() {
         });
         test_true!(written.is_ok());
 
-        let (entry, loaded, name, addr, root) = load_boot_program(
-            &slot,
+        let (entry, loaded, name, addr, root, slot) = load_boot_program(
             temp_path,
             "C:\\NeoDOS\\System\\neoshell.nxe",
             "neoinit",
@@ -1206,33 +1200,31 @@ pub fn register_boot_tests() {
             && name == "neoshell"
             && root != 0
             && addr.root == root
-            && entry >= slot.code_base
-            && entry < slot.code_base + arch::x64::paging::MAX_BIN_SIZE;
+            && slot.as_ref().is_some_and(|s| entry >= s.code_base && entry < s.code_base + s.code_size);
         if root != 0 {
             arch::x64::paging::destroy_address_space(root);
         }
-        arch::x64::paging::free_user_slot(slot.slot_idx);
+        if let Some(s) = slot {
+            arch::x64::paging::free_user_slot(s.slot_idx);
+        }
         test_true!(result_ok);
     });
 
     test_case!("boot_fallback_rejects_oversized_primary", {
         if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }
-        // Real neoshell.nxe is > 64 KiB (old truncating buffer): loading it
-        // directly must succeed; a missing primary falls back to it.
-        let slot = match arch::x64::paging::alloc_user_slot() {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-        let (entry, loaded, _name, _addr, root) = load_boot_program(
-            &slot,
+        // Dynamic image sizing loads neoshell regardless of its size; a missing
+        // primary falls back to the real shell with a valid slot.
+        let (entry, loaded, _name, _addr, root, slot) = load_boot_program(
             "C:\\Temp\\__missing_boot_primary__.nxe",
             "C:\\NeoDOS\\System\\neoshell.nxe",
             "neoinit",
             "neoshell",
         );
-        let ok = loaded && root != 0 && entry != 0;
+        let ok = loaded && root != 0 && entry != 0 && slot.is_some();
         if root != 0 { arch::x64::paging::destroy_address_space(root); }
-        arch::x64::paging::free_user_slot(slot.slot_idx);
+        if let Some(s) = slot {
+            arch::x64::paging::free_user_slot(s.slot_idx);
+        }
         test_true!(ok);
     });
 }

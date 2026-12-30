@@ -461,8 +461,9 @@ pub fn protect_user_page_in_root(root: u64, virt: u64, writable: bool, executabl
 
 /// Map and zero a process's user stack (`USER_STACK_SIZE`, minus the guard
 /// page) in `root`, leaving a one-page non-present guard hole at its base.
-/// The guard sits immediately after the slot's code region and catches stack
-/// overflow before it reaches code/data or the neighbouring slot range.
+/// The stack lives in its dedicated top-of-window region (`USER_STACK_BASE..
+/// USER_STACK_TOP`), decoupled from the dynamic code/data range; the guard
+/// catches overflow before it reaches code or the thread-stack arena.
 pub fn map_user_stack_in_root(root: u64, stack_top: u64) -> bool {
     if stack_top < USER_STACK_SIZE || stack_top & (PAGE_4K - 1) != 0 {
         return false;
@@ -814,36 +815,50 @@ static mut PD_HIGH: [AlignedPageTable; HIGH_PDPT_ENTRIES] = [
 pub const USER_BASE:  u64 = 0x0040_0000; // 4 MB
 pub const USER_LIMIT: u64 = 0x0240_0000; // 36 MB (32 MB window, v0.40)
 
-/// Per-process slot constants.
+/// User stack constants.
 ///
-/// `MAX_BIN_SIZE` is the per-binary read cap (see `usermode::MAX_PROCESS_BIN`).
-/// The user window (`USER_BASE..USER_LIMIT`) tiles into `USER_SLOT_COUNT` slots
-/// of `USER_SLOT_SIZE` each. Raised from 64 KB once `neoshell.nxe` grew past it
-/// (#458) and from 192 KB when `neocurl.nxe` (crypto + TLS + trust store)
-/// crossed it and the loader silently truncated the image (#755).
-pub const MAX_BIN_SIZE: u64 = 1024 * 1024;  // 1 MB per user binary (#470)
-pub const USER_STACK_SIZE: u64 = 256 * 1024; // 256 KB (#470)
-pub const USER_SLOT_SIZE: u64 = MAX_BIN_SIZE + USER_STACK_SIZE; // 1.25 MB
-pub const USER_SLOT_COUNT: u64 = (USER_LIMIT - USER_BASE) / USER_SLOT_SIZE; // 25
-/// Slot 0 covers `USER_BASE..USER_BASE+USER_SLOT_SIZE`, which contains the
-/// legacy arguments page at 0x41F000.  Never assign it to a process so ELF
-/// code/data cannot overlap (or be made read-only under) that ABI buffer.
+/// Every Ring 3 process gets a private 256 KiB stack at the top of the user
+/// window, with a non-present guard page at its base. The stack is decoupled
+/// from the code range: the initial stack lives at a fixed virtual address
+/// (private roots make it process-local) instead of trailing a code slot.
+pub const USER_STACK_SIZE: u64 = 256 * 1024; // 256 KiB (#470)
+pub const USER_STACK_TOP: u64 = USER_LIMIT;
+pub const USER_STACK_BASE: u64 = USER_STACK_TOP - USER_STACK_SIZE;
+
+/// Legacy/test range owned by logical slot 0 (`USER_BASE..USER_BASE+2MB`).
+/// It contains the fixed `0x41F000` arguments page and the page used by
+/// user-pointer tests. Slot 0 is never handed to a real process.
+pub const USER_SLOT0_SPAN: u64 = 2 * 1024 * 1024;
 pub const USER_SLOT_FIRST_ALLOC: usize = 1;
 
-/// Fixed per-process arena for additional user-thread stacks. It occupies the
-/// unused tail of the user window after the 25 process slots. Every thread
+/// Fixed per-process arena for additional user-thread stacks. Every thread
 /// owns a unique region here (guard page + usable stack), independent of
-/// `thread_count`; the initial thread keeps its legacy slot stack untouched.
-pub const THREAD_STACK_ARENA_BASE: u64 = USER_BASE + USER_SLOT_COUNT * USER_SLOT_SIZE;
-pub const THREAD_STACK_ARENA_END: u64 = USER_LIMIT;
+/// `thread_count`; the initial thread stack lives at `USER_STACK_TOP`.
+pub const THREAD_STACK_ARENA_BASE: u64 = USER_BASE + USER_SLOT0_SPAN; // 6 MB
+pub const THREAD_STACK_ARENA_SIZE: u64 = 1024 * 1024; // 1 MiB
+pub const THREAD_STACK_ARENA_END: u64 = THREAD_STACK_ARENA_BASE + THREAD_STACK_ARENA_SIZE;
 pub const USER_THREAD_STACK_SIZE: u64 = 64 * 1024;
 pub const USER_THREAD_STACK_GUARD: u64 = PAGE_4K;
 pub const USER_THREAD_STACK_STRIDE: u64 =
     USER_THREAD_STACK_SIZE + USER_THREAD_STACK_GUARD;
 pub const MAX_ADDITIONAL_USER_STACKS: usize =
     ((THREAD_STACK_ARENA_END - THREAD_STACK_ARENA_BASE) / USER_THREAD_STACK_STRIDE) as usize;
-/// Region 0 is the legacy initial-thread stack; regions 1.. are arena stacks.
+/// Region 0 is the initial-thread stack; regions 1.. are arena stacks.
 pub const MAX_USER_STACK_REGIONS: usize = 1 + MAX_ADDITIONAL_USER_STACKS;
+
+/// Start of the dynamically allocated NXE code/data range inside the user
+/// window. Images are placed after the thread-stack arena and their size is
+/// derived from the ELF PT_LOAD span (`elf::image_span`), with no fixed byte
+/// cap; only the available user address window and free memory bound it.
+pub const USER_CODE_BASE: u64 = THREAD_STACK_ARENA_END; // 7 MB
+/// Largest contiguous ELF image that fits between the code base and the
+/// process stack. This is a window boundary, not a per-binary cap.
+pub const USER_MAX_IMAGE_SPAN: u64 = USER_STACK_BASE - USER_CODE_BASE;
+
+/// Logical user process slot count (slot ids 1..USER_SLOT_COUNT-1). Code
+/// ranges are allocated dynamically per process (private roots may overlap);
+/// this table only tracks process-slot ownership and per-slot ELF geometry.
+pub const USER_SLOT_COUNT: u64 = 25;
 
 #[inline]
 pub const fn thread_stack_arena_base_region(id: usize) -> u64 {
@@ -853,6 +868,13 @@ pub const fn thread_stack_arena_base_region(id: usize) -> u64 {
 #[inline]
 pub fn is_thread_stack_arena(addr: u64) -> bool {
     addr >= THREAD_STACK_ARENA_BASE && addr < THREAD_STACK_ARENA_END
+}
+
+/// True when `addr` falls inside the process's initial user-stack window
+/// (including its guard page; the guard is never mapped/active).
+#[inline]
+pub fn is_user_stack_virtual_addr(addr: u64) -> bool {
+    addr >= USER_STACK_BASE && addr < USER_STACK_TOP
 }
 
 /// Map and zero one additional thread stack region in `root`. The guard page
@@ -912,16 +934,24 @@ pub fn sanitize_thread_stack_in_root(root: u64, usable_base: u64, usable_top: u6
 
 pub struct UserSlot {
     pub code_base: u64,
+    /// Page-aligned contiguous ELF image span for this process.
+    pub code_size: u64,
     pub stack_top: u64,
     pub slot_idx: u8,
 }
 
 static SLOT_USED: [core::sync::atomic::AtomicBool; USER_SLOT_COUNT as usize] =
     [const { core::sync::atomic::AtomicBool::new(false) }; USER_SLOT_COUNT as usize];
+/// Dynamic NXE code range assigned to each logical slot by
+/// `alloc_user_slot_for_span`.
+static SLOT_CODE_BASE: [core::sync::atomic::AtomicU64; USER_SLOT_COUNT as usize] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; USER_SLOT_COUNT as usize];
+static SLOT_CODE_SIZE: [core::sync::atomic::AtomicU64; USER_SLOT_COUNT as usize] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; USER_SLOT_COUNT as usize];
 /// #476: pid that last allocated the slot (diagnostic owner tag).
 static SLOT_OWNER: [core::sync::atomic::AtomicU32; USER_SLOT_COUNT as usize] =
     [const { core::sync::atomic::AtomicU32::new(0) }; USER_SLOT_COUNT as usize];
-/// #476: has this slot ever been handed out by `alloc_user_slot`? Synthetic
+/// #476: has this slot ever been handed out by `alloc_user_slot_for_span`? Synthetic
 /// test Eprocesses have a `user_slot` without a real allocation; only real
 /// allocations may raise a FREE_BAD on the free path.
 static SLOT_ALLOCATED: [core::sync::atomic::AtomicBool; USER_SLOT_COUNT as usize] =
@@ -1049,7 +1079,7 @@ pub fn used_heap_slots() -> usize {
     HEAP_SLOT_USED[..MAX_HEAP_SLOTS].iter().filter(|s| s.load(Ordering::Relaxed)).count()
 }
 
-/// Number of user slots currently claimed (`alloc_user_slot` minus
+/// Number of user slots currently claimed (`alloc_user_slot_for_span` minus
 /// `free_user_slot`). Diagnostic and regression surface for slot leaks.
 pub fn used_user_slots() -> usize {
     use core::sync::atomic::Ordering;
@@ -1059,24 +1089,37 @@ pub fn used_user_slots() -> usize {
         .count()
 }
 
-/// Code base (load address) of user slot `slot_idx`.
+/// Code base (load address) of logical user slot `slot_idx`.
 ///
-/// Single source of truth for the per-process slot layout: callers must not
-/// recompute `USER_BASE + slot * USER_SLOT_SIZE` by hand.
+/// Slots 1.. are assigned dynamically from `alloc_user_slot_for_span`; slot 0
+/// is the reserved legacy/test range at `USER_BASE`.
 #[inline]
 pub fn user_slot_code_base(slot_idx: u8) -> u64 {
-    USER_BASE + (slot_idx as u64) * USER_SLOT_SIZE
+    if slot_idx == 0 { return USER_BASE; }
+    let idx = slot_idx as usize;
+    if idx >= USER_SLOT_COUNT as usize { return 0; }
+    SLOT_CODE_BASE[idx].load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Top of the user stack for user slot `slot_idx` (end of the slot).
+/// Page-aligned code/data span allocated for logical slot `slot_idx`.
 #[inline]
-pub fn user_slot_stack_top(slot_idx: u8) -> u64 {
-    user_slot_code_base(slot_idx) + MAX_BIN_SIZE + USER_STACK_SIZE
+pub fn user_slot_code_size(slot_idx: u8) -> u64 {
+    if slot_idx == 0 { return USER_SLOT0_SPAN; }
+    let idx = slot_idx as usize;
+    if idx >= USER_SLOT_COUNT as usize { return 0; }
+    SLOT_CODE_SIZE[idx].load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Top of the initial user stack (fixed per-process virtual address; every
+/// process has a private address-space root).
+#[inline]
+pub fn user_slot_stack_top(_slot_idx: u8) -> u64 {
+    USER_STACK_TOP
 }
 
 /// #477 regression: the atomic slot-claim helpers must never hand out a slot
 /// that is already claimed, and must skip contended slots. This is the
-/// primitive both `alloc_user_slot` and `alloc_heap_slot` now use.
+/// primitive both `alloc_user_slot_for_span` and `alloc_heap_slot` now use.
 pub fn register_slot_tests() {
     use core::sync::atomic::AtomicBool;
     crate::testing::register("paging_slot_claim_atomic", || {
@@ -1101,11 +1144,52 @@ pub fn register_slot_tests() {
     crate::testing::register("paging_user_slot_zero_reserved", || {
         // Slot 0 contains the legacy 0x41F000 args page and must never be
         // assigned to a process image.
-        if let Some(slot) = alloc_user_slot() {
-            let reserved_ok = slot.slot_idx as usize >= USER_SLOT_FIRST_ALLOC;
+        if let Some(slot) = alloc_user_slot_for_span(PAGE_4K) {
+            let reserved_ok = slot.slot_idx as usize >= USER_SLOT_FIRST_ALLOC
+                && slot.stack_top == USER_STACK_TOP
+                && slot.code_size == PAGE_4K
+                && slot.code_base >= USER_CODE_BASE
+                && slot.code_base + slot.code_size <= USER_STACK_BASE;
             free_user_slot(slot.slot_idx);
             crate::test_true!(reserved_ok);
         }
+        Ok(())
+    });
+
+    crate::testing::register("paging_dynamic_nxe_slots_no_fixed_cap", || {
+        // Layout invariants: stack is decoupled from the code range, no fixed
+        // per-binary byte cap, and the full window span can be allocated.
+        crate::test_eq!(USER_SLOT0_SPAN, 2 * 1024 * 1024);
+        crate::test_eq!(THREAD_STACK_ARENA_BASE, USER_BASE + USER_SLOT0_SPAN);
+        crate::test_eq!(USER_CODE_BASE, THREAD_STACK_ARENA_END);
+        crate::test_eq!(USER_STACK_BASE, USER_STACK_TOP - USER_STACK_SIZE);
+        crate::test_eq!(USER_MAX_IMAGE_SPAN, USER_STACK_BASE - USER_CODE_BASE);
+        crate::test_true!(USER_MAX_IMAGE_SPAN > 16 * 1024 * 1024);
+        crate::test_eq!(user_slot_code_base(0), USER_BASE);
+        crate::test_eq!(user_slot_code_size(0), USER_SLOT0_SPAN);
+        crate::test_eq!(user_slot_stack_top(0), USER_STACK_TOP);
+        for s in 0..USER_SLOT_COUNT {
+            crate::test_eq!(user_slot_stack_top(s as u8), USER_STACK_TOP);
+        }
+        // Too large for the window -> clean None, no leak.
+        crate::test_true!(alloc_user_slot_for_span(USER_MAX_IMAGE_SPAN + PAGE_4K).is_none());
+        crate::test_eq!(used_user_slots(), 0);
+        // A multi-megabyte image (well past the old 1 MB cap) allocates.
+        let span = 4 * 1024 * 1024;
+        let slot = alloc_user_slot_for_span(span).expect("4 MB dynamic slot");
+        crate::test_true!(slot.code_size == span);
+        crate::test_true!(slot.code_base >= USER_CODE_BASE);
+        crate::test_true!(slot.code_base + slot.code_size <= USER_STACK_BASE);
+        crate::test_eq!(user_slot_code_base(slot.slot_idx), slot.code_base);
+        crate::test_eq!(user_slot_code_size(slot.slot_idx), slot.code_size);
+        crate::test_eq!(used_user_slots(), 1);
+        free_user_slot(slot.slot_idx);
+        crate::test_eq!(used_user_slots(), 0);
+        // Maximum span fits only at USER_CODE_BASE.
+        let full = alloc_user_slot_for_span(USER_MAX_IMAGE_SPAN).expect("full-window slot");
+        crate::test_eq!(full.code_base, USER_CODE_BASE);
+        crate::test_eq!(full.code_size, USER_MAX_IMAGE_SPAN);
+        free_user_slot(full.slot_idx);
         Ok(())
     });
 
@@ -1518,39 +1602,43 @@ pub fn register_slot_tests() {
     });
 }
 
-/// Allocate a free user slot, returning its base addresses.
-/// Uses ASLR v0.44: picks a random free slot instead of sequential first-free.
-/// Returns `None` if all slots are in use.
-pub fn alloc_user_slot() -> Option<UserSlot> {
+/// Allocate a logical user slot for an ELF image whose page-aligned span is
+/// `span` bytes. The image base is randomized inside
+/// `[USER_CODE_BASE, USER_STACK_BASE - span]`; there is no fixed binary-size
+/// cap beyond the user window (`None` when the span cannot fit).
+pub fn alloc_user_slot_for_span(span: u64) -> Option<UserSlot> {
+    use core::sync::atomic::Ordering;
+    let aligned = span.checked_add(PAGE_4K - 1)? & !(PAGE_4K - 1);
+    if aligned == 0 || aligned > USER_MAX_IMAGE_SPAN {
+        return None;
+    }
     let count = USER_SLOT_COUNT as usize;
     let first = USER_SLOT_FIRST_ALLOC;
     let slots = &SLOT_USED[first..count];
 
-    // Count free slots first (slot 0 is reserved for the legacy args page).
+    // Count free logical slots first (slot 0 is reserved for the legacy args page).
     let free_count = slots
         .iter()
-        .filter(|s| !s.load(core::sync::atomic::Ordering::Relaxed))
+        .filter(|s| !s.load(Ordering::Relaxed))
         .count();
     if free_count == 0 {
         return None;
     }
 
-    // Pick a random free slot: use RDRAND if available, fallback to sequential
+    // Pick a random free slot id: use RDRAND if available, fallback to sequential.
     let mut target_rel: usize = 0;
     if free_count == 1 {
-        // Only one free slot — find it directly
         for (i, s) in slots.iter().enumerate() {
-            if !s.load(core::sync::atomic::Ordering::Relaxed) {
+            if !s.load(Ordering::Relaxed) {
                 target_rel = i;
                 break;
             }
         }
     } else if let Some(r) = crate::hal::rdrand() {
-        // Random offset within the free slots
         let pick = (r as usize) % free_count;
         let mut seen = 0;
         for (i, s) in slots.iter().enumerate() {
-            if !s.load(core::sync::atomic::Ordering::Relaxed) {
+            if !s.load(Ordering::Relaxed) {
                 if seen == pick {
                     target_rel = i;
                     break;
@@ -1559,12 +1647,11 @@ pub fn alloc_user_slot() -> Option<UserSlot> {
             }
         }
     } else {
-        // No RDRAND — use TSC-based fallback
         let tsc = unsafe { crate::hal::raw::raw_read_tsc() };
         let pick = (tsc as usize) % free_count;
         let mut seen = 0;
         for (i, s) in slots.iter().enumerate() {
-            if !s.load(core::sync::atomic::Ordering::Relaxed) {
+            if !s.load(Ordering::Relaxed) {
                 if seen == pick {
                     target_rel = i;
                     break;
@@ -1585,11 +1672,26 @@ pub fn alloc_user_slot() -> Option<UserSlot> {
         }
     };
     let claimed = first + claimed_rel;
-    SLOT_ALLOCATED[claimed].store(true, core::sync::atomic::Ordering::Relaxed);
-    SLOT_OWNER[claimed].store(crate::scheduler::current_pid(), core::sync::atomic::Ordering::Relaxed);
+
+    // Randomize the image base within the remaining code window (ASLR v1).
+    let max_base = USER_STACK_BASE - aligned;
+    let positions = ((max_base - USER_CODE_BASE) / PAGE_4K) + 1;
+    let pick = match crate::hal::rdrand() {
+        Some(r) => (r as u64) % positions,
+        None => {
+            let tsc = unsafe { crate::hal::raw::raw_read_tsc() };
+            tsc % positions
+        }
+    };
+    let code_base = USER_CODE_BASE + pick * PAGE_4K;
+    SLOT_CODE_BASE[claimed].store(code_base, Ordering::Relaxed);
+    SLOT_CODE_SIZE[claimed].store(aligned, Ordering::Relaxed);
+    SLOT_ALLOCATED[claimed].store(true, Ordering::Relaxed);
+    SLOT_OWNER[claimed].store(crate::scheduler::current_pid(), Ordering::Relaxed);
     Some(UserSlot {
-        code_base: user_slot_code_base(claimed as u8),
-        stack_top: user_slot_stack_top(claimed as u8),
+        code_base,
+        code_size: aligned,
+        stack_top: USER_STACK_TOP,
         slot_idx: claimed as u8,
     })
 }
@@ -1603,7 +1705,7 @@ pub fn free_user_slot(slot_idx: u8) {
         let was_used = SLOT_USED[idx].swap(false, Ordering::AcqRel);
         if allocated && !was_used {
             // #476 FREE_BAD: freeing an already-free user slot (a shared slot
-            // freed twice after a concurrent `alloc_user_slot`).
+            // freed twice after a concurrent `alloc_user_slot_for_span`).
             crate::slab::record_free_bad_at(
                 crate::slab::FreeBadKind::AlreadyFree, "paging_user_slot",
                 idx as u64, SLOT_OWNER[idx].load(Ordering::Relaxed) as u64);
@@ -3617,7 +3719,7 @@ pub fn register_paging_tests() {
 
     test_case!("address_space_stack_has_guard_and_wx_pages", {
         let root = create_address_space().expect("root");
-        let top = USER_BASE + 0x20_0000;
+        let top = USER_STACK_TOP;
         test_true!(map_user_stack_in_root(root, top));
         let stack_start = top - USER_STACK_SIZE;
         // First page below the stack is an unmapped guard hole.
@@ -3656,7 +3758,7 @@ pub fn register_paging_tests() {
         // stands out far above any concurrent allocation on another CPU.
         for _ in 0..4 {
             let root = create_address_space().expect("root");
-            test_true!(map_user_stack_in_root(root, USER_BASE + 0x20_0000));
+            test_true!(map_user_stack_in_root(root, USER_STACK_TOP));
             test_true!(setup_teb_in_root(root, 77, 88));
             test_true!(destroy_address_space(root));
         }

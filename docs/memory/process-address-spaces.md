@@ -52,9 +52,16 @@ Antes de esta migración el kernel usaba un único espacio de direcciones:
   mapean la pila `USER_STACK_SIZE - PAGE_4K` (dejando una página de guarda no
   presente en la base de la pila), la página heredada de argumentos `0x41F000`
   y el TEB privado, y cargan el ELF con `elf::load_elf_in_root`.
-- El slot 0 de usuario (`USER_BASE..USER_BASE+USER_SLOT_SIZE`) queda reservado:
-  contiene la página legacy de argumentos `0x41F000` y nunca se asigna a una
-  imagen. Quedan 24 slots asignables (1..24) de los 25 que caben en la ventana.
+- El rango de código/datos es dinámico: se dimensiona con el span de los
+  `PT_LOAD` (`elf::image_span`) y se coloca en una base aleatoria alineada a
+  página dentro de `[USER_CODE_BASE, USER_STACK_BASE - span]`, sin límite fijo
+  por binario (solo la ventana de usuario y la memoria libre). La pila inicial
+  vive separada en `0x23C0000..0x2400000` (256 KiB, 4 KiB de guarda en la base)
+  y las pilas de hilos extra en la arena de 1 MiB `0x600000..0x700000`.
+- El slot lógico 0 (`0x400000..0x600000`) queda reservado: contiene la página
+  legacy de argumentos `0x41F000` y nunca se asigna a una imagen. Los slots
+  1..24 son identificadores lógicos de proceso con geometría dinámica por
+  slot.
 - `load_elf_in_root` valida todos los `PT_LOAD` y el `LoadRegion` antes de
   mapear/copiar, traduce cada VA al frame físico destino, aplica relocaciones
   dentro de segmentos validados (copiando por chunks si cruzan una página) y

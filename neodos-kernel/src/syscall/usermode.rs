@@ -90,7 +90,6 @@ core::arch::global_asm!(
 
 extern "C" {
     fn execute_usermode_asm(entry: u64, stack: u64, cs: u64, ss: u64);
-    fn exit_to_kernel();
 }
 
 pub fn execute_usermode(entry_point: u64, stack_pointer: u64) {
@@ -104,9 +103,6 @@ pub fn execute_usermode(entry_point: u64, stack_pointer: u64) {
         );
     }
 }
-
-/// Maximum size of a Ring 3 image read from the VFS for process creation.
-pub const MAX_PROCESS_BIN: usize = crate::arch::x64::paging::MAX_BIN_SIZE as usize;
 
 /// Result of the shared Ring 3 process-creation path.
 pub struct CreatedProcess {
@@ -173,13 +169,12 @@ pub fn create_process_from_ob_path_with_token(
         .strip_prefix("\\Global\\FileSystem\\")
         .unwrap_or(ob_path);
 
-    let mut access_denied = false;
-    let bin_data = {
-        let mut buf = alloc::vec![0u8; MAX_PROCESS_BIN];
-        let bin_size = crate::globals::with_vfs_site(crate::scheduler::diag::VFS_SITE_CREATE_PROC, |vfs| {
+    let bin_data = crate::globals::with_vfs_site(
+        crate::scheduler::diag::VFS_SITE_CREATE_PROC,
+        |vfs| -> Result<alloc::vec::Vec<u8>, CreateProcessError> {
             let bytes = vfs_path.as_bytes();
             if bytes.len() < 2 || bytes[1] != b':' {
-                return 0;
+                return Err(CreateProcessError::NotFound);
             }
             let rest = &vfs_path[2..];
             let parts: alloc::vec::Vec<&str> = rest
@@ -193,10 +188,10 @@ pub fn create_process_from_ob_path_with_token(
                 }
                 prefix.push_str(part);
                 let Ok((drive, node)) = vfs.resolve_path(&prefix) else {
-                    return 0;
+                    return Err(CreateProcessError::NotFound);
                 };
                 if node.mode & crate::fs::vfs::MODE_DIR == 0 {
-                    return 0;
+                    return Err(CreateProcessError::NotFound);
                 }
                 let descriptor = vfs.security_bytes(drive, node.inode);
                 if !crate::security::access::vfs_access_check(
@@ -209,58 +204,42 @@ pub fn create_process_from_ob_path_with_token(
                         crate::security::acl::ACCESS_EXECUTE,
                         &prefix,
                     );
-                    access_denied = true;
-                    return 0;
+                    return Err(CreateProcessError::AccessDenied);
                 }
             }
-            match vfs.resolve_path(vfs_path) {
-                Ok((drive_idx, node)) => {
-                    if (node.mode & crate::fs::vfs::MODE_FILE) == 0 {
-                        return 0;
-                    }
-                    let descriptor = vfs.security_bytes(drive_idx, node.inode);
-                    let needed = crate::security::acl::ACCESS_READ
-                        | crate::security::acl::ACCESS_EXECUTE;
-                    if !crate::security::access::vfs_access_check(
-                        token,
-                        descriptor.as_deref(),
-                        needed,
-                    ) {
-                        crate::security::access::audit_vfs_denied(token, needed, vfs_path);
-                        access_denied = true;
-                        return 0;
-                    }
-                    // Silently truncating produced an `InvalidElf` far from the
-                    // cause: flag a binary that does not fit the slot instead.
-                    if node.size as usize > MAX_PROCESS_BIN {
-                        crate::serial_println!(
-                            "[INIT] binary '{}' is {} bytes, over the {}-byte slot limit",
-                            vfs_path,
-                            node.size,
-                            MAX_PROCESS_BIN
-                        );
-                        return usize::MAX;
-                    }
-                    match vfs.read(drive_idx, node.inode, 0, &mut buf) {
-                        Ok(n) => n,
-                        Err(_) => 0,
-                    }
-                }
-                Err(_) => 0,
+            let (drive_idx, node) = vfs.resolve_path(vfs_path)
+                .map_err(|_| CreateProcessError::NotFound)?;
+            if (node.mode & crate::fs::vfs::MODE_FILE) == 0 {
+                return Err(CreateProcessError::NotFound);
             }
-        });
-        if access_denied {
-            return Err(CreateProcessError::AccessDenied);
-        }
-        if bin_size == usize::MAX {
-            return Err(CreateProcessError::NoMemory);
-        }
-        if bin_size < 4 {
-            return Err(CreateProcessError::NotFound);
-        }
-        buf.truncate(bin_size);
-        buf
-    };
+            let descriptor = vfs.security_bytes(drive_idx, node.inode);
+            let needed = crate::security::acl::ACCESS_READ
+                | crate::security::acl::ACCESS_EXECUTE;
+            if !crate::security::access::vfs_access_check(
+                token,
+                descriptor.as_deref(),
+                needed,
+            ) {
+                crate::security::access::audit_vfs_denied(token, needed, vfs_path);
+                return Err(CreateProcessError::AccessDenied);
+            }
+            if node.size < 4 {
+                return Err(CreateProcessError::NotFound);
+            }
+            // No fixed per-binary read cap: size the buffer from the inode.
+            let size = usize::try_from(node.size).map_err(|_| CreateProcessError::NoMemory)?;
+            let mut buf = alloc::vec::Vec::new();
+            buf.try_reserve_exact(size).map_err(|_| CreateProcessError::NoMemory)?;
+            buf.resize(size, 0);
+            let n = vfs.read(drive_idx, node.inode, 0, &mut buf)
+                .map_err(|_| CreateProcessError::NotFound)?;
+            buf.truncate(n);
+            if buf.len() < 4 {
+                return Err(CreateProcessError::NotFound);
+            }
+            Ok(buf)
+        },
+    )?;
 
     // #88: reject malformed NXE headers before allocating a slot or mapping
     // anything. Metadata is optional, so existing binaries without
@@ -281,7 +260,13 @@ pub fn create_process_from_ob_path_with_token(
         return Err(CreateProcessError::SignatureRejected);
     }
 
-    let slot = match crate::arch::x64::paging::alloc_user_slot() {
+    // Size the dynamic user code range from the ELF PT_LOAD span; there is no
+    // fixed byte cap (only the available user window and free memory bound it).
+    let span = match crate::elf::image_span(&bin_data) {
+        Ok(s) if s > 0 => s,
+        _ => return Err(CreateProcessError::InvalidElf),
+    };
+    let slot = match crate::arch::x64::paging::alloc_user_slot_for_span(span) {
         Some(s) => s,
         None => return Err(CreateProcessError::NoMemory),
     };
@@ -304,10 +289,9 @@ pub fn create_process_from_ob_path_with_token(
         return Err(CreateProcessError::NoMemory);
     }
 
-    // #762: the image may only occupy this process's code region. The slot
-    // also carries the stack right after it, so the size bound is the code
-    // part only, not `USER_SLOT_SIZE`.
-    let region = crate::elf::LoadRegion::new(slot.code_base, MAX_PROCESS_BIN as u64);
+    // #762: the image may only occupy this process's dynamically sized code
+    // region; the stack lives in its own fixed range at USER_STACK_TOP.
+    let region = crate::elf::LoadRegion::new(slot.code_base, slot.code_size);
     let mut addr_space = crate::memory::address_space::AddressSpace::new();
     addr_space.attach_root(root);
     let result = match crate::elf::load_elf_in_root(&bin_data, region, Some(&mut addr_space), slot.code_base, root) {

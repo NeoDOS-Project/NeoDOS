@@ -98,7 +98,8 @@ documento no depende de ellos y no los modifica.
 4. **Tipos x86 en código genérico.** `PageTableFlags` y `PageFaultErrorCode`
    aparecen en 10 archivos fuera de `arch/`/`hal/`.
 5. **Layout de usuario dentro de `arch/x64/paging.rs`.** `USER_BASE`,
-   `MAX_BIN_SIZE`, heap, mmap y slots son política, no mecanismo.
+   `USER_CODE_BASE`, `USER_STACK_TOP`, el span dinámico de imagen, heap, mmap
+   y la tabla lógica de slots son política, no mecanismo.
 6. **Per-CPU y context switch atados a GS/IRETQ.** `Kprcb` y las run queues se
    usan en 347 sitios; el frame de contexto es x86.
 7. **Entrada de syscall x86.** `INT 0x80` + `iretq`; en aarch64 es `SVC #0` +
@@ -248,10 +249,10 @@ Es un gap preexistente y una oportunidad: implementarla ahora con
 
 | Dato | Docs | Código |
 | ------ | ------ | -------- |
-| Tamaño máximo de binario | 192 KB | **1 MB** |
-| Pila | 64 KB | **256 KB** |
-| Slot | 256 KB | **576 KB** |
-| Número de slots | 58 | **25** (cálculo real) |
+| Tamaño máximo de binario | Dinámico (span ELF) | **Sin cap fijo** (ventana de usuario ~28.75 MiB + memoria libre) |
+| Pila | 64 KB | **256 KB** separada del código + guarda 4 KiB |
+| Slot | 256 KB | **Lógico (1..24)**; rango de código dinámico |
+| Número de slots | 58 | **25 lógicos** |
 
 Corregir al mover las constantes a `memory/`, antes de que el backend ARM las
 herede.

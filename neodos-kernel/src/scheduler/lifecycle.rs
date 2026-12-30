@@ -1167,7 +1167,6 @@ impl Scheduler {
         entry: u64,
         creator_token: &crate::security::token::Token,
     ) -> Result<(u32, u8), ThreadCreateError> {
-        use crate::arch::x64::paging::MAX_BIN_SIZE;
         let pid = self.current_pid();
         let ep_idx = self.eprocesses.iter().position(|e| {
             e.as_ref().is_some_and(|ep| ep.pid == pid)
@@ -1183,7 +1182,10 @@ impl Scheduler {
             (slot, ep.token.clone(), ep.address_space.root)
         };
         let code_base = crate::arch::x64::paging::user_slot_code_base(slot_idx);
-        if entry < code_base || entry >= code_base + MAX_BIN_SIZE {
+        let code_end = code_base.saturating_add(
+            crate::arch::x64::paging::user_slot_code_size(slot_idx),
+        );
+        if entry < code_base || entry >= code_end {
             return Err(ThreadCreateError::InvalidEntry);
         }
         if !self.eprocesses[ep_idx].as_ref().unwrap().handle_table.has_handle_capacity() {

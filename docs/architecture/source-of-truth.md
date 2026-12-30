@@ -323,9 +323,10 @@ MUST panic.
 **Rule 3.2.2**: The identity map covers 0..4 GiB. Any region added outside 4 GiB requires separate
 page table management.
 **Rule 3.2.3**: User-accessible PTEs may only exist in a process's private address-space root
-and only for that process's own TEB, code/stack slot, heap pages, mapped VMA pages and loaded
-NXL pages. The shared kernel root (`KERNEL_PML4`) maps the kernel and device regions
-supervisor-only; it is never used to execute Ring 3 code. Driver isolation is kernel-only.
+and only for that process's own TEB, dynamic code/data range, user stack/thread stacks, heap
+pages, mapped VMA pages and loaded NXL pages. The shared kernel root (`KERNEL_PML4`) maps the
+kernel and device regions supervisor-only; it is never used to execute Ring 3 code. Driver
+isolation is kernel-only.
 User leaves MUST NOT carry the global bit.
 
 ### 3.3 Syscall Handler Integrity
@@ -377,12 +378,19 @@ decrement refcount, files closed, devices detached).
 
 ### 4.3 User Process Memory
 
-**Rule 4.3.1**: Code/stack is loaded at the process slot (`USER_BASE + n * USER_SLOT_SIZE`) or
-at ELF-specified `p_vaddr` shifted by the slot base (PIE/ET_DYN). Each slot is
-`MAX_BIN_SIZE` (1 MiB) of code plus `USER_STACK_SIZE` (256 KiB) of stack, with a
-non-present guard page at the stack base (usable stack is `USER_STACK_SIZE - 4 KiB`); the whole
-window `USER_BASE..USER_LIMIT` is `0x400000..0x2400000`. Slot 0 is reserved for the
-legacy `0x41F000` arguments page and is never handed to a process; slots 1..24 are allocatable.
+**Rule 4.3.1**: Code/data is loaded into a dynamically sized, page-aligned
+range inside `[USER_CODE_BASE, USER_STACK_BASE - span]`, where `span` is the
+maximum `p_vaddr + p_memsz` of the ELF `PT_LOAD` segments (`elf::image_span`);
+there is no fixed per-binary byte cap (only the user window and free memory
+bound it). Each process gets a decoupled `USER_STACK_SIZE` (256 KiB) stack at
+the top of the user window (`USER_STACK_BASE = 0x23C0000`,
+`USER_STACK_TOP = 0x2400000`) with a non-present guard page at its base
+(usable stack is `USER_STACK_SIZE - 4 KiB`). Additional thread stacks live in
+the 1 MiB arena at `0x600000..0x700000`; dynamic code starts at
+`USER_CODE_BASE = 0x700000`. The whole window `USER_BASE..USER_LIMIT` is
+`0x400000..0x2400000`. Slot 0's fixed `0x400000..0x600000` range is reserved
+for the legacy `0x41F000` arguments page and is never handed to a process;
+slots 1..24 are logical process slots with per-slot dynamic geometry.
 **Rule 4.3.1a**: `elf::load_elf` MUST receive a `LoadRegion` and MUST reject the image before
 copying a byte when a `PT_LOAD` leaves the region, overlaps another segment, has
 `vaddr == 0`/overflows, or declares `filesz > memsz`. `R_X86_64_RELATIVE` targets MUST fall
@@ -404,7 +412,7 @@ threads, before any APC or user memory access. Each CPU records the root actuall
 apply page permissions with NX on non-executable pages, reserve a guard page below the stack and
 roll back the entire root on failure. Relocations crossing a page boundary MUST translate/copy
 through both target pages (never a direct 8-byte write via the first physical alias).
-`USER_SLOT`, heap, mmap, TEB and argument pages are private mappings. Explicit-root loads MUST
+The dynamic code range, user stack, heap, mmap, TEB and argument pages are private mappings. Explicit-root loads MUST
 reject RWX segments and any 4 KiB page shared by W and X segments (`WxViolation`); the NXE/NXL
 linker scripts keep R/RX/RW segments page-separated, and stack/TEB/heap/mmap/data pages are NX.
 **Rule 4.3.7**: TLB shootdowns MUST be per-sender/generation-safe (a seqlock `seq` and

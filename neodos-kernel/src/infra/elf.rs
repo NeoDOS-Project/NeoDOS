@@ -370,6 +370,52 @@ fn apply_rela_relocations(
     Ok(())
 }
 
+/// Required contiguous virtual span of an ELF/NXE image: the highest
+/// `p_vaddr + p_memsz` across its `PT_LOAD` segments. No fixed size cap is
+/// applied here; callers place the image dynamically inside the user window.
+pub fn image_span(data: &[u8]) -> Result<u64, ElfLoadError> {
+    if data.len() < size_of::<Elf64Hdr>() {
+        return Err(ElfLoadError::InvalidHeader);
+    }
+    let hdr = unsafe { &*(data.as_ptr() as *const Elf64Hdr) };
+    if hdr.e_ident[..4] != ELF_MAGIC {
+        return Err(ElfLoadError::InvalidMagic);
+    }
+    let phentsize = hdr.e_phentsize as usize;
+    if phentsize != size_of::<Elf64Phdr>() {
+        return Err(ElfLoadError::InvalidPhdrSize);
+    }
+    let phoff = hdr.e_phoff as usize;
+    let phnum = hdr.e_phnum as usize;
+    let table_end = phoff
+        .checked_add(phnum.checked_mul(phentsize).ok_or(ElfLoadError::PhdrTableOutOfBounds)?)
+        .ok_or(ElfLoadError::PhdrTableOutOfBounds)?;
+    if table_end > data.len() {
+        return Err(ElfLoadError::PhdrTableOutOfBounds);
+    }
+    let phdrs = unsafe {
+        core::slice::from_raw_parts(data.as_ptr().add(phoff) as *const Elf64Phdr, phnum)
+    };
+    let mut max_end = 0u64;
+    let mut found = false;
+    for ph in phdrs {
+        if ph.p_type != PT_LOAD {
+            continue;
+        }
+        found = true;
+        let end = ph.p_vaddr
+            .checked_add(ph.p_memsz)
+            .ok_or(ElfLoadError::SegmentOutOfRegion)?;
+        if end > max_end {
+            max_end = end;
+        }
+    }
+    if !found || max_end == 0 {
+        return Err(ElfLoadError::NoLoadSegments);
+    }
+    Ok(max_end)
+}
+
 /// Parse and load an ELF64 binary.
 ///
 /// `region` is mandatory and bounds every `PT_LOAD` segment: a segment that is
@@ -724,6 +770,59 @@ pub(crate) fn build_valid_elf(entry: u64, vaddr: u64, code: &[u8]) -> Vec<u8> {
     buf
 }
 
+/// Minimal ET_DYN image with an RX code page at vaddr 0 and an RW zero-fill
+/// (bss) segment starting at vaddr 0x1000 spanning `data_memsz` bytes.
+/// Used to prove large images are sized dynamically rather than capped.
+pub(crate) fn build_large_pie_elf(data_memsz: u64) -> Vec<u8> {
+    const HDR: usize = 64;
+    const PH: usize = 56;
+    const CODE_OFF: usize = HDR + 2 * PH;
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"\x7fELF");
+    buf.push(2);
+    buf.push(1);
+    buf.push(1);
+    buf.push(0);
+    buf.push(0);
+    buf.extend_from_slice(&[0u8; 7]);
+    buf.extend_from_slice(&ET_DYN.to_le_bytes());
+    buf.extend_from_slice(&EM_X86_64.to_le_bytes());
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes()); // e_entry (link-time 0)
+    buf.extend_from_slice(&(HDR as u64).to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&64u16.to_le_bytes());
+    buf.extend_from_slice(&(PH as u16).to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+
+    // Code segment: RX, vaddr 0, one page of file-backed code.
+    buf.extend_from_slice(&PT_LOAD.to_le_bytes());
+    buf.extend_from_slice(&5u32.to_le_bytes());
+    buf.extend_from_slice(&(CODE_OFF as u64).to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    buf.extend_from_slice(&16u64.to_le_bytes());
+    buf.extend_from_slice(&16u64.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes());
+
+    // Data/bss segment: RW, filesz 0, memsz `data_memsz`, separate page.
+    buf.extend_from_slice(&PT_LOAD.to_le_bytes());
+    buf.extend_from_slice(&6u32.to_le_bytes());
+    buf.extend_from_slice(&((CODE_OFF + 16) as u64).to_le_bytes());
+    buf.extend_from_slice(&0x1000u64.to_le_bytes());
+    buf.extend_from_slice(&0x1000u64.to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    buf.extend_from_slice(&data_memsz.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes());
+
+    buf.extend_from_slice(&[0x90u8; 16]);
+    buf
+}
+
 /// Build a minimal valid ELF64 binary with two PT_LOAD segments.
 fn build_elf_two_segments(
     entry: u64,
@@ -890,6 +989,49 @@ pub fn register_elf_tests() {
     use crate::test_case;
     use crate::test_eq;
     use crate::test_true;
+
+    test_case!("elf_image_span_large_pie_no_fixed_cap", {
+        let big = 3 * 1024 * 1024u64;
+        let raw = build_large_pie_elf(big);
+        test_eq!(image_span(&raw), Ok(0x1000 + big));
+        // A tiny image still reports its real span.
+        let small = build_valid_elf(0x400000, 0x400000, &[0x90u8; 16]);
+        test_eq!(image_span(&small), Ok(0x400000 + 16));
+        // Malformed header is rejected without a slot.
+        test_true!(image_span(&[0u8; 4]).is_err());
+    });
+
+    test_case!("elf_large_pie_loads_dynamically_in_root", {
+        use crate::arch::x64::paging::{
+            alloc_user_slot_for_span, create_address_space, destroy_address_space,
+            free_user_slot, USER_MAX_IMAGE_SPAN,
+        };
+        use crate::arch::x64::vmm;
+        let big = 3 * 1024 * 1024u64;
+        let raw = build_large_pie_elf(big);
+        let span = image_span(&raw).expect("span");
+        test_true!(span <= USER_MAX_IMAGE_SPAN);
+        let slot = alloc_user_slot_for_span(span).expect("dynamic slot");
+        let root = create_address_space().expect("root");
+        let region = LoadRegion::new(slot.code_base, slot.code_size);
+        let result = load_elf_in_root(&raw, region, None, slot.code_base, root);
+        test_true!(result.is_ok());
+        if let Ok(r) = result {
+            test_eq!(r.entry, slot.code_base);
+            // A page deep inside the zero-fill segment is mapped RW+NX, USER.
+            let probe = slot.code_base + 0x1000 + 0x200000;
+            let (flags, huge) = vmm::effective_user_access(root, probe)
+                .expect("bss page mapped");
+            test_true!(!huge);
+            test_true!(flags & vmm::PTE_USER != 0);
+            test_true!(flags & vmm::PTE_WRITABLE != 0);
+            if crate::arch::x64::features::nx_enabled() {
+                test_true!(flags & vmm::PTE_NX != 0);
+            }
+        }
+        destroy_address_space(root);
+        free_user_slot(slot.slot_idx);
+    });
 
     // Region that must not be the reason for rejection in the A4.3 tests: they
     // check the address-space collisions, so the region bound is left unbounded.
@@ -1193,13 +1335,13 @@ pub fn register_elf_tests() {
     });
 
     test_case!("elf_reject_segment_outside_process_slot", {
-        // A segment that starts in the code slot but ends in the stack region
-        // of the same process must be rejected (#762 acceptance).
-        use crate::arch::x64::paging::{MAX_BIN_SIZE, USER_BASE};
+        // A segment that starts in the code region but ends past it must be
+        // rejected (#762 acceptance).
         let code = [0x90u8; 16];
-        let vaddr = USER_BASE + MAX_BIN_SIZE - 8;
+        let base = 0x400000u64;
+        let vaddr = base + 0x1000 - 8;
         let raw = build_valid_elf(vaddr, vaddr, &code);
-        let region = LoadRegion::new(USER_BASE, MAX_BIN_SIZE);
+        let region = LoadRegion::new(base, 0x1000);
         test_eq!(
             load_elf(&raw, region, None, 0),
             Err(ElfLoadError::SegmentOutOfRegion)
@@ -1214,7 +1356,7 @@ pub fn register_elf_tests() {
         let raw = build_valid_elf(target, target, &[0u8; 16]);
         let region = LoadRegion::new(
             crate::arch::x64::paging::USER_BASE,
-            crate::arch::x64::paging::MAX_BIN_SIZE,
+            0x1000,
         );
         test_eq!(
             load_elf(&raw, region, None, 0),
@@ -1224,11 +1366,11 @@ pub fn register_elf_tests() {
     });
 
     test_case!("elf_reject_segment_above_user_limit", {
-        use crate::arch::x64::paging::{MAX_BIN_SIZE, USER_BASE, USER_LIMIT};
+        use crate::arch::x64::paging::{USER_BASE, USER_LIMIT, USER_MAX_IMAGE_SPAN};
         let code = [0x90u8; 16];
         let vaddr = USER_LIMIT - 8;  // would cross into kernel heap
         let raw = build_valid_elf(vaddr, vaddr, &code);
-        let region = LoadRegion::new(USER_BASE, MAX_BIN_SIZE);
+        let region = LoadRegion::new(USER_BASE, USER_MAX_IMAGE_SPAN);
         test_eq!(
             load_elf(&raw, region, None, 0),
             Err(ElfLoadError::SegmentOutOfRegion)
@@ -1291,11 +1433,11 @@ pub fn register_elf_tests() {
 
     test_case!("elf_root_rejects_wx_pages", {
         use crate::arch::x64::paging::{create_address_space, destroy_address_space,
-            MAX_BIN_SIZE, USER_BASE};
+            USER_BASE};
         // Single RWX segment.
         let root = create_address_space().expect("root");
         let raw = build_valid_elf(USER_BASE, USER_BASE, &[0x90u8; 16]);
-        let region = LoadRegion::new(USER_BASE, MAX_BIN_SIZE);
+        let region = LoadRegion::new(USER_BASE, 0x1000);
         test_eq!(
             load_elf_in_root(&raw, region, None, 0, root),
             Err(ElfLoadError::WxViolation)

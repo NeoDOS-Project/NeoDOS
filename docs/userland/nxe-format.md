@@ -8,7 +8,7 @@
 
 ## 1. Base Format
 
-NXE binaries are standard ELF64 `ET_DYN` (Position-Independent Executable) for x86_64, compiled with `relocation-model=pie`, linked at address `0`, and loaded with ASLR into the user slot window `0x400000..0x2400000`.
+NXE binaries are standard ELF64 `ET_DYN` (Position-Independent Executable) for x86_64, compiled with `relocation-model=pie`, linked at address `0`, and loaded with ASLR into a dynamically sized code/data range inside the user window `0x700000..0x23C0000` (`USER_CODE_BASE..USER_STACK_BASE`).
 
 | Aspect | Detail |
 |--------|--------|
@@ -20,10 +20,10 @@ NXE binaries are standard ELF64 `ET_DYN` (Position-Independent Executable) for x
 | Entry point | `_start` (no arguments, no return) |
 | Link address | `0` (PIE, resolved at load time) |
 | Relocation model | `pie` |
-| Max binary size | 192 KB (196608 bytes) |
-| Load address | Random slot in `[0x400000, 0x2400000)` (ASLR) |
-| Slot size | 256 KB per process (192 KB code + 64 KB stack) |
-| Stack size | 64 KB, grows downward from slot top |
+| Max binary size | No fixed cap; sized from the ELF `PT_LOAD` span, bounded by the user window (max contiguous span 28.75 MiB) and free memory |
+| Load address | Random page-aligned base in `[0x700000, 0x23C0000 - span]` (ASLR) |
+| Code/data range | Dynamic (`span` rounded up to 4 KiB) per process |
+| Stack size | 256 KiB at `0x23C0000..0x2400000`, decoupled from code; first 4 KiB guard page (252 KiB usable) |
 | Heap | 12 MB per process, at `0x10000000` |
 | Linker script | `libneodos/user.ld` |
 | Build target | `x86_64-unknown-none` |
