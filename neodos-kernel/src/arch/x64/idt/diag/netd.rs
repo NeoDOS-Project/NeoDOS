@@ -54,9 +54,9 @@ pub fn netd_record_select(next_kptr: u64, next_rsp: u64, next_ks_top: u64) {
     // For hexdump, capture the 18-slot frame at ret_rsp
     if next_rsp < 0x1000 { return; }
     let mut slots = [0u64; 18];
-    unsafe {
-        let base_ptr = next_rsp as *const u64;
-        for i in 0..18 { slots[i] = base_ptr.add(i).read_volatile(); }
+    for i in 0..18 {
+        let addr = next_rsp.wrapping_add((i as u64) * 8);
+        slots[i] = crate::arch::x64::paging::safe_read_u64(addr).unwrap_or(0);
     }
     frame_push(crate::hal::get_ticks(), next_kptr, init, next_rsp, slots);
     let _ = (base, top, kptr);
@@ -84,7 +84,7 @@ pub fn frame_dump() {
             for off in -64..64 {
                 let addr = (e.ret_rsp as i64 + off*8) as u64;
                 if addr < 0x1000 { continue; }
-                let v = unsafe { (addr as *const u64).read_volatile() };
+                let Some(v) = crate::arch::x64::paging::safe_read_u64(addr) else { continue };
                 if v == entry { crate::raw_serial_println!("  displaced RIP 0x{:x} at off {}", v, off); }
                 if v == 0x08 { crate::raw_serial_println!("  displaced CS 0x08 at off {}", off); }
             }
@@ -104,8 +104,10 @@ pub fn netd_diag_dump() {
         // Canary check
         let base = NETD_BASE.load(core::sync::atomic::Ordering::Relaxed);
         if base != 0 {
-            let canary = unsafe { (base as *const u64).read_volatile() };
-            crate::raw_serial_println!("[CANARY] base 0x{:x} canary 0x{:x} exp 0x{:x} {}", base, canary, crate::scheduler::STACK_CANARY, if canary==crate::scheduler::STACK_CANARY { "OK" } else { "CORRUPT" });
+            match crate::arch::x64::paging::safe_read_u64(base) {
+                Some(canary) => crate::raw_serial_println!("[CANARY] base 0x{:x} canary 0x{:x} exp 0x{:x} {}", base, canary, crate::scheduler::STACK_CANARY, if canary==crate::scheduler::STACK_CANARY { "OK" } else { "CORRUPT" }),
+                None => crate::raw_serial_println!("[CANARY] base 0x{:x} <unmapped>", base),
+            }
         }
     });
 }

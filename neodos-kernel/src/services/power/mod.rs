@@ -319,4 +319,5 @@ fn register_pm_tests() {
 
 pub fn register_tests() {
     register_pm_tests();
+    coordinator::register_tests();
 }

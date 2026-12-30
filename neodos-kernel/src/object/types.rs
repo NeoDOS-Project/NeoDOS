@@ -33,6 +33,10 @@ pub enum ObType {
     /// Security Accounts Manager object (`\Global\Security\Sam`). Account
     /// creation is an admin-only `ObSetInfo` operation.
     Sam = 23,
+    /// Singleton user-mode display/framebuffer device (`\Device\Display`, #465).
+    Display = 24,
+    /// Kernel-created mouse input device (`\Device\Mouse`).
+    Mouse = 25,
 }
 
 impl ObType {
@@ -62,6 +66,8 @@ impl ObType {
             ObType::PowerManager => "POWERMANAGER",
             ObType::KeyboardDevice => "KEYBOARD",
             ObType::Sam => "SAM",
+            ObType::Display => "DISPLAY",
+            ObType::Mouse => "MOUSE",
         }
     }
 }
@@ -223,6 +229,21 @@ pub enum ObInfoClass {
     StorageVolumes = 60,
     /// Mount table projection (letter, fs type, device path).
     StorageMounts = 61,
+    // 62 is reserved for a process exit-code query (not yet defined).
+    /// Boot splash state on `\Global\Info\VtInfo` (Key native_id 11).
+    /// One output byte: 1 while the bootloader splash owns the framebuffer,
+    /// 0 once it has been dismissed (or was never shown). Read-only query;
+    /// requires a READ handle (#1146).
+    BootSplash = 63,
+    /// Full timezone configuration + current effective offset/DST state on
+    /// `\Global\Info\DateTime` (Key native_id 5). Payload: `SysTimeZoneInfo`
+    /// (84 bytes). Read-only; the legacy `TimeZone=40` and `LocalDateTime=41`
+    /// classes remain unchanged.
+    TimeZoneInfo = 64,
+    /// User-mode display/framebuffer info (#465): 32-byte `DisplayInfo`.
+    DisplayInfo = 65,
+    /// Non-blocking relative mouse event poll: out array of 16-byte `MouseEvent`.
+    MousePoll = 66,
 }
 
 /// Info classes for sys_ob_set_info (RAX=43).
@@ -333,6 +354,27 @@ pub enum ObSetInfoClass {
     /// `u8 op` (0 create, 1 delete), `u8 type`, `u8 force`, `u8 pad`,
     /// `u32 disk`, `u32 partition`, `u64 size_sectors`. Admin/SYSTEM only.
     StoragePartition = 70,
+    /// Dismiss the bootloader splash and reveal the interactive console.
+    /// Empty payload; target `\Global\Info\VtInfo`. Used by NeoShell,
+    /// NeoLogon and future NeoUI once the interactive UI is ready.
+    DismissBootSplash = 71,
+    /// Publish a freshly created `Suspended` process's initial thread Ready
+    /// (`Suspended -> Ready`). Empty payload; target a Process object. Used by
+    /// NeoShell to start all pipeline stages concurrently after setup; also
+    /// idempotent (already-active/terminated processes are a no-op success).
+    ProcessActivate = 72,
+    /// Set the validated timezone configuration (`SysTimeZoneConfig`, 84 bytes)
+    /// and persist it to the Registry. Admin-only; targets
+    /// `\Global\Info\DateTime` (Key native_id 5).
+    TimeZone = 73,
+    /// Map a writable display surface into the caller's mmap region (#465).
+    /// Payload: 16-byte `DisplayMap`; returns the surface base VA in RAX.
+    DisplayMapBuffer = 74,
+    /// Present the caller's mapped surface to the framebuffer (#465).
+    /// Payload: 24-byte `DisplayPresent`; no-op when the VT is inactive.
+    DisplayPresent = 75,
+    /// Release the caller's display surface and release its VT (#465).
+    DisplayFreeBuffer = 76,
 }
 
 // ═══════════════════════════════════════════════════════════════════════

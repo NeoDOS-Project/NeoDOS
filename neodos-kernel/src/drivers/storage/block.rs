@@ -355,11 +355,11 @@ impl BlockDevice for NvmeDriver {
     }
 
     fn set_base_lba(&mut self, lba: u64) {
-        NvmeDriver::set_base_lba(self, lba as u32);
+        NvmeDriver::set_base_lba(self, lba);
     }
 
     fn base_lba(&self) -> u64 {
-        NvmeDriver::base_lba(self) as u64
+        NvmeDriver::base_lba(self)
     }
 
     fn read_sector(&mut self, lba: u64) -> Result<[u8; 512], ()> {

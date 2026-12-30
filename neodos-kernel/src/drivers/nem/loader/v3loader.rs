@@ -43,7 +43,7 @@ use crate::drivers::nem::hst::{
     hst_ack_irq, hst_ecam_is_active, hst_ecam_read_dword, hst_ecam_write_dword,
     hst_get_ticks, hst_inb, hst_inl, hst_inw,
     hst_log, hst_outb, hst_outl, hst_outw,
-    hst_push_event, hst_push_input_byte,
+    hst_push_event, hst_push_input_byte, hst_push_mouse_event,
     hst_register_block_device, hst_unregister_block_device,
     hst_virt_to_phys,
 };
@@ -53,6 +53,7 @@ use crate::drivers::nem::net_bridge::{
 
 static KERNEL_EXPORTS: &[KernelExport] = &[
     export_entry!(hst_push_input_byte),
+    export_entry!(hst_push_mouse_event),
     export_entry!(hst_log),
     export_entry!(hst_get_ticks),
     export_entry!(hst_ack_irq),
@@ -91,35 +92,15 @@ fn alloc_driver_memory(size: usize) -> Option<*mut u8> {
     let mut addr = slot_base;
     while addr < end {
         if isolation::alloc_isolated_page(addr, 0x2).is_none() {
-            // Rollback on OOM
-            isolation::free_isolated_range(slot_base, addr);
-            isolation::free_driver_slot(0xFFFF_FFFE);
+            // Rollback on OOM: freeing the slot once unmaps/releases only the
+            // pages actually allocated so far.
+            isolation::free_driver_slot_at(slot_base);
             return None;
         }
         addr += crate::arch::x64::paging::PAGE_4K;
     }
 
     Some(slot_base as *mut u8)
-}
-
-/// Free driver memory in the isolated region (use driver_id, not pointer).
-/// Called from unload_nem_v3 with the driver_id stored during activation.
-pub fn free_isolated_driver(driver_id: u32) {
-    isolation::free_driver_slot(driver_id);
-    kinfo!(LogSubsys::Nem, "Isolated driver {} freed", driver_id);
-}
-
-/// Legacy fallback for non-isolated drivers (heap allocated).
-/// Only used when isolated region is full or disabled.
-fn alloc_heap_fallback(size: usize) -> Option<*mut u8> {
-    if size == 0 || size > isolation::MAX_DRIVER_SIZE as usize {
-        return None;
-    }
-    let layout = core::alloc::Layout::from_size_align(size, 16).ok()?;
-    let ptr = unsafe { alloc::alloc::alloc(layout) };
-    if ptr.is_null() { return None; }
-    unsafe { core::ptr::write_bytes(ptr, 0, size); }
-    Some(ptr)
 }
 
 unsafe fn free_heap_fallback(ptr: *mut u8, size: usize) {
@@ -185,22 +166,37 @@ pub fn load_nem_v3(data: &[u8]) -> Result<NemV3LoadResult, &'static str> {
         .checked_sub(section_bytes)
         .ok_or("Driver section sizes exceed total_mem_size")?;
 
-    // Try to allocate from isolated region first
-    let (base, isolated) = match alloc_driver_memory(total) {
-        Some(ptr) => (ptr, true),
-        None => {
-            let ptr = alloc_heap_fallback(total).ok_or("Out of memory for driver")?;
-            kwarn!(LogSubsys::Nem, "Falling back to heap allocation for driver (isolated region full)");
-            (ptr, false)
-        }
+    // Isolated drivers use page-aligned section bases so each section can get
+    // independent W^X permissions. Heap fallback keeps the compact layout.
+    let align_up = |v: usize| (v + 0xFFF) & !0xFFF;
+    let aligned_rodata_off = align_up(text_size as usize);
+    let aligned_data_off = align_up(aligned_rodata_off + rodata_size as usize);
+    let aligned_bss_off = align_up(aligned_data_off + data_size as usize);
+    let aligned_total = aligned_bss_off
+        .checked_add(align_up(bss_size as usize))
+        .ok_or("Aligned section sizes overflow")?;
+
+    // A page-aligned W^X layout must fit inside one isolated slot. Refusing
+    // oversized aligned layouts is safer than silently dropping isolation and
+    // falling back to executable/executable-capable heap memory.
+    if aligned_total > isolation::MAX_DRIVER_SIZE as usize {
+        return Err("Aligned driver layout exceeds isolated slot size");
+    }
+    let base = alloc_driver_memory(aligned_total)
+        .ok_or("No isolated driver slot available")?;
+    let isolated = true;
+
+    let (rodata_off, data_off, bss_off) = if isolated {
+        (aligned_rodata_off, aligned_data_off, aligned_bss_off)
+    } else {
+        let rodata_off = text_size as usize;
+        let data_off = rodata_off + rodata_size as usize;
+        let bss_off = data_off + data_size as usize;
+        (rodata_off, data_off, bss_off)
     };
 
-    let text_off = 0usize;
-    let rodata_off = parsed.header.text_size as usize;
-    let data_off = rodata_off + parsed.header.rodata_size as usize;
-
     unsafe {
-        core::ptr::copy_nonoverlapping(parsed.text.as_ptr(), base.add(text_off), parsed.text.len());
+        core::ptr::copy_nonoverlapping(parsed.text.as_ptr(), base, parsed.text.len());
         core::ptr::copy_nonoverlapping(parsed.rodata.as_ptr(), base.add(rodata_off), parsed.rodata.len());
         core::ptr::copy_nonoverlapping(parsed.data.as_ptr(), base.add(data_off), parsed.data.len());
     }
@@ -208,17 +204,21 @@ pub fn load_nem_v3(data: &[u8]) -> Result<NemV3LoadResult, &'static str> {
     let text_base = base;
     let rodata_base = unsafe { base.add(rodata_off) };
     let data_base = unsafe { base.add(data_off) };
-    let bss_base = unsafe { data_base.add(parsed.header.data_size as usize) };
+    let bss_base = unsafe { base.add(bss_off) };
 
-    // If isolated, set proper page permissions.
-    // Code/data pages are kept RW (writable) for compatibility with existing
-    // NEM drivers that may write to .text during init. The isolation boundary
-    // (memory region restriction) is enforced by the page fault handler.
-    // Future optimization: set code pages to RX after driver_init() completes.
     if isolated {
         let slot_base = base as u64;
-        isolation::set_driver_layout(0xFFFF_FFFE, text_size, rodata_size, data_size, bss_size);
-        kinfo!(LogSubsys::Nem, "Loaded into isolated region @ 0x{:x} ({} KB, mode=basic)", slot_base, total / 1024);
+        let aligned_text = align_up(text_size as usize) as u64;
+        let aligned_rodata = align_up(rodata_size as usize) as u64;
+        let aligned_data = align_up(data_size as usize) as u64;
+        let aligned_bss = align_up(bss_size as usize) as u64;
+        if !isolation::set_driver_layout_at(
+            slot_base, aligned_text, aligned_rodata, aligned_data, aligned_bss,
+        ) {
+            isolation::free_driver_slot_at(slot_base);
+            return Err("Failed to bind isolated driver layout");
+        }
+        kinfo!(LogSubsys::Nem, "Loaded into isolated region @ 0x{:x} ({} KB, mode=basic)", slot_base, aligned_total / 1024);
     }
 
     // Apply relocations
@@ -239,7 +239,7 @@ pub fn load_nem_v3(data: &[u8]) -> Result<NemV3LoadResult, &'static str> {
             // AUDIT-003: a rejected relocation must not leak the slot/heap
             // allocation made for this image.
             if isolated {
-                isolation::free_driver_slot(0xFFFF_FFFE);
+                isolation::free_driver_slot_at(base as u64);
             } else {
                 unsafe { free_heap_fallback(base, total); }
             }
@@ -247,15 +247,43 @@ pub fn load_nem_v3(data: &[u8]) -> Result<NemV3LoadResult, &'static str> {
         }
     }
 
-    // Find entry points (first by symbol name, fallback to header offset)
-    let entry_init = find_entry_fn(parsed.symbols, parsed.strtab, "driver_init", text_base, parsed.header.entry_init);
-    let entry_event = find_entry_event(parsed.symbols, parsed.strtab, "driver_on_event", text_base, parsed.header.entry_event);
-    let entry_activate = find_entry_fn(parsed.symbols, parsed.strtab, "driver_activate", text_base, 0);
-    let entry_fini = find_entry_fn(parsed.symbols, parsed.strtab, "driver_fini", text_base, parsed.header.entry_fini);
+    // Enforce W^X on isolated sections after relocations and before any
+    // driver code can execute.
+    if isolated {
+        let ok = isolation::set_rx_permissions(base as u64, text_size)
+            && isolation::set_ro_permissions(rodata_base as u64, rodata_size)
+            && isolation::set_rw_permissions(data_base as u64, data_size)
+            && isolation::set_rw_permissions(bss_base as u64, bss_size);
+        if !ok {
+            isolation::free_driver_slot_at(base as u64);
+            return Err("Failed to apply isolated driver page permissions");
+        }
+    }
+
+    // Find entry points (first by symbol name, fallback to header offset).
+    // Any entry symbol/offset must resolve inside the executable text section.
+    let entries = (|| -> Result<_, &'static str> {
+        let entry_init = find_entry_fn(parsed.symbols, parsed.strtab, "driver_init", text_base, text_size, parsed.header.entry_init)?;
+        let entry_event = find_entry_event(parsed.symbols, parsed.strtab, "driver_on_event", text_base, text_size, parsed.header.entry_event)?;
+        let entry_activate = find_entry_fn(parsed.symbols, parsed.strtab, "driver_activate", text_base, text_size, 0)?;
+        let entry_fini = find_entry_fn(parsed.symbols, parsed.strtab, "driver_fini", text_base, text_size, parsed.header.entry_fini)?;
+        Ok((entry_init, entry_event, entry_activate, entry_fini))
+    })();
+    let (entry_init, entry_event, entry_activate, entry_fini) = match entries {
+        Ok(v) => v,
+        Err(e) => {
+            if isolated {
+                isolation::free_driver_slot_at(base as u64);
+            } else {
+                unsafe { free_heap_fallback(base, total); }
+            }
+            return Err(e);
+        }
+    };
 
     Ok(NemV3LoadResult {
         base,
-        total_size: total,
+        total_size: if isolated { aligned_total } else { total },
         text_base,
         rodata_base,
         data_base,
@@ -307,7 +335,9 @@ pub fn bind_isolated_driver(driver_id: u32, result: &NemV3LoadResult) {
 /// Unload a driver from the isolated region (or free heap memory).
 pub unsafe fn unload_nem_v3(result: &NemV3LoadResult) {
     if result.isolated {
-        isolation::free_driver_slot(result.driver_id);
+        // Always release by exact slot base: an unbound/failed load still has
+        // the placeholder driver id but its slot must be reclaimed.
+        isolation::free_driver_slot_at(result.base as u64);
     } else {
         free_heap_fallback(result.base, result.total_size);
     }
@@ -337,44 +367,51 @@ fn get_sym_name<'a>(sym: &NemSymbol, strtab: &'a [u8]) -> Option<&'a str> {
     core::str::from_utf8(&strtab[off..off + end]).ok()
 }
 
-fn find_entry_fn(
+fn resolve_entry_offset(
     symbols: &[NemSymbol], strtab: &[u8], name: &str,
-    text_base: *mut u8, fallback: u32,
-) -> Option<unsafe extern "C" fn() -> i32> {
+    text_size: u64, fallback: u32,
+) -> Result<Option<usize>, &'static str> {
     for sym in symbols {
         if sym.section == NEM_SECT_UNDEF { continue; }
         if get_sym_name(sym, strtab) == Some(name) {
-            let addr = unsafe { text_base.add(sym.value as usize) };
-            // SAFETY: addr points to a valid NEM driver function entry point
-            return Some(unsafe { core::mem::transmute::<*mut u8, unsafe extern "C" fn() -> i32>(addr) });
+            if sym.section != NEM_SECT_TEXT as u16 {
+                return Err("Entry symbol is not in text section");
+            }
+            if (sym.value as u64) >= text_size {
+                return Err("Entry symbol offset outside text section");
+            }
+            return Ok(Some(sym.value as usize));
         }
     }
     if fallback != 0 && fallback != 0xFFFFFFFF {
-        let addr = unsafe { text_base.add(fallback as usize) };
-        // SAFETY: addr points to a valid NEM driver function entry point (fallback offset)
-        return Some(unsafe { core::mem::transmute::<*mut u8, unsafe extern "C" fn() -> i32>(addr) });
+        if fallback as u64 >= text_size {
+            return Err("Entry fallback offset outside text section");
+        }
+        return Ok(Some(fallback as usize));
     }
-    None
+    Ok(None)
+}
+
+fn find_entry_fn(
+    symbols: &[NemSymbol], strtab: &[u8], name: &str,
+    text_base: *mut u8, text_size: u64, fallback: u32,
+) -> Result<Option<unsafe extern "C" fn() -> i32>, &'static str> {
+    Ok(resolve_entry_offset(symbols, strtab, name, text_size, fallback)?.map(|off| {
+        let addr = unsafe { text_base.add(off) };
+        // SAFETY: offset was validated inside the executable text section.
+        unsafe { core::mem::transmute::<*mut u8, unsafe extern "C" fn() -> i32>(addr) }
+    }))
 }
 
 fn find_entry_event(
     symbols: &[NemSymbol], strtab: &[u8], name: &str,
-    text_base: *mut u8, fallback: u32,
-) -> Option<unsafe extern "C" fn(*const crate::eventbus::Event) -> i32> {
-    for sym in symbols {
-        if sym.section == NEM_SECT_UNDEF { continue; }
-        if get_sym_name(sym, strtab) == Some(name) {
-            let addr = unsafe { text_base.add(sym.value as usize) };
-            // SAFETY: addr points to a valid NEM driver event handler entry point
-            return Some(unsafe { core::mem::transmute::<*mut u8, unsafe extern "C" fn(*const crate::eventbus::Event) -> i32>(addr) });
-        }
-    }
-    if fallback != 0 && fallback != 0xFFFFFFFF {
-        let addr = unsafe { text_base.add(fallback as usize) };
-        // SAFETY: addr points to a valid NEM driver event handler entry point (fallback offset)
-        return Some(unsafe { core::mem::transmute::<*mut u8, unsafe extern "C" fn(*const crate::eventbus::Event) -> i32>(addr) });
-    }
-    None
+    text_base: *mut u8, text_size: u64, fallback: u32,
+) -> Result<Option<unsafe extern "C" fn(*const crate::eventbus::Event) -> i32>, &'static str> {
+    Ok(resolve_entry_offset(symbols, strtab, name, text_size, fallback)?.map(|off| {
+        let addr = unsafe { text_base.add(off) };
+        // SAFETY: offset was validated inside the executable text section.
+        unsafe { core::mem::transmute::<*mut u8, unsafe extern "C" fn(*const crate::eventbus::Event) -> i32>(addr) }
+    }))
 }
 
 // ── Relocation ──
@@ -584,279 +621,6 @@ pub fn unregister_v3_driver(driver_id: u32) -> usize {
 
 // ── Tests ──
 
-pub fn register_v3_loader_tests() {
-    use crate::test_case;
-    use crate::test_eq;
-    use crate::test_ne;
-    use crate::test_true;
-
-    test_case!("v3_unregister_driver_removes_handler_and_callback", {
-        // #942: unloading a driver detaches both its V3_HANDLERS slot and the
-        // Event Bus callback so no stale pointer survives.
-        use crate::test_case as _;
-        unsafe extern "C" fn dummy(_ev: *const crate::eventbus::Event) -> i32 { 0 }
-        let event_type: u32 = 0x7FFE;
-        let before = crate::eventbus::EVENT_BUS.count_handlers(event_type);
-        test_true!(register_v3_event_bus_handler(Some(dummy), event_type, 4242).is_ok());
-        test_true!(crate::eventbus::EVENT_BUS.count_handlers(event_type) > before);
-        test_eq!(unregister_v3_driver(4242), 1);
-        test_eq!(crate::eventbus::EVENT_BUS.count_handlers(event_type), before);
-        test_eq!(unregister_v3_driver(4242), 0);
-        // A fresh registration for the same driver still works (slot reusable).
-        test_true!(register_v3_event_bus_handler(Some(dummy), event_type, 4242).is_ok());
-        test_eq!(unregister_v3_driver(4242), 1);
-    });
-
-    test_case!("load_nem_initializes_binds_and_unloads_cycle", {
-        // #951: ObCreate(Driver) path must init/activate the driver, bind the
-        // isolation slot to the real id, and unload both without slot leaks.
-        use crate::nem::build_valid_nem_v3;
-        let path = "C:\\Temp\\WDTESTDRV.NEM";
-        let raw = build_valid_nem_v3("WDTESTDRV", &[0x31, 0xC0, 0xC3], &[], &[], 0, &[]);
-        crate::globals::with_vfs(|vfs| {
-            let _ = vfs.mkdir("C:\\Temp");
-            let _ = vfs.remove_file(path);
-            vfs.create(path).map_err(|_| "create")?;
-            let (drive, node) = vfs.resolve_path(path).map_err(|_| "resolve")?;
-            let mut written = 0usize;
-            while written < raw.len() {
-                let n = vfs
-                    .write(drive, node.inode, written as u64, &raw[written..])
-                    .map_err(|_| "write")?;
-                if n == 0 {
-                    return Err("short write");
-                }
-                written += n;
-            }
-            Ok::<(), &'static str>(())
-        })?;
-        let before = crate::drivers::isolation::iter_isolated_regions().len();
-        for _ in 0..3 {
-            let id = crate::drivers::nem::load_nem_driver(path)?;
-            let state = crate::drivers::driver_runtime::get_driver(id)
-                .map(|d| d.state);
-            test_eq!(state, Some(crate::drivers::driver_runtime::DriverState::Active));
-            test_true!(crate::drivers::isolation::driver_base(id).is_some());
-            test_true!(crate::drivers::hotreload::unload_driver_by_id(id, true).is_ok());
-            test_true!(crate::drivers::driver_runtime::get_driver(id).is_none());
-            test_true!(crate::drivers::isolation::driver_base(id).is_none());
-        }
-        test_eq!(crate::drivers::isolation::iter_isolated_regions().len(), before);
-        // Error path: missing driver file leaves runtime and isolated slots clean.
-        test_true!(crate::drivers::nem::load_nem_driver("C:\\Temp\\NO_SUCH.NEM").is_err());
-        test_eq!(crate::drivers::isolation::iter_isolated_regions().len(), before);
-        let _ = crate::globals::with_vfs(|vfs| vfs.remove_file(path));
-    });
-
-    test_case!("v3_kernel_exports_resolve", {
-        let addr = resolve_export("hst_push_input_byte");
-        test_ne!(addr, None);
-        let addr2 = resolve_export("hst_log");
-        test_ne!(addr2, None);
-        let nonexistent = resolve_export("nonexistent_function_xyz");
-        test_eq!(nonexistent, None);
-    });
-
-    test_case!("v3_kernel_export_table_size", {
-        let exports = kernel_exports();
-        test_true!(exports.len() >= 16);
-        test_true!(exports.iter().any(|e| e.name == "hst_inb"));
-        test_true!(exports.iter().any(|e| e.name == "hst_outb"));
-        test_true!(exports.iter().any(|e| e.name == "hst_ecam_read_dword"));
-        test_true!(exports.iter().any(|e| e.name == "hst_ecam_write_dword"));
-        test_true!(exports.iter().any(|e| e.name == "hst_ecam_is_active"));
-    });
-
-    test_case!("v3_parse_valid_nem", {
-        use crate::nem::{build_valid_nem_v3, NemReloc, R_NEM_PC32};
-        let code = [0x90u8; 64];
-        let relocs = [
-            NemReloc { offset: 0x10, section: 0, r_type: R_NEM_PC32, sym_idx: 0xFF, addend: -4 },
-        ];
-        let raw = build_valid_nem_v3("TESTSIMPLE", &code, &[], &[], 0, &relocs);
-        let parsed = crate::nem::parse_nem_v3(&raw);
-        test_ne!(parsed, None);
-        let p = parsed.unwrap();
-        test_eq!(p.name, "TESTSIMPLE");
-        test_eq!(p.text.len(), 64);
-        test_eq!(p.relocs.len(), 1);
-    });
-
-    test_case!("v3_validate_abi_passes", {
-        let raw = crate::nem::build_valid_nem_v3("ABITEST", &[0x90u8; 16], &[], &[], 0, &[]);
-        let parsed = crate::nem::parse_nem_v3(&raw).unwrap();
-        test_true!(validate_v3_abi(&parsed).is_ok());
-    });
-
-    test_case!("v3_validate_abi_rejects_zero", {
-        let mut raw = crate::nem::build_valid_nem_v3("BADABI", &[0x90u8; 16], &[], &[], 0, &[]);
-        raw[16..18].copy_from_slice(&[0u8; 2]); // abi_min = 0
-        let parsed = crate::nem::parse_nem_v3(&raw).unwrap();
-        test_true!(validate_v3_abi(&parsed).is_err());
-    });
-
-    test_case!("v3_reloc_r64_patches_correctly", {
-        use crate::nem::{build_valid_nem_v3, NemReloc, R_NEM_64};
-        let code = [0x00u8; 32];
-        let relocs = [
-            NemReloc { offset: 0, section: 0, r_type: R_NEM_64, sym_idx: 0xFF, addend: 0 },
-        ];
-        let raw = build_valid_nem_v3("R64TEST", &code, &[], &[], 0, &relocs);
-        let result = load_nem_v3(&raw);
-        test_true!(result.is_ok());
-        let r = result.unwrap();
-        let written = unsafe { core::ptr::read(r.text_base as *const u64) };
-        test_eq!(written, r.text_base as u64);
-        unsafe { unload_nem_v3(&r); }
-    });
-
-    test_case!("v3_load_minimal_driver", {
-        use crate::nem::build_valid_nem_v3;
-        let code = [0xC3u8; 16]; // RET
-        let raw = build_valid_nem_v3("MINLOAD", &code, &[], &[], 0, &[]);
-        let result = load_nem_v3(&raw);
-        test_true!(result.is_ok());
-        let r = result.unwrap();
-        test_eq!(r.name.as_slice(), b"MINLOAD");
-        test_true!(r.entry_init.is_none()); // no symbols
-        unsafe { unload_nem_v3(&r); }
-    });
-
-    test_case!("v3_load_with_sections", {
-        use crate::nem::build_valid_nem_v3;
-        let code = [0x90u8; 32];
-        let rodata = b"HELLO_DRIVER";
-        let data = [0x42u8; 8];
-        let raw = build_valid_nem_v3("SECTEST", &code, rodata, &data, 16, &[]);
-        let result = load_nem_v3(&raw);
-        test_true!(result.is_ok());
-        let r = result.unwrap();
-        // Verify rodata was copied correctly
-        let loaded_rodata = unsafe { core::slice::from_raw_parts(r.rodata_base, rodata.len()) };
-        test_eq!(loaded_rodata, rodata);
-        let loaded_data = unsafe { core::slice::from_raw_parts(r.data_base, data.len()) };
-        test_eq!(loaded_data, &data[..]);
-        unsafe { unload_nem_v3(&r); }
-    });
-
-    test_case!("v3_reject_sections_exceed_total", {
-        use crate::nem::build_valid_nem_v3;
-        let code = [0x90u8; 32];
-        let mut raw = build_valid_nem_v3("OVERSIZE", &code, &[], &[], 0, &[]);
-        // NemHeaderV3::total_mem_size is at offset 44.
-        raw[44..48].copy_from_slice(&8u32.to_le_bytes());
-        test_eq!(crate::nem::parse_nem_v3(&raw), None);
-        test_true!(load_nem_v3(&raw).is_err());
-    });
-
-    test_case!("v3_reject_reloc_out_of_bounds", {
-        use crate::nem::{build_valid_nem_v3, NemReloc, R_NEM_64};
-        let code = [0x90u8; 32];
-        let relocs = [
-            NemReloc { offset: 0x40, section: 0, r_type: R_NEM_64, sym_idx: 0xFF, addend: 0 },
-        ];
-        let raw = build_valid_nem_v3("BADRELOC", &code, &[], &[], 0, &relocs);
-        test_true!(load_nem_v3(&raw).is_err());
-    });
-
-    test_case!("v3_reloc_at_section_end_ok", {
-        use crate::nem::{build_valid_nem_v3, NemReloc, R_NEM_64};
-        let code = [0x90u8; 32];
-        let relocs = [
-            NemReloc { offset: 24, section: 0, r_type: R_NEM_64, sym_idx: 0xFF, addend: 0 },
-        ];
-        let raw = build_valid_nem_v3("RELOCEND", &code, &[], &[], 0, &relocs);
-        let result = load_nem_v3(&raw);
-        test_true!(result.is_ok());
-        let r = result.unwrap();
-        let written = unsafe { core::ptr::read((r.text_base.add(24)) as *const u64) };
-        test_eq!(written, r.text_base as u64);
-        unsafe { unload_nem_v3(&r); }
-    });
-
-    test_case!("v3_reject_reloc_rodata_out_of_bounds", {
-        use crate::nem::{build_valid_nem_v3, NemReloc, R_NEM_64};
-        let code = [0x90u8; 16];
-        let rodata = b"12345678";
-        // 8-byte write at offset 4 of an 8-byte rodata section.
-        let relocs = [
-            NemReloc { offset: 4, section: 1, r_type: R_NEM_64, sym_idx: 0xFF, addend: 0 },
-        ];
-        let raw = build_valid_nem_v3("BADROD", &code, rodata, &[], 0, &relocs);
-        test_true!(load_nem_v3(&raw).is_err());
-    });
-
-    test_case!("v3_reject_reloc_data_out_of_bounds", {
-        use crate::nem::{build_valid_nem_v3, NemReloc, R_NEM_64};
-        let code = [0x90u8; 16];
-        let data = [0u8; 4];
-        // 8-byte write into a 4-byte data section.
-        let relocs = [
-            NemReloc { offset: 0, section: 2, r_type: R_NEM_64, sym_idx: 0xFF, addend: 0 },
-        ];
-        let raw = build_valid_nem_v3("BADDAT", &code, &[], &data, 0, &relocs);
-        test_true!(load_nem_v3(&raw).is_err());
-    });
-
-    test_case!("v3_reloc_into_bss_ok", {
-        use crate::nem::{build_valid_nem_v3, NemReloc, R_NEM_64};
-        let code = [0x90u8; 16];
-        let relocs = [
-            NemReloc { offset: 0, section: 3, r_type: R_NEM_64, sym_idx: 0xFF, addend: 0 },
-        ];
-        let raw = build_valid_nem_v3("BSSRELOC", &code, &[], &[], 16, &relocs);
-        let result = load_nem_v3(&raw);
-        test_true!(result.is_ok());
-        let r = result.unwrap();
-        unsafe { unload_nem_v3(&r); }
-    });
-
-    test_case!("v3_reject_symbol_out_of_bounds", {
-        use crate::nem::build_nem_v3_with_symbol;
-        let code = [0x90u8; 16];
-        // Symbol claims to live at 0x100 in a 16-byte text section.
-        let raw = build_nem_v3_with_symbol("SYMOOB", &code, 0x100);
-        test_true!(load_nem_v3(&raw).is_err());
-    });
-
-    test_case!("v3_accept_symbol_in_bounds", {
-        use crate::nem::build_nem_v3_with_symbol;
-        let code = [0x90u8; 16];
-        let raw = build_nem_v3_with_symbol("SYMOK", &code, 8);
-        let result = load_nem_v3(&raw);
-        test_true!(result.is_ok());
-        let r = result.unwrap();
-        unsafe { unload_nem_v3(&r); }
-    });
-
-    test_case!("v3_load_unaligned_total_ok", {
-        use crate::nem::build_valid_nem_v3;
-        let code = [0x90u8; 16];
-        // total_mem_size = 16 + 1 = 17 (not page aligned).
-        let raw = build_valid_nem_v3("UNALIGN", &code, &[], &[], 1, &[]);
-        let result = load_nem_v3(&raw);
-        test_true!(result.is_ok());
-        let r = result.unwrap();
-        unsafe { unload_nem_v3(&r); }
-    });
-
-    // Deterministic relocation matrix: every section/offset combination must
-    // either load or be rejected without panicking (AUDIT-003 / #811).
-    test_case!("v3_reloc_matrix_no_panic", {
-        use crate::nem::{build_valid_nem_v3, NemReloc, R_NEM_64};
-        let code = [0x90u8; 16];
-        let rodata = [0u8; 8];
-        let data = [0u8; 8];
-        for section in 0..=3u16 {
-            for offset in [0u32, 4, 8, 12, 16, 20, 24, 32] {
-                let relocs = [
-                    NemReloc { offset, section, r_type: R_NEM_64, sym_idx: 0xFF, addend: 0 },
-                ];
-                let raw = build_valid_nem_v3("FUZZREL", &code, &rodata, &data, 8, &relocs);
-                if let Ok(r) = load_nem_v3(&raw) {
-                    unsafe { unload_nem_v3(&r); }
-                }
-            }
-        }
-    });
-}
+#[path = "v3loader_tests.rs"]
+mod tests;
+pub use tests::register_v3_loader_tests;

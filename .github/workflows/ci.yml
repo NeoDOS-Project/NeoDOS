@@ -98,6 +98,8 @@ jobs:
 
       # Deterministic fixtures under tests/fixtures/x509; no network, no
       # openssl at test time, no VM or image build.
+      - name: libboot-abi host tests
+        run: cargo test --manifest-path libboot-abi/Cargo.toml --lib
       - name: libtrust host tests
         run: cargo test --manifest-path libtrust/Cargo.toml --lib
       - name: libtls host tests
@@ -118,6 +120,12 @@ jobs:
         run: cargo test --manifest-path tools/nltc/Cargo.toml
       - name: libi18n-pack host tests
         run: cargo test --manifest-path libi18n-pack/Cargo.toml --lib --features signatures
+      - name: libneopkg host tests
+        run: cargo test --manifest-path libneopkg/Cargo.toml --lib
+      - name: libtimezone host tests
+        run: cargo test --manifest-path libtimezone/Cargo.toml
+      - name: gen-hiv host tests
+        run: cargo test --manifest-path tools/gen-hiv/Cargo.toml
 
   guards:
     name: Static guards

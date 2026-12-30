@@ -30,7 +30,10 @@ impl Hive {
             _ => return None,
         };
         let mut curr = head;
-        while curr != NULL_CELL {
+        let mut steps = 0usize;
+        let max_steps = self.cells.len();
+        while curr != NULL_CELL && steps < max_steps {
+            steps += 1;
             if let Some(Cell::Key(k)) = self.slot(curr) {
                 if k.name.eq_ignore_ascii_case(name) {
                     return Some(curr);
@@ -85,8 +88,12 @@ impl Hive {
     pub fn delete_key(&mut self, idx: u32) {
         if idx == 0 { return; }
         if self.slot(idx).is_none() { return; }
+        let max_cells = self.cells.len();
+        let mut seen = alloc::vec![false; max_cells];
+        seen[idx as usize] = true;
         let mut stack: Vec<(u32, bool)> = alloc::vec![(idx, false)];
         while let Some((curr, visited)) = stack.pop() {
+            if (curr as usize) >= max_cells { continue; }
             if !visited {
                 let subkeys_head = match self.slot(curr) {
                     Some(Cell::Key(k)) => k.subkeys_head,
@@ -94,12 +101,18 @@ impl Hive {
                 };
                 stack.push((curr, true));
                 let mut sk = subkeys_head;
-                while sk != NULL_CELL {
+                let mut steps = 0usize;
+                while sk != NULL_CELL && steps < max_cells {
+                    steps += 1;
                     let next = match self.slot(sk) {
                         Some(Cell::Key(k)) => k.subkeys_sibling,
                         _ => NULL_CELL,
                     };
-                    stack.push((sk, false));
+                    if (sk as usize) < max_cells && !seen[sk as usize] {
+                        seen[sk as usize] = true;
+                        stack.push((sk, false));
+                    }
+                    if next == sk { break; }
                     sk = next;
                 }
             } else {
@@ -108,12 +121,15 @@ impl Hive {
                     _ => { self.free_cell(curr); continue; }
                 };
                 let mut cv = values_head;
-                while cv != NULL_CELL {
+                let mut vsteps = 0usize;
+                while cv != NULL_CELL && vsteps < max_cells {
+                    vsteps += 1;
                     let next = match self.slot(cv) {
                         Some(Cell::Value(v)) => v.next,
                         _ => NULL_CELL,
                     };
                     self.free_cell(cv);
+                    if next == cv { break; }
                     cv = next;
                 }
                 if parent_cell != NULL_CELL {
@@ -122,7 +138,9 @@ impl Hive {
                             pk.subkeys_head = self_sibling;
                         } else {
                             let mut prev = pk.subkeys_head;
-                            while prev != NULL_CELL {
+                            let mut psteps = 0usize;
+                            while prev != NULL_CELL && psteps < max_cells {
+                                psteps += 1;
                                 let nxt = match self.slot(prev) {
                                     Some(Cell::Key(p)) => p.subkeys_sibling,
                                     _ => NULL_CELL,
@@ -133,6 +151,7 @@ impl Hive {
                                     }
                                     break;
                                 }
+                                if nxt == prev { break; }
                                 prev = nxt;
                             }
                         }
@@ -150,7 +169,10 @@ impl Hive {
         };
         let mut curr = head;
         let mut i = 0u32;
-        while curr != NULL_CELL {
+        let mut steps = 0usize;
+        let max_steps = self.cells.len();
+        while curr != NULL_CELL && steps < max_steps {
+            steps += 1;
             if i == index {
                 if let Some(Cell::Key(k)) = self.slot(curr) {
                     return Some(k.name.clone());
@@ -172,7 +194,10 @@ impl Hive {
         };
         let mut n = 0;
         let mut curr = head;
-        while curr != NULL_CELL {
+        let mut steps = 0usize;
+        let max_steps = self.cells.len();
+        while curr != NULL_CELL && steps < max_steps {
+            steps += 1;
             n += 1;
             if let Some(Cell::Key(k)) = self.slot(curr) {
                 curr = k.subkeys_sibling;

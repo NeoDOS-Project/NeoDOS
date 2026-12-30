@@ -24,7 +24,7 @@ kernel-only.
 | Region | Range | User-accessible | Notes |
 |--------|-------|-----------------|-------|
 | User slot window | `0x400000..0x2400000` | **yes** | 2 MB huge pages `PRESENT\|WRITABLE\|USER` (user code+data) |
-| User heap | `0x10000000..0x12000000` | **yes** | demand-paged 4 KB, `USER\|WRITABLE\|NX` |
+| User heap | `0x10000000..0x1C000000` | **yes** | demand-paged 4 KB, `USER\|WRITABLE\|NX` |
 | mmap | `0x20000000..0x22000000` | **yes** | demand-paged 4 KB, `USER\|WRITABLE\|NX` |
 | NXL region | `0x1E000000..0x1E200000` | **yes** | shared libraries, split at init |
 | Kernel image | `0x4000000..` | no | `PRESENT\|WRITABLE`, kernel-only (W^X pending) |

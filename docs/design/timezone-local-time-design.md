@@ -1,16 +1,20 @@
 # Time Zone / Local Time — Design Document
 
-> **Version:** v0.1-draft
-> **Status:** Design (no implementation)
+> **Version:** v0.1-implemented
+> **Status:** Implemented (kernel ABI, libneodos wrappers, libtimezone, image
+> zoneinfo, `datetime /TZ` and `neocfg` timezone module); zone data is also
+> updateable through the signed `org.neodos/tzdata` package.
 > **Target Release:** v0.57 — Executive Manager (configuration consolidation); the
 > kernel parts are additive and could land earlier
 > **Base issue:** #357 (closed) — "Timezone/DST support for the system clock"
 > **Related:** #30/#98/#323/#326/#327 (neocfg + libneodos helpers),
 > #26/#356/#361 (NTP), #467 (monotonic clock), #579 (regional formats),
 > `docs/design/neocfg-design.md`, `docs/design/monotonic-clock-design.md`
-> **ABI Impact:** new `ObInfoClass::TimeZoneInfo = 43`, new
-> `ObSetInfoClass::TimeZone = 52`; additive Registry values; **no new syscall
-> number** (all access via existing `sys_ob_query_info` / `sys_ob_set_info`)
+> **ABI Impact:** `ObInfoClass::TimeZoneInfo = 64`, `ObSetInfoClass::TimeZone = 73`
+> (43 and 52 were already assigned by later ABI additions); additive Registry
+> values; **no new syscall number** (all access via existing
+> `sys_ob_query_info` / `sys_ob_set_info`). The sections below retain the
+> original proposed numbering; the values actually implemented are 64/73.
 
 ---
 
@@ -241,16 +245,21 @@ libtimezone/Cargo.toml
 libtimezone/src/lib.rs          — public API (Instant/Civil/Tzif/LocalResult)
 libtimezone/src/tzif.rs         — RFC 8536 parser
 libtimezone/src/convert.rs      — UTC↔civil + DST resolution
-libtimezone/src/source.rs       — ZoneSource over C:\System\Zoneinfo
+libtimezone/src/source.rs       — ZoneSource, catalog/version parsing, zone paths
 libtimezone/src/tests.rs        — host tests (fixtures)
 ```
 
-Zone data (image content, not code):
+Zone data (source package plus image baseline):
 
 ```text
-C:\System\Zoneinfo\Europe\Madrid
-C:\System\Zoneinfo\tzdata.version
+packages/tzdata/Zoneinfo/Europe/Madrid
+packages/tzdata/Zoneinfo/zones.txt
+packages/tzdata/Zoneinfo/tzdata.version
 ```
+
+The same tree is packed into `C:\NeoDOS\System\Zoneinfo` and shipped as the
+`org.neodos/tzdata` data package, which installs to
+`C:\ProgramData\tzdata\Zoneinfo` and overrides the image copy per file.
 
 ### 3.5 Changes to existing files
 
@@ -387,6 +396,9 @@ is a dependency on the Registry/FS durability work, not a defect of this design.
 | `Tzif::to_instant` | `Civil`, `Fold` | `LocalResult` | — |
 | `ZoneSource::by_name` | `&str` | `Tzif` | `TzError::NotFound` |
 | `ZoneSource::version` | — | `Option<&str>` | — |
+| `ZoneSource::zone_names` | — | `Vec<String>` (installed catalog or baseline) | — |
+| `ZoneSource::tzdata_version` | — | `Option<String>` (installed or baseline) | — |
+| `parse_zone_catalog` / `parse_tzdata_version` | `&[u8]` | validated catalog / version | — |
 
 ---
 
@@ -480,8 +492,9 @@ Sequential, independently testable steps:
    in `libneodos/src/syscall/time.rs` and re-exports.
 7. **libtimezone (new crate).** TZif parser + conversions + `ZoneSource`; host
    tests INV-4/INV-5; `libtimezone/Cargo.toml` (no_std target, std tests).
-8. **Zone data.** Add a curated `C:\System\Zoneinfo` set (at least
-   `Europe/Madrid`) + `tzdata.version` to the image list in NeoDev.
+8. **Zone data.** Add a curated `packages/tzdata/Zoneinfo` set (at least
+   `Europe/Madrid`), packed to `C:\NeoDOS\System\Zoneinfo` and shipped as
+   `org.neodos/tzdata`, with `zones.txt` and `tzdata.version`.
 9. **datetime.** Switch display to `libtimezone` + `i18n_format_date`/
    `i18n_format_time`; keep `/U` and `/S` semantics (`/S` still sets UTC).
 10. **i18n region data.** Ship `[region]` blocks in

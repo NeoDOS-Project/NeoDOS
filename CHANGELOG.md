@@ -2,6 +2,522 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## v0.59.0 — 2026-12-30
+
+Release con userland gráfico Ring 3: API de display/framebuffer, ratón,
+escritorio Win95 y NeoTop como ventana independiente. Sin cambios incompatibles
+de ABI (syscalls v8, NEM ABI sin cambios; `ObType` añade Display=24 y Mouse=25,
+`ObInfoClass` añade DisplayInfo=65 y MousePoll=66).
+
+### User-mode display API (#465)
+
+- **Ring-3 display/framebuffer:** added `\Device\Display` (`ObType::Display=24`)
+  with `DisplayInfo=65`, `DisplayMapBuffer=74`, `DisplayPresent=75` and
+  `DisplayFreeBuffer=76`; surfaces are XRGB8888 back buffers mapped into the
+  process mmap window and scaled nearest-neighbour into the GOP framebuffer.
+- Per-VT graphics ownership suppresses text console output/cursor/redraws
+  (shadow buffers stay coherent), re-presents on VT switch, and releases on
+  free or process exit; added `libneodos::display` (`Display`, `Surface`,
+  `blit_indexed8`), ABI manifest update and kernel regression tests.
+- **Mouse pointer:** added `\Device\Mouse` (`ObType::Mouse=25`,
+  `MousePoll=66`), direct IRQ12 PS/2 packet decoding into a lock-free per-VT
+  ring (with HST injection for NEM input drivers), `libneodos::mouse`, and a
+  software arrow cursor in the desktop demo with per-frame event coalescing,
+  pointer acceleration, shadowed sprite, damage-rectangle present and
+  click-to-select icons.
+- **Independent window app:** desktop double-click launches `neotop.nxe` as a
+  separate process with stdout on a pipe; the shared Win95 window protocol
+  streams RLE client frames, and the shared `ui-kit/window` library drives the
+  frame, caption buttons, dragging, minimize, maximize/restore and close. The
+  old hardcoded My Computer window was removed; minimized NeoTop restores from
+  its taskbar button.
+
+### Console and diagnostics
+
+- **Serial debug log:** `\Device\DebugLog` (`libneodos::debuglog`) forwards
+  diagnostics to COM1 only; NeoInit supervision heartbeats use it so the
+  interactive console/framebuffer stays clean (`neoinit 0.6.4`).
+
+### Security and bug hardening
+
+- **TLS:** reject all-zero X25519 shared secrets (`#1037`), fail closed on a
+  present-but-empty `keyUsage` extension (`#1040`), and seal KeyUpdate
+  responses with the current write keys before rotating (`#1039`).
+- **DNS/DHCP:** validate echoed DNS Questions, use CSPRNG transaction IDs and
+  reject cyclic compression pointers (`#1032`, `#1030`); `dhcpd` uses random
+  XIDs and validates `chaddr`/server/address state, with host tests (`#1029`,
+  `dhcpd 0.1.2`).
+- **Network/IPC:** validate IPv4/UDP destination, source and declared length
+  (`#1031`, `#963`), enforce the peer TCP window (`#961`), validate IRP slot
+  identity and APC delivery cleanup (`#989`), and isolate scheduler aging to
+  BSP ticks with 1/2/4-vCPU coverage (`#953`).
+- **Drivers:** fix virtio legacy vring layout/qsize (`#972`), e1000 TX
+  descriptor backpressure (`#962`), AHCI count/tag completion (`#980`), PS/2
+  mouse config byte (`#978`) and PCI ECAM bounds validation (`#1011`).
+- **Registry/Cm:** reject duplicate/invalid cells and cyclic traversals on hive
+  load/enumeration/delete (`#1018`), pass enum buffer lengths through RAX 54/55
+  (`#1015`), generation-checked flush (`#983`), stable hive ids with core-hive
+  unmount guards (`#982`) and validated `set_value` targets (`#976`).
+- **NEM/lifecycle:** allocate real handles for `ObCreate(Driver)` (`#1014`),
+  unload/reload Faulted drivers releasing all resources (`#1009`), route Ring-0
+  isolation page faults through a boot-installed hook with real driver
+  categories (`#1008`), direct 1-vCPU unload ACK draining (`#990`), plus HST
+  network/entry validation regression coverage (`#1007`, `#1010`).
+- **Exceptions/IPC:** preserve IF and cover `#GP` diagnostics with scheduler
+  locks held (`#998`), add NMI/#MC IST delivery, invalid-RSP and AP tests
+  (`#999`), test manipulated `iretq`/Ring-0 user-window `#GP` (`#1000`),
+  SEH cleanup/no-Ring-0-dispatch (`#984`), and IRP slot/APC cleanup (`#989`).
+- **Power/services:** parse extended ACPI GAS registers and validate table
+  headers/checksums (`#1012`, `#979`), serialize shutdown/services/APs with
+  final flush (`#1006`), bound service dependency cycles (`#1005`) and write
+  watchdog dumps to the created timestamped inode (`#1013`).
+- **Console/VT/keyboard:** per-VT cursor/ANSI/UTF-8/color state and stdout
+  routing (`#992`, `#993`, `#1026`, `#1027`), bounded CSI parameters/CUP
+  (`#1028`), MPSC VT input queue (`#994`), IF-safe Ctrl+Alt+V diagnostics
+  (`#995`), shadow scroll/clear parity (`#991`), extended E0 keys/history in
+  NeoShell/readline (`#391`) and Registry-persisted keyboard defaults (`#388`,
+  `neoshell 0.4.1`, `libconsole-nxl 0.1.1`).
+- **Scheduler:** verify BSP-only aging cadence across 1/2/4 vCPUs (`#953`).
+
+### Time zones & Internet time
+
+- **Kernel timezone ABI:** `ObInfoClass::TimeZoneInfo = 64` returns the full
+  timezone state (`SysTimeZoneInfo`, 84 bytes, including effective offset,
+  DST flag, transition hours and IANA key); `ObSetInfoClass::TimeZone = 73`
+  validates, persists and flushes `SysTimeZoneConfig`. Added
+  `DaylightStartHour`/`DaylightEndHour`/`TimeZoneKeyName` Registry values and
+  hour-aware DST conversion. Legacy `TimeZone=40`/`LocalDateTime=41` unchanged.
+- **Userland time zones:** new `libtimezone` crate (TZif v1–v4 parser,
+  past/future POSIX footer rules, UTC↔local and gap/fold resolution, host
+  tests); curated tzdata (`2026f`, 52 zones including `Europe/Madrid` and
+  `UTC`) packed at `C:\NeoDOS\System\Zoneinfo`; `libneodos` wrappers
+  (`ob_get_timezone_info`, `ob_set_timezone`, `ob_get_local_datetime`);
+  `datetime /TZ:<iana>`, `/TZ`, `/ZONES` and TZif-backed local display.
+- **Internet time:** `ntpd` tolerates the 1-second RTC quantization when an
+  exchange completes within one second, publishes `State="Synced"` and trusts
+  the clock for TLS; verified over VirtualBox NAT with `pool.ntp.org`.
+- **Packaged `datetime`:** `userbin/datetime/neopkg.toml` builds
+  `org.neodos/datetime` 0.3.0 (with locale resources); `neoshell` resolves
+  installed package binaries (`<PATH>/<cmd>/<cmd>.nxe`) before the image copy,
+  enabling side-by-side updates from the repository without regenerating the
+  image.
+- **NeoCfg clock panel:** new Date and time module (`ClockModule`,
+  `ModuleId::Clock`) showing IANA zone, UTC offset/DST, active tzdata version
+  and `ntpd` status (`State`, `Server`, `LastSync`, `LastError`); Enter runs
+  `ntpd /ONCE`. `libneocfg 0.6.0`, `neocfg 0.7.0`.
+- **Updatable tzdata:** `packages/tzdata` builds the signed `data` package
+  `org.neodos/tzdata` (`Zoneinfo/` tree, `zones.txt` catalog and
+  `tzdata.version`, tzdata 2026f -> package 2026.6.0). It installs to
+  `C:\ProgramData\tzdata\Zoneinfo`, which `datetime`/`neocfg` consult before
+  the image copy in `C:\NeoDOS\System\Zoneinfo`; `/ZONES` and `/TZ` reflect
+  the installed package and removing it falls back to the image. `datetime /TZ`
+  now prints the active tzdata version.
+
+### NeoGet roadmap (#910)
+
+- **Recommended app packages:** `neopkg.toml` manifests for `neocfg`,
+  `neotop`, `neocurl`, `nxlocale`, `certctl`, `powercfg`, `ipconfig`, `ping`,
+  `nslookup`, `nxverify` and `nxres`; signed `data/packages/<app>.nxp` builds
+  and repository index published (21 packages total including `datetime`,
+  `neoget`, `neoedit`, `tzdata`, `neoupdate`, `neocfg` and the NXL libraries).
+- **NeoCfg version in About (0.8.0):** the About screen now shows the running
+  NeoCfg version (`neocfg_version` in `AboutInfo`), making package updates
+  visible after restart.
+- **NeoDOS Update (`neoupdate` 0.1.1):** new Ring 3 CLI over `libneopkg`
+  (`userbin/neoupdate`, packaged as `org.neodos/neoupdate`) with `/CHECK`,
+  `/INSTALL`, `/ROLLBACK`, `/STATUS`, `/RECOVER`, `/HISTORY` and `/VERSION`.
+  `/CHECK`/`/INSTALL` sync repositories and delegate resolution and
+  transactions to the package engine; `/ROLLBACK` restores the previous
+  upgrade transaction from a retained recovery snapshot (files and package
+  records); NXL upgrades set the restart-required flag. Status fields are
+  persisted in the package store config for other tools.
+- **NeoCfg Updates panel (0.9.1):** `libneocfg 0.8.0` adds the read-only
+  Updates module showing update result, last check, available count, last
+  transaction/upgrade, installed packages, repositories, restart flag and
+  details; Enter launches `neoupdate /CHECK`. `libneopkg 0.3.0` adds
+  `check_upgrades`, `UpdateStatus` persistence and retained upgrade rollback.
+  `neoget 0.2.3` shares the retained-snapshot-safe recovery path. Runtime NLT
+  tables now allow 8 KiB per catalog (the expanded `neocfg` catalog is ~5 KiB),
+  fixing NeoCfg placeholder ids in packaged builds.
+- **Kernel A/B base updates (`neoupdate 0.2.0`):** `neoupdate /BASE` stages
+  the signed `org.neodos/base` (`kind = "base"`) kernel into the inactive
+  preallocated 16 MiB ESP slot (`kernelb.elf`/`kernel.elf`) and verifies
+  readback before switching `slot.cfg`; `/BASE /ROLLBACK` selects the other
+  slot. The UEFI bootloader consumes attempts (`TRIES=3..0`), validates the
+  slot marker/ELF and falls back automatically on invalid/missing kernels;
+  the kernel confirms successful boot (`TRIES=3`). FAT32 gains an in-place
+  overwrite path for preallocated slot/state files; kernel heaps grow to 12 MiB
+  for the ~5.5 MiB stripped kernel package. NeoDev strips DWARF from the image
+  `kernel.elf` (~49 MB -> 5.5 MB) and builds both slots plus `slot.cfg`.
+  Bootloader self-update and full ESP `neodos.fs` replacement remain explicit
+  out-of-scope items. Validation fixes: NXP payload verification hashes
+  incrementally instead of copying the whole package (avoiding a second 8 MiB
+  heap block), TCP receive windows grow to 64 KiB with incremental window
+  updates and 16 KiB HTTP reads (bulk downloads no longer stall), RX
+  poll+dispatch passes are serialized across CPUs with a 64-descriptor e1000
+  RX ring (no out-of-order multi-segment downloads), FAT32 reads seek directly
+  to the requested range and writes batch 4 KiB sectors,
+  `init_heap_demand_paging` splits every 2 MiB page of the heap window, RAM
+  coverage checks span adjacent firmware descriptors, the bootstrap stack sits
+  below the firmware-reserved top of RAM, the ACPI absence test uses an
+  explicit tableless RSDP, and `/BASE` preflights the candidate kernel boot
+  ABI/ELF before staging.
+- **Runtime bootloader metadata (`neoupdate 0.3.0`):** the kernel records the validated BootInfo
+  release/ABI in `\Registry\Machine\Software\NeoDOS\Boot`; `neoupdate
+  /STATUS` and `/VERSION` display the running bootloader version/ABI and
+  `/BASE` validates the candidate kernel marker against that runtime ABI
+  instead of assuming the compile-time constants.
+- **NeoCfg protected package:** `org.neodos/neocfg` is marked `core = true`
+  (release counter kept monotonic), so `neoget /REMOVE org.neodos/neocfg` is
+  rejected with `read-only resource` unless `/FORCE` is passed.
+- **NXL versioning and dependencies:** `packages/nxl-{fs,console,i18n,net,math}`
+  ship `kind = "lib"` packages versioned by ABI major (`8.0.0`, `3.0.0`,
+  `1.0.0`, `1.0.0`, `4.0.0`) and installed under `C:\NeoDOS\Libraries`.
+  Application manifests declare `deps = ["org.neodos/nxl-...:^..."]`; NeoDev
+  resolves `artifact`/`file` and `deps` from `neopkg.toml`, so NeoGet installs
+  the matching NXL set with `neocfg` and the other packaged apps.
+
+- **Package format:** NXP1 v1.1 footer, SHA-256 per file/payload, Ed25519
+  signature block, formal manifest tags (`KIND`, `CORE`, `BOOT`, `NOKR`,
+  `MINO`, `REL`, `DEP/DEPO/CONF/REPL/PROV`, hashes) and strict path/limit
+  validation; legacy v1.0 packages remain readable.
+- **Indexes & bundles:** signed NXI1 repository indexes (stored chunked in the
+  Registry) and NXB1 deployment bundles (`.nxb`, NeoDOS-specific).
+- **Engine:** dependency/conflict resolver (semver, provides, replaces,
+  optional), install/remove/upgrade/repair/verify, Registry package database in
+  `\Registry\Machine\Software\NeoDOS\Security\Packages`, offline cache,
+  userland transactions with same-directory staging, backup/recovery, history
+  and doctor. Pure Ring 3 — no kernel changes.
+- **NeoGet CLI:** NT-style switches; repository, trust-key, policy, history and
+  doctor commands; language catalogs shipped as package resources.
+- **Tooling:** `libneopkg` host tests, `nxpbuild` signing/index/bundle support,
+  NeoDev reproducible signed package/index generation, NeoTools `nxpkg`
+  delegates to `libneopkg`, guest `NXPTEST` probe, and `neocurl` only requires a
+  trusted clock for HTTPS/TLS (plain HTTP works without it).
+- **Network/DHCP fix (needed for the VBox update test):** connected UDP
+  sockets bound to the broadcast address now accept the server's unicast reply
+  source (DHCP OFFER/ACK from VirtualBox NAT or LAN).
+- **Per-process heap for self-updates:** raised `PROCESS_HEAP_SIZE` from
+  2 MB to 8 MB (16 slots, `0x10000000..0x18000000`) so `neoget` can read,
+  stage and verify ~1 MB packages such as its own side-by-side self-update.
+- **Large-package memory reuse:** `neoget` allocator now recycles power-of-two
+  blocks up to 8 MB (was 32 KB), avoiding repeated `sbrk` growth while
+  reading/staging ~1 MB packages; `neoget 0.2.1` also builds with
+  `opt-level = "z"` so its `.nxe` stays comfortably inside the 1 MiB slot.
+- **Package directory ACL fix:** directories created by `mkdir`/package
+  installs under image-owned parents now grant Everyone read+execute (matching
+  the default VFS descriptor), so data installed by an administrator (such as
+  `C:\ProgramData\tzdata\Zoneinfo`) is traversable/readable by regular users.
+- **Clock/HTTPS fix:** `ntpd` tolerates one second of RTC quantization when the
+  exchange fits in the same RTC second, so `State="Synced"` is published and
+  TLS/package downloads can trust the wall clock.
+- **i18n/UTF-8 binary headroom:** reduced the per-table/scratch buffers in
+  `libneodos` i18n so large userland binaries (`neoget`) fit the 1 MiB process
+  slot; fixed HTTP 2xx status classification in the package downloader.
+
+## v0.58.0 — 2026-12-29
+
+Release de estabilidad: consolidación de correcciones de scheduler, memoria,
+IPC, red/TCP, aislamiento NEM, sesiones y userland. Sin cambios incompatibles
+de ABI (syscalls v8, NEM ABI sin cambios).
+
+### Final correctness campaign
+
+- **TCP/socket hardening**: full 4-tuple demux, listener backlog dedup/reaping,
+  validated RST handling (atomic validation+close), CSPRNG ISN/ephemeral ports
+  with fail-closed TCP entropy (UDP bind fallback), bounded zero-window probes,
+  FinWait payload acceptance, simultaneous-close `TIME_WAIT` linger and orphan
+  ACK retries, and EOF/`EAGAIN`/`EIO` distinction for `SocketRecv`.
+- **NEM/NIC lifecycle**: isolated driver W^X/TLB lifecycle hardening, callback
+  preemption pinning, per-CPU driver context, callback-safe NIC metadata and
+  unregister barriers, plus exclusive unload claim and quarantined-slot error
+  reporting.
+- **Scheduler/objects**: wakeup/abort delivery for deferred and overflow paths,
+  generation-safe session revocation, exact Ob wait targets, pipe handle
+  transactions and CPU-local wake fixes.
+- **Memory/boot**: clean-segment merge-before-capacity, high-RAM identity map
+  and bitmap placement bounds, direct-map limits and NEM isolation window
+  reservation.
+- **Tests/docs**: kernel regression coverage for slot reuse, simultaneous
+  close, half-close data delivery, FIFO/TCP orphan lifecycles, SEH fail-closed
+  contract and readiness-e2e cleanup; documentation synchronized.
+
+### Stabilization / security
+
+- **Process initialization contract.** Processes start `Initializing` with
+  private Ob objects only, are excluded from `\Process\<pid>` until final
+  token/argv/stdio/security-descriptor installation, and cannot be activated
+  through `ProcessActivate`/`ObWait` beforehand. Process operations enforce
+  handle access rights and current-DACL revalidation; creation/finalization
+  failures roll back every resource.
+- **Exactly-once Ob teardown and completion.** Scheduler-owned process/thread
+  references are released once at the quiescent completion point; repeated
+  kills, failed recycle retries, zombie reaping loops and premature completion
+  on `thread_count == 0` are fixed; retries preserve namespace/handles until
+  teardown succeeds.
+- **IRQ-safe KWait deadlines and atomic semaphores.** Deadline registry is a
+  fixed-size IRQ-safe table; timer sweeps use non-blocking `try_lock` with no
+  allocation/reinsertion; thread termination cancels deadlines. Semaphore
+  release/wait transfer permits atomically under the scheduler lock; sockets
+  recheck readiness after blocking to close check-before-block races.
+- **Residual #UD root cause.** Custom timer/syscall/user-return/AP/probe asm
+  entries now execute `cld`; compiler-builtins `memmove`/`memset` (`std`/`rep
+  stos`) could no longer corrupt the timer stack when interrupted with DF=1
+  (observed as Ring-0 `#UD rip=0x44b`).
+- **Panic/diagnostics hardening.** Lazy scheduler singleton uses `spin::Once`
+  and panic-safe snapshots; early exceptions avoid GS/scheduler lazy init;
+  stack walks validate known stack bounds; crash header/table reads are
+  validated; UART has a global emergency polling budget; panic classification
+  no longer guesses from stale RIP ranges.
+- **Framebuffer PAT / boot ELF validation.** 4 KiB PTE bit 7 is treated as PAT
+  (not huge), PAT is preserved across splits/updates, low framebuffer mappings
+  enforce writable; kernel ELF validation rejects non-executable/BSS entries,
+  overlapping/non-identity/W+X segments, and out-of-range load windows.
+- **Supervision hardening.** `libneodos::ob_terminate_and_reap` distinguishes
+  termination/wait/timeout; NeoInit/NeoShell/NeoLogon no longer respawn or log
+  off before confirmed stop, query session process count before logoff, and
+  report cleanup failures. NeoDev test validation now requires explicit
+  command/shell completion markers and all required guest probes; prompt or
+  shell startup no longer fabricates PASS, and DHCP failures return nonzero.
+
+### Stabilization follow-up (audit P0/P1)
+
+- **Huge-page PAT and paging hardening.** 2 MiB/1 GiB huge-leaf physical base
+  extraction masks PAT bit 12 (`entry_addr_2m`/`entry_addr_1g`); splits,
+  firmware RAM reservation and panic walks use the correct masks and reject
+  reserved bits. `create_address_space` rejects huge PDPT leaves, high
+  framebuffer verification requires WRITABLE, `protect_kernel_image` fails
+  closed if a split fails, and `set_pd_user_accessible` serializes, rejects
+  huge PDEs and performs remote TLB shootdown.
+- **Panic memory validation.** Firmware-reported RAM ranges are captured
+  lock-free and required before identity/diagnostic reads or page-table frame
+  dereferences, rejecting MMIO holes and kernel heap as stack memory. Panic
+  stack bounds use Kthread/IST/idle-stack ranges and fail closed otherwise;
+  UART emergency budget decrements atomically.
+- **TLB shootdown and SMP entry safety.** `tlb_shootdown` and
+  `call_function_async_wait` no longer force `sti`; shootdown waiters service
+  inbound shootdown slots inline, avoiding the SCHEDULER/USER_MEMORY_LOCK
+  IRQ inversion behind the residual SMP8 stall. Fixed SysV stack alignment in
+  timer/syscall/probe/user-entry stubs, added missing `cld` tails, per-CPU
+  probe cleanup and made `SERVICE_MANAGER` an IRQ-safe `IfMutex`.
+- **KWait capacity and explicit failure.** Deadline table capacity is tied to
+  `MAX_KTHREADS` (`1024`) plus legacy headroom; registration returns success
+  and a full table refuses to block finite waits, propagating `ENOMEM` from
+  `ObWait`/semaphore/sleep/poll/keyboard instead of parking without timeout.
+  Process waits reserve deadlines before activating a child, legacy entries
+  cannot wake generation-checked waiters, and IRP/APC wake paths clear stale
+  deadlines with IRQ-safe locking.
+- **Socket waitup races.** `socket_wait_reason` handles terminal/missing TCP
+  states and handshake transitions; post-block self-wake handles reason changes
+  (`SocketConnect -> SocketRead`), close/free (`Err`) and write waits in both
+  `ObWait` and `poll`; UDP delivery wakes readers, `socket_free` wakes every
+  freed socket/child, `socket_connect` propagates failure and closes wake
+  outside `SOCKET_MANAGER`.
+- **Transactional process/thread publication and query security.** Creator
+  handle/reference is reserved inside process finalization before namespace
+  publication with full rollback; thread creation creates one authoritative
+  Thread Ob with owner/DACL immediately before handle+Ready publication,
+  validates entry and distinct per-thread stack slices, and rolls back on
+  failure. Process/Thread queries require READ + live DACL and never report
+  reclaimed/terminated objects as Ready; ThreadPriority re-buckets Ready threads
+  and missing targets return errors.
+- **Namespace, image and session security.** User `ObCreate` rejects protected
+  namespace prefixes; process image loading enforces ancestor EXECUTE and
+  target READ|EXECUTE against VFS DACLs and fails closed when a non-root parent
+  disappears. Session logoff/lock accepts the session owner and destroyed
+  session ids remain fail-closed. Shell/NeoInit/NeoLogon retain unconfirmed
+  child handles with bounded/backoff cleanup (session logoff/drain cannot be
+  skipped), and `ob_terminate_and_reap` rejects timeout 0.
+
+### Final residual safety pass (P0/P1/P2)
+
+- **User stack ownership.** Per-process `UserStackTable` owns legacy and
+  arena stack regions with guards and generations, reserves before creation,
+  rolls back failed mappings, sanitizes/releases only after quiescent reaping,
+  and validates only active stacks in user-pointer checks.
+- **Page-table reclamation and install races.** `install_root` is serialized
+  with teardown; kernel/user map paths validate and roll back without
+  clobbering concurrent edits, retry rollback shootdowns, quarantine table
+  frames after unconfirmed shootdowns, and leaf mmap/heap frees clear PTEs under
+  `PAGE_TABLE_LOCK`. Added a lock-free page-table frame ownership registry for
+  panic validation.
+- **Session lifetime generations and timers.** Bound tokens carry monotonic
+  session generations validated across all authorization and process-spawn
+  paths; one-shot/periodic timers expose a consumable pending signal, unique
+  public ids, atomic consume-or-block waits, and IRQ-safe contention-retry
+  ticks. Kernel heap is reserved in the buddy allocator and live kernel stacks
+  are registered for panic reads; allocator stack creation no longer builds a
+  16 KiB temporary on a 16 KiB kernel stack.
+- **Scheduler indexes and introspection.** PIDs/TIDs are seeded and kept
+  authoritative across immediate kill, recycle, stale-slot replacement and id
+  reuse; `IdIndex` handles tombstone reuse and compaction, and tables are
+  bounded.
+- **Validation/readiness markers and NeoDev.** Required probe/suite markers are
+  emitted line-atomically; NeoDev strict campaigns emit one final verdict,
+  retain failed-attempt diagnostics, fail closed on cleanup/DHCP/exit errors,
+  and the readiness harness reports structured observation outcomes with
+  liveness heartbeats and respawn detection. Bumped userland binaries changed
+  by these fixes.
+
+### Boot
+
+- **Boot ABI v2 con cabecera validada y marcador ELF (#1139).** Nuevo crate
+  `no_std` compartido `libboot-abi` como única fuente de verdad de `BootInfo`
+  (120 bytes), `FramebufferInfo` (48 bytes), constantes y validación, con
+  aserciones compile-time y tests host. `BootInfo` empieza por `BootHeader`
+  (magic, `BOOT_ABI_VERSION = 2`, `struct_size`, release informativo); el kernel
+  valida la cabecera desde el puntero crudo antes de leer el resto y rechaza
+  layouts incompatibles con LEDs/serial; el bootloader valida el marcador
+  `.neodos.boot` del kernel antes del salto. `abi/kernel-abi.json` incluye
+  `abi.boot`.
+- **GOP robusto y fallback de handles (#1140).** `extract_fb_from_gop` valida
+  formato (`Rgb`/`Bgr`), dimensiones, `stride`, overflow, base y capacidad antes
+  de llamar a `frame_buffer()` (nunca en `BltOnly`); `find_handles` se ejecuta
+  aunque falle `get_handle_for_protocol`, manteniendo `GetProtocol`.
+- **`boot.cfg` acotado y splash con asignación fallible (#1145).** `boot.cfg`
+  opcional con límite de 4096 bytes, rechazo seguro de no regulares, lectura
+  acotada/asignación fallible y parser host-testeado en `libboot-abi` con
+  fallback a defaults; el buffer del logo usa `try_reserve_exact`.
+- **Validación estricta de BootInfo/GOP/ELF.** `libboot-abi` rechaza punteros
+  `BootInfo` nulos/desalineados y cabeceras truncadas con errores propios, lee
+  el discriminante GOP crudo sin `ModeInfo::pixel_format()` (sin panic),
+  comprueba geometría/overflow/buffer del framebuffer y valida ELF64 x86-64
+  (cabecera, PHDR, `PT_LOAD`, entry); bootloader y kernel validan copias, BSS,
+  mapa de memoria y framebuffer antes de usarlos.
+
+### Kernel
+
+- **KWait generations and ThreadJoin quiescence.** Each wait gets a unique
+  monotonic `wait_generation`; deadlines carry `(magic, tid, generation,
+  deadline)` so a stale timeout cannot wake a later wait that reuses the same
+  magic/tid. IRQ sweeps use `try_lock` and re-register on contention. ThreadJoin
+  and ChildExit complete only after the reaper confirms `execution_stopped`;
+  scheduler-owned completion objects are released with `ob_close_object`.
+- **Framebuffer mapping hardening.** UC- normalization preserves PCD/PWT/PAT
+  and A/D bits, split-leaf attributes are verified on the leaf, conflicting
+  aliases are rejected, failed rollback shootdowns quarantine the range, and
+  identity-range checks walk the active page tables.
+- **Panic path safety.** Panic diagnostics never lazily initialize the
+  scheduler, validate RSP/RBP/CR3/KPRCB/Kthread addresses through the active
+  mappings, skip crash-dump writes until the crash area is ready, and bound all
+  UART status polling.
+- **Splash hand-off races.** Display transitions use CAS so `Emergency` is
+  terminal, normal renderers revalidate readiness after taking the renderer
+  lock, and NeoInit uses checked BootSplash query/dismiss with accurate
+  early-exit, timeout, access-denied, unsupported and query-failure outcomes.
+  `tools/readiness-e2e` boots real images with custom `DefaultShell` overrides
+  for hand-off, early exit, never-dismissing fallback, spawn failure, no-GOP
+  and verbose boot.
+- **Pipeline concurrency and pipe semantics**: new additive
+  `ObSetInfoClass::ProcessActivate = 72` publishes a suspended child's initial
+  thread `Ready`, letting NeoShell activate all pipeline stages after setup so
+  >4 KiB payloads cannot deadlock against still-suspended readers. `sys_write`
+  now distinguishes a full pipe (`PipeWriteError::Full` -> `WaitReason::PipeWrite`
+  backpressure + `EAGAIN`) from a closed reader (`EPIPE`), wakes writers when a
+  reader frees space or closes, validates read buffers before consuming data,
+  fixes exact 4096-byte capacity, binds pipe slots to their owning object to
+  avoid late-destroy slot resets, and rolls back failed `ob_create(Pipe)`
+  output copies. `ObCreate(Process)` validates/copies argv before creation
+  (`EFAULT` on failure), validates inherited streams (`EBADF`), and tears down
+  suspended children/references on setup failure. `ObPipeInfo` reports real
+  refcounts.
+- **SMP1 network-lock preemption deadlock.** `ARP_CACHE` and the loopback
+  queue are now `PreemptMutex`es: `arp_tick`/netpump run preemptible with IF=1
+  while ARP/IPv4 RX inside `sys_yield` runs with IF=0 (`int 0x80`); a plain
+  spinlock allowed the holder to be descheduled and the single vCPU to spin
+  forever. The network-lock preemption test covers the ARP cache too.
+- **SMP1 kernel-worker starvation (netpump/asyncio/writeback).** The syscall
+  return path no longer defers a genuine Ring-0 kernel thread behind a Ready
+  Ring-3 fallback: on one vCPU, continuously yielding userland services kept
+  selecting Ring-3, starving `netpump` (`tcp_tick` payload flush/retransmit
+  timers), the async VFS worker and writeback. `tcptest`, `netcli`, `netsrv`
+  and `ASYNCTEST` now pass on SMP1. The explicit #355 idle hand-off remains
+  required for idle, and user threads interrupted in Ring 0 are still rejected.
+  `PreemptMutex` and `IrqMutex` guards now release the inner spin lock before
+  re-enabling preemption/interrupts; the old drop order could let a timer switch
+  out a kernel worker in the unlock window and leave a network/KWait lock locked.
+- **Framebuffer mapping lifecycle (#1141).** `configure_framebuffer` valida y
+  planifica rangos bajos y >4 GiB antes de escribir tablas, rechaza ventanas de
+  proceso/overflow, aplica UC- supervisor-only, propaga PDE/PDPT a raíces de
+  proceso, libera `PAGE_TABLE_LOCK` antes del TLB shootdown y hace rollback si
+  falla; el renderer queda bloqueado hasta `commit_mapping()`.
+- **Splash state machine (#1142).** Estados atómicos
+  `Inactive/Active/Dismissing/ConsoleReady/Emergency`, dismiss idempotente con
+  un único ganador bajo lock de consola IRQ-safe, reset sincronizado de
+  ANSI/cursor/ROW/COL/VT shadows, hotkeys de VT/diagnóstico diferidos a la work
+  queue, y shadows coherentes en scroll/erase.
+- **Autorización Ob de VtInfo (#1143).** SID `Interactive` (`S-1-5-4`) en tokens
+  con sesión !=0, DACL explícito de `\Global\Info\VtInfo`,
+  `DismissBootSplash`/`SetProcessVt` con `entry.access & ACCESS_WRITE` y
+  revalidación `ob_check_access` con el token llamante.
+- **Pánico/emergencia lock-free (#1144).** Owner único con guard de reentrada,
+  estado `Emergency`, serial esencial raw primero, crash/forensic dump sin
+  `SERIAL1`/alloc/`format!`, lecturas seguras de RSP/RBP/PML4 y gráficos
+  best-effort solo con `try_lock` sobre FB comprometido.
+
+- **`sys_ob_wait` timeout and wake correctness (#1138)**: deadlines are now
+  tracked per waiter (`magic + tid`) so concurrent waits on the same
+  Process/Thread/Socket cannot overwrite or cancel each other's timeout; real
+  readiness wakes (ChildExit, ThreadJoin, sockets, pipes, events) clear
+  `timed_out` and cancel the waiter's deadline, and re-waiting with `timeout=0`
+  drops any stale deadline. `ThreadJoin` returns immediately for an already
+  terminated/absent thread, Process waits keep the atomic check-and-block
+  hand-off, and invalid/closed handles return `EBADF`.
+- **Boot splash state query (#1146)**: additive `ObInfoClass::BootSplash = 63`
+  on `\Global\Info\VtInfo` returns one byte (`1` active / `0` dismissed) to
+  READ handles, allowing userland readiness supervision without kernel coupling
+  to executable names. ABI manifest and docs updated.
+- **Pipeline/process teardown hardening (#1138)**: pipe teardown from process
+  exit now defers the reader wake to the scheduler already holding the lock
+  (avoiding a re-entrant scheduler deadlock), drops every handle's Ob reference
+  (including pipes) so namespace entries are released for repeated pipelines,
+  `HandleTable::alloc_two_handles` grows a fresh post-stdio table correctly for
+  the first pipe pair, `ObCreate(Process)` `0xFF` stream entries inherit the
+  parent's current stdin/stdout/stderr (including redirected capture pipes),
+  and the spawn-time argv copy retries under SMP contention instead of silently
+  starting the child with empty args.
+
+### Userland
+
+- **NeoShell pipeline activation/cleanup and unique pipes**: pipeline stages
+  are created with collision-free `\Pipe\p<pid>_<seq>_<idx>` names, all
+  activated via `ProcessActivate` before waiting, and partially spawned
+  pipelines terminate/reap created children and close pipe ends on any setup
+  failure. `libneodos` loops writes over partial/backpressure and retries
+  `EAGAIN` reads, exposes `ob_activate_process`, and adds `ProcessActivate`
+  to `ObSetInfoClass`. `cmdtest` (`WAITTEST`) now measures its own wait
+  durations with timeout bounds, handles splash active/inactive/unknown
+  honestly, and covers binary payloads <4 KiB/>4 KiB/64 KiB/1 MiB through
+  3-stage pipelines, slow consumers, early consumer exit (`EPIPE`), failed
+  child creation cleanup, and concurrent pipelines.
+- **Syscall register hardening (#1138)**: `libneodos` and `libneodos-nxl`
+  wrappers explicitly write/zero all syscall argument registers (unused
+  `RBX/RCX/RDX/R8/R9` and staging registers) before `int 0x80`; `sys_ob_wait`
+  and `nxl_sys_ob_wait` pass `timeout_ms = 0` explicitly. This fixes the
+  accidental 1 ms timeout caused by `R8 = 1` in `ob_syscall_3!`.
+- **NeoInit supervision (#1138/#1146)**: boot-test probes are waited to actual
+  completion with errors propagated and accurate completion messages. The shell
+  spawn loop implements explicit UI readiness: bounded 100 ms splash polling
+  via `BootSplash`, one-shot dismissal on early exit, bounded 8 s fallback
+  dismissal without killing the shell, and bounded exponential backoff on spawn
+  failures/short-lived exits.
+- **NeoShell (#1138)**: external commands are sequenced by their real wait;
+  `cd` mirrors the canonical path only after successful wait completion;
+  pipelines use the parsed pipe count (not the full 16-slot array), create
+  proper `\Pipe\pN` objects, close all parent pipe ends before waiting, wait
+  for all spawned children, close child handles, and report wait failures.
+- **NeoLogon (#1138)**: login session stays alive until the child exits, then
+  logs off/closes cleanly and propagates wait/session errors.
+- **Wait callers audit (#1138)**: `corehelp`, `neodisk`, `tcptest`, `netcli`,
+  `netsrv`, `netapplier` and `libnet`/`libnet-deadline` now use bounded waits
+  and propagate/report non-timeout wait failures instead of ignoring them;
+  `tcptest` no longer blocks indefinitely; the async VFS probe uses a bounded
+  sleep instead of a tight yield loop so it completes in single-vCPU runs.
+- Regression coverage: kernel wait-handler/deadline/BootSplash tests, KWait
+  per-waiter deadline tests, and a `cmdtest WAITTEST` boot probe covering
+  >1 ms indefinite waits, finite ETIMEDOUT, BootSplash query, shell sequencing,
+  `cd` commit/failure, pipeline wait/EOF cleanup and login session lifetime.
+
 ## v0.57.0 — 2026-12-27
 
 ### NeoDOS v0.57.0 — Kernel Foundation

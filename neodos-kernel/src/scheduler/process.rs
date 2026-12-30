@@ -19,6 +19,7 @@ impl Eprocess {
             mmap_next: 0,
             thread_count: 0,
             exit_code: 0,
+            state: crate::scheduler::types::ProcessState::Running,
             kill_pending: false,
             obj_id: None,
             ob_id: None,
@@ -26,6 +27,7 @@ impl Eprocess {
             token: crate::security::DEFAULT_SYSTEM_TOKEN.clone(),
             vt_num: 0,
             args: [0u8; 256],
+            user_stacks: crate::scheduler::user_stack::UserStackTable::for_process(None),
         }
     }
 
@@ -44,6 +46,7 @@ impl Eprocess {
             mmap_next: 0,
             thread_count: 0,
             exit_code: 0,
+            state: crate::scheduler::types::ProcessState::Running,
             kill_pending: false,
             obj_id: None,
             ob_id: None,
@@ -51,6 +54,7 @@ impl Eprocess {
             token: crate::security::DEFAULT_SYSTEM_TOKEN.clone(),
             vt_num: 0,
             args: [0u8; 256],
+            user_stacks: crate::scheduler::user_stack::UserStackTable::for_process(None),
         }
     }
 
@@ -69,6 +73,7 @@ impl Eprocess {
             mmap_next: crate::arch::x64::paging::MMAP_BASE,
             thread_count: 1,
             exit_code: 0,
+            state: crate::scheduler::types::ProcessState::Initializing,
             kill_pending: false,
             obj_id: None,
             ob_id: None,
@@ -76,6 +81,7 @@ impl Eprocess {
             token: crate::security::DEFAULT_SYSTEM_TOKEN.clone(),
             vt_num: 0,
             args: [0u8; 256],
+            user_stacks: crate::scheduler::user_stack::UserStackTable::for_process(Some(slot_idx)),
         }
     }
 

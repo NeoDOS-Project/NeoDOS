@@ -15,6 +15,11 @@ system trust bundle (or `certctl`/`--ca` for tests).
   an `extKeyUsage` that excludes `serverAuth` is rejected.
 - **Leaf**: `CA:FALSE` (a leaf with `CA:TRUE` is rejected),
   `digitalSignature`, `serverAuth` and a SAN matching the requested host.
+  A present-but-empty `keyUsage` grants no bits (fail-closed); only an absent
+  extension keeps the permissive defaults.
+- **X25519 / KeyUpdate**: all-zero X25519 shared secrets are rejected
+  (RFC 8446 §7.4.2), and KeyUpdate responses are sealed with the current write
+  keys before rotating the send secret (RFC 8446 §4.6.3).
 - **`pathLenConstraint`** is parsed as a real unsigned integer and enforced on
   every intermediate (0, 300, >255 supported).
 - **Validity** of the whole chain against the trusted clock.

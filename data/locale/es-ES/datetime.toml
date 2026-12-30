@@ -19,6 +19,16 @@ language = "es-ES"
 "err.set.fail" = 1014
 "usage.line8" = 1015
 "utc.suffix" = 1016
+"usage.line9" = 1017
+"usage.line10" = 1018
+"tz.label" = 1019
+"tz.offset" = 1020
+"tz.dst" = 1021
+"tz.set.ok" = 1022
+"tz.set.fail" = 1023
+"tz.not.found" = 1024
+"tz.zones.header" = 1025
+"tz.data" = 1026
 
 [strings]
 "usage" = "DATETIME [/D] [/T] [/U] [/S <fecha> <hora>]"
@@ -37,6 +47,16 @@ language = "es-ES"
 "err.set.fail" = "No se pudo ajustar la fecha/hora"
 "usage.line8" = "  (sin flags = muestra fecha y hora local)"
 "utc.suffix" = " (UTC)"
+"usage.line9" = "  /TZ:<zona>  Fija la zona horaria IANA (admin), ej. Europe/Madrid"
+"usage.line10" = "  /TZ         Muestra la zona horaria; /ZONES lista las disponibles"
+"tz.label" = "Zona horaria: "
+"tz.offset" = "Desfase UTC: "
+"tz.dst" = " (horario de verano)"
+"tz.set.ok" = "Zona horaria fijada: "
+"tz.set.fail" = "No se pudo fijar la zona horaria"
+"tz.not.found" = "Zona horaria desconocida o zoneinfo ausente: "
+"tz.zones.header" = "Zonas horarias disponibles:"
+"tz.data" = "tzdata: "
 
 [region]
 decimal_separator = ","

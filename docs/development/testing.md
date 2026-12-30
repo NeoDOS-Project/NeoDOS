@@ -156,6 +156,30 @@ The test name appears in the serial log and `neodev test` output, making it easy
 - Asm placement (HAL assembly confined to `src/hal/raw/`) is enforced by
   tooling/grep, not by a kernel test.
 
+### Display resolution and no-GOP matrices
+
+`neodev run --resolution <WxH|none|default>` and
+`neodev test --resolution <WxH|none|default>` select the guest UEFI GOP mode
+(QEMU VGA EDID / VirtualBox `VBoxInternal2/EfiGraphicsResolution`) or disable the
+graphics device to exercise the serial fallback. `[vm] resolution` in
+`neodev.toml` sets the same default. The boot-splash suite is validated at
+1280×800, 1024×768, 1920×1080, 800×600 and 640×480, plus `none` (no GOP) and
+verbose `boot.cfg`.
+
+The dedicated NeoInit readiness E2E harness (#1146) boots the real image with
+temporary `DefaultShell` overrides and checks the serial output for normal
+hand-off, early exit, never-dismissing fallback, spawn failure, no-GOP and
+verbose boot:
+
+```text
+cargo run --release --manifest-path tools/readiness-e2e/Cargo.toml -- \
+    --config /tmp/opencode/neodev_qemu_smp2.toml
+```
+
+It builds the base artifacts once, regenerates the SYSTEM hive, fresh NEM
+drivers and disk image per scenario, keeps logs under `target/readiness-e2e/`
+and restores the production image afterwards.
+
 ## Release validation matrix
 
 For releases, run the full build/image, the complete kernel suite plus Command

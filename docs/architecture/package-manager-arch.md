@@ -1,11 +1,41 @@
 # NeoDOS Package Manager — Architecture
 
 > **Document:** `docs/architecture/package-manager-arch.md`
-> **Status:** Draft v1 — design complete, pending implementation
+> **Status:** v1 design implemented in userland (see “Implementation status”)
 > **Binary:** `neoget` — `userbin/neoget/`
 > **Library:** `libneopkg` — `libneopkg/` (new internal crate)
 > **Kernel ABI:** No new syscalls — uses Ob (RAX 40-48) + Cm (RAX 50-59)
 > **Tracking:** GitHub Issues (see `roadmap/improvements.md`)
+
+---
+
+## Implementation status (v0.58, userland-only)
+
+The package manager is implemented as an APT-style Ring 3 tool over existing Ob,
+Cm and VFS syscalls — **no kernel changes**:
+
+- **Container:** NXP1 v1.1 with footer, SHA-256 per file + payload, Ed25519
+  signature block, formal `KIND`/`CORE`/`BOOT`/`MINO`/`REL`/dependency tags,
+  strict paths and size limits. Legacy v1.0 pilot packages still parse.
+  Details: `docs/userland/nxp-format.md`.
+- **Repository indexes and bundles:** signed `.nxi` (NXI1) indexes and `.nxb`
+  (NXB1) deployment bundles implemented in `libneopkg`; synchronized indexes
+  are stored chunked in the Registry, not as loose files.
+- **Database:** Registry subtree `\Registry\Machine\Software\NeoDOS\Security\Packages`
+  (inside the existing admin-write `NeoDOS\Security` ACL). Schema keeps packages,
+  files, dependencies, conflicts, provides, repositories, keyring/revocation,
+  policy and history.
+- **Transactions:** userland staging in the destination directory with
+  same-directory `VfsRename` replacement and `FlushFile` sync; file backups and a
+  manifest under `C:\System\Recovery\` support rollback and crash recovery.
+- **CLI:** NT-style switches in `userbin/neoget` (`/INSTALL`, `/REMOVE`,
+  `/UPGRADE`, `/UPDATE`, `/SEARCH`, `/LIST`, `/INFO`, `/VERIFY`, `/FILES`,
+  `/DEPENDS`, `/REPO`, `/CACHE`, `/HISTORY`, `/TRUST`, `/POLICY`, `/DOCTOR`,
+  `/RECOVER`, `/?`). See `docs/userland/packages.md`.
+- **Deferred:** `ObType::Package/Repository/Transaction` and the `\Package`,
+  `\Repository`, `\Transaction` namespaces are not added (they would require
+  kernel Ob changes; the design keeps package logic in Ring 3). `trust.bundle`
+  application to the runtime-immutable `roots.der` awaits #914.
 
 ---
 

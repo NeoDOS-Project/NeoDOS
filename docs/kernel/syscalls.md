@@ -165,10 +165,13 @@ busy-wait. libneodos exposes it as `sys_sleep_ex()` (yield) and
 
 #### 4 — `sys_set_exception_handler`
 
-Sets SEH handler for current thread. `handler_fn=0` clears chain.
+Sets SEH handler for current thread. User-mode SEH callbacks are **not
+supported** in the current ABI: `handler_fn=0` clears the TEB chain, while
+non-zero handlers are rejected with `EINVAL` (#984). The kernel never invokes a
+user pointer from Ring 0 and user exceptions terminate the faulting process.
 
 - **Args**: `RBX`=handler_fn.
-- **Returns**: 0 success, -1 TEB not ready.
+- **Returns**: 0 on clear, `EINVAL` for a non-zero handler, -1 if TEB not ready.
 
 ### Memory (RAX 10-12)
 
@@ -210,9 +213,14 @@ Writes a buffer to a file descriptor (stdout, stderr, pipe writer, Filesystem ha
 - **Args**: `RBX`=fd, `RCX`=buf, `RDX`=len.
 - **Returns**: Bytes written, or error code.
 - **Contract**: at most 4096 bytes per call (4 KiB kernel bounce buffer).
-  A larger `len` is a **partial write** of 4096 bytes; `libneodos`
-  (`File::write`, `Stdout`/`Stderr`) loops until the buffer is consumed.
-  `len == 0` is valid with `buf == 0`.
+  A larger `len` is a **partial write** of 4096 bytes; `libneodos::syscall::sys_write`
+  loops short/partial writes and `EAGAIN` retries until the buffer is
+  consumed (`File::write`, `Stdout`/`Stderr` likewise). `len == 0` is valid
+  with `buf == 0`.
+- **Pipe backpressure vs disconnect**: a full pipe parks the writer on
+  `WaitReason::PipeWrite` and returns `-EAGAIN` (retry after a reader frees
+  space); writing after the last reader closes returns `-EPIPE`. Writers are
+  never left blocked when the read side is closed.
 
 #### 21 — `sys_read`
 
@@ -221,7 +229,11 @@ Reads data from a file descriptor (stdin, pipe reader). Blocks if pipe empty.
 - **Args**: `RBX`=fd, `RCX`=buf, `RDX`=count.
 - **Returns**: Bytes read, or error.
 - **Contract**: at most 4096 bytes per call; larger `count` returns up to 4096
-  (partial read) and `libneodos` loops. `count == 0` is valid with `buf == 0`.
+  (partial read) and callers loop until `Ok(0)` EOF. `count == 0` is valid
+  with `buf == 0`. A blocked stdin/pipe read returns `-EAGAIN` after parking;
+  `libneodos::syscall::sys_read` retries `EAGAIN` transparently. The output
+  buffer is validated writable before consuming pipe/stdin bytes. `Ok(0)` is
+  returned only for EOF (last pipe writer closed and buffer drained).
 
 #### 22 — `sys_dup2`
 
@@ -248,9 +260,12 @@ Poll fds for ready I/O.
 
 When nothing is ready and `timeout_ms > 0` the thread blocks with a finite
 deadline instead of returning immediately. A single-fd poll uses the object's
-own wait reason (PipeRead, Keyboard, SocketRead/Connect/Accept/Write) so
-readiness wakes it early; a multi-fd poll uses `WaitReason::Sleep` and can only
-be woken by the timer. Either way the call returns `0` and the caller must
+own wait reason (PipeRead/PipeWrite, Keyboard, SocketRead/Connect/Accept/Write)
+so readiness wakes it early; a multi-fd poll uses `WaitReason::Sleep` and can
+only be woken by the timer. Pipe read ends report `POLLIN` when data or EOF is
+available and `POLLHUP` after the last writer closes; pipe write ends report
+`POLLOUT` only when writable (reader open and buffer space), or `POLLERR` when
+the read side is closed. Either way the call returns `0` and the caller must
 re-evaluate readiness (the kernel does not rewrite `revents` after blocking).
 
 #### 25 — `sys_loadlib`
@@ -298,11 +313,20 @@ Open an Ob namespace object by path. Security access check, allocates handle.
 
 Create an Ob object. Types: 1=Process, 2=Driver, 4=Pipe, 11=Directory,
 13=Event, 14=Semaphore, 15=Timer, 16=Thread, 17=Section, 18=Socket,
-21=PowerManager, 22=KeyboardDevice.
+21=PowerManager, 22=KeyboardDevice, 24=Display, 25=Mouse.
 
-- Kernel-created (NOT user-creatable): `PowerManager(21)`, `KeyboardDevice(22)`.
+- Kernel-created (NOT user-creatable): `PowerManager(21)`, `KeyboardDevice(22)`, `Display(24)`, `Mouse(25)`.
 - **Args**: `RBX`=path_ptr, `RCX`=type, `RDX`=fds_out, `R8`=attrs.
 - **Returns**: fd, or error code.
+- **Driver**: returns a process handle for the created `Driver` object; `Close`
+  releases the handle, `ObQueryInfo(Drivers)` reports the loaded driver, and
+  `ObDestroy` unloads it (#1014).
+- **Process**: children start `Suspended` with argv copied from `0x41F000`
+  before creation (`EFAULT` if invalid, never an empty-arg child), inherited
+  streams duplicated with their own refs, token installed, and are activated
+  by `ObWait` or `ObSetInfo(ProcessActivate=72)`. Setup failure cleans up the
+  suspended child and references. **Pipe**: output pointer is validated and roll
+  back removes both fds/refs if the copy faults.
 
 #### 42 — `sys_ob_query_info`
 
@@ -321,6 +345,26 @@ Set object info by fd and set-info class (see `ObSetInfoClass`).
 - **Returns**: `0` on success, or error code.
 - **Limit**: `size` is capped at 64 KiB (`MAX_OB_IO_BUF`); larger payloads
   return `EINVAL` before any kernel allocation (#764).
+- **Display (#465)**: `\Device\Display` is kernel-created (`ObType::Display=24`).
+  `ObInfoClass::DisplayInfo = 65` returns `DisplayInfo` (32 bytes);
+  `ObSetInfoClass::DisplayMapBuffer = 74` maps a writable surface and returns
+  its VA; `DisplayPresent = 75` presents/scales it to the GOP framebuffer;
+  `DisplayFreeBuffer = 76` releases it and the VT. Requires READ for info and
+  WRITE for map/present/free. While a VT has a graphics owner the text console
+  shadows writes but does not touch the framebuffer; `DisplayPresent` is a
+  no-op on inactive VTs.
+- **Mouse**: `\Device\Mouse` is kernel-created (`ObType::Mouse=25`).
+  `ObInfoClass::MousePoll = 66` drains pending 16-byte `MouseEvent` records
+  (`dx: i32`, `dy: i32`, `buttons: u32`, `flags: u32`) from the caller VT
+  ring and returns bytes written (0 when empty). Requires READ access. PS/2
+  bytes are decoded directly in the IRQ12 path; `libneodos::mouse` wraps the
+  open/poll/drop lifecycle.
+- **Time zone**: `ObInfoClass::TimeZoneInfo = 64` returns
+  `SysTimeZoneInfo` (84 bytes: fixed config, transition hours, IANA
+  `TimeZoneKeyName`, effective offset, DST/valid flags) from
+  `\Global\Info\DateTime`. `ObSetInfoClass::TimeZone = 73` validates and
+  persists `SysTimeZoneConfig` (84 bytes) atomically (admin only). Legacy
+  `TimeZone = 40` / `LocalDateTime = 41` remain unchanged.
 - **Clock**: class `50` (`DateTime`) sets the system (RTC) clock from a
   `SysDateTime` payload on `\Global\Info\DateTime`; admin only. `ntpd` uses it
   to apply NTP-corrected time. See `docs/services/ntpd.md`.
@@ -340,15 +384,24 @@ Wait on one or more Ob objects to become signaled.
 - **Args**: `RBX`=count, `RCX`=handles, `RDX`=type, `R8`=timeout (ms; 0 =
   indefinite).
 - **Type**: `0` = any, `1` = all (reserved; `count` must be 1 today), `2` =
-  **writable wait** for sockets (blocks until the TCP send buffer has space).
-  `type = 2` has no meaning for other objects and behaves like `0`.
-- **Supported**: Process (ChildExit), Pipe, Event, Timer, Thread, Semaphore,
-  Socket (Connect/Accept/Read, and Write with type 2).
+  **writable wait** for sockets/pipes (blocks until the TCP send buffer has
+  space or the pipe has space / reader closed). `type = 2` has no meaning for
+  other objects and behaves like `0`.
+- **Supported**: Process (ChildExit), Pipe (Read, and Write with type 2: free
+  space or reader closed), Event, Timer, Thread, Semaphore, Socket
+  (Connect/Accept/Read, and Write with type 2).
 - **Returns**: `0` when the object is signaled, `-ETIMEDOUT` (`-17`) when a
   finite timeout expires first, or another error code. `0` is never a timeout:
   callers that use a finite wait check for `ETIMEDOUT`.
-- **Timeout**: `R8 > 0` arms a KWait deadline serviced by the timer tick; the
-  blocked thread wakes with `-ETIMEDOUT`. `R8 = 0` waits indefinitely.
+- **Timeout**: `R8 > 0` arms a per-waiter KWait deadline serviced by the timer
+  tick; the blocked thread wakes with `-ETIMEDOUT`. `R8 = 0` waits
+  indefinitely. Deadlines are keyed by `(wait magic, waiter TID)`, so
+  concurrent waiters on the same Process/Thread/Socket keep independent
+  timeouts, and a real wake cancels the waiter's deadline and clears the
+  timeout flag. Closed/invalid handles return `-EBADF`; an already-signaled
+  Process/Thread returns immediately. Userspace wrappers explicitly write all
+  syscall argument registers (zeroing unused `R8`/`R9`/staging registers) so a
+  timeout can never be inherited accidentally (#1138).
 
 #### 46 — `sys_ob_destroy`
 
@@ -381,7 +434,8 @@ Filesystem snapshot operations: CREATE(0), RESTORE(1), LIST(2), PURGE(3).
 ### ObCreate(Process) identity flag
 
 `Syscall 41` accepts `attrs` low bytes for stdin/stdout/stderr (`0xFF` =
-inherit). Bit 32 (`1 << 32`) asks the kernel to spawn the process with the
+inherit the parent's current corresponding handle, including redirected files
+and pipes; an explicit fd copies that handle). Bit 32 (`1 << 32`) asks the kernel to spawn the process with the
 default unprivileged SAM account (`NeoDOS`); only an admin/SYSTEM caller may
 set it. Bit 33 (`1 << 33`) spawns with the active token of the session whose
 handle is passed in bits 40..47 (`attrs >> 40`), used by `neologon`/`runas`.
@@ -444,6 +498,22 @@ the protective MBR and both CRCs; delete zeroes the entry. ESP (and NeoDOS on
 disk 0) require `force`; mounted partitions return BUSY; full table or no
 space return ENOMEM.
 
+Boot splash hand-off: `ObSetInfoClass::DismissBootSplash = 71` (empty payload,
+target `\Global\Info\VtInfo`) clears the bootloader splash, resets console/VT
+state and reveals the interactive console. Authorization is two-layer: the
+handle must have been opened with WRITE access and the object's current DACL
+is revalidated against the caller token (`SYSTEM`/`Administrators` full,
+`Interactive` group write, `Users` read-only; `EACCES` otherwise, logged-off
+sessions denied by `SeAccessCheck`). The transition is an atomic
+`Active -> Dismissing -> ConsoleReady` hand-off; repeated or concurrent calls
+are idempotent. NeoShell, NeoLogon and future NeoUI call it through
+`libneodos::console::dismiss_boot_splash()` right before their first prompt.
+`ObInfoClass::BootSplash = 63` on the same `\Global\Info\VtInfo` object (Key
+`native_id = 11`, READ handle required) returns one byte (`1` active, `0`
+dismissed/absent) so NeoInit can supervise UI readiness with bounded wait
+slices and dismiss as a fallback if a custom UI never hands off the console
+(#1146).
+
 Storage read model (#493/#494): query `\Global\Info\Storage` (Key
 `native_id = 14`) with `ObInfoClass::StorageDisks = 58`,
 `StoragePartitions = 59` (input `u32 disk`, then overwritten with entries),
@@ -477,8 +547,8 @@ before reporting success/clean.
 | 51 | `sys_cm_create_key` | Create or open registry key |
 | 52 | `sys_cm_query_value` | Read a registry value |
 | 53 | `sys_cm_set_value` | Write a registry value |
-| 54 | `sys_cm_enum_key` | Enumerate subkeys |
-| 55 | `sys_cm_enum_value` | Enumerate values in a key |
+| 54 | `sys_cm_enum_key` | Enumerate subkeys: `rbx=fd, rcx=index, rdx=buf, r8=buf_len` |
+| 55 | `sys_cm_enum_value` | Enumerate values: `rbx=fd, rcx=index, rdx=buf, r8=buf_len` |
 | 56 | `sys_cm_delete_key` | Delete a key and its subkeys |
 | 57 | `sys_cm_flush_key` | Flush key to persistent storage |
 | 58 | `sys_cm_load_hive` (admin) | Load a hive file |
@@ -487,6 +557,12 @@ before reporting success/clean.
 Mutating calls (51, 53, 56 and the `ob_set_info` registry classes) enforce the
 per-key DACL in `cm/security.rs`; a denial is returned as `EPERM`. Reads remain
 available to unprivileged callers. No ABI/SSDT change is involved.
+
+`sys_cm_enum_key` and `sys_cm_enum_value` write the NUL-terminated name into
+the user buffer `buf` after checking `buf_len` (`r8`, same argument slot as
+`sys_cm_query_value`). They return the length including the NUL, `0` when
+`index` is past the last entry, and `EINVAL` without writing anything when the
+buffer is too small. The libneodos wrappers always pass `buf.len()`.
 
 ### Debug (RAX 99)
 

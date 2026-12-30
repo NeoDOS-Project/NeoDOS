@@ -62,10 +62,12 @@ pub fn sys_cm_set_value(fd: u8, name: &str, value_type: u32, data: &[u8]) -> Res
 
 /// sys_cm_enum_key (RAX=54): enumerate subkeys of an open key.
 /// Returns the NUL-terminated name in `buf` (length including the NUL), or
-/// `Ok(0)` when `index` is past the last subkey.
+/// `Ok(0)` when `index` is past the last subkey. The buffer length is passed
+/// to the kernel so it never writes past `buf`; a short buffer returns `EINVAL`.
 pub fn sys_cm_enum_key(fd: u8, index: u32, buf: &mut [u8]) -> Result<usize, i64> {
     let ptr = buf.as_mut_ptr() as u64;
-    let r = unsafe { ob_syscall_3!(54, fd as u64, index as u64, ptr) };
+    let buf_len = buf.len() as u64;
+    let r = unsafe { ob_syscall_4!(54, fd as u64, index as u64, ptr, buf_len) };
     ret(r).map(|v| v as usize)
 }
 
@@ -73,7 +75,8 @@ pub fn sys_cm_enum_key(fd: u8, index: u32, buf: &mut [u8]) -> Result<usize, i64>
 /// [`sys_cm_enum_key`]).
 pub fn sys_cm_enum_value(fd: u8, index: u32, buf: &mut [u8]) -> Result<usize, i64> {
     let ptr = buf.as_mut_ptr() as u64;
-    let r = unsafe { ob_syscall_3!(55, fd as u64, index as u64, ptr) };
+    let buf_len = buf.len() as u64;
+    let r = unsafe { ob_syscall_4!(55, fd as u64, index as u64, ptr, buf_len) };
     ret(r).map(|v| v as usize)
 }
 

@@ -4,9 +4,9 @@
 
 ### Architecture
 
-Static slots using `PipeManager { pipes: Mutex<SlotTable<PipeEntry, MAX_PIPES>> }`, where `PipeEntry` holds the per-pipe `Mutex<PipeInner>` and its ObId. Each `PipeInner` contains a boxed ring buffer (`Box<[u8; 4096]>`), read/write cursors, and reference counts. `alloc()` returns `Result<u8, ObError>` and reports `TableFull` when all 16 slots are in use.
+Static slots using `PipeManager { pipes: Mutex<SlotTable<PipeEntry, MAX_PIPES>> }`, where `PipeEntry` holds the per-pipe `Mutex<PipeInner>`, its kobj id and the bound path-object id. Each `PipeInner` contains a boxed ring buffer (`Box<[u8; PIPE_BUF_SIZE]>`, exact 4096-byte capacity tracked with an explicit length), read/write cursors, and reference counts. `alloc()` returns `Result<u8, ObError>` and reports `TableFull` when all 16 slots are in use. Path-created pipe objects bind to their slot (`bind_object`) so a late `on_destroy` callback from an old object can never reset a reused slot.
 
-Reference-counted: auto-freed when all reader/writer file descriptors are closed. `pipe_close()` decrements refcount; the buffer is freed when it reaches 0.
+Reference-counted: auto-freed when all reader/writer file descriptors are closed. `dec_read_ref`/`dec_write_ref` drop one reference; closing a duplicated fd does not close the pipe until the final reference goes away (#948). The read side becomes disconnected when the last reader closes (writers get `EPIPE`), and the write side reaches EOF only when the last writer closes (readers drain remaining data before `read` returns 0).
 
 ### System Calls
 
@@ -14,11 +14,15 @@ Reference-counted: auto-freed when all reader/writer file descriptors are closed
 - **sys_close** (RAX 23) on a pipe fd: Removes the handle entry, decrements refcount. Frees the pipe when the refcount reaches 0.
 - **sys_dup2** (RAX 22): Copies an fd with refcount increment. Both old and new fd share the same pipe buffer.
 
-### Blocking Reads
+### Blocking Reads and Writes
 
-When a pipe buffer is empty: reader sets `ThreadState::Blocked { waiting_for: 0xFFFF_0000 | pipe_id }`, sets `NEED_RESCHED` flag, and returns `-EAGAIN`. The scheduler will not schedule the thread again until the blocking condition is cleared.
+When a pipe buffer is empty: reader sets `ThreadState::Blocked { waiting_for: WaitReason::PipeRead }`, sets `NEED_RESCHED`, and returns `-EAGAIN`. The scheduler will not schedule the thread again until data or EOF arrives. `block_current_for_pipe` rechecks readiness after publishing `Blocked` (and `sys_ob_wait` does the same for its pipe wait), closing the check-then-block lost-wakeup race.
 
-After a writer writes data, it calls `wake_pipe_readers(pipe_id)` which scans the scheduler's thread list for any thread blocked on that pipe and sets them back to `Ready` state.
+When a pipe buffer is full and the reader is still open: `write` reports `PipeWriteError::Full`; `sys_write` parks the writer on `WaitReason::PipeWrite` and returns `-EAGAIN` (retry). A reader frees space and calls `wake_pipe_writers`. When the last reader closes, `dec_read_ref` marks the pipe read-closed and wakes writers so their retry observes `PipeWriteError::Closed` -> `-EPIPE`. `libneodos` loops short/partial writes and `EAGAIN` retries until the buffer is consumed, mapping a closed reader to `EPIPE`.
+
+`read` returns `Ok(0)` (EOF) when the write end is closed and the buffer is empty, or `Err(())` when no data is available and a writer is still open. `write` returns `Ok(n)` for partial progress (`n <= free`), `Err(Full)` for backpressure, and `Err(Closed)` for a disconnected reader. Both return the number of bytes transferred on success. `MAX_PIPES = 16`; pipe IDs are `u8`.
+
+`poll` on a read end reports `POLLIN` when data or EOF is available and `POLLHUP` once the last writer closed. A write end reports `POLLOUT` only while writable (open reader and free space), and `POLLERR` when the read side is closed. Blocking single-fd `poll` uses `WaitReason::PipeRead`/`PipeWrite` so readiness wakes it.
 
 ### Pipe Manager API
 
@@ -26,26 +30,31 @@ After a writer writes data, it calls `wake_pipe_readers(pipe_id)` which scans th
 struct PipeEntry {
     inner: Mutex<PipeInner>,
     kobj_id: Option<ObId>,
+    owner_ob_id: Option<ObId>,
 }
 pub struct PipeManager {
     pipes: Mutex<SlotTable<PipeEntry, MAX_PIPES>>,
 }
 impl PipeManager {
     pub fn alloc(&self) -> Result<u8, ObError>; // Err(TableFull) when full
+    pub fn bind_object(&self, pipe_id: u8, ob_id: ObId);
     pub fn inc_read_ref(&self, pipe_id: u8);
     pub fn inc_write_ref(&self, pipe_id: u8);
+    pub fn dec_read_ref_deferred(&self, pipe_id: u8) -> bool;  // true: final reader closed
     pub fn dec_read_ref(&self, pipe_id: u8);
+    pub fn dec_write_ref_deferred(&self, pipe_id: u8) -> bool; // true: final writer closed
     pub fn dec_write_ref(&self, pipe_id: u8);
     pub fn read(&self, pipe_id: u8, buf: &mut [u8]) -> Result<usize, ()>;
-    pub fn write(&self, pipe_id: u8, buf: &[u8]) -> Result<usize, ()>;
+    pub fn write(&self, pipe_id: u8, buf: &[u8]) -> Result<usize, PipeWriteError>;
 }
 pub fn pipe_peek_read_ready(pipe_id: u8) -> Option<bool>;
+pub fn pipe_peek_write_ready(pipe_id: u8) -> Option<bool>; // space or reader closed
+pub fn pipe_peek_writable(pipe_id: u8) -> Option<bool>;    // POLLOUT condition
 pub fn block_current_for_pipe(pipe_id: u8);
+pub fn block_current_for_pipe_write(pipe_id: u8);
 ```
 
-- `write` returns `Err(())` if the read end is closed or the buffer is full.
-- `read` returns `Ok(0)` (EOF) when the write end is closed and the buffer is empty, or `Err(())` when no data is available.
-- Both return the number of bytes transferred on success. `MAX_PIPES = 16`; pipe IDs are `u8`.
+Process teardown runs with the scheduler lock held, so it collects `PipeWake` entries from the deferred decrement helpers and wakes the matching `PipeRead`/`PipeWrite` waiters via `Scheduler::wake_blocked_on_magic` instead of re-entering KWait. Failed `ob_create(Pipe)` output copies roll back both handles and refs; invalid output pointers fail before any pipe object is created.
 
 ## Handle Table (src/infra/handle.rs)
 

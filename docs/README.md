@@ -1,6 +1,6 @@
 # NeoDOS Documentation
 
-> **Version:** v0.57 | **Tests:** 1.423 (kernel) | **ABI:** v8
+> **Version:** v0.59 | **Tests:** 1703 (kernel) | **ABI:** v8
 
 ## Architecture
 
@@ -103,6 +103,7 @@
 | [NXE Ecosystem](userland/nxe-ecosystem.md) | NXE/NXP format, resources, i18n, tools |
 | [NLT/i18n](userland/nlt.md) | NLTv2 format, API, compiler, workflow |
 | [Packages](userland/packages.md) | Package system overview |
+| [Time Zones and Internet Time](userland/timezone.md) | TZif `libtimezone`, `Zoneinfo`, `datetime /TZ`, NTP sync |
 
 ## Development
 
@@ -171,12 +172,12 @@
 | [Large NXE Binaries](design/nxe-large-binary-design.md) | Binary size cap and user stack (#470) |
 | [Monotonic Clock](design/monotonic-clock-design.md) | Monotonic uptime + sleep (#467) |
 | [System Config, Time Zones, HTTP/TLS, Updates](design/system-configuration-time-network-security-update-design.md) | Master design: neocfg, time zones, libhttp/neocurl, libtls, libupdate/neoupdate |
-| [Time Zone / Local Time](design/timezone-local-time-design.md) | Timezone/local-time design: Ob classes 43/52, libtimezone (TZif) |
+| [Time Zone / Local Time](design/timezone-local-time-design.md) | Timezone/local-time: Ob classes 64/73, libtimezone (TZif), Zoneinfo, `datetime /TZ` |
 | [HTTP/TLS/Update Kernel Prerequisites](design/http-tls-update-prerequisites-design.md) | Ring-3 CSPRNG, fsync + atomic replace, socket writability/EOF |
 | [HTTP Client (libhttp) + neocurl](design/libhttp-neocurl-design.md) | HTTP/1.1 client + diagnostic CLI |
 | [TLS / HTTPS (libcrypto + libtls)](design/libtls-https-design.md) | TLS 1.2/1.3, trust anchors, hostname validation, CSPRNG |
 | [Signed Updates (libupdate + neoupdate)](design/libupdate-neoupdate-design.md) | Manifest, Ed25519 trust model, safe transaction |
-| [NXP Packages, MSI Installation & Package Management](design/nxp-msi-package-management-design.md) | `.nxp` format, NeoDOS `.msi` bundles, libneopkg/neoget, trust, transactions |
+| [NXP Packages, NXB Bundles & Package Management](design/nxp-msi-package-management-design.md) | `.nxp` format, NeoDOS `.nxb` bundles, libneopkg/neoget, trust, transactions |
 | [Raw Keyboard API](design/raw-keyboard-api-design.md) | Raw keyboard event API (#466) |
 | [Font Manager](design/font-manager-design.md) | Font manager design proposal |
 | [i18n NXL](design/i18n-nxl-design.md) | Centralized internationalization service (`i18n.nxl`) |

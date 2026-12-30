@@ -7,6 +7,7 @@ const NEOH_VERSION: u32 = 1;
 const NULL_CELL: u32 = 0xFFFFFFFF;
 const REG_SZ: u32 = 1;
 const REG_DWORD: u32 = 2;
+const REG_BINARY: u32 = 3;
 
 fn put_u32_le(buf: &mut [u8], off: usize, val: u32) {
     buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
@@ -86,6 +87,12 @@ impl HiveBuilder {
         let (type_name, display) = if value_type == REG_DWORD {
             let val = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
             ("REG_DWORD", val.to_string())
+        } else if value_type == REG_BINARY {
+            let mut hex = String::new();
+            for b in data.iter().take(16) {
+                hex.push_str(&format!("{b:02x}"));
+            }
+            ("REG_BINARY", hex)
         } else {
             let s = String::from_utf8_lossy(data).trim_end_matches('\0').to_string();
             ("REG_SZ", format!("'{}'", s))
@@ -158,7 +165,13 @@ struct HiveResult {
     key_values: BTreeMap<u32, Vec<u32>>,
 }
 
-fn build_default_system_hive(enable_tests: bool, enable_network_test: bool, enable_durability: bool, enable_neodisk_test: bool) -> HiveResult {
+fn build_default_system_hive(
+    enable_tests: bool,
+    enable_network_test: bool,
+    enable_durability: bool,
+    enable_neodisk_test: bool,
+    default_shell: Option<&str>,
+) -> HiveResult {
     let mut b = HiveBuilder::new();
 
     const _ROOT: u32 = 0;
@@ -255,7 +268,11 @@ fn build_default_system_hive(enable_tests: bool, enable_network_test: bool, enab
     let svc_start: u32 = if enable_durability { 4 } else { 2 };
 
     // NeoInit values chain: EnableNetworkTest → EnableTests → AutoStartServices → EnableVT → DefaultShell
-    b.add_value(_V_SHELL, "DefaultShell", REG_SZ, b"C:\\Programs\\neoshell.nxe\0", NULL_CELL, _NEO);
+    let shell_path = default_shell.unwrap_or("C:\\Programs\\neoshell.nxe");
+    let mut shell_value = Vec::with_capacity(shell_path.len() + 1);
+    shell_value.extend_from_slice(shell_path.as_bytes());
+    shell_value.push(0);
+    b.add_value(_V_SHELL, "DefaultShell", REG_SZ, &shell_value, NULL_CELL, _NEO);
     b.add_value(_V_VT, "EnableVT", REG_DWORD, &1u32.to_le_bytes(), _V_SHELL, _NEO);
     b.add_value(_V_AUTO, "AutoStartServices", REG_SZ, b"", _V_VT, _NEO);
     b.add_value(_V_TESTS, "EnableTests", REG_DWORD, &tests_val.to_le_bytes(), _V_AUTO, _NEO);
@@ -398,6 +415,47 @@ fn build_default_system_hive(enable_tests: bool, enable_network_test: bool, enab
 
 /// Minimal SOFTWARE hive: the app configuration root, the public CA store and
 /// the NXE signature policy/key store (#89).
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn parse_hex_key(text: &str) -> Option<Vec<u8>> {
+    let t = text.trim();
+    if t.len() % 2 != 0 || t.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(t.len() / 2);
+    for pair in t.as_bytes().chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)? as u8;
+        let lo = (pair[1] as char).to_digit(16)? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn package_key_from_env() -> Option<[u8; 32]> {
+    let mut text = env::var("NEODOS_PACKAGE_KEY").ok();
+    if text.is_none() {
+        if let Ok(path) = env::var("NEODOS_PACKAGE_KEY_FILE") {
+            text = fs::read_to_string(path).ok().map(|s| s.trim().to_string());
+        }
+    }
+    let bytes = parse_hex_key(text.as_deref()?)?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&bytes);
+    libcrypto::ed25519::public_from_seed(&seed)
+}
+
 fn build_default_software_hive() -> HiveResult {
     let mut b = HiveBuilder::new();
     const ROOT: u32 = 0;
@@ -405,6 +463,13 @@ fn build_default_software_hive() -> HiveResult {
     const TRUST: u32 = 2;
     const SECURITY: u32 = 3;
     const V_NXE_POLICY: u32 = 4;
+    const PACKAGES: u32 = 5;
+    const PKG_CFG: u32 = 6;
+    const PKG_KEYRING: u32 = 7;
+    const V_PKG_ALLOW: u32 = 8;
+    const PKG_KEY: u32 = 9;
+    const V_PKG_KEY: u32 = 10;
+
     // Explicit default: unsigned images keep loading, so the shipped image
     // boots before any binary is signed. Flip to `warn`/`enforce` once the
     // image carries signatures.
@@ -416,7 +481,34 @@ fn build_default_software_hive() -> HiveResult {
         NULL_CELL,
         SECURITY,
     );
-    b.add_key(SECURITY, "Security", NEO, NULL_CELL, NULL_CELL, V_NXE_POLICY, NULL_CELL, 0);
+    let pkg_pub = package_key_from_env();
+    let allow_unsigned = match env::var("NEODOS_ALLOW_UNSIGNED") {
+        Ok(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+        Err(_) => pkg_pub.is_none(),
+    };
+    let allow_val: u32 = if allow_unsigned { 1 } else { 0 };
+    b.add_value(
+        V_PKG_ALLOW,
+        "AllowUnsigned",
+        REG_DWORD,
+        &allow_val.to_le_bytes(),
+        NULL_CELL,
+        PKG_CFG,
+    );
+
+    let keyring_head = if let Some(pk) = pkg_pub {
+        let kid = crc32(&pk);
+        let name = format!("{:08x}", kid);
+        b.add_value(V_PKG_KEY, "Key", REG_BINARY, &pk, NULL_CELL, PKG_KEY);
+        b.add_key(PKG_KEY, &name, PKG_KEYRING, NULL_CELL, NULL_CELL, V_PKG_KEY, NULL_CELL, 0);
+        PKG_KEY
+    } else {
+        NULL_CELL
+    };
+    b.add_key(PKG_KEYRING, ".Keyring", PACKAGES, keyring_head, NULL_CELL, NULL_CELL, NULL_CELL, 0);
+    b.add_key(PKG_CFG, ".Config", PACKAGES, NULL_CELL, PKG_KEYRING, V_PKG_ALLOW, NULL_CELL, 0);
+    b.add_key(PACKAGES, "Packages", SECURITY, PKG_CFG, NULL_CELL, NULL_CELL, NULL_CELL, 0);
+    b.add_key(SECURITY, "Security", NEO, PACKAGES, NULL_CELL, V_NXE_POLICY, NULL_CELL, 0);
     b.add_key(TRUST, "Trust", NEO, NULL_CELL, SECURITY, NULL_CELL, NULL_CELL, 0);
     b.add_key(NEO, "NeoDOS", ROOT, TRUST, NULL_CELL, NULL_CELL, NULL_CELL, 0);
     b.add_key(ROOT, "SOFTWARE", NULL_CELL, NEO, NULL_CELL, NULL_CELL, NULL_CELL, 0);
@@ -450,6 +542,7 @@ fn print_usage() {
     eprintln!("Options:");
     eprintln!("  --enable-tests         Set EnableTests=1 (boot-time tests)");
     eprintln!("  --enable-network-test  Set EnableNetworkTest=1");
+    eprintln!("  --default-shell <path> Override DefaultShell (also NEODOS_DEFAULT_SHELL env)");
     eprintln!("  --software             Build the SOFTWARE hive instead of SYSTEM");
     eprintln!("  --user                 Build the USER hive (per-SID preferences)");
     eprintln!("Default output: data/{{system,software,user}}.hiv");
@@ -464,6 +557,7 @@ fn main() {
     let mut enable_durability = false;
     let mut enable_neodisk_test = false;
     let mut enable_network_test = false;
+    let mut default_shell: Option<String> = env::var("NEODOS_DEFAULT_SHELL").ok();
     let mut i = 1;
 
     while i < args.len() {
@@ -473,6 +567,14 @@ fn main() {
             "--enable-durability" => { enable_tests = true; enable_durability = true; }
             "--enable-neodisk-test" => { enable_tests = true; enable_neodisk_test = true; }
             "--enable-network-test" => enable_network_test = true,
+            "--default-shell" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--default-shell requires a path");
+                    process::exit(1);
+                }
+                default_shell = Some(args[i].clone());
+            }
             "--software" => software = true,
             "--user" => user = true,
             _ => {
@@ -506,7 +608,13 @@ fn main() {
     } else if software {
         build_default_software_hive()
     } else {
-        build_default_system_hive(enable_tests, enable_network_test, enable_durability, enable_neodisk_test)
+        build_default_system_hive(
+            enable_tests,
+            enable_network_test,
+            enable_durability,
+            enable_neodisk_test,
+            default_shell.as_deref(),
+        )
     };
     fs::write(&output, &result.data).unwrap_or_else(|e| {
         eprintln!("Error writing {}: {}", output.display(), e);
@@ -599,7 +707,7 @@ mod tests {
     /// must no longer expose the old `Netcfg` service (netcfg is CLI-only).
     #[test]
     fn default_hive_has_netapplier_service_and_no_netcfg() {
-        let r = build_default_system_hive(false, false);
+        let r = build_default_system_hive(false, false, false, false, None);
         let svc = "SYSTEM\\CurrentControlSet\\Services";
 
         let applier = format!("{}\\NetApplier", svc);
@@ -621,7 +729,7 @@ mod tests {
     /// but remains manually startable.
     #[test]
     fn default_hive_has_netd_service() {
-        let r = build_default_system_hive(false, false);
+        let r = build_default_system_hive(false, false, false, false, None);
         let svc = "SYSTEM\\CurrentControlSet\\Services";
         let netd = format!("{}\\Netd", svc);
 

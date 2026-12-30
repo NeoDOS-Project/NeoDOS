@@ -173,7 +173,7 @@ src/net/nic.rs	function `nic_get_gateway` is never used
 src/net/nic.rs	function `nic_get_mask` is never used
 src/net/nic.rs	function `nic_mac` is never used
 src/net/nic.rs	method `next_hop_mac` is never used
-src/net/nic.rs	methods `subnet_mask`, `gateway`, and `mtu` are never used
+src/net/nic.rs	methods `ip_address`, `subnet_mask`, `gateway`, and `mtu` are never used
 src/net/socket.rs	field `send_buf` is never read
 src/net/socket.rs	function `socket_next_accept_id` is never used
 src/net/socket.rs	function `socket_set_local` is never used

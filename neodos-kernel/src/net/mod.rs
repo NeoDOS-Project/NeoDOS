@@ -23,6 +23,7 @@ pub fn init_networking() {
         return;
     }
     kinfo!(LogSubsys::Net, "Initializing networking subsystem...");
+    crate::object::register_socket_liveness_hook(crate::net::socket::socket_exists_public);
 
     crate::object::namespace::ob_create_directory("\\Device\\Tcp").unwrap_or(());
     if let Ok(tcp_id) = crate::object::ob_create_object(
@@ -63,10 +64,21 @@ pub fn net_is_initialized() -> bool {
     NET_INITIALIZED.load(core::sync::atomic::Ordering::Acquire)
 }
 
+static CONFIG_CHANGED_GEN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic generation incremented for each network configuration change.
+/// Wait paths snapshot it before parking and self-wake if it advanced, closing
+/// the lost-wake window for EVENT_NET_CONFIG_CHANGED.
+pub fn config_changed_gen() -> u64 {
+    CONFIG_CHANGED_GEN.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Wake any waiter (e.g. the Ring 3 network applier) blocked on
 /// `EVENT_NET_CONFIG_CHANGED`. Called by the config-apply path after a writer
 /// sets a NIC IP/gateway, so consumers need not poll (#364).
 pub fn notify_config_changed() {
+    CONFIG_CHANGED_GEN.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     crate::kwait::kwait_wake(&crate::kwait::WaitReason::Event {
         event_type: crate::eventbus::EVENT_NET_CONFIG_CHANGED,
     });
@@ -187,8 +199,7 @@ pub fn net_nic_mac(nic_id: u32) -> Option<crate::net::types::MacAddr> {
     if nic_id == loopback::LOOPBACK_NIC_ID {
         return Some(crate::net::types::MacAddr::loopback());
     }
-    let mut reg = nic::nic_registry();
-    reg.get(nic_id).map(|n| n.mac_address())
+    nic::nic_mac(nic_id)
 }
 
 /// IPv4 address of the interface that received a frame. Loopback is 127.0.0.1.
@@ -197,6 +208,41 @@ pub fn net_nic_ip(nic_id: u32) -> crate::net::types::Ipv4Addr {
         return crate::net::types::Ipv4Addr::localhost();
     }
     crate::net::nic::nic_get_ip(nic_id).unwrap_or(crate::net::types::Ipv4Addr::unspecified())
+}
+
+/// Destination-address policy for received IPv4 datagrams (#1031).
+///
+/// A frame may only be delivered to the transport/ICMP handlers when its IPv4
+/// destination is:
+/// - this interface's configured unicast address (or its directed subnet
+///   broadcast),
+/// - limited broadcast (`255.255.255.255`) or multicast (`224.0.0.0/4`),
+/// - loopback (`127.0.0.0/8`) on the loopback interface only.
+fn ipv4_dst_allowed(nic_id: u32, our_ip: crate::net::types::Ipv4Addr,
+    dst_ip: crate::net::types::Ipv4Addr) -> bool {
+    use crate::net::types::Ipv4Addr;
+    if dst_ip.is_broadcast() || dst_ip.is_multicast() {
+        return true;
+    }
+    if nic_id == loopback::LOOPBACK_NIC_ID && dst_ip.is_loopback() {
+        return true;
+    }
+    if our_ip.is_unspecified() {
+        return false;
+    }
+    if dst_ip == our_ip {
+        return true;
+    }
+    // Directed subnet broadcast, e.g. 10.0.0.255 for 10.0.0.10/24.
+    if let Some(mask) = crate::net::nic::nic_get_mask(nic_id) {
+        if !mask.is_unspecified() && !mask.is_broadcast() {
+            let directed = Ipv4Addr::from_u32(our_ip.to_u32() | !mask.to_u32());
+            if dst_ip == directed {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Dispatch one received Ethernet frame.
@@ -328,6 +374,18 @@ pub fn net_handle_incoming_packet(nic_id: u32, packet: &[u8]) {
             if let Some(slot) = slot { crate::net::counters::note_rx_err(slot); }
             return;
         }
+        let src_ip = ip_hdr.src_ip();
+        let dst_ip = ip_hdr.dst_ip();
+        let local_ip = net_nic_ip(nic_id);
+        // Reject foreign destinations before learning ARP or dispatching to a
+        // transport handler (#1031). Only our unicast/broadcast/multicast (or
+        // loopback on lo) addresses are local to this interface.
+        if !ipv4_dst_allowed(nic_id, local_ip, dst_ip) {
+            if let Some(slot) = slot { crate::net::counters::note_rx_err(slot); }
+            crate::net::counters::COUNTERS.ipv4_dst_drops
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         let payload = &packet[ip_offset + header_len..ip_offset + total_len];
 
         // Learn the sender's L2 address from unicast IPv4 traffic. Its source
@@ -336,27 +394,38 @@ pub fn net_handle_incoming_packet(nic_id: u32, packet: &[u8]) {
         // entry cannot expire while data keeps arriving (#721).
         let eth_src = eth_hdr.src_mac();
         if !eth_src.is_broadcast() && !eth_src.is_zero() {
-            arp::arp_insert(ip_hdr.src_ip(), eth_src);
+            arp::arp_insert(src_ip, eth_src);
         }
 
         if ip_hdr.protocol() == crate::net::ipv4::IPV4_PROTO_UDP {
-            if payload.len() < core::mem::size_of::<crate::net::udp::UdpHeader>() { return; }
-            if !crate::net::udp::udp_checksum_valid(ip_hdr.src, ip_hdr.dst, payload) {
+            // Honour the declared UDP length (#963): it must cover at least
+            // the header and fit in the IPv4 payload. Any trailing padding is
+            // not part of the datagram; checksum validation and delivery use
+            // only the declared bytes.
+            let Some(udp_len) = crate::net::udp::declared_datagram_len(payload) else {
+                if let Some(slot) = slot { crate::net::counters::note_rx_err(slot); }
+                return;
+            };
+            let udp_datagram = &payload[..udp_len];
+            if !crate::net::udp::udp_checksum_valid(src_ip.0, dst_ip.0, udp_datagram) {
                 if let Some(slot) = slot { crate::net::counters::note_rx_err(slot); }
                 return;
             }
             let udp_hdr: &crate::net::udp::UdpHeader = unsafe {
-                &*(payload.as_ptr() as *const crate::net::udp::UdpHeader)
+                &*(udp_datagram.as_ptr() as *const crate::net::udp::UdpHeader)
             };
-            let udp_data = &payload[core::mem::size_of::<crate::net::udp::UdpHeader>()..];
-            socket::udp_dispatch(ip_hdr.src_ip(), udp_hdr.src_port(), udp_hdr.dst_port(), udp_data);
+            let udp_data = &udp_datagram[crate::net::udp::UDP_HDR_LEN..];
+            socket::udp_dispatch(src_ip, dst_ip, udp_hdr.src_port(), udp_hdr.dst_port(), udp_data);
         } else if ip_hdr.protocol() == crate::net::ipv4::IPV4_PROTO_TCP {
             if payload.len() < 20 { return; }
             if !crate::net::tcp::tcp_checksum_valid(ip_hdr.src, ip_hdr.dst, payload) {
                 if let Some(slot) = slot { crate::net::counters::note_rx_err(slot); }
                 return;
             }
-            socket::tcp_dispatch(ip_hdr.src_ip(), ip_hdr.dst_ip(), payload);
+            // For wildcard listeners the accepted child must use this
+            // interface's real address, never an attacker-controlled
+            // destination (broadcast/multicast) (#1031).
+            socket::tcp_dispatch_local(src_ip, dst_ip, local_ip, payload);
         } else if ip_hdr.protocol() == crate::net::ipv4::IPV4_PROTO_ICMP {
             if payload.len() < core::mem::size_of::<crate::net::icmp::IcmpHeader>() { return; }
             let icmp_hdr: &crate::net::icmp::IcmpHeader = unsafe {
@@ -383,8 +452,8 @@ pub fn net_handle_incoming_packet(nic_id: u32, packet: &[u8]) {
                     icmp_hdr.echo_identifier(), icmp_hdr.echo_sequence(), reply_icmp.len());
 
                 let reply_ip = crate::net::ipv4::build_ipv4_header(
-                    ip_hdr.dst_ip(),
-                    ip_hdr.src_ip(),
+                    local_ip,
+                    src_ip,
                     crate::net::ipv4::IPV4_PROTO_ICMP,
                     reply_icmp.len(),
                     0,
@@ -424,8 +493,17 @@ pub fn net_handle_incoming_packet(nic_id: u32, packet: &[u8]) {
     }
 }
 
+/// Serializes whole poll+dispatch passes. Polling the NIC ring is already
+/// serialized by `NIC_REGISTRY`, but dispatch happens after releasing it so
+/// protocol handlers can send replies. Two CPUs (netpump and a syscall yield
+/// doing `network_poll_all`) used to build separate RX batches and dispatch
+/// them out of order, which dropped/reordered multi-segment TCP streams.
+static NET_POLL_LOCK: crate::scheduler::PreemptMutex<()> =
+    crate::scheduler::PreemptMutex::new(());
+
 pub fn network_poll_all() {
     if !net_is_initialized() { return; }
+    let _poll_guard = NET_POLL_LOCK.lock();
     // #376: NIC_REGISTRY is a non-IRQ-safe spin lock. If the polling thread is
     // descheduled while holding it, every other CPU that polls RX (e.g. dhcpd's
     // sys_yield -> network_poll_all) spins on it with interrupts disabled and
@@ -443,17 +521,18 @@ pub fn network_poll_all() {
     // first TCP segment received over a real NIC.
     const RX_BATCH_MAX: usize = 64;
     let mut batch: alloc::vec::Vec<(u32, alloc::vec::Vec<u8>)> = alloc::vec::Vec::new();
-    {
-        let mut registry = nic::nic_registry();
-        registry.for_each(|nic_id, nic| {
-            let mut buf = [0u8; 2048];
-            while batch.len() < RX_BATCH_MAX {
-                match nic.poll_packet(&mut buf) {
-                    Some(len) => batch.push((nic_id, buf[..len].to_vec())),
-                    None => break,
-                }
+    let nic_ids = nic::nic_registry().callback_ids();
+    for nic_id in nic_ids {
+        let mut buf = [0u8; 2048];
+        while batch.len() < RX_BATCH_MAX {
+            let Some(mut nic) = nic::nic_registry().take_for_callback(nic_id) else { break; };
+            let polled = nic.poll_packet(&mut buf);
+            nic::nic_registry().restore_after_callback(nic_id, nic);
+            match polled {
+                Some(len) => batch.push((nic_id, buf[..len].to_vec())),
+                None => break,
             }
-        });
+        }
     }
     for (nic_id, frame) in batch.iter() {
         net_handle_incoming_packet(*nic_id, frame);

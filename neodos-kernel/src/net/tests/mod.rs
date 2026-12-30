@@ -102,7 +102,13 @@ fn capture_nic(mac_last: u8) -> CaptureNic {
 
 mod net;
 mod socket;
+mod socket_tcp;
+mod socket_scripted;
+mod socket_extra;
+mod socket_edge;
 mod nictcp;
+mod rx_validation;
+mod tcp_window;
 
 pub fn register_net_tests() {
 
@@ -154,9 +160,9 @@ pub fn register_net_tests() {
 
     // ── #917: network locks must disable preemption ──
     // A syscall holds these locks with IF=0 (`int 0x80` gate). If a plain
-    // spinlock holder is descheduled, the only vCPU spins forever. Both locks
-    // are `PreemptMutex`, so the timer cannot switch the holder away while
-    // interrupts stay enabled (2-vCPU progress).
+    // spinlock holder is descheduled, the only vCPU spins forever. TCP, the
+    // socket table and the ARP cache are `PreemptMutex`, so the timer cannot
+    // switch a lock holder away while interrupts stay enabled (2-vCPU progress).
     test_case!("net_locks_disable_preemption", {
         use crate::scheduler::preempt_disabled;
         test_true!(!preempt_disabled());
@@ -170,9 +176,20 @@ pub fn register_net_tests() {
             test_true!(preempt_disabled());
         }
         test_true!(!preempt_disabled());
+        {
+            let _arp = super::arp::ARP_CACHE.lock();
+            test_true!(preempt_disabled());
+        }
+        test_true!(!preempt_disabled());
     });
 
     net::register();
     socket::register();
+    socket_tcp::register();
+    socket_scripted::register();
+    socket_extra::register();
+    socket_edge::register();
     nictcp::register();
+    rx_validation::register();
+    tcp_window::register();
 }

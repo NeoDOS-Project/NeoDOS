@@ -10,6 +10,14 @@ fn noop_test_runner(_tests: &[&dyn Fn()]) {
 }
 
 mod logic;
+mod gui;
+#[path = "../../ui-kit/cursor.rs"] mod cursor;
+#[path = "../../ui-kit/font.rs"] mod font;
+#[path = "../../ui-kit/gfx.rs"] mod gfx;
+#[path = "../../ui-kit/present.rs"] mod present;
+#[path = "../../ui-kit/taskbar.rs"] mod taskbar;
+#[path = "../../ui-kit/widgets.rs"] mod widgets;
+#[path = "../../ui-kit/window_proto.rs"] mod window_proto;
 
 use core::mem::size_of;
 use libneodos::i18n;
@@ -494,6 +502,14 @@ fn poll_key() -> Option<u8> {
     }
 }
 
+/// True when stdout is an explicit pipe endpoint. The desktop spawns GUI
+/// apps with stdout redirected to its window pipe; interactive shell runs keep
+/// stdout on the console stream, so no slash switch is needed.
+fn stdout_is_pipe() -> bool {
+    let mut buf = [0u8; 32];
+    syscall::sys_ob_query_info(1, syscall::ObInfoClass::Pipe, &mut buf).is_ok()
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
@@ -504,6 +520,11 @@ pub extern "C" fn _start() -> ! {
         print_help();
         flush_output();
         syscall::sys_exit(0);
+    }
+    // Launched by the desktop shell with stdout connected to a pipe: act as
+    // its independent window-content provider (no command-line flag needed).
+    if stdout_is_pipe() {
+        gui::run_provider();
     }
 
     let Some(fd) = syscall::ob_open_processes().ok() else {

@@ -9,8 +9,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9547879431a90e352a35863a54416d92898a787b9af09e6ae2e09a96bd78be80"
 
 [[package]]
+name = "libclock"
+version = "0.1.0"
+dependencies = [
+ "libneodos",
+ "libntp",
+]
+
+[[package]]
 name = "libconsole-abi"
 version = "0.1.0"
+
+[[package]]
+name = "libcrypto"
+version = "0.2.0"
+dependencies = [
+ "ed25519-compact",
+]
+
+[[package]]
+name = "libdns"
+version = "0.1.0"
+
+[[package]]
+name = "libhttp"
+version = "0.1.2"
 
 [[package]]
 name = "libi18n"
@@ -33,15 +56,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "libi18n-pack"
-version = "0.1.0"
-dependencies = [
- "libnlt",
-]
-
-[[package]]
 name = "libneodos"
-version = "0.8.0"
+version = "0.11.0"
 dependencies = [
  "libconsole-abi",
  "libi18n",
@@ -52,9 +68,16 @@ dependencies = [
 
 [[package]]
 name = "libneopkg"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
+ "libclock",
+ "libcrypto",
+ "libhttp",
+ "libneodos",
+ "libneoutil",
+ "libnet",
  "libnlt",
+ "libtrust",
 ]
 
 [[package]]
@@ -62,21 +85,64 @@ name = "libneoutil"
 version = "0.1.0"
 
 [[package]]
+name = "libnet"
+version = "0.2.4"
+dependencies = [
+ "libclock",
+ "libdns",
+ "libhttp",
+ "libneodos",
+ "libnet-config",
+ "libnet-deadline",
+ "libntp",
+ "libtls",
+ "libtrust",
+]
+
+[[package]]
+name = "libnet-config"
+version = "0.1.0"
+
+[[package]]
+name = "libnet-deadline"
+version = "0.1.1"
+dependencies = [
+ "libhttp",
+]
+
+[[package]]
 name = "libnlt"
 version = "0.1.0"
-dependencies = [
- "ed25519-compact",
-]
 
 [[package]]
 name = "libntargs"
 version = "0.1.0"
 
 [[package]]
-name = "neoget"
+name = "libntp"
 version = "0.1.0"
+
+[[package]]
+name = "libtls"
+version = "0.2.5"
 dependencies = [
- "libi18n-pack",
+ "libclock",
+ "libcrypto",
+]
+
+[[package]]
+name = "libtrust"
+version = "0.2.0"
+dependencies = [
+ "libcrypto",
+ "libneodos",
+ "libtls",
+]
+
+[[package]]
+name = "neoget"
+version = "0.2.3"
+dependencies = [
  "libneodos",
  "libneopkg",
  "libneoutil",

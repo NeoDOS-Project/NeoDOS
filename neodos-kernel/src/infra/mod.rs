@@ -4,6 +4,7 @@
 //! for discoverability. Historical `crate::<name>` paths are preserved via
 //! re-exports in `main.rs`.
 
+pub mod base_slot;
 pub mod boot_benchmark;
 pub mod cpu;
 pub mod elf;

@@ -1,6 +1,6 @@
 [package]
 name = "neoget"
-version = "0.1.0"
+version = "0.2.3"
 edition = "2021"
 
 [[bin]]
@@ -9,13 +9,15 @@ path = "src/main.rs"
 
 [dependencies]
 libneodos = { path = "../../libneodos" }
-libneopkg = { path = "../../libneopkg" }
-libi18n-pack = { path = "../../libi18n-pack", features = ["signatures"] }
+libneopkg = { path = "../../libneopkg", features = ["guest"] }
 libneoutil = { path = "../../libneoutil" }
 libntargs = { path = "../../libntargs" }
 
+[profile.dev]
+panic = "abort"
+
 [profile.release]
 panic = "abort"
-opt-level = 3
+opt-level = "z"
 lto = true
 debug = false

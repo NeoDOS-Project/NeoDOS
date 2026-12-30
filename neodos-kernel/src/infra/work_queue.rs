@@ -377,7 +377,7 @@ fn test_wq_mp_concurrent() -> Result<(), &'static str> {
             core::hint::spin_loop();
         }
     }
-    if expected > 0 {
+    if expected.expected_acks() > 0 {
         crate::arch::x64::ipi::call_function_async_wait(expected)
             .map_err(|_| "remote producer did not ack")?;
     }

@@ -32,7 +32,7 @@ All wrappers return `Result<T, i64>` where `T` is the return type and `i64` is t
 | 1 | `yield` | Yield CPU |
 | 2 | `wait_alertable` | Alertable wait (dispatch pending APC) |
 | 3 | `sleep_ex` / `sleep_ms` | Alertable yield (`sys_sleep_ex`) or bounded sleep (`sys_sleep_ms`) |
-| 4 | `set_exception_handler` | Set SEH handler |
+| 4 | `set_exception_handler` | Clear SEH chain; non-zero registration rejected until CPL3 delivery (#984) |
 | 10 | `brk` | Set program break |
 | 11 | `mmap` | Map memory (lazy) |
 | 12 | `munmap` | Unmap memory |
@@ -93,6 +93,15 @@ Legacy wrappers `getpid`, `pipe`, `spawn`, `readdir`, `waitpid`, `open`, `chdir`
 | `cm_unload_hive` | 59 | Unload registry hive (admin) |
 
 All use `int 0x80` via inline assembly.
+
+`sys_write(fd, buf)` loops the kernel's 4 KiB chunks, short/partial writes and
+`EAGAIN` backpressure retries until the whole buffer is accepted (or an error
+such as `EPIPE` on a closed pipe reader); it returns the partial count if an
+error happens after progress. `sys_read(fd, buf)` retries `EAGAIN` from parked
+stdin/pipe reads until data or EOF (`Ok(0)`, only after the last pipe writer
+closes). `sys_ob_create(PROCESS)` leaves the child suspended; use
+`ob_activate_process(fd)` (`ObSetInfoClass::ProcessActivate = 72`) to publish
+all pipeline stages Ready after setup, or let `sys_ob_wait` activate it.
 
 ### IO (`src/io.rs`)
 
@@ -177,7 +186,30 @@ pub fn progress_finish(id: i32);
 pub fn spinner_begin(title: &str);
 pub fn spinner_update();
 pub fn spinner_finish();
+pub fn dismiss_boot_splash();
+pub fn try_dismiss_boot_splash() -> Result<(), i64>;
+pub fn boot_splash_active() -> Option<bool>;
+pub fn boot_splash_active_checked() -> Result<bool, i64>;
 ```
+
+`dismiss_boot_splash()` is the compatibility wrapper; `try_dismiss_boot_splash()`
+returns the real `ObOpen`/`DismissBootSplash`/close error. It targets
+`\Global\Info\VtInfo`, clears the graphical boot splash and reveals the
+interactive console. Interactive UIs (NeoShell, NeoLogon, future NeoUI) call it
+before their first prompt; repeated calls are no-ops. `boot_splash_active()`
+wraps `boot_splash_active_checked()`, which preserves `Err(EACCES/EPERM/ENOSYS/
+EINVAL/...)` so callers can distinguish access denied, unsupported kernels and
+generic query failure from a normal inactive splash. The kernel query
+revalidates the handle READ access, object type (`VtInfo`, `native_id=11`) and
+the object's current DACL against the caller token. NeoInit uses the checked
+variants for bounded readiness supervision, fallback dismissal retries and
+accurate failure reporting (#1146).
+
+`sys_ob_wait(fd)` passes `timeout_ms = 0` explicitly and blocks indefinitely
+until the object is signaled; `sys_ob_wait_timeout(fd, ms)` uses a finite
+deadline and returns `Err(ETIMEDOUT)` on expiry. All syscall asm wrappers write
+every argument register (including unused `R8`/`R9`/staging registers) before
+`int 0x80` so no stale value can become an unintended timeout (#1138).
 
 The console module is lazy-loaded via `sys_loadlib` on first use from `console.nxl` (NXL slot 2). All history and completion callbacks are provided by the NXL.
 
@@ -211,6 +243,59 @@ pub fn kbd_set_repeat(delay: u32, rate: u32) -> Result<(), i64>;
 
 Modifier constants: `KBD_SHIFT`, `KBD_CTRL`, `KBD_ALT`, `KBD_ALTGR`,
 `KBD_CAPS`, `KBD_NUMLOCK`, `KBD_SCROLLLOCK`.
+
+### Display (`src/display.rs`, #465)
+
+User-mode framebuffer API over `\Device\Display`:
+
+```rust
+let display = libneodos::display::Display::open()?;
+let info = display.info()?;          // DisplayInfo: fb/surface geometry + format
+let surface = display.map(320, 200)?; // XRGB8888 0x00RRGGBB surface in mmap window
+// write surface.base[row * surface.stride + col]
+display.present(None)?;              // full-frame nearest-neighbour scale + format convert
+display.present(Some((x, y, w, h)))?; // optional destination damage rect
+display.free_buffer()?;              // unmap and return the VT to text mode
+```
+
+`Surface` exposes `base: *mut u32`, `width`, `height`, `stride` and `format`.
+`libneodos::display::blit_indexed8(&palette, &src, &mut dst, count)` expands an
+8-bit indexed software framebuffer (e.g. Doom) to XRGB8888. `Display::map(0, 0)`
+maps a surface matching the native GOP mode; unsupported formats or oversized
+surfaces fail closed. While a surface is mapped the caller's VT enters graphics
+mode: text output updates the VT shadow buffer but does not overwrite the
+framebuffer, and `present` is a no-op while that VT is inactive.
+
+### Mouse (`src/mouse.rs`)
+
+Relative mouse input over `\Device\Mouse`:
+
+```rust
+let mouse = libneodos::mouse::Mouse::open()?;
+let mut events = [libneodos::mouse::MouseEvent::NONE; 16];
+let n = mouse.poll(&mut events)?;
+for ev in &events[..n] {
+    // ev.dx / ev.dy are relative screen deltas (+right, +down)
+    // ev.left(), ev.right(), ev.middle() expose button state
+}
+```
+
+`MousePoll` (class 66) is non-blocking and per-VT; when the ring is empty
+`poll` returns 0. Button bits are `MOUSE_BUTTON_LEFT` (1), `RIGHT` (2) and
+`MIDDLE` (4).
+
+### DebugLog (`src/debuglog.rs`)
+
+Serial-only diagnostic log over `\Device\DebugLog`:
+
+```rust
+let log = libneodos::debuglog::DebugLog::open()?;
+log.write(b"[component] heartbeat\r\n")?; // COM1 only; never drawn on screen
+log.close();
+```
+
+Use this for high-frequency diagnostics that must appear in the serial log
+without disturbing interactive console output.
 
 ### i18n (`src/i18n.rs`)
 

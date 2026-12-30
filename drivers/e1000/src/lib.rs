@@ -1,23 +1,27 @@
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 #![allow(dead_code, non_camel_case_types)]
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 // ── Panic handler ──
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! { loop {} }
 
 // ── LLVM runtime intrinsics ──
 
+#[cfg(not(test))]
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn memcpy(dest: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     for i in 0..n { *dest.add(i) = *src.add(i); }
     dest
 }
+#[cfg(not(test))]
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn memmove(dest: *mut u8, src: *const u8, n: usize) -> *mut u8 {
@@ -29,6 +33,7 @@ pub unsafe extern "C" fn memmove(dest: *mut u8, src: *const u8, n: usize) -> *mu
     }
     dest
 }
+#[cfg(not(test))]
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn memset(s: *mut u8, c: i32, n: usize) -> *mut u8 {
@@ -174,11 +179,18 @@ const TCTL_COLD: u32 = 0x003F0000;
 const CMD_EOP: u8 = 0x01;
 const CMD_IFCS: u8 = 0x02;
 const CMD_RS: u8 = 0x08;
+/// Transmit descriptor status: Descriptor Done (hardware finished with it).
+const TXD_STAT_DD: u8 = 0x01;
+/// Backpressure error returned when the TX ring still owns the next slot.
+const TX_ERR_AGAIN: i32 = -11;
 const STATUS_LINK_UP: u32 = 0x00000002;
 const CTRL_SLU: u32 = 0x00000040;
 const EECD_EE_PRES: u32 = 0x00000010;
 
-const NUM_RX_DESC: usize = 32;
+// The TCP receive window can advertise up to 64 KiB (~45 full MSS segments).
+// The RX ring must be large enough to hold a whole window burst: a 32-entry
+// ring overflowed under large downloads, dropping packets and forcing RTOs.
+const NUM_RX_DESC: usize = 64;
 const NUM_TX_DESC: usize = 16;
 const RX_BUF_SIZE: usize = 2048;
 /// Upper bound (ms) on the link-up wait during `init_e1000_hw`. The wait
@@ -209,6 +221,24 @@ struct TxDesc {
     special: u16,
 }
 
+const TX_DESC_STATUS_OFFSET: usize = core::mem::offset_of!(TxDesc, status);
+
+/// Return whether a TX descriptor slot can be reused.
+///
+/// The NIC sets `DD` when it has finished with a descriptor. A descriptor
+/// with `DD` clear is still in flight (or the ring is full), so it must not be
+/// overwritten. On success the returned status value (0) may be written to
+/// arm the newly built descriptor; on failure the caller must leave the
+/// descriptor and its buffer untouched.
+#[inline]
+fn claim_tx_slot(status: u8) -> Result<u8, i32> {
+    if status & TXD_STAT_DD != 0 {
+        Ok(0)
+    } else {
+        Err(TX_ERR_AGAIN)
+    }
+}
+
 // ── Driver state ──
 //
 // Multi-NIC (#536): one slot per detected controller (cap = MAX_DEVICES,
@@ -232,6 +262,12 @@ static NIC_IDS: [AtomicU32; MAX_DEVICES] = [
 static RX_CUR: [AtomicU32; MAX_DEVICES] =
     [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 static TX_CUR: [AtomicU32; MAX_DEVICES] =
+    [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+/// TX packets rejected because the ring had no completed descriptor (backpressure).
+static TX_DROPPED: [AtomicU32; MAX_DEVICES] =
+    [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+/// TX calls rejected for invalid arguments or DMA translation failures.
+static TX_ERRORS: [AtomicU32; MAX_DEVICES] =
     [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 /// Set once the controller/link is actually ready to carry traffic.
 static LINK_READY: [AtomicU8; MAX_DEVICES] =
@@ -366,6 +402,18 @@ unsafe fn init_e1000_hw(mmio: u32, slot: usize) -> bool {
     write_reg(mmio, REG_TDH, 0);
     write_reg(mmio, REG_TDT, 0);
 
+    // Mark every TX descriptor as completed/free (DD=1) so the first sends can
+    // claim slots and a fresh ring is never mistaken for a full one.
+    for i in 0..NUM_TX_DESC {
+        let desc = unsafe {
+            (&raw mut TX_DESCS[slot].0 as *mut u8).add(i * core::mem::size_of::<TxDesc>())
+        };
+        unsafe {
+            core::ptr::write_bytes(desc, 0, core::mem::size_of::<TxDesc>());
+            core::ptr::write_volatile(desc.add(TX_DESC_STATUS_OFFSET), TXD_STAT_DD);
+        }
+    }
+
     // Enable interrupts
     write_reg(mmio, REG_IMS, 0x1F6DC);
     write_reg(mmio, REG_ICR, 0xFFFFFFFF);
@@ -396,31 +444,61 @@ unsafe fn init_e1000_hw(mmio: u32, slot: usize) -> bool {
 // routes each registered NIC to its slot through these entry points.
 
 fn e1000_send_to(slot: usize, buf: *const u8, len: u32) -> i32 {
-    let tx_cur = TX_CUR[slot].load(Ordering::Relaxed) as usize % NUM_TX_DESC;
+    if slot >= MAX_DEVICES {
+        return -1;
+    }
+    if buf.is_null() || len == 0 {
+        TX_ERRORS[slot].fetch_add(1, Ordering::Relaxed);
+        return -1;
+    }
     let pkt_len = (len as usize).min(RX_BUF_SIZE - 4);
-    if pkt_len == 0 { return -1; }
+    if pkt_len == 0 {
+        TX_ERRORS[slot].fetch_add(1, Ordering::Relaxed);
+        return -1;
+    }
 
+    let tx_cur = TX_CUR[slot].load(Ordering::Relaxed) as usize % NUM_TX_DESC;
+    let tx_descs = unsafe { core::slice::from_raw_parts_mut(
+        &raw mut TX_DESCS[slot].0 as *mut u8 as *mut TxDesc, NUM_TX_DESC
+    ) };
+    let desc = &mut tx_descs[tx_cur];
+    let status_ptr = unsafe {
+        (desc as *mut TxDesc as *mut u8).add(TX_DESC_STATUS_OFFSET)
+    };
+    let status = unsafe { core::ptr::read_volatile(status_ptr) };
+    let new_status = match claim_tx_slot(status) {
+        Ok(s) => s,
+        Err(e) => {
+            // Descriptor (and its packet buffer) still belongs to the NIC.
+            TX_DROPPED[slot].fetch_add(1, Ordering::Relaxed);
+            return e;
+        }
+    };
+
+    // Only touch the slot's buffer once we know the NIC is done with it.
     let tx_offset = NUM_RX_DESC * RX_BUF_SIZE + tx_cur * RX_BUF_SIZE;
     let tx_buf_ptr = unsafe { (&BUF_POOL[slot].0[tx_offset]) as *const u8 as *mut u8 };
     for i in 0..pkt_len {
         unsafe { *tx_buf_ptr.add(i) = *buf.add(i); }
     }
 
-    let tx_descs = unsafe { core::slice::from_raw_parts_mut(
-        &raw mut TX_DESCS[slot].0 as *mut u8 as *mut TxDesc, NUM_TX_DESC
-    ) };
-    let desc = &mut tx_descs[tx_cur];
-    desc.addr = unsafe { hst_virt_to_phys(tx_buf_ptr as u64) };
+    let addr = unsafe { hst_virt_to_phys(tx_buf_ptr as u64) };
+    if addr == 0 {
+        TX_ERRORS[slot].fetch_add(1, Ordering::Relaxed);
+        return -1;
+    }
+    desc.addr = addr;
     desc.length = pkt_len as u16;
     desc.cmd = CMD_EOP | CMD_IFCS | CMD_RS;
-    desc.status = 0;
+    // Only a completed/free descriptor's status is cleared while arming it.
+    unsafe { core::ptr::write_volatile(status_ptr, new_status); }
 
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
 
     let mmio = MMIO[slot].load(Ordering::Relaxed);
-    let old_tdt = read_reg(mmio, REG_TDT);
-    write_reg(mmio, REG_TDT, old_tdt.wrapping_add(1) % NUM_TX_DESC as u32);
-    TX_CUR[slot].store((tx_cur + 1) as u32, Ordering::Relaxed);
+    let next = (tx_cur + 1) % NUM_TX_DESC;
+    write_reg(mmio, REG_TDT, next as u32);
+    TX_CUR[slot].store(next as u32, Ordering::Relaxed);
     0
 }
 
@@ -577,6 +655,8 @@ fn probe_e1000() -> bool {
 
             RX_CUR[slot].store(0, Ordering::Relaxed);
             TX_CUR[slot].store(0, Ordering::Relaxed);
+            TX_DROPPED[slot].store(0, Ordering::Relaxed);
+            TX_ERRORS[slot].store(0, Ordering::Relaxed);
 
                 // Build driver name as stack buffer
                 let mut name_buf = [0u8; 24];
@@ -698,3 +778,18 @@ pub extern "C" fn driver_fini() {
 pub extern "C" fn driver_is_active() -> i32 {
     if ACTIVE.load(Ordering::Relaxed) != 0 { 1 } else { 0 }
 }
+
+/// Per-slot TX drops caused by ring backpressure (descriptor still owned by NIC).
+#[no_mangle]
+pub extern "C" fn e1000_tx_dropped(slot: u32) -> u32 {
+    if (slot as usize) < MAX_DEVICES { TX_DROPPED[slot as usize].load(Ordering::Relaxed) } else { 0 }
+}
+
+/// Per-slot TX errors (invalid arguments or DMA address translation failure).
+#[no_mangle]
+pub extern "C" fn e1000_tx_errors(slot: u32) -> u32 {
+    if (slot as usize) < MAX_DEVICES { TX_ERRORS[slot as usize].load(Ordering::Relaxed) } else { 0 }
+}
+
+#[cfg(test)]
+mod tests;

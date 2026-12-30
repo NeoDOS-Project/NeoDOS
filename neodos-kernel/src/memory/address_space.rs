@@ -21,7 +21,7 @@ struct ProtectedRegion {
 const PROTECTED_REGIONS: &[ProtectedRegion] = &[
     ProtectedRegion { start: 0x400_0000, end: 0x402_0000, name: "kernel_image" },
     ProtectedRegion { start: 0x0240_0000, end: 0x0340_0000, name: "kernel_heap" },
-    ProtectedRegion { start: 0x1000_0000, end: 0x1200_0000, name: "user_heap" },
+    ProtectedRegion { start: 0x1000_0000, end: 0x1C00_0000, name: "user_heap" },
     ProtectedRegion { start: 0x1E00_0000, end: 0x1E20_0000, name: "nxl_region" },
     ProtectedRegion { start: 0x2000_0000, end: 0x2200_0000, name: "mmap_region" },
     ProtectedRegion { start: 0x3000_0000, end: 0x3100_0000, name: "driver_isolation" },

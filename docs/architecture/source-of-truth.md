@@ -72,6 +72,32 @@ cannot run to release it, and the CPU is wedged. Concretely:
 > `graphics::RENDERER.lock()` while thread code held `RENDERER` with interrupts enabled
 > (e.g. `console::scroll()`), the timer handler spun forever and froze the system. Fixed
 > by `try_lock()` in the handler; see `docs/investigation/console-irq-lock-freeze-2026-10-11.md`.
+>
+> **Keyboard hotkeys** (`Alt+F1..F8` VT switch, `Ctrl+Alt+V` diagnostics) and
+> the console/ANSI/VT state locks are likewise **never** acquired in IRQ context:
+> the keyboard IRQ only enqueues work on the IRQ-safe work queue; the worker
+> runs in normal context under the IRQ-safe console lock. `console::write_char`,
+> `clear_screen`, VT switch and splash dismiss serialize console/ANSI/VT state
+> and take `RENDERER` only after the console lock (lock order: console ->
+> renderer); the timer cursor path remains atomics + `RENDERER.try_lock()`.
+>
+> **Panic/emergency path**: the panic handler disables interrupts, claims a
+> single global panic owner (re-entrant/concurrent panics print one raw line and
+> halt), enters `graphics::SplashState::Emergency` (normal console/serial output
+> suppressed), and writes essential diagnostics through the lock-free raw COM1
+> writer before any graphics attempt. It never calls `println!`, `SERIAL1.lock()`,
+> `format!` or allocates. Framebuffer output is best-effort with `try_lock`
+> only and is skipped until the framebuffer mapping was committed; crash dumps
+> are written to the RAM buffer and raw serial regardless of framebuffer state.
+> `Emergency` is terminal: `commit_mapping`, `finish_splash_dismiss` (CAS),
+> `disable` and renderer readiness revalidation never overwrite it or draw after
+> a transition. The panic path never triggers lazy scheduler initialization
+> (`scheduler::is_initialized` / `try_lock_for_panic`), checks explicit
+> crash-area readiness before writing the RAM dump, validates RSP/RBP/CR3/KPRCB
+> and Kthread addresses by walking the active page tables, and every UART status
+> poll is bounded so absent serial hardware cannot hang the kernel.
+> Normal renderer users revalidate `ConsoleReady` + `RENDERER_READY` after
+> acquiring the renderer lock.
 
 **INV-4. NO SCHEDULER INVOCATION FROM RING 0 (KERNEL) EXCEPT EXPLICIT SITES.**
 The scheduler is invoked at exactly these points:
@@ -127,6 +153,117 @@ traversal) MUST evaluate `SeAccessCheck` before acting. `security_id = 0` uses
 the safe default descriptor; it is never a bypass. New files receive an owner
 descriptor from the creating token.
 
+**INV-15. PROCESS PUBLICATION IS FINALIZED AND AUTHORIZED.**
+A process exists as `Initializing` with private kernel objects only; it MUST NOT be
+inserted into `\Process\<pid>`, become visible as a usable object, or execute
+before the final security token, argv, inherited standard streams and process
+SecurityDescriptor are installed. `ProcessActivate` and `ObWait` MUST refuse an
+`Initializing` target, MUST check the handle access mask AND revalidate the
+current DACL through `ob_check_access`, and MAY activate only a finalized
+`Suspended` process. Failed finalization/creation MUST roll back every acquired
+resource and reference.
+
+**INV-16. OB REFERENCES ARE RELEASED EXACTLY ONCE AT QUIESCENCE.**
+Scheduler-owned process/thread Ob references are owned until the single
+quiescent completion point (no CPU executes the pid and address-space teardown
+succeeded). Teardown/recycle retries MUST be idempotent (`Option::take`-style
+ownership transfer), MUST NOT remove/close refs twice, and MUST keep completion
+objects alive while valid user handles remain open. `thread_count == 0` alone
+is never process completion.
+
+**INV-17. KWAIT DEADLINES ARE IRQ-SAFE AND BOUNDED.**
+The deadline registry is fixed-size (no heap allocation in IRQ sweeps) and
+acquired with IRQ-safe synchronization at non-IRQ sites. The timer-IRQ sweep
+MUST use `try_lock` on scheduler then deadline registry and leave expired
+entries queued when contended (no blocking, no reinsertion), preserving
+generation ABA checks, exact cancellation and one terminal result per wait.
+Deadlines of terminated/reclaimed threads are cancelled. Lock order is
+`SCHEDULER -> WAIT_DEADLINES`.
+
+**INV-18. CUSTOM ASM RUST ENTRY STUBS CLEAR DF.**
+Every custom asm stub that calls Rust (timer, syscall, user-return, AP entry,
+probe helpers) MUST execute `cld` before entering Rust: compiler_builtins
+`memmove`/`memset` use `std`/`rep stos` assuming DF=0, and an IRQ taken while
+DF=1 corrupts its own stack.
+
+**INV-19. TLB SHOOTDOWN PRESERVES CALLER IF/IRQL.**
+`tlb_shootdown` and cross-CPU wait loops MUST NOT forcibly enable interrupts
+(`sti`) while the caller may hold `SCHEDULER`, `USER_MEMORY_LOCK` or any other
+non-IRQ-safe lock. Concurrent senders with IF=0 service inbound shootdown
+slots inline while spinning, and hardware/frame reclamation waits for the ACK
+or times out fail-closed.
+
+**INV-20. QUERY, THREAD AND USER CREATE ENFORCE LIVE AUTHORIZATION.**
+Process/Thread queries require a handle with READ access and a live DACL grant;
+reclaimed/terminated objects never report Ready. User `ObCreate` cannot populate
+protected kernel namespace prefixes (`\Process`, `\Ob`, `\Device`, ...).
+User `ObCreate(Thread)` publishes one authoritative Thread object with an
+explicit owner/DACL only after its creator handle and distinct stack slice are
+reserved; failures never leave a runnable orphan.
+
+**INV-21. USER STACKS AND KERNEL STACKS HAVE EXPLICIT OWNERSHIP.**
+Every process user stack is owned by a per-process `UserStackTable`
+(`Free -> Reserved -> Active -> Releasing -> Free`) independent of
+`thread_count`, with unique disjoint regions and a guard page; a region returns
+to `Free` only after the reaper confirms thread quiescence and sanitizes its
+pages. Kernel stacks are allocated without large stack temporaries, registered
+in the lock-free live-stack registry while owned, and the kernel heap region is
+reserved in the buddy allocator so physical frames cannot overlap live heap
+objects.
+
+**INV-22. SESSION TOKENS ARE BOUND TO A LIFETIME GENERATION.**
+Authorization MUST validate a token's `session_generation` against the
+lock-free per-slot `(generation, active)` record. Destroy, logoff and rebind
+allocate a new monotonic generation (or clear the slot), so stale tokens and
+inherited child tokens can never revalidate across session-id reuse. Lock
+clears the published `Active` bit for the same still-bound incarnation (tokens
+are denied while locked); Unlock re-authenticates the session user and may
+restore `Active` only for that exact object/generation and unchanged state
+epoch (so an in-flight authentication cannot undo a newer Lock), never for a
+destroyed, logged-off or rebound one. Legacy unbound SYSTEM/session 0 and session 1 tokens
+remain valid; all real sessions require `id >= 2` and an active matching
+generation.
+
+**INV-23. TIMER EXPIRATION USES A CONSUMABLE SIGNAL AND MONOTONIC DEADLINES.**
+Timer expiry publishes a pending signal under `TIMER_MANAGER`; `ObWait(Timer)`
+performs consume-or-block atomically under `SCHEDULER -> TIMER_MANAGER` (with
+in-waiter deadline arming), and the timer IRQ uses non-blocking `try_lock` and
+catches up from absolute monotonic deadlines on the next tick when contended
+(no per-tick drift). `TimerCancel` acts only on Running timers and leaves an
+already-expired one-shot signal latched until Start/free; Start clears stale
+pending signals. Public timer ids never alias reused slots. A periodic expiry
+wakes one waiter per consumable signal; an expired one-shot stays latched so
+all queued waiters are released and later waiters still observe it until
+Start/free.
+
+**INV-24. PAGE-TABLE FRAMES ARE OWNED AND NEVER RECLAIMED EARLY.**
+Page-table frames are allocated/freed by the VMM, registered in the lock-free
+page-table ownership bitmap for panic validation, and only freed after
+`PAGE_TABLE_LOCK` confirms the root is not installing or active; `install_root`
+is serialized with root destruction. Mapping/split rollbacks MUST validate the
+current entry (ignoring hardware Accessed/Dirty bits but rejecting concurrent
+mapping changes) before restoring, retry remote shootdown for rollback, and
+quarantine a table frame after an unconfirmed shootdown. Failed shoots never
+clobber concurrent PTE changes.
+
+**INV-25. REQUIRED GUEST MARKERS ARE LINE-ATOMIC.**
+Required probe and suite completion markers are emitted in a single console
+write on their own line (leading CRLF), so concurrent serial output cannot
+prefix/torn them; NeoDev still requires whole-line exact markers and never
+accepts prompt or partial text as success.
+
+**INV-14. BOOT ABI IS SHARED, HEADER-VALIDATED AND VERSIONED SEPARATELY.**
+`BootInfo`, `FramebufferInfo`, their constants and layout assertions MUST live
+only in `libboot-abi`. `BootInfo` MUST start with the stable `BootHeader`
+(magic, `BOOT_ABI_VERSION`, `BOOTINFO_STRUCT_SIZE`, informational release
+version). The kernel entry MUST validate magic, boot ABI version and
+`struct_size` from the raw header BEFORE forming a reference or reading any
+other field; incompatible layouts MUST halt with a distinct diagnostic and MUST
+NOT be interpreted as the current struct. The bootloader MUST validate the
+kernel ELF `.neodos.boot` marker before jumping. The boot ABI version MUST be
+bumped on incompatible layout changes and MUST remain independent from the
+project release version (release mismatch is informational only).
+
 ---
 
 ## 3. Kernel Contract
@@ -136,7 +273,9 @@ descriptor from the creating token.
 The kernel boot sequence is a strict linear pipeline of phases:
 
 ```text
-PHASE 1     Serial init, GDT, IDT (early exceptions)
+PHASE 0     Entry validation: read only BootHeader, verify magic/BOOT_ABI_VERSION/
+            BOOTINFO_STRUCT_SIZE before reading any other BootInfo field
+PHASE 1     Graphics init (preserve bootloader splash flag) + serial init, GDT, IDT (early exceptions)
 PHASE 2     CPU structures: IDT, MSI, PIC remap, HPET/PIT/APIC timer
 PHASE 2.3   PCIe ECAM: read MCFG, map MMIO as UC-, activate ECAM (after heap + pagetables)
 PHASE 2.5   Memory init: UEFI map → buddy allocator, crash dump area
@@ -174,7 +313,7 @@ and boot continues.
 | Kernel .rodata | 0x00100000 | ~1 MB | Kernel (read-only) |
 | Kernel heap | 0x02400000 | 16 MB | Slab allocator (global) |
 | User window | 0x400000 | 36 MB | User processes (code+stack) |
-| User heap | 0x10000000 | 32 MB | Per-process (demand paged) |
+| User heap | 0x10000000 | 192 MB | Per-process 12 MB (demand paged) |
 | NXL region | 0x1E000000 | 2 MB | Shared libraries |
 | mmap region | 0x20000000 | 32 MB | Lower 16 MB per-process VMAs; upper 16 MB section views |
 | Driver isolation | 0x30000000 | 16 MB | NEM drivers (per-slot) |
@@ -217,6 +356,14 @@ Terminated ──→ (recycled)          (waitpid or cleanup_terminated_process)
 **Rule 4.1.2**: `Terminated` processes hold no resources except their scheduler slot
 and kernel stack. Those are freed in `cleanup_terminated_process`.
 **Rule 4.1.3**: `Blocked` MUST store `waiting_for: u64` to identify the wake source.
+**Rule 4.1.4 (Termination vs quiescence)**: `ThreadState::Terminated` means execution
+termination was requested, not that the CPU has stopped executing the thread. A
+remote-killed or exiting thread becomes join-complete only after the reaper
+confirms no CPU is running it (`Kthread::execution_stopped == true`), at which
+point ThreadJoin and ChildExit waiters are woken and the Service Manager is
+notified. Thread/Process completion objects are released with `ob_close_object`
+(not `ob_destroy_object`) by the scheduler so an outstanding waiter handle keeps
+the object alive with its native PID/TID until the handle is closed.
 
 ### 4.2 Handle Table
 
@@ -264,19 +411,24 @@ linker scripts keep R/RX/RW segments page-separated, and stack/TEB/heap/mmap/dat
 per-target `ack_seq`; a late ACK from an old generation never satisfies the new one), ACK per
 target CPU, and frames MUST NOT return to the buddy allocator until the shootdown succeeds. A
 timeout quarantines the frames for retry; the BSP idle loop retries quarantined shootdowns
-periodically. The shootdown wait re-enables interrupts when it was entered with IF=0 so
-concurrent shootdowns cannot deadlock on undelivered IPIs, and restores IF before returning.
-The VMM metadata locks (`ROOTS`, `PAGE_TABLE_LOCK`, `SPLIT_LOCK`, `PENDING_FREES`,
+periodically. The shootdown wait MUST preserve caller IF/IRQL (never force STI), service
+inbound shootdown slots inline when waiting with IF=0, and use explicit cancellation with
+bounded in-flight drain/poisoning rather than unbounded loops.
+The VMM metadata locks (`ROOTS`, `PAGE_TABLE_LOCK`, `PENDING_FREES`,
 `SECTION_MANAGER`, `FAULT_LOCK`) MUST be IRQ-safe (IF saved/restored on acquire/release) and
-MUST NOT be held across a shootdown wait. Root creation/destruction, explicit-root walks and
-kernel-PDE propagation MUST be serialized by `PAGE_TABLE_LOCK` (and the root registry lock);
-failed teardown MUST retain the EPROCESS and retry. Demand-paging population (heap, mmap,
-TEB, file-backed mmap) MUST re-check the existing PTE under `FAULT_LOCK` and revalidate the
-VMA/heap range after mapping so concurrent faults or munmap/brk cannot duplicate or leak a
-frame. Present->present kernel remaps and unmaps MUST propagate shootdown failure (roll back
-for `map_kernel_page`/`unmap_kernel_page`/`split_kernel_2mb_page`, quarantine frames for
-`release_owned_pages_in_root`), and local invalidation MUST only run when the target root is
-the active root.
+MUST NOT be held across a shootdown wait. `SPLIT_LOCK` serializes a split publication through
+its shootdown/rollback transaction, so waiters for `SPLIT_LOCK` MUST service inbound TLB
+shootdowns inline while spinning; no lock inversion may make a shooter wait on a CPU blocked
+on `SPLIT_LOCK`. LAPIC ICR programming MUST be serialized per CPU with bounded
+delivery-status waits and propagate send timeouts. Root creation/destruction, explicit-root
+walks and kernel-PDE propagation MUST be serialized by `PAGE_TABLE_LOCK` (and the root
+registry lock); failed teardown MUST retain the EPROCESS and retry. Demand-paging population
+(heap, mmap, TEB, file-backed mmap) MUST re-check the existing PTE under `FAULT_LOCK` and
+revalidate the VMA/heap range after mapping so concurrent faults or munmap/brk cannot
+duplicate or leak a frame. Present->present kernel remaps and unmaps MUST propagate
+shootdown failure (roll back for `map_kernel_page`/`unmap_kernel_page`/`split_kernel_2mb_page`,
+quarantine frames for `release_owned_pages_in_root`), and local invalidation MUST only run
+when the target root is the active root.
 **Rule 4.3.8**: NXL libraries map immutable pages shared read-only into each process root;
 writable segments (GOT, initialized data/BSS) are private initialized copies per process, and
 the dependency closure is mapped before returning exports. Kernel templates live supervisor-only
@@ -474,6 +626,7 @@ Matches `NemHeaderV3` in `neodos-kernel/src/drivers/nem/format.rs` (80-byte head
 ```text
 Loaded ──→ Initialized ──→ Registered ──→ Bound ──→ Active
 Active ──→ Unloading ──→ Unloaded ──→ Loaded (reload loop)
+Faulted ──→ Unloading ──→ Unloaded ──→ Loaded (cleanup/reload)
 Any ──→ Faulted
 Any ──→ Unloaded
 ```
@@ -523,15 +676,18 @@ DEMAND MUST NOT escalate.
 **Rule 8.5.3**: `validate_driver_ptr` accepts only:
 
 - Driver's own isolated slot
-- User heap (`0x10000000..0x12000000`)
+- User heap (`0x10000000..0x1C000000`)
 - mmap region (`0x20000000..0x22000000`)
 - Kernel `.rodata`/`.text` (`0x00100000..0x00400000`)
 - Kernel heap (`0x02400000..0x03400000`, relocated after the expanded 36 MB user window)
-- Kernel identity-mapped memory (`0x03400000..0x10000000` and `0x12000000..0x20000000`)
+- Kernel identity-mapped memory (`0x03400000..0x10000000` and `0x1C000000..0x20000000`)
 
 All other addresses are rejected.
 **Rule 8.5.4**: Isolation mode `Sandbox` (DEMAND drivers) marks the driver `FAULTED` on any
 page fault within its slot. `None` and `Basic` ignore the fault.
+**Rule 8.5.5**: The physical frame range `0x30000000..0x31000000` corresponding
+to the `DRIVER_ISO` virtual window MUST stay reserved in the buddy allocator so
+kernel physical-address aliases never collide with isolated driver mappings.
 
 ---
 
@@ -681,18 +837,21 @@ inactive VT processes from corrupting the visible display.
 
 ### 11.4 VT Switching
 
-**Rule 11.4.1**: VT switching is triggered by Alt+F1–F4 in the PS/2 IRQ1 handler:
+**Rule 11.4.1**: VT switching is triggered by Alt+F1–F4 in the PS/2 IRQ1 handler,
+which **only enqueues a work item** on the IRQ-safe work queue (never performs the
+switch or console rendering in IRQ context):
 
 - Alt+F1 → VT0 (scancode 0x3B)
 - Alt+F2 → VT1 (scancode 0x3C)
 - Alt+F3 → VT2 (scancode 0x3D)
 - Alt+F4 → VT3 (scancode 0x3E)
 
-**Rule 11.4.2**: On VT switch, the kernel:
+**Rule 11.4.2**: The deferred VT switch worker runs under the IRQ-safe console
+lock and:
 
 1. Saves the current VT's `ConsoleState` (cursor, colors, visibility)
 2. Restores the target VT's saved `ConsoleState`
-3. Clears the physical framebuffer
+3. Clears the physical framebuffer (suppressed while the splash/emergency state owns it)
 4. Redraws all non-zero characters from the target VT's `VtShadowBuffer`
 
 **Rule 11.4.3**: VT switching does NOT alter the foreground process or scheduler state.
@@ -710,6 +869,11 @@ either reading the file content (returns `[vt_num, active_vt, ...]`) or calling
 **Rule 11.5.3**: A process can change its own VT number by opening `\Global\Info\VtInfo`
 with WRITE access and calling `ob_set_info(fd, 17, &[new_vt])`.
 This affects which VT queue `sys_read(fd=0)` reads from for that process.
+The caller's handle must have been opened with `ACCESS_WRITE` and the object's
+current DACL is revalidated against the caller token; `\Global\Info\VtInfo` is
+created with an explicit descriptor (SYSTEM/Administrators full, `Interactive`
+read/write, `Users` read-only), so `None`/NULL DACL allow-all semantics never
+apply to it. The same gates apply to `DismissBootSplash = 71`.
 
 ### 11.6 Keyboard Layout (NeoKBD)
 
@@ -731,8 +895,11 @@ together with a real HST event path and no duplicate decoding.
 `\Device\Keyboard` with a layout name string (e.g., "es-ES", "en-US"). The `neokey.nxe`
 binary provides the user interface: `NEOKEY layout <name>`, `NEOKEY layouts`, `NEOKEY show`.
 
-**Rule 11.6.4**: Keyboard configuration (active layout, repeat delay/rate, NumLock/CapsLock
-on boot) is persisted in `\Registry\Machine\System\Keyboard\*` and applied at boot.
+**Rule 11.6.4**: Keyboard configuration (active layout, repeat delay/rate,
+NumLock/CapsLock/ScrollLock on boot) is persisted in
+`\Registry\Machine\System\Keyboard\*` through Cm key APIs (`Layout`,
+`RepeatDelay`, `RepeatRate`, `NumLockOnBoot`, `CapsLockOnBoot`,
+`ScrollLockOnBoot`) and applied at boot after `ensure_boot_defaults`.
 
 ---
 
@@ -755,6 +922,19 @@ enum WaitReason {
     Alertable,         // Alertable wait (APC dispatch)
 }
 ```
+
+**Synchronization contract (v0.57+)**: Every wait operation receives a unique
+monotonic `Kthread::wait_generation` while the scheduler lock is held. Deadline
+entries carry `(magic, tid, generation, deadline)`; a real wake clears
+`waiting_for`, the generation-matched deadline and any staged timeout result,
+while an expiry only wakes when `(magic, tid, generation)` still matches. Lock
+order is `SCHEDULER -> WAIT_DEADLINES`; deadline sweeps take `WAIT_DEADLINES`
+only to pop an expired entry and release it before taking the scheduler lock.
+The timer-IRQ sweep uses `try_lock` on both locks and re-registers an entry for
+the next tick if the scheduler lock is contended (never blocks in IRQ). Each
+wait has exactly one terminal `Blocked -> Ready` transition: normal wake,
+semaphore/permit wake (`kwait_wake_n`) or timeout expiry. `kwait_wake` and
+`kwait_wake_n` share the same per-waiter wake path.
 
 **Rule 12.1.1**: KWait encodes the reason type as a 32-bit tag in the upper
 32 bits (0x0001–0x000E) and the full instance ID in the lower 32 bits:
@@ -844,7 +1024,7 @@ syscalls, highest assigned RAX = 99.
 | 1 | `yield` | `()` | STABLE |
 | 2 | `wait_alertable` | `()` | STABLE |
 | 3 | `sleep_ex` | `()` | STABLE |
-| 4 | `set_exception_handler` | `(handler_fn)` | STABLE |
+| 4 | `set_exception_handler` | `(handler_fn)` | STABLE (clear only; non-zero registration rejected with `EINVAL`) |
 | 10 | `brk` | `(new_break)` | STABLE |
 | 11 | `mmap` | `(hint, len, prot, flags, fd)` | STABLE |
 | 12 | `munmap` | `(addr, len)` | STABLE |
@@ -890,17 +1070,22 @@ or any other exception:
 4. The scheduler slot is recycled.
 
 **Rule 14.1.2**: An exception in Ring 0 is always a kernel panic.
-**Rule 14.1.3**: The only exception to 14.1.2 is a page fault in the driver isolation region
-with `Sandbox` mode — the driver is marked `Faulted` but the kernel continues.
+**Rule 14.1.3**: A Ring-0 page fault inside the driver isolation region is offered to
+`handle_isolated_page_fault` before the kernel panic path. A recoverable demand-paged
+access returns `true` and resumes. A protection/ownership violation in `Sandbox` mode
+marks the faulting driver `Faulted` (`ERR_POLICY_VIOLATION`) before the fault remains
+fatal (the faulting instruction cannot safely resume).
 
 ### 14.2 Driver Failure
 
 **Rule 14.2.1**: If a driver crashes (page fault, GPF) in its isolation slot:
 
-- `Sandbox` mode: driver → `Faulted`, `handle_isolated_page_fault` returns true.
+- `Sandbox` mode: driver → `Faulted`; `handle_isolated_page_fault` returns true only
+  when it demand-mapped the page and recovered the fault.
 - `Basic` or `None` mode: kernel panics.
 
-**Rule 14.2.2**: A `Faulted` driver can only transition to `Unloaded`.
+**Rule 14.2.2**: A `Faulted` driver can transition to `Unloading` (cleanup/reload) and
+then `Unloaded`.
 **Rule 14.2.3**: Unloading a Faulted driver cleans up its isolation slot, unregisters
 it from the event bus, and marks it `Unloaded`.
 
@@ -988,6 +1173,7 @@ The following changes are ALWAYS breaking (MAJOR bump):
 | Memory layout | Change base address of a registered region |
 | Process states | Add/remove states or transition rules |
 | Boot phases | Reorder, remove, or add mandatory phases between existing ones |
+| Boot ABI (`BootInfo`/`FramebufferInfo`) | Change field layout/size without bumping `BOOT_ABI_VERSION`/`BOOTINFO_STRUCT_SIZE` |
 
 **Rule 16.2.1**: Breaking changes MUST be documented in `CHANGELOG.md` with a `### Breaking`
 header.

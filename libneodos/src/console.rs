@@ -49,6 +49,57 @@ pub fn is_loaded() -> bool {
     CONSOLE_BASE.load(Ordering::Relaxed) != 0
 }
 
+/// Query whether the kernel boot splash is currently active, preserving the
+/// exact error code. `Ok(true)` while the splash owns the framebuffer,
+/// `Ok(false)` once dismissed or when no graphical splash was shown; `Err` is
+/// an open/query/DACL failure (ENOSYS/EINVAL for unsupported kernels, EACCES/
+/// EPERM for permission problems). NeoInit uses the error variant to
+/// distinguish unsupported vs denied vs broken readiness.
+pub fn boot_splash_active_checked() -> Result<bool, i64> {
+    let fd = crate::syscall::sys_ob_open(
+        "\\Global\\Info\\VtInfo",
+        crate::syscall::ob_access::READ,
+    )?;
+    let mut byte = [0u8; 1];
+    let result = crate::syscall::sys_ob_query_info(
+        fd,
+        crate::syscall::ObInfoClass::BootSplash,
+        &mut byte,
+    );
+    let _ = crate::syscall::sys_close(fd);
+    result.map(|n| n >= 1 && byte[0] != 0)
+}
+
+/// Backwards-compatible Option wrapper around [`boot_splash_active_checked`].
+/// Returns `None` when the query failed. Callers that must distinguish failure
+/// from "inactive" should use the checked variant.
+pub fn boot_splash_active() -> Option<bool> {
+    boot_splash_active_checked().ok()
+}
+
+/// Dismiss the kernel boot splash, returning the real open/set/close error.
+/// Idempotent when the splash is already gone (kernel returns success).
+pub fn try_dismiss_boot_splash() -> Result<(), i64> {
+    let fd = crate::syscall::sys_ob_open(
+        "\\Global\\Info\\VtInfo",
+        crate::syscall::ob_access::WRITE,
+    )?;
+    let result = crate::syscall::sys_ob_set_info(
+        fd,
+        crate::syscall::ObSetInfoClass::DismissBootSplash,
+        &[],
+    );
+    let close_result = crate::syscall::sys_close(fd);
+    result.and(close_result)
+}
+
+/// Dismiss the kernel boot splash (best-effort compatibility wrapper).
+/// Safe to call repeatedly; no-op without a splash. New code should call
+/// [`try_dismiss_boot_splash`] and handle the error.
+pub fn dismiss_boot_splash() {
+    let _ = try_dismiss_boot_splash();
+}
+
 // ── Input ──────────────────────────────────────
 
 /// Read a line into a buffer with editing support.

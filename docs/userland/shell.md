@@ -9,7 +9,7 @@ Ring 3 binary `neoshell.nxe` in `userbin/neoshell/`. Spawned by NeoInit (PID 1) 
 Two dispatch paths:
 
 - **Built-in commands**: CWD, SET, EXIT, CALL. Handled internally by neoshell without spawning a child process.
-- **PATH dispatch**: All other command names scanned against PATH directories. PATH is semicolon-delimited (`;`), read from Registry at startup. Default PATH:
+- **PATH dispatch**: All other command names scanned against PATH directories. PATH is semicolon-delimited (`;`), read from Registry at startup. For each PATH directory the shell checks the installed package layout `<dir>\\<cmd>\\<cmd>.nxe` before `<dir>\\<cmd>.nxe`, so an installed `.nxp` app (e.g. `datetime`) overrides the image copy without rebuilding the image. Default PATH:
 
   ```text
   \Programs;\System\Tools
@@ -63,14 +63,28 @@ The `|` operator chains commands. Up to 16 commands in a single pipeline.
 
 Pipeline flow:
 
-1. For each `|`, neoshell calls `sys_ob_create("\Pipe/pN", PIPE)` which allocates a pipe and returns `[read_fd, write_fd]` via the `fds_out` parameter.
-2. Left command spawned via `sys_ob_create(PROCESS)` with `stdout_fd` redirected to pipe write end (`attrs` encodes stdin/stdout/stderr as `si | so<<8 | se<<16`, `0xFF` = inherit).
-3. Right command spawned with `stdin_fd` redirected to pipe read end.
-4. Shell waits for all processes in the pipeline via `sys_ob_wait`.
+1. For each `|`, neoshell calls `sys_ob_create("\Pipe\p<pid>_<seq>_<i>", PIPE)` which
+   allocates a pipe and returns `[read_fd, write_fd]` via the `fds_out`
+   parameter. The PID + per-shell sequence + stage index prefix prevents
+   collisions between concurrent shells/pipelines in the `\Pipe` namespace.
+2. Each stage is spawned via `sys_ob_create(PROCESS)` with stdin/stdout
+   redirected to the adjacent pipe ends (`attrs` encodes stdin/stdout/stderr as
+   `si | so<<8 | se<<16`, `0xFF` = inherit). Children stay `Suspended` until
+   setup completes, so args, streams and handles are fully installed first.
+3. After every stage is created (and the parent closes its remaining pipe
+   ends), the shell calls `sys_ob_set_info(fd, ProcessActivate=72, &[])` on
+   every child. This publishes all initial threads `Ready` so stages run
+   concurrently; waiting sequentially on still-suspended stages would deadlock
+   as soon as an earlier stage filled a pipe (>4 KiB) before the reader was
+   activated.
+4. The shell waits for all processes via `sys_ob_wait` and closes every child
+   process handle, reporting wait failures instead of ignoring them (#1138).
 
-Handle management: `rf`/`wf` arrays are initialized to `0xFF` (invalid). If pipe creation fails, previously created pipes are closed before returning. After each spawn the used pipe ends are closed and marked `0xFF` to avoid double-close; on pipeline error the remaining open ends are closed.
+Handle management: `rf`/`wf` arrays are initialized to `0xFF` (invalid). If pipe creation fails, previously created pipes are closed before returning. After each spawn the used pipe ends are closed and marked `0xFF` to avoid double-close; before activation/waiting, all remaining parent pipe ends are closed so readers receive EOF. On a partial spawn error (`sys_ob_create` failure, missing command, parse error, builtin or activation error), previously spawned suspended children are terminated (`ProcessTerminate`), reaped with a bounded wait, and their handles closed; pipe names/slots are released, so no orphan survives and wait errors are reported. The pipeline parser's returned pipe count is passed as the active slice; the shell creates only the pipes the line actually needs. Child processes inherit the shell's current stdin/stdout/stderr handles when `attrs` uses `0xFF`, so pipeline stages and redirects stay attached to the shell's stdout even when it is captured by a parent process.
 
-Argument passing: arguments are no longer passed solely via the shared `0x41F000` buffer. The shell still writes to `0x41F000` for backward compatibility, but the kernel copies the buffer atomically into `Eprocess.args` at `sys_ob_create(PROCESS)` time; children retrieve their args via `sys_ob_query_info(fd, ProcessArgs=39)` (`libneodos::args::read_args()`), eliminating the data race when pipeline stages are spawned concurrently.
+External commands are waited to actual completion before the shell executes the next command. `CD` mirrors the canonical path published by `cd.nxe` into the shell's own working directory only after `sys_ob_wait` reports success; a wait failure is reported and never commits the directory.
+
+Argument passing: arguments are no longer passed solely via the shared `0x41F000` buffer. The shell still writes to `0x41F000` for backward compatibility, but the kernel copies and validates the buffer before creating the child and stores it in `Eprocess.args` at `sys_ob_create(PROCESS)` time (an invalid buffer returns `EFAULT` instead of spawning with empty args). Children retrieve their args via `sys_ob_query_info(fd, ProcessArgs=39)` (`libneodos::args::read_args()`), isolating concurrent pipelines.
 
 Built-in commands (CWD, SET, EXIT, CALL) are not pipeable and produce an error if used in a pipeline.
 
@@ -137,7 +151,7 @@ RAM-only, así que los cambios desaparecen al reiniciar.
 | POWERCFG | `ob_query_info(PowerPlanInfo=54)` / `ob_set_info(PowerSetPlan=41, PowerSetPolicy=42)` — plans persisted under `SYSTEM\\Power` |
 | VER | `ob_open(\Global\Info\Version)` → `ob_query_info` → print version string |
 | VOL `<drive>` | `ob_query_info(VolumeLabel)` on volume object |
-| DATE | `ob_query_info(LocalDateTime)` → formatted local print; `/U` uses `DateTime` (UTC). `datetime /S <date> <time>` (or `date`/`time /S`) sets the authoritative UTC clock via `ob_set_info(DateTime)`; admin-only, formats `DD/MM/YY HH:MM[:SS]`. Local timezone/DST is configured in `Control\TimeZoneInformation` (see registry doc) |
+| DATE | `ob_query_info(LocalDateTime)` → formatted local print; `/U` uses `DateTime` (UTC). `datetime /S <date> <time>` (or `date`/`time /S`) sets the authoritative UTC clock via `ob_set_info(DateTime)`; admin-only, formats `DD/MM/YY HH:MM[:SS]`. Local time zone/DST uses `Control\TimeZoneInformation` + `libtimezone` (TZif under `C:\NeoDOS\System\Zoneinfo`); `datetime /TZ:<iana>` sets it (admin), `/TZ` shows it, `/ZONES` lists zones. `ntpd` (service, or `ntpd /ONCE`) updates UTC from Internet NTP servers |
 | TIME | Same as DATE |
 | NEOMEM | `ob_open(\Global\Info\Memory)` → `ob_query_info` → print memory stats |
 | DRIVES | `ob_open(\Global\Info\Drives)` → `ob_query_info` → list mounted drives |
@@ -153,7 +167,7 @@ All 42 user-mode binaries, each a standalone `.NXE` ELF file in `userbin/<name>/
 | neoshell | core | Interactive command shell |
 | neoinit | core | PID 1 — system initialization |
 | neomem | monitor | Memory usage display |
-| neotop | monitor | `neotop v0.2`: dynamic process/thread monitor with real CPU% from two kernel snapshots (PID/TID, names, state, CPU, idle/current, CPU% per process; `ObInfoClass::ProcessSnapshot`). Controls: `q` quit, `r` refresh |
+| neotop | monitor | `neotop v0.2`: dynamic process/thread monitor with real CPU% from two kernel snapshots (PID/TID, names, state, CPU, idle/current, CPU% per process; `ObInfoClass::ProcessSnapshot`). Controls: `q` quit, `r` refresh. When launched with stdout on a pipe (desktop double-click), acts as the independent NeoTop window-content provider; the desktop Win95 window supports drag, minimize, maximize/restore and close. |
 | neotrace | monitor | System call trace viewer |
 | cmdtest | test | Command dispatch test utility |
 | ipconfig | network | Network interface configuration |
@@ -210,7 +224,7 @@ Each slot layout:
 
 ## User Heap
 
-Address range `0x10000000..0x12000000` (32 MB total). Divided into 16 slots of 2 MB each. Demand-paged at 4 KB granularity via `sys_mmap`/`sys_munmap`.
+Address range `0x10000000..0x1C000000` (192 MB total). Divided into 16 slots of 12 MB each. Demand-paged at 4 KB granularity via `sys_mmap`/`sys_munmap`.
 
 Heap managed by user-mode brk/sbrk:
 

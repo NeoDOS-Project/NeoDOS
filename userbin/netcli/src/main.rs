@@ -36,7 +36,7 @@ static ALLOC: SbrkAlloc = SbrkAlloc;
 const SOCK_TCP: u32 = 1;
 const TCP_ESTABLISHED: u32 = 4;
 const TCP_CLOSED: u32 = 0;
-const TIMEOUT_MS: u64 = 3000;
+const TIMEOUT_MS: u64 = 100;
 
 const APP_NAME: &str = "netcli";
 
@@ -58,8 +58,34 @@ const IDS_STEP_CONNECT_CLI: u32 = i18n::key_id("netcli.step.connect.cli");
 const IDS_STEP_CLI: u32 = i18n::key_id("netcli.step.cli");
 const IDS_STEP_CONN: u32 = i18n::key_id("netcli.step.conn");
 
+/// True when the finite wait completed/expired; false on a hard wait error.
+fn wait_ok(fd: u8, ms: u64) -> bool {
+    match sys_ob_wait_timeout(fd, ms) {
+        Ok(()) => true,
+        Err(e) if e == syscall::ETIMEDOUT => true,
+        Err(_) => false,
+    }
+}
+
+fn wait_write_ok(fd: u8, ms: u64) -> bool {
+    match sys_ob_wait_write_timeout(fd, ms) {
+        Ok(()) => true,
+        Err(e) if e == syscall::ETIMEDOUT => true,
+        Err(_) => false,
+    }
+}
+
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
+}
+
+fn write_marker(s: &[u8]) {
+    let mut buf = [0u8; 256];
+    let n = s.len().min(250);
+    buf[..2].copy_from_slice(b"\r\n");
+    buf[2..2 + n].copy_from_slice(&s[..n]);
+    buf[2 + n..4 + n].copy_from_slice(b"\r\n");
+    write_str(&buf[..4 + n]);
 }
 fn write_dec(mut v: u32) {
     let mut b = [0u8; 10];
@@ -98,11 +124,11 @@ fn tcp_state(fd: u8) -> u32 {
 
 /// Block (with a finite timeout) until `fd` reaches `want`.
 fn wait_state(fd: u8, want: u32, what: &str) -> bool {
-    for _ in 0..200u32 {
+    for _ in 0..20u32 {
         let st = tcp_state(fd);
         if st == want { return true; }
         if st == TCP_CLOSED { return false; }
-        let _ = sys_ob_wait_timeout(fd, TIMEOUT_MS);
+        if !wait_ok(fd, TIMEOUT_MS) { return false; }
     }
     write_str(tr_id!(IDS_TIMEOUT_PREFIX).as_bytes()); write_str(what.as_bytes()); write_str(b"\r\n");
     false
@@ -110,12 +136,12 @@ fn wait_state(fd: u8, want: u32, what: &str) -> bool {
 
 fn recv_exact(fd: u8, buf: &mut [u8], want: usize) -> bool {
     let mut got = 0usize;
-    for _ in 0..200u32 {
+    for _ in 0..20u32 {
         if got >= want { return true; }
         match ob_socket_recv(fd, &mut buf[got..]) {
             Ok(0) => return false, // peer closed before the full payload
             Ok(n) => got += n,
-            Err(_) => { let _ = sys_ob_wait_timeout(fd, TIMEOUT_MS); }
+            Err(_) => { if !wait_ok(fd, TIMEOUT_MS) { return false; } }
         }
     }
     false
@@ -123,13 +149,13 @@ fn recv_exact(fd: u8, buf: &mut [u8], want: usize) -> bool {
 
 fn send_all(fd: u8, data: &[u8]) -> bool {
     let mut off = 0usize;
-    for _ in 0..200u32 {
+    for _ in 0..20u32 {
         if off >= data.len() { return true; }
         match ob_socket_send(fd, &data[off..]) {
             Ok(n) if n > 0 => off += n,
             // Full 16 KiB send buffer: block until an ACK frees space.
-            Err(syscall::EAGAIN) => { let _ = sys_ob_wait_write_timeout(fd, 50); }
-            _ => { let _ = sys_ob_wait_timeout(fd, 50); }
+            Err(syscall::EAGAIN) => { if !wait_write_ok(fd, 50) { return false; } }
+            _ => { if !wait_ok(fd, 50) { return false; } }
         }
     }
     false
@@ -171,7 +197,7 @@ fn run_selftest(attempt: u32) -> bool {
         if i % 5 == 0 {
             write_str(b"[netcli] waiting for accept\r\n");
         }
-        let _ = sys_ob_wait_timeout(srv, TIMEOUT_MS);
+        if !wait_ok(srv, TIMEOUT_MS) { break; }
     }
     let conn = match conn {
         Some(c) => c,
@@ -244,6 +270,6 @@ pub extern "C" fn _start() -> ! {
             _ => run_selftest(0),
         }
     };
-    if ok { write_str(tr_id!(IDS_PASS).as_bytes()); write_str(b"\r\n"); syscall::sys_exit(0) }
-    else { write_str(tr_id!(IDS_FAIL).as_bytes()); write_str(b"\r\n"); syscall::sys_exit(1) }
+    if ok { write_marker(tr_id!(IDS_PASS).as_bytes()); syscall::sys_exit(0) }
+    else { write_marker(tr_id!(IDS_FAIL).as_bytes()); syscall::sys_exit(1) }
 }

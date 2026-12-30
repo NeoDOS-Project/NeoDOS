@@ -31,6 +31,7 @@ const IDS_ERR_NOT_ADMIN: u32 = i18n::key_id("neologon.err.not.admin");
 const IDS_ERR_COMMAND_NOT_FOUND: u32 = i18n::key_id("neologon.err.command.not.found");
 const IDS_ERR_EXEC_FAILED: u32 = i18n::key_id("neologon.err.exec.failed");
 const IDS_ERR_SHELL_FAILED: u32 = i18n::key_id("neologon.err.shell.failed");
+const IDS_ERR_WAIT_FAILED: u32 = i18n::key_id("neologon.err.wait.failed");
 
 const SHELL_PATH: &[u8] = b"\\Global\\FileSystem\\C:\\NeoDOS\\System\\neoshell.nxe";
 const MAX_ATTEMPTS: u32 = 3;
@@ -95,8 +96,24 @@ fn as_str(buf: &[u8], len: usize) -> &str {
 fn fail(message: &[u8], session: Option<u8>) -> ! {
     write_str(message);
     if let Some(fd) = session {
-        let _ = syscall::ob_session_logoff(fd);
-        let _ = syscall::sys_close(fd);
+        // Never destroy the session object until logoff is confirmed; closing
+        // while another member exists unregisters it and revalidates tokens.
+        let mut attempts = 0u32;
+        loop {
+            let logged_off = syscall::ob_session_logoff(fd).is_ok();
+            if logged_off && syscall::sys_close(fd).is_ok() {
+                break;
+            }
+            if attempts % 10 == 0 {
+                write_str(tr_id!(IDS_ERR_WAIT_FAILED).as_bytes());
+                write_str(b"\r\n");
+            }
+            attempts += 1;
+            let backoff = 50u64.saturating_mul(1u64 << attempts.min(5)).min(2_000);
+            if syscall::sys_sleep_ms(backoff).is_err() {
+                for _ in 0..1024 { syscall::sys_yield(); }
+            }
+        }
     }
     syscall::sys_exit(1)
 }
@@ -213,6 +230,11 @@ pub extern "C" fn _start() -> ! {
     }
     let command = if ti < ntok { Some(toks[ti]) } else { None };
 
+    // Interactive logon screen is about to appear: dismiss the boot splash.
+    if libneodos::console::try_dismiss_boot_splash().is_err() {
+        write_str(b"[neologon] WARNING: boot splash dismissal failed\r\n");
+    }
+
     write_str(b"\r\n");
     let banner = if mode_runas {
         tr_id!(IDS_MSG_BANNER_RUNAS)
@@ -317,9 +339,120 @@ pub extern "C" fn _start() -> ! {
         }
     };
 
-    let _ = syscall::sys_ob_wait(child);
-    let _ = syscall::sys_close(child);
-    let _ = syscall::ob_session_logoff(session_fd);
-    let _ = syscall::sys_close(session_fd);
+    // Keep the login session alive until the child (shell or command) exits,
+    // then always close/log off cleanly and propagate wait/session errors.
+    // Any unconfirmed step holds the process (and handles) alive rather than
+    // exiting, because process teardown would close child/session handles and
+    // destroy the session while members may still exist.
+    let wait_res = syscall::sys_ob_wait(child);
+    let mut had_error = wait_res.is_err();
+    if wait_res.is_err() {
+        write_str(tr_id!(IDS_ERR_WAIT_FAILED).as_bytes());
+        write_str(b"\r\n");
+        let mut wait_only = false;
+        let mut attempts = 0u32;
+        loop {
+            let step = if wait_only {
+                match syscall::sys_ob_wait_timeout(child, 500) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e == syscall::ETIMEDOUT => {
+                        Err(syscall::TerminateReapError::Timeout)
+                    }
+                    Err(e) => Err(syscall::TerminateReapError::Wait(e)),
+                }
+            } else {
+                syscall::ob_terminate_and_reap(child, 500)
+            };
+            match step {
+                Ok(()) => break,
+                Err(syscall::TerminateReapError::Timeout) |
+                Err(syscall::TerminateReapError::Terminate(_)) => {
+                    wait_only = true;
+                }
+                Err(syscall::TerminateReapError::Wait(_)) => {
+                    wait_only = false;
+                }
+            }
+            attempts += 1;
+            if attempts % 10 == 0 {
+                write_str(tr_id!(IDS_ERR_WAIT_FAILED).as_bytes());
+                write_str(b"\r\n");
+            }
+            let backoff = 50u64.saturating_mul(1u64 << attempts.min(5)).min(2_000);
+            if syscall::sys_sleep_ms(backoff).is_err() {
+                for _ in 0..1024 { syscall::sys_yield(); }
+            }
+        }
+    }
+    // Child is confirmed stopped; close its handle (retry if the syscall
+    // reports failure rather than dropping ownership silently).
+    let mut close_attempts = 0u32;
+    loop {
+        match syscall::sys_close(child) {
+            Ok(()) => break,
+            Err(_) => {
+                had_error = true;
+                close_attempts += 1;
+                let backoff = 50u64.saturating_mul(1u64 << close_attempts.min(5)).min(1_000);
+                if syscall::sys_sleep_ms(backoff).is_err() {
+                    for _ in 0..1024 { syscall::sys_yield(); }
+                }
+            }
+        }
+    }
+    // Never log off a session while any process belonging to it remains.
+    let mut drain_attempts = 0u32;
+    loop {
+        match syscall::ob_query_session_info(session_fd) {
+            Ok(info) if info.process_count == 0 => break,
+            Ok(_) | Err(_) => {
+                drain_attempts += 1;
+                if drain_attempts % 20 == 0 {
+                    write_str(tr_id!(IDS_ERR_WAIT_FAILED).as_bytes());
+                    write_str(b"\r\n");
+                }
+                let backoff = 50u64.saturating_mul(1u64 << drain_attempts.min(5)).min(1_000);
+                if syscall::sys_sleep_ms(backoff).is_err() {
+                    for _ in 0..1024 { syscall::sys_yield(); }
+                }
+            }
+        }
+    }
+    // Confirmed logoff before releasing the session handle.
+    let mut logoff_attempts = 0u32;
+    loop {
+        match syscall::ob_session_logoff(session_fd) {
+            Ok(()) => break,
+            Err(_) => {
+                had_error = true;
+                logoff_attempts += 1;
+                if logoff_attempts % 10 == 0 {
+                    write_str(tr_id!(IDS_ERR_WAIT_FAILED).as_bytes());
+                    write_str(b"\r\n");
+                }
+                let backoff = 50u64.saturating_mul(1u64 << logoff_attempts.min(5)).min(2_000);
+                if syscall::sys_sleep_ms(backoff).is_err() {
+                    for _ in 0..1024 { syscall::sys_yield(); }
+                }
+            }
+        }
+    }
+    let mut session_close_attempts = 0u32;
+    loop {
+        match syscall::sys_close(session_fd) {
+            Ok(()) => break,
+            Err(_) => {
+                had_error = true;
+                session_close_attempts += 1;
+                let backoff = 50u64.saturating_mul(1u64 << session_close_attempts.min(5)).min(1_000);
+                if syscall::sys_sleep_ms(backoff).is_err() {
+                    for _ in 0..1024 { syscall::sys_yield(); }
+                }
+            }
+        }
+    }
+    if had_error {
+        syscall::sys_exit(1);
+    }
     syscall::sys_exit(0)
 }

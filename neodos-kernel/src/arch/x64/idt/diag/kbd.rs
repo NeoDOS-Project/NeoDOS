@@ -40,7 +40,14 @@ pub fn kbd_irq_reset() {
 /// Dump IRQ33 per-CPU ownership: counters + ring (cpu/apic/tid/scancode).
 /// Called from Ctrl+Alt+V / syscall 99 alongside vt_diag_dump. No routing change.
 pub fn kbd_irq_dump() {
-    unsafe { core::arch::asm!("cli"); }
+    // Preserve the caller's IF/IRQL state: this helper is invoked from the
+    // deferred Ctrl+Alt+V work item (IF=0 at DISPATCH/DIRQL), so a naked
+    // cli/sti pair would leave interrupts enabled in IRQ-derived context
+    // (#995). `without_interrupts` saves/restores RFLAGS.IF correctly.
+    crate::hal::without_interrupts(kbd_irq_dump_locked);
+}
+
+fn kbd_irq_dump_locked() {
     crate::println!("[KBD_IRQ] per-CPU counts (max 16 CPUs):");
     let mut total = 0u64;
     for cpu in 0..16 {
@@ -76,5 +83,4 @@ pub fn kbd_irq_dump() {
     for j in 0..nseen {
         crate::serial_println!("[KBD_IRQ] producer_cpu={}", seen[j]);
     }
-    unsafe { core::arch::asm!("sti"); }
 }

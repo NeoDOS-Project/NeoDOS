@@ -140,7 +140,7 @@ varias apps no puede heredar esta semántica.
 | Formateo de números: agrupación fija de 3, solo enteros | `libnlt/src/region.rs:119-152` |
 | Moneda: decimales siempre 2 en la API de `libneodos` | `libneodos/src/i18n.rs:628-642` |
 | No hay porcentajes, unidades, nombres de mes/día, era ni calendario | ausencia en `region.rs` |
-| `MAX_TABLE_SIZE = 16384`, pero el runtime usa `MAX_FILE = 8192` | `libnlt/src/lib.rs:83-84`, `i18n.rs:30` |
+| `MAX_TABLE_SIZE = 16384`, pero el runtime usa `MAX_FILE = 4096` | `libnlt/src/lib.rs:84`, `i18n.rs:34` |
 
 **Errores verificables de las reglas actuales** (contrastadas con CLDR):
 
@@ -233,8 +233,8 @@ almacén por usuario operativo. Es un prerrequisito, no un detalle.
 | El RTC es UTC autoritativo | `docs/design/timezone-local-time-design.md:45-60` |
 | El kernel deriva hora local con offset fijo + ventana DST de mes/día | `neodos-kernel/src/cm/timezone.rs:1-60` |
 | `ObInfoClass::TimeZone = 40`, `LocalDateTime = 41` | `neodos-kernel/src/syscall/ob/query/time.rs` |
-| No existe el crate `libtimezone` | `ls lib*` no lo contiene |
-| El diseño de `libtimezone` (TZif, `TimeZoneInfo=43`, `TimeZone=52`) es futuro | `docs/design/timezone-local-time-design.md` |
+| `libtimezone` implementado (TZif + subárbol Zoneinfo, actualizable por paquete) | `libtimezone/`, `packages/tzdata/Zoneinfo/` |
+| Clases activas `TimeZoneInfo=64`, `TimeZone=73` (43/52 ocupadas) | `docs/design/timezone-local-time-design.md` |
 
 `i18n.nxl` **no debe convertir UTC a local ni duplicar TZDB**. Recibirá una
 fecha/hora civil ya resuelta (o un `LocalDateTime`) y, como máximo, formateará

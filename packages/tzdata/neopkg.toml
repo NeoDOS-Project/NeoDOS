@@ -1,0 +1,8 @@
+name = "org.neodos/tzdata"
+version = "2026.6.0"
+description = "IANA time zone database (tzdata 2026f)"
+author = "NeoDOS Team"
+license = "Public Domain"
+kind = "data"
+release = 1
+min_os = "0.56.0"

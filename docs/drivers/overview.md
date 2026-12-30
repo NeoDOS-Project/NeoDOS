@@ -159,6 +159,8 @@ Source: `src/drivers/nem/runtime/mod.rs`. Every driver follows an 8-state lifecy
               │          └> Loaded    │
               │                       │
               └── Any → Faulted ──────┘
+                      │
+                      └── unload/reload → Unloading → Unloaded → Loaded
 ```
 
 Error tracking:
@@ -233,7 +235,15 @@ Each `hst_*` export function calls `check_cap()` before executing.
 ## X4 Driver Isolation
 
 Source: `src/drivers/nem/management/isolation.rs`. Dedicated 16 MB region at
-`DRIVER_ISO_BASE` (0x30000000) with 16 slots of 1 MB each.
+`DRIVER_ISO_BASE` (0x30000000) with 16 slots of 1 MB each. All unassigned
+leaves are unmapped at init (including identity leaves; reserved physical
+frames are not freed) and protected pages are updated through the
+locked/shootdown-safe kernel mapping path. Ring-0 page faults inside this
+window are routed from the x64 page-fault handler to
+`handle_isolated_page_fault`, which uses the driver's real runtime category
+and marks only `Sandbox` (DEMAND) drivers `Faulted` on violations (#1008). Isolated sections get page-aligned
+bases and W^X roles (text RX, rodata R/NX, data/bss RW/NX); failed unmap/TLB
+invalidation quarantines the slot instead of freeing a possibly-live frame.
 
 ### Isolation Modes
 
@@ -251,7 +261,7 @@ pub fn free_driver_slot(base: u64);
 pub fn alloc_isolated_page(virt: u64, flags: u64) -> bool;
 pub fn free_isolated_page(virt: u64);
 pub fn validate_driver_ptr(ptr: u64, size: u64) -> bool;
-pub fn handle_isolated_page_fault(virt: u64) -> bool;
+pub fn handle_isolated_page_fault(virt: u64, user: bool, write: bool) -> bool;
 ```
 
 `validate_driver_ptr()` accepts: driver slot region, kernel heap, .rodata/.text,
@@ -319,3 +329,20 @@ Driver state is observable through the Object Manager
 | LOAD    | Load a .nem file                      |
 | UNLOAD  | Unload a running driver                |
 | RELOAD  | Hot-reload: Unload -> Load activate    |
+
+## NVMe/AHCI boot storage invariants
+
+- NVMe runs under the kernel 512-byte sector contract: `FLBAS` is read from
+  `Identify Namespace` byte 26, `LBADS` 9..=12 is validated, and 512-byte LBAs
+  are translated to device blocks (`read`/`write` with read-modify-write for
+  partial 4Kn blocks). CQ entries are consumed by phase (never matched only by
+  CID) and an I/O/admin timeout resets the controller and recreates queues.
+- The NVMe DMA bounce buffer is allocated per driver instance from the frame
+  allocator and released only by that instance's `Drop`.
+- `BootAhci` scans all 32 `HBA_PI` ports, reads `PxSIG` with the port engine
+  stopped, selects SATA ATA disks only (ATAPI is ignored), and encodes NCQ
+  `FPDMA QUEUED` sector counts in Features with the tag in Sector Count[7:3].
+- The framebuffer is validated as 32-bpp Rgb/Bgr whose `stride * height * 4`
+  fits `FramebufferInfo.size`; high physical apertures are identity-mapped UC-
+  in the kernel PDPT up to 68 GiB, otherwise graphics is disabled and the
+  serial console remains active.

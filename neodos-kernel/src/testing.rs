@@ -187,6 +187,81 @@ pub fn register_irql_tests() {
         }
     });
 
+    test_case!("irql_all_sixteen_levels_functional", {
+        use crate::hal::raw::raw_read_rflags;
+        use crate::hal::irql::{self, current_irql, raise_irql, lower_irql};
+        struct RestoreContext { was_if: bool, test_mode: bool }
+        impl Drop for RestoreContext {
+            fn drop(&mut self) {
+                x86_64::instructions::interrupts::disable();
+                crate::scheduler::SCHED_TEST_MODE.store(
+                    self.test_mode, core::sync::atomic::Ordering::Relaxed);
+                if self.was_if {
+                    x86_64::instructions::interrupts::enable();
+                }
+            }
+        }
+        let was_if = unsafe { raw_read_rflags() } & 0x200 != 0;
+        let test_mode = crate::scheduler::SCHED_TEST_MODE
+            .load(core::sync::atomic::Ordering::Relaxed);
+        crate::scheduler::SCHED_TEST_MODE.store(true, core::sync::atomic::Ordering::Relaxed);
+        if !was_if {
+            x86_64::instructions::interrupts::enable();
+        }
+        let _restore = RestoreContext { was_if, test_mode };
+        test_eq!(current_irql(), irql::PASSIVE_LEVEL);
+        for level in 0..=irql::MAX_IRQL {
+            let token = unsafe { raise_irql(level) };
+            test_eq!(current_irql(), level);
+            let if_on = unsafe { raw_read_rflags() } & 0x200 != 0;
+            if level >= irql::DISPATCH_LEVEL {
+                test_true!(!if_on);
+            } else {
+                test_true!(if_on);
+            }
+            unsafe { lower_irql(token) };
+            test_eq!(current_irql(), irql::PASSIVE_LEVEL);
+            test_true!(unsafe { raw_read_rflags() } & 0x200 != 0);
+        }
+        // Out-of-range requests saturate to HIGH_LEVEL and restore cleanly.
+        let token = unsafe { raise_irql(200) };
+        test_eq!(current_irql(), irql::HIGH_LEVEL);
+        unsafe { lower_irql(token) };
+        test_eq!(current_irql(), irql::PASSIVE_LEVEL);
+    });
+
+    test_case!("irql_dirql_vector_mapping_covers_three_to_eleven", {
+        use crate::hal::irql::{dirql_for_vector, DIRQL_BASE, DIRQL_HIGHEST, DIRQL_COUNT};
+        let mut seen = [false; 16];
+        for v in 32u8..=40 {
+            let d = dirql_for_vector(v);
+            test_true!(d >= DIRQL_BASE && d <= DIRQL_HIGHEST);
+            seen[d as usize] = true;
+        }
+        // MSI-range vectors also map inside the DIRQL window.
+        for v in [44u8, 48, 49, 100, 200, 255] {
+            let d = dirql_for_vector(v);
+            test_true!(d >= DIRQL_BASE && d <= DIRQL_HIGHEST);
+        }
+        let mut covered = 0u8;
+        for l in DIRQL_BASE..=DIRQL_HIGHEST {
+            if seen[l as usize] { covered += 1; }
+        }
+        test_eq!(covered, DIRQL_COUNT);
+        test_eq!(DIRQL_COUNT, 9);
+    });
+
+    test_case!("irql_profile_interrupt_runs_at_profile_level", {
+        use crate::hal::x64::irql::{self, current_irql};
+        let (count1, rip1, observed1) = crate::arch::x64::idt::request_profile_sample();
+        test_true!(rip1 != 0);
+        test_eq!(observed1, irql::PROFILE_LEVEL);
+        let (count2, _rip2, observed2) = crate::arch::x64::idt::request_profile_sample();
+        test_eq!(count2, count1 + 1);
+        test_eq!(observed2, irql::PROFILE_LEVEL);
+        test_eq!(current_irql(), irql::PASSIVE_LEVEL);
+    });
+
     test_case!("irql_preemption_threshold", {
         unsafe {
             test_eq!(irql::current_irql(), irql::PASSIVE_LEVEL);
@@ -225,6 +300,7 @@ pub fn register_tests() {
     crate::syscall::register_syscall_table_tests();
     crate::syscall::register_path_tests();
     crate::syscall::register_sync_tests();
+    crate::syscall::register_cm_syscall_tests();
     crate::syscall::util::register_util_tests();
     crate::syscall::register_ob_stats_tests();
     crate::cm::profile::register_profile_service_tests();
@@ -233,7 +309,9 @@ pub fn register_tests() {
     crate::syscall::register_ob_set_tests();
     crate::syscall::register_ob_query_tests();
     crate::syscall::register_destroy_tests();
+    crate::syscall::register_driver_create_tests();
     crate::syscall::register_ob_boundary_tests();
+    crate::syscall::register_ob_wait_tests();
     crate::syscall::register_mmap_tests();
     crate::nem::register_nem_tests();
     crate::elf::register_elf_tests();
@@ -246,6 +324,7 @@ pub fn register_tests() {
     crate::drivers::driver_runtime::register_driver_certification_tests();
     crate::drivers::boot_loader::register_boot_loader_tests();
     crate::drivers::nem::v3loader::register_v3_loader_tests();
+    crate::drivers::nem::net_bridge::register_net_bridge_tests();
     crate::drivers::abi::register_abi_tests();
     crate::drivers::dependency::register_dependency_tests();
     crate::drivers::pci::register_tests();
@@ -254,6 +333,7 @@ pub fn register_tests() {
     crate::fs::vfs::gpt::register_gpt_tests();
     crate::fs::vfs::partition::register_partition_tests();
     crate::fs::vfs::register_lookup_cache_tests();
+    crate::fs::crash_dump::register_crash_dump_tests();
     crate::fs::writeback::register_tests();
     crate::fs::overlay::register_tests();
     crate::fs::notify::register_tests();
@@ -301,6 +381,8 @@ pub fn register_tests() {
     crate::security::register_security_tests();
     // A2.1: PCIe ECAM tests
     crate::hal::pci::register_tests();
+    // Bounded UART polling (panic/emergency serial reliability)
+    crate::arch::x64::serial::register_tests();
     // HPET/MCFG ownership tests
     crate::timers::hpet::register_tests();
     // Timer source / HAL clock-rate consistency
@@ -329,6 +411,10 @@ pub fn register_tests() {
     crate::drivers::virtio_blk::register_tests();
     // AHCI DMA length guard (#965)
     crate::drivers::hw::ahci::register_tests();
+    crate::drivers::hw::ps2::register_tests();
+    crate::drivers::hw::nvme::register_tests();
+    crate::graphics::register_tests();
+    crate::display::register_display_tests();
     // B2.1 Z6: Registry hive database (Cm) tests
     crate::cm::register_cm_tests();
     crate::cm::timezone::register_timezone_tests();

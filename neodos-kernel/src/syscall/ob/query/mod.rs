@@ -19,12 +19,15 @@ mod keyboard;
 mod random;
 mod power;
 mod sam;
+mod display;
+mod mouse;
 
 pub use stats::register_ob_stats_tests;
 
 /// Register the Ob query-domain tests (SAM account listing).
 pub fn register_ob_query_tests() {
     sam::register_tests();
+    session::register_tests();
 }
 
 /// Upper bound for a single `ob_query_info`/`ob_set_info` payload. Prevents a
@@ -60,6 +63,8 @@ pub fn info_class_handled(info_class: u32) -> bool {
         || random::handles(info_class)
         || power::handles(info_class)
         || sam::handles(info_class)
+        || display::handles(info_class)
+        || mouse::handles(info_class)
 }
 
 pub fn handler_ob_query_info(regs: crate::syscall::Registers) -> u64 {
@@ -96,6 +101,8 @@ pub fn handler_ob_query_info(regs: crate::syscall::Registers) -> u64 {
         _ if random::handles(info_class) => random::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ if power::handles(info_class) => power::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ if sam::handles(info_class) => sam::dispatch(info_class, fd, entry, buf_ptr, buf_size),
+        _ if display::handles(info_class) => display::dispatch(info_class, fd, entry, buf_ptr, buf_size),
+        _ if mouse::handles(info_class) => mouse::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ => err_to_u64(SyscallError::Inval),
     }
 }

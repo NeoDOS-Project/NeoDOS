@@ -6,7 +6,7 @@
 
 pub mod abi_freeze;
 use crate::*;
-use crate::{BootInfo, BOOTINFO_MAGIC, KERNEL_CODENAME, KERNEL_GIT_REV, KERNEL_VERSION, KERNEL_VERSION_CODE};
+use crate::{BootInfo, KERNEL_CODENAME, KERNEL_GIT_REV, KERNEL_VERSION, KERNEL_VERSION_CODE};
 use crate::fs::fat32::Fat32Driver;
 use crate::fs::vfs::gpt;
 use crate::fs::neodos_v2::NeoDosFsV2;
@@ -99,15 +99,12 @@ pub(crate) fn load_boot_program(
 }
 
 pub unsafe fn init(boot_info: &BootInfo) -> ! {
-    // 0. Verify boot info magic and version
-    if boot_info.magic != BOOTINFO_MAGIC {
-        // Too early for serial — signal via keyboard LEDs
-        drivers::ps2::set_leds(0b001); // Scroll Lock ON = boot magic mismatch
-        crate::hal::halt();
-    }
+    // Phase 0 (magic, boot ABI version and struct size validation) already ran
+    // in `rust_start()` against the raw header before this reference existed.
 
-    // 1. Initialize Graphics Renderer
-    graphics::init(boot_info.fb_info);
+    // 1. Record Graphics info; rendering stays blocked (Inactive) until the
+    // UC- mapping is validated and published after the custom page tables.
+    graphics::early_init(boot_info.fb_info);
     drivers::ps2::set_leds(0b100); // Caps Lock ON = kernel entry
 
     // 1b. Set up RAM disk from bootloader-loaded FS image
@@ -122,13 +119,25 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     boot_benchmark::mark(boot_benchmark::BootStage::KernelEntry);
     boot_benchmark::watchdog_arm();
 
-    // Check bootloader version compatibility
-    let bootloader_version = boot_info.version;
-    if bootloader_version != KERNEL_VERSION_CODE {
-        kwarn!(LogSubsys::Kernel, "Version mismatch: bootloader v{:x}, kernel v{:x}",
-            bootloader_version, KERNEL_VERSION_CODE);
+    // Product release version is informational only; ABI compatibility was
+    // already enforced at entry (magic, boot ABI version, struct_size).
+    let bootloader_release = boot_info.header.release_version;
+    if bootloader_release != KERNEL_VERSION_CODE {
+        kwarn!(
+            LogSubsys::Kernel,
+            "Release version mismatch (informational): bootloader v{:x}, kernel v{:x}; boot ABI v{} accepted",
+            bootloader_release,
+            KERNEL_VERSION_CODE,
+            boot_info.header.abi_version
+        );
     } else {
-        kinfo!(LogSubsys::Kernel, "Bootloader version: v{} (compatible)", env!("CARGO_PKG_VERSION"));
+        kinfo!(
+            LogSubsys::Kernel,
+            "Bootloader release v{} compatible (boot ABI v{}, struct {} bytes)",
+            env!("CARGO_PKG_VERSION"),
+            boot_info.header.abi_version,
+            boot_info.header.struct_size
+        );
     }
 
     kinfo!(LogSubsys::Kernel, "Graphics initialized: {}x{}", boot_info.fb_info.width, boot_info.fb_info.height);
@@ -289,7 +298,12 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
             let _ = object::namespace::ob_insert_object("\\Global\\Info\\Keyboard", kbd_id);
         }
         if let Ok(vt_id) = object::ob_create_object(ObType::Key, "VtInfo", 11, 0, None) {
-            let _ = object::namespace::ob_insert_object("\\Global\\Info\\VtInfo", vt_id);
+            let sd = crate::security::access::descriptor_for_vt_info();
+            if object::ob_set_security(vt_id, sd).is_ok() {
+                let _ = object::namespace::ob_insert_object("\\Global\\Info\\VtInfo", vt_id);
+            } else {
+                let _ = object::ob_destroy_object(vt_id);
+            }
         }
         if let Ok(net_id) = object::ob_create_object(ObType::Key, "Network", 10, 0, None) {
             let _ = object::namespace::ob_insert_object("\\Global\\Info\\Network", net_id);
@@ -391,8 +405,25 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         arch::x64::paging::init_custom_page_tables();
     }
     crate::serial_println!("[PAGING] after init_custom_page_tables");
+    let mut fb_mapped = false;
     if let Some((fb_start, fb_size)) = graphics::framebuffer_range() {
-        unsafe { arch::x64::paging::configure_framebuffer(fb_start, fb_size); }
+        fb_mapped = unsafe { arch::x64::paging::configure_framebuffer(fb_start, fb_size) };
+        if !fb_mapped {
+            kwarn!(LogSubsys::Kernel,
+                "Framebuffer 0x{:x}+0x{:x} not mappable; continuing on serial console",
+                fb_start, fb_size);
+        }
+    }
+    if fb_mapped {
+        if graphics::commit_mapping() {
+            crate::serial_println!(
+                "[PAGING] framebuffer mapping committed (state={:?})",
+                graphics::display_state());
+        } else {
+            graphics::disable();
+        }
+    } else {
+        graphics::disable();
     }
 
     // Split heap region huge pages into 4 KB PTs for demand paging
@@ -451,8 +482,9 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         let dev = match bdevs.get(primary_idx) {
             Some(dev) => dev,
             None => {
-                kerror!(LogSubsys::Kernel, "Primary block device not found at index {}", primary_idx);
-                kerror!(LogSubsys::Kernel, "Cannot continue without storage. Halting.");
+                crate::console::dismiss_boot_splash();
+                println!("[!] Primary block device not found at index {}", primary_idx);
+                println!("[!] Cannot continue without storage. Halting.");
                 crate::hal::halt();
             }
         };
@@ -515,9 +547,10 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
             data
         },
         Err(e) => {
-            kerror!(LogSubsys::Kernel, "Failed to read superblock: {:?}", e);
-            kerror!(LogSubsys::Kernel, "Storage device may be unresponsive or corrupt.");
-            kerror!(LogSubsys::Kernel, "Cannot continue without filesystem. Halting.");
+            crate::console::dismiss_boot_splash();
+            println!("[!] Failed to read superblock: {:?}", e);
+            println!("[!] Storage device may be unresponsive or corrupt.");
+            println!("[!] Cannot continue without filesystem. Halting.");
             crate::hal::halt();
         }
     };
@@ -564,9 +597,10 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
             println!("[+] {} filesystem mounted on C:", fs_type_label);
         }
         Err(e) => {
-            kerror!(LogSubsys::Kernel, "Failed to mount filesystem: {}", e);
-            kerror!(LogSubsys::Kernel, "Filesystem may be corrupt or in an unsupported format.");
-            kerror!(LogSubsys::Kernel, "Cannot continue. Halting.");
+            crate::console::dismiss_boot_splash();
+            println!("[!] Failed to mount filesystem: {}", e);
+            println!("[!] Filesystem may be corrupt or in an unsupported format.");
+            println!("[!] Cannot continue. Halting.");
             crate::hal::halt();
         }
     }
@@ -607,21 +641,13 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     input::init();
 
     // ============================================
-    // PHASE 3.875: Keyboard Manager (NeoKBD)
-    // Initializes ObType::KeyboardDevice at \Device\Keyboard,
-    // loads layouts from C:\System\Keyboard\*.kbd,
-    // reads config from Registry, and registers
-    // event handler for keyboard input.
-    // ============================================
-    kbd::kbd_init();
-
-    // ============================================
     // PHASE 3.80: X4 — Driver Isolation Layer
     // Initialize isolated driver region at 0x30000000
     // for loading NEM drivers with restricted permissions.
     // ============================================
     println!("[+] Initializing Driver Isolation Layer...");
     drivers::isolation::init_isolated_region();
+    crate::arch::x64::idt::set_isolation_pf_hook(drivers::isolation::handle_isolated_page_fault);
 
     // ============================================
     // PHASE 3.85: Boot Driver Loader
@@ -696,6 +722,24 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     // Default registry values are pre-generated by gen_system_hiv.py
     // Fallback: inject critical boot defaults into empty/corrupted hive
     cm::init::ensure_boot_defaults();
+
+    // PHASE 3.875: Keyboard Manager (NeoKBD). Runs after Cm so the persisted
+    // Keyboard configuration and boot defaults are available (#388).
+    kbd::kbd_init();
+    crate::input::mouse::init();
+
+    // PHASE 3.876: User-mode display device (\Device\Display, #465). The
+    // renderer was committed after paging setup; the object is queried by
+    // Ring 3 after splash dismissal.
+    println!("[+] Initializing Display subsystem...");
+    crate::display::init(boot_info.fb_info);
+    crate::debuglog::init();
+
+    cm::init::record_bootloader_info(
+        boot_info.header.release_version,
+        boot_info.header.abi_version,
+        boot_info.header.struct_size,
+    );
     // ============================================
     cm::init::ensure_language_default();
     // #77: the filesystems were mounted before the Registry existed; persist
@@ -893,6 +937,10 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     };
     boot_benchmark::print_report(driver_name);
 
+    // Confirm a successful boot for the A/B kernel slot updater so the
+    // bootloader resets its remaining-attempt counter.
+    crate::infra::base_slot::confirm_boot_slot();
+
     // ── PHASE 4: NeoInit (PID 1, Ring 3) ──
     // Loads NEOINIT.NXE as the init process. NeoInit spawns NEOSHELL.NXE
     // via sys_spawn (RAX=7). When the shell exits, sys_spawn restores
@@ -908,9 +956,10 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     let slot = match arch::x64::paging::alloc_user_slot() {
         Some(s) => s,
         None => {
-            kerror!(LogSubsys::Kernel, "No free user slots for NeoInit.");
-            kerror!(LogSubsys::Kernel, "All {} user slots are exhausted.", arch::x64::paging::USER_SLOT_COUNT);
-            kerror!(LogSubsys::Kernel, "Cannot continue without Ring 3 process space. Halting.");
+            crate::console::dismiss_boot_splash();
+            println!("[!] No free user slots for NeoInit.");
+            println!("[!] All {} user slots are exhausted.", arch::x64::paging::USER_SLOT_COUNT);
+            println!("[!] Cannot continue without Ring 3 process space. Halting.");
             crate::hal::halt();
         }
     };
@@ -927,8 +976,9 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         );
 
     if !loaded {
-        kerror!(LogSubsys::Kernel, "Neither NEOINIT.NXE nor NEOSHELL.NXE found or valid.");
-        kerror!(LogSubsys::Kernel, "Ring 3 shell required to boot. Halting.");
+        crate::console::dismiss_boot_splash();
+        println!("[!] Neither NEOINIT.NXE nor NEOSHELL.NXE found or valid.");
+        println!("[!] Ring 3 shell required to boot. Halting.");
         crate::hal::halt();
     }
 
@@ -940,22 +990,28 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
         Ok(pid) => pid,
         Err(e) => {
             arch::x64::paging::destroy_address_space(init_root);
-            kerror!(LogSubsys::Kernel, "Failed to spawn NeoInit: {:?}", e);
-            kerror!(LogSubsys::Kernel, "Ring 3 init process required. Halting.");
+            crate::console::dismiss_boot_splash();
+            println!("[!] Failed to spawn NeoInit: {:?}", e);
+            println!("[!] Ring 3 init process required. Halting.");
             crate::hal::halt();
         }
     };
     crate::serial_println!("[INIT_DEBUG] after process create: pid={}", pid);
+    crate::usermode::set_neoinit_pid(pid);
+    if crate::usermode::finalize_process_inherited(pid).is_err() {
+        let _ = crate::usermode::abort_process_creation(pid);
+        crate::console::dismiss_boot_splash();
+        println!("[!] Failed to finalize NeoInit process");
+        println!("[!] Ring 3 init process required. Halting.");
+        crate::hal::halt();
+    }
 
     crate::serial_println!("[BOOT_PROGRESS] NEOINIT_RING3");
 
         println!("[+] NeoInit PID {} entered at entry=0x{:x}", pid, entry);
         kinfo!(LogSubsys::Init, "[THREAD] NeoInit started (PID={})", pid);
 
-    // Mark NeoInit as Running so sm_start_auto_services doesn't spawn a duplicate
-    services::sm_mark_neoinit_running(pid);
-
-    // Mark NeoInit as Running so sm_start_auto_services doesn't spawn a duplicate
+    // Mark NeoInit as Running so sm_start_auto_services doesn't spawn a duplicate.
     services::sm_mark_neoinit_running(pid);
 
     // Start auto-start services (System/Auto start types in dependency order)
@@ -973,8 +1029,9 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
     usermode::wait_for_process(pid);
 
     // If we get here, NeoInit exited (shouldn't happen)
-    kerror!(LogSubsys::Kernel, "NeoInit PID {} exited unexpectedly!", pid);
-    kerror!(LogSubsys::Kernel, "Ring 3 init process must not exit. Halting.");
+    crate::console::dismiss_boot_splash();
+    println!("[!] NeoInit PID {} exited unexpectedly!", pid);
+    println!("[!] Ring 3 init process must not exit. Halting.");
     crate::hal::halt();
 }
 
@@ -999,7 +1056,88 @@ fn bench_config_from_registry() -> Option<(bool, bool)> {
 }
 
 pub fn register_boot_tests() {
-    use crate::{test_case, test_true};
+    use crate::{test_case, test_eq, test_true};
+
+    test_case!("boot_registry_exposes_runtime_bootloader_info", {
+        let sw = crate::cm::cm_hive_root_native_id("\\Registry\\Machine\\Software")
+            .expect("SOFTWARE hive missing");
+        let boot = crate::cm::cm_open_key(sw, "NeoDOS\\Boot")
+            .expect("NeoDOS\\Boot key missing");
+        let ver = crate::cm::cm_query_value(boot, "BootloaderVersion")
+            .expect("BootloaderVersion missing");
+        test_eq!(ver.as_str(), Some(env!("CARGO_PKG_VERSION")));
+        test_eq!(
+            crate::cm::cm_query_value(boot, "BootAbiVersion")
+                .expect("BootAbiVersion missing")
+                .as_dword(),
+            Some(libboot_abi::BOOT_ABI_VERSION)
+        );
+        test_eq!(
+            crate::cm::cm_query_value(boot, "BootInfoStructSize")
+                .expect("BootInfoStructSize missing")
+                .as_dword(),
+            Some(libboot_abi::BOOTINFO_STRUCT_SIZE)
+        );
+    });
+
+    test_case!("boot_abi_header_validates_before_reading_fields", {
+        let valid = BootInfo {
+            header: libboot_abi::BootHeader::current(KERNEL_VERSION_CODE),
+            fb_info: libboot_abi::NO_GOP_FALLBACK,
+            memory_map_addr: 0,
+            memory_map_size: 0,
+            memory_map_desc_size: 0,
+            memory_map_desc_version: 0,
+            _reserved0: 0,
+            fs_image_addr: 0,
+            fs_image_size: 0,
+            acpi_rsdp_addr: 0,
+        };
+        let ptr = &valid as *const BootInfo;
+        let ok = unsafe { libboot_abi::validate_boot_ptr(ptr) }.is_ok();
+        test_true!(ok);
+        test_true!(unsafe { libboot_abi::validate_boot_ptr(core::ptr::null()) }.is_err());
+
+        let mut bad_magic = valid;
+        bad_magic.header.magic = 0;
+        bad_magic.header.abi_version = 999;
+        test_true!(matches!(
+            unsafe { libboot_abi::validate_boot_ptr(&bad_magic as *const BootInfo) },
+            Err(libboot_abi::BootAbiError::BadMagic { .. })
+        ));
+
+        let mut bad_ver = valid;
+        bad_ver.header.abi_version = libboot_abi::BOOT_ABI_VERSION + 1;
+        test_true!(matches!(
+            unsafe { libboot_abi::validate_boot_ptr(&bad_ver as *const BootInfo) },
+            Err(libboot_abi::BootAbiError::UnsupportedAbiVersion { .. })
+        ));
+
+        let mut bad_size = valid;
+        bad_size.header.struct_size = 104;
+        test_true!(matches!(
+            unsafe { libboot_abi::validate_boot_ptr(&bad_size as *const BootInfo) },
+            Err(libboot_abi::BootAbiError::UnexpectedStructSize { .. })
+        ));
+
+        let mut other_release = valid;
+        other_release.header.release_version = 0x1234;
+        test_true!(unsafe { libboot_abi::validate_boot_ptr(&other_release as *const BootInfo) }.is_ok());
+
+        #[repr(align(16))]
+        struct AlignedBootInfo([u8; 128]);
+        let mut raw = AlignedBootInfo([0u8; 128]);
+        unsafe {
+            core::ptr::write_unaligned(raw.0.as_mut_ptr().add(4) as *mut BootInfo, valid);
+            let misaligned = raw.0.as_ptr().add(4) as *const BootInfo;
+            test_true!(matches!(
+                libboot_abi::validate_boot_ptr(misaligned),
+                Err(libboot_abi::BootAbiError::MisalignedPointer { .. })
+            ));
+        }
+        test_eq!(core::mem::size_of::<BootInfo>(), libboot_abi::BOOTINFO_STRUCT_SIZE as usize);
+        test_eq!(core::mem::size_of::<crate::graphics::FramebufferInfo>(), libboot_abi::FRAMEBUFFER_INFO_SIZE as usize);
+    });
 
     test_case!("boot_fallback_loads_neoshell_without_neoinit", {
         if crate::globals::VFS_NAMESPACE.try_lock().is_none() { return Ok(()); }

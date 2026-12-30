@@ -19,6 +19,16 @@ language = "en-US"
 "err.set.fail" = 1014
 "usage.line8" = 1015
 "utc.suffix" = 1016
+"usage.line9" = 1017
+"usage.line10" = 1018
+"tz.label" = 1019
+"tz.offset" = 1020
+"tz.dst" = 1021
+"tz.set.ok" = 1022
+"tz.set.fail" = 1023
+"tz.not.found" = 1024
+"tz.zones.header" = 1025
+"tz.data" = 1026
 
 [strings]
 "usage" = "DATETIME [/D] [/T] [/U] [/S <date> <time>]"
@@ -37,6 +47,16 @@ language = "en-US"
 "err.set.fail" = "Failed to set date/time"
 "usage.line8" = "  (no flags = show both date and time)"
 "utc.suffix" = " (UTC)"
+"usage.line9" = "  /TZ:<zone>  Set IANA timezone (admin), e.g. Europe/Madrid"
+"usage.line10" = "  /TZ         Show timezone; /ZONES lists available zones"
+"tz.label" = "Timezone: "
+"tz.offset" = "UTC offset: "
+"tz.dst" = " (DST)"
+"tz.set.ok" = "Timezone set: "
+"tz.set.fail" = "Failed to set timezone"
+"tz.not.found" = "Unknown timezone or missing zoneinfo: "
+"tz.zones.header" = "Available timezones:"
+"tz.data" = "tzdata: "
 
 [region]
 decimal_separator = "."

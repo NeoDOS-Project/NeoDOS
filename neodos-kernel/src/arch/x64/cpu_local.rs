@@ -392,7 +392,8 @@ pub struct Kprcb {
     pub idle: bool,                            // 0x014
     /// Per-CPU NEED_RESCHED flag (set by timer, cleared on syscall return).
     pub need_resched: bool,                    // 0x015
-    /// Current IRQL level (0=PASSIVE, 1=APC, 2=DISPATCH, 3+=DIRQL, 15=HIGH).
+    /// Current IRQL level (0=PASSIVE, 1=APC, 2=DISPATCH, 3..=11=DIRQL,
+    /// 12=PROFILE, 13=CLOCK, 14=IPI, 15=HIGH).
     pub current_irql: u8,                      // 0x016
     _pad0: u8,                                // 0x017
 
@@ -783,12 +784,18 @@ pub unsafe fn this_cpu_set_need_resched(val: bool) {
 /// Get the current CPU's IRQL level.
 #[inline(always)]
 pub unsafe fn this_cpu_irql() -> u8 {
+    if crate::hal::safe::GsBase::read() == 0 {
+        return 0; // early boot before GS/KPRCB programming
+    }
     gs_read_u8(OFFSET_CURRENT_IRQL)
 }
 
 /// Set the current CPU's IRQL level.
 #[inline(always)]
 pub unsafe fn this_cpu_set_irql(level: u8) {
+    if crate::hal::safe::GsBase::read() == 0 {
+        return; // early boot before GS/KPRCB programming
+    }
     gs_write_u8(OFFSET_CURRENT_IRQL, level);
 }
 

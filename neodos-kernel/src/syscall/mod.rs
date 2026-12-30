@@ -18,9 +18,12 @@ pub mod table;
 pub mod usermode;
 pub mod permission;
 mod handlers;
+mod handlers_mem;
 mod ob;
+pub(crate) use ob::create::session::SESSION_OPS as TEST_SESSION_OPS;
 pub(crate) use ob::set::fs::revalidate_path;
 pub(crate) use ob::destroy::register_destroy_tests;
+pub(crate) use ob::create::register_driver_create_tests;
 mod cm;
 mod tests;
 pub mod util;
@@ -29,7 +32,7 @@ pub(crate) use util::{is_user_ptr_valid, copy_user_string, copy_from_user, copy_
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use lazy_static::lazy_static;
 use crate::log::LogSubsys;
 use crate::scheduler::{self, ThreadState};
@@ -39,14 +42,17 @@ pub use permission::SyscallPermission;
 
 // Import handler functions from sub-modules for SSDT registration
 use self::handlers::*;
+use self::handlers_mem::*;
 use self::ob::*;
+pub(crate) use self::ob::{handler_ob_query_info, handler_ob_set_info};
 use self::cm::*;
-pub use self::tests::{register_syscall_table_tests, register_sync_tests, register_path_tests};
+pub use self::tests::{register_syscall_table_tests, register_sync_tests, register_path_tests, register_cm_syscall_tests};
 pub use self::ob::register_ob_stats_tests;
 pub use self::ob::register_ob_set_tests;
 pub use self::ob::query::register_ob_query_tests;
 pub use self::ob::register_ob_boundary_tests;
-pub use self::handlers::register_mmap_tests;
+pub use self::ob::register_ob_wait_tests;
+pub use self::handlers_mem::register_mmap_tests;
 
 
 // ── Syscall Number Constants (frozen ABI) ──
@@ -285,7 +291,6 @@ pub(crate) fn unload_driver_by_id(id: u32, force: bool) -> Result<String, &'stat
 }
 
 pub use crate::scheduler::NEED_RESCHED;
-pub static KEYBOARD_LAYOUT: AtomicU8 = AtomicU8::new(1);
 
 pub fn set_need_resched() {
     crate::scheduler::request_resched();
@@ -362,7 +367,9 @@ pub(crate) fn normalize_dos_path(path: &str) -> String {
     result
 }
 
-pub(crate) fn copy_handle_entry_for_child(entry: &crate::handle::HandleEntry) -> crate::handle::HandleEntry {
+pub(crate) fn copy_handle_entry_for_child(
+    entry: &crate::handle::HandleEntry,
+) -> Option<crate::handle::HandleEntry> {
     // The child owns its own reference: closing the parent's fd must not
     // destroy the pipe/file still in use by the child (#815).
     entry.duplicate()
@@ -509,15 +516,12 @@ pub fn check_syscall_permission(num: u64, is_admin: bool) -> Result<(), u64> {
 }
 
 pub(crate) fn is_current_admin() -> bool {
-    crate::hal::without_interrupts(|| {
+    let token = crate::hal::without_interrupts(|| {
         let s = crate::scheduler::current_scheduler();
         let lock = s.lock();
-        if let Some(ep) = lock.current_eprocess() {
-            ep.token.is_admin_token()
-        } else {
-            false
-        }
-    })
+        lock.current_eprocess().map(|ep| ep.token.clone())
+    });
+    token.is_some_and(|t| t.is_effective_admin())
 }
 
 #[no_mangle]
@@ -580,6 +584,45 @@ pub(crate) fn current_handle_entry(fd: u8) -> crate::handle::HandleEntry {
         let lock = s.lock();
         if let Some(ep) = lock.current_eprocess() {
             return ep.handle_table.get(fd);
+        }
+        crate::handle::HandleEntry::closed()
+    })
+}
+
+/// Remove and return the caller's handle entry under the scheduler lock.
+/// Callers release the returned entry *outside* the lock: closing a pipe end
+/// may wake waiters and take the scheduler lock (re-entrant otherwise).
+pub(crate) fn take_current_handle(fd: u8) -> crate::handle::HandleEntry {
+    crate::hal::without_interrupts(|| {
+        let s = scheduler::current_scheduler();
+        let mut lock = s.lock();
+        if let Some(ep) = lock.current_eprocess_mut() {
+            let old = ep.handle_table.get(fd);
+            if old.is_open() {
+                ep.handle_table.set(fd, crate::handle::HandleEntry::closed());
+            }
+            return old;
+        }
+        crate::handle::HandleEntry::closed()
+    })
+}
+
+/// Like [`take_current_handle`] but only removes the slot when it refers to
+/// `object_id` (SocketClose must not close a reused fd).
+pub(crate) fn take_current_handle_if_object(
+    fd: u8,
+    object_id: crate::object::ObId,
+) -> crate::handle::HandleEntry {
+    crate::hal::without_interrupts(|| {
+        let s = scheduler::current_scheduler();
+        let mut lock = s.lock();
+        if let Some(ep) = lock.current_eprocess_mut() {
+            let old = ep.handle_table.get(fd);
+            if old.is_open() && old.object_id == object_id {
+                ep.handle_table.set(fd, crate::handle::HandleEntry::closed());
+                return old;
+            }
+            return crate::handle::HandleEntry::closed();
         }
         crate::handle::HandleEntry::closed()
     })

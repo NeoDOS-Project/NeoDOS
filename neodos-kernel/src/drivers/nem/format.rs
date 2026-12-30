@@ -456,6 +456,83 @@ pub fn build_nem_v3_with_symbol(name: &str, code: &[u8], sym_value: u32) -> allo
     raw
 }
 
+/// Test builder: one defined symbol (name/section/value) and no relocs,
+/// used to exercise entry-point symbol validation (#1010).
+pub fn build_nem_v3_with_entry_symbol(
+    name: &str,
+    code: &[u8],
+    data: &[u8],
+    sym_name: &str,
+    sym_value: u32,
+    sym_section: u16,
+) -> alloc::vec::Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let name_len_padded = ((name_bytes.len() + 1) + 3) & !3;
+    let mut name_buf = alloc::vec::Vec::with_capacity(name_len_padded);
+    name_buf.extend_from_slice(name_bytes);
+    name_buf.push(0);
+    while name_buf.len() < name_len_padded {
+        name_buf.push(0);
+    }
+
+    let relocs_off = NEM_HEADER_SIZE_V3 + name_len_padded as u32;
+    let syms_off = relocs_off;
+    let strtab_off = syms_off + NEM_SYMBOL_SIZE as u32;
+    let mut strtab = alloc::vec::Vec::new();
+    strtab.extend_from_slice(sym_name.as_bytes());
+    strtab.push(0);
+
+    let hdr = NemHeaderV3 {
+        magic: *b"NEM3",
+        version: NEM_VERSION_3,
+        header_size: NEM_HEADER_SIZE_V3,
+        flags: 0,
+        abi_min: ABI_MIN_VALID,
+        abi_target: ABI_TARGET,
+        abi_max: ABI_MAX_VALID,
+        driver_type: NemDriverType::Lifecycle as u16,
+        category: DriverCategory::Demand as u16,
+        text_size: code.len() as u32,
+        rodata_size: 0,
+        data_size: data.len() as u32,
+        bss_size: 0,
+        total_mem_size: code.len() as u32 + data.len() as u32,
+        entry_init: 0,
+        entry_event: 0,
+        entry_fini: 0,
+        num_relocs: 0,
+        relocs_offset: relocs_off,
+        syms_offset: syms_off,
+        strtab_offset: strtab_off,
+        name_offset: NEM_HEADER_SIZE_V3,
+    };
+
+    let symbol = NemSymbol {
+        name_off: 0,
+        value: sym_value,
+        section: sym_section,
+        info: 0,
+        _pad1: 0,
+        _pad2: 0,
+    };
+
+    let mut raw = alloc::vec::Vec::new();
+    raw.extend_from_slice(unsafe {
+        core::slice::from_raw_parts(
+            &hdr as *const NemHeaderV3 as *const u8,
+            core::mem::size_of::<NemHeaderV3>(),
+        )
+    });
+    raw.extend_from_slice(&name_buf);
+    raw.extend_from_slice(unsafe {
+        core::slice::from_raw_parts(&symbol as *const NemSymbol as *const u8, NEM_SYMBOL_SIZE)
+    });
+    raw.extend_from_slice(&strtab);
+    raw.extend_from_slice(code);
+    raw.extend_from_slice(data);
+    raw
+}
+
 pub fn register_nem_tests() {
     use crate::test_case;
     use crate::test_eq;

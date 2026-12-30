@@ -42,7 +42,8 @@ pub extern "C" fn nxl_sys_ob_enum(dir_fd: u8, buf: *mut u8, max_entries: usize) 
 #[no_mangle]
 pub extern "C" fn nxl_sys_ob_wait(fd: u8) -> i64 {
     let handles: [u64; 1] = [fd as u64];
-    ret(unsafe { syscall_3(45, 1, &handles as *const u64 as u64, 0) })
+    // Explicit timeout_ms = 0 (indefinite wait) in R8 (#1138).
+    ret(unsafe { syscall_4(45, 1, &handles as *const u64 as u64, 0, 0) })
 }
 
 // ============================================================

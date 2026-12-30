@@ -190,7 +190,9 @@ impl Hive {
                     computed_checksum = computed_checksum.wrapping_add(lw_high);
                     pos += 8;
 
-                    if (cell_idx as usize) >= cells.len() {
+                    if (cell_idx as usize) >= cells.len()
+                        || cells[cell_idx as usize].is_some()
+                    {
                         return Err(());
                     }
                     cells[cell_idx as usize] = Some(Cell::Key(KeyCell {
@@ -234,7 +236,9 @@ impl Hive {
                     computed_checksum = computed_checksum.wrapping_add(nxt);
                     pos += 4;
 
-                    if (cell_idx as usize) >= cells.len() {
+                    if (cell_idx as usize) >= cells.len()
+                        || cells[cell_idx as usize].is_some()
+                    {
                         return Err(());
                     }
                     cells[cell_idx as usize] = Some(Cell::Value(ValueCell {
@@ -261,7 +265,9 @@ impl Hive {
                     computed_checksum = computed_checksum.wrapping_add(nxt);
                     pos += 4;
 
-                    if (cell_idx as usize) >= cells.len() {
+                    if (cell_idx as usize) >= cells.len()
+                        || cells[cell_idx as usize].is_some()
+                    {
                         return Err(());
                     }
                     cells[cell_idx as usize] = Some(Cell::Security(SecurityCell {
@@ -278,12 +284,82 @@ impl Hive {
             return Err(());
         }
 
+        // #1018: validate every serialized cross-reference and its target cell
+        // type. NULL_CELL is the only allowed sentinel; any other index must
+        // exist in the cell array and point at the expected cell kind.
+        fn ref_matches(cells: &[Option<Cell>], idx: u32, want: fn(&Cell) -> bool) -> bool {
+            if idx == NULL_CELL {
+                return true;
+            }
+            match cells.get(idx as usize) {
+                Some(Some(cell)) => want(cell),
+                _ => false,
+            }
+        }
+        fn is_key(cell: &Cell) -> bool { matches!(cell, Cell::Key(_)) }
+        fn is_value(cell: &Cell) -> bool { matches!(cell, Cell::Value(_)) }
+        fn is_security(cell: &Cell) -> bool { matches!(cell, Cell::Security(_)) }
+
+        for (cell_idx, slot) in cells.iter().enumerate() {
+            let Some(cell) = slot else { continue; };
+            match cell {
+                Cell::Key(k) => {
+                    if cell_idx == 0 {
+                        if k.parent_cell != NULL_CELL {
+                            return Err(());
+                        }
+                    } else if k.parent_cell == NULL_CELL
+                        || k.parent_cell == cell_idx as u32
+                        || !ref_matches(&cells, k.parent_cell, is_key)
+                    {
+                        return Err(());
+                    }
+                    if k.subkeys_head != NULL_CELL
+                        && (k.subkeys_head == cell_idx as u32
+                            || !ref_matches(&cells, k.subkeys_head, is_key))
+                    {
+                        return Err(());
+                    }
+                    if k.subkeys_sibling != NULL_CELL
+                        && (k.subkeys_sibling == cell_idx as u32
+                            || !ref_matches(&cells, k.subkeys_sibling, is_key))
+                    {
+                        return Err(());
+                    }
+                    if !ref_matches(&cells, k.values_head, is_value) {
+                        return Err(());
+                    }
+                    if !ref_matches(&cells, k.sec_desc_cell, is_security) {
+                        return Err(());
+                    }
+                }
+                Cell::Value(v) => {
+                    if v.next != NULL_CELL
+                        && (v.next == cell_idx as u32
+                            || !ref_matches(&cells, v.next, is_value))
+                    {
+                        return Err(());
+                    }
+                }
+                Cell::Security(s) => {
+                    if s.next != NULL_CELL
+                        && (s.next == cell_idx as u32
+                            || !ref_matches(&cells, s.next, is_security))
+                    {
+                        return Err(());
+                    }
+                }
+                Cell::Free => return Err(()),
+            }
+        }
+
         let mut hive = Hive {
             name: String::new(),
             cells,
             next_alloc_hint: 1,
             count,
             dirty: false,
+            generation: 0,
         };
         if hive.cells[0].is_none() {
             hive.cells[0] = Some(Cell::Key(KeyCell::new("", NULL_CELL)));

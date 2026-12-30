@@ -204,6 +204,7 @@ core::arch::global_asm!(
 
     ".code64",
     "ap_lm64_entry:",
+    "cld",
     // Marker 'L' for LM64
     "mov dx, 0x3F8",
     "mov al, 0x4C",
@@ -280,24 +281,14 @@ extern "C" {
 // ── LAPIC ICR (Interrupt Command Register) ───────────────────────────────
 
 /// Write to the LAPIC ICR (Interrupt Command Register) to send an IPI.
+/// Delegates to the shared serialized, bounded implementation in `ipi.rs`.
 ///
 /// # Safety
 /// Requires LAPIC MMIO to be mapped and accessible.
 unsafe fn lapic_write_icr(val: u64) {
-    let apic_base = msr::read_apic_base_msr();
-    if apic_base == 0 { return; }
-    let icr_high = (apic_base + 0x310) as usize;
-    let icr_low = (apic_base + 0x300) as usize;
-    // Write high dword (destination)
-    crate::hal::mmio::write32(icr_high, (val >> 32) as u32);
-    // Wait for delivery status to clear
-    loop {
-        let status = crate::hal::mmio::read32(icr_low);
-        if (status & ICR_DELIVERY_STATUS) == 0 { break; }
-        crate::hal::raw::raw_pause();
+    if let Err(e) = crate::arch::x64::ipi::send_icr_raw(val) {
+        crate::raw_serial_println!("[SMP] LAPIC ICR write failed: {}", e.as_str());
     }
-    // Write low dword (vector + mode)
-    crate::hal::mmio::write32(icr_low, val as u32);
 }
 
 /// Send INIT IPI to all APs (excluding self).
@@ -516,6 +507,7 @@ unsafe fn ap_enter_idle(idle: *mut crate::scheduler::Kthread) -> ! {
     crate::arch::x64::cpu_local::this_cpu_set_idle(true);
     crate::arch::x64::gdt::prepare_ring3_return(ks_top, tid, pid);
     core::arch::asm!(
+        "cld",
         "mov rsp, {0}",
         "call {clr}",
         "pop rax",
@@ -647,7 +639,7 @@ unsafe fn detect_aps() -> bool {
     let icr_low = (apic_base + 0x300) as usize;
     loop {
         let status = crate::hal::mmio::read32(icr_low);
-        if (status & 0x1000) == 0 { crate::serial_println!("[SMP_DETECT] ICR clear → true"); break; } // ICR_DELIVERY_STATUS clear
+        if (status & ICR_DELIVERY_STATUS) == 0 { crate::serial_println!("[SMP_DETECT] ICR clear → true"); break; } // ICR_DELIVERY_STATUS clear
         let now: u64;
         core::arch::asm!("rdtsc", out("eax") now, out("edx") _);
         if now.wrapping_sub(start) > 500_000 { // ~500 µs timeout
@@ -843,6 +835,13 @@ pub fn init_smp_with_ids(madt_ids: &[u32]) -> usize {
             match crate::memory::alloc_frames(2) {
                 Some(base) => {
                     *slot = base + AP_STACK_SIZE as u64;
+                    if !crate::scheduler::stack::register_live_stack(
+                        base, *slot,
+                    ) {
+                        crate::memory::free_frames(base, 2);
+                        *slot = 0;
+                        break;
+                    }
                     ap_stack_count += 1;
                     crate::serial_println!("[SMP] AP{} stack 0x{:x}..0x{:x}", cpu, base, *slot);
                 }
@@ -874,6 +873,7 @@ pub fn init_smp_with_ids(madt_ids: &[u32]) -> usize {
                     "Unsupported APIC topology for xAPIC trampoline; continuing single CPU");
                 for slot in AP_STACK_PTRS.iter_mut() {
                     if *slot != 0 {
+                        crate::scheduler::stack::unregister_live_stack(*slot - AP_STACK_SIZE as u64);
                         crate::memory::free_frames(*slot - AP_STACK_SIZE as u64, 2);
                         *slot = 0;
                     }

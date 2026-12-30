@@ -13,7 +13,10 @@ pub fn gdt_dump() {
         let base = u64::from_le_bytes([gdtr[2], gdtr[3], gdtr[4], gdtr[5], gdtr[6], gdtr[7], gdtr[8], gdtr[9]]);
         crate::raw_serial_println!("[GDT] base=0x{:x} limit=0x{:x}", base, limit);
         if base != 0 {
-            let entry08 = unsafe { ((base + 8) as *const u64).read_volatile() };
+            let Some(entry08) = crate::arch::x64::paging::safe_read_u64(base.wrapping_add(8)) else {
+                crate::raw_serial_println!("[GDT] base 0x{:x} unmapped; entry 0x08 unavailable", base);
+                return;
+            };
             crate::raw_serial_println!("[GDT] entry 0x08 raw=0x{:016x}", entry08);
             let present = (entry08 >> 47) & 1;
             let typ = (entry08 >> 40) & 0xF;

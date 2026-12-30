@@ -6,7 +6,9 @@ use crate::object::{self, ObType};
 use crate::log::LogSubsys;
 
 mod layout;
+mod tests;
 mod unicode;
+pub use tests::register_tests;
 pub(crate) mod config;
 pub(crate) mod event;
 mod hotkey;
@@ -62,6 +64,7 @@ pub struct KbdConfig {
     pub repeat_rate: u32,
     pub numlock_on_boot: bool,
     pub capslock_on_boot: bool,
+    pub scrolllock_on_boot: bool,
 }
 
 impl Default for KbdConfig {
@@ -72,6 +75,7 @@ impl Default for KbdConfig {
             repeat_rate: 30,
             numlock_on_boot: true,
             capslock_on_boot: false,
+            scrolllock_on_boot: false,
         }
     }
 }
@@ -270,8 +274,22 @@ impl NeoKbd {
             return;
         }
 
-        // Extended keys (arrows, etc.) should not generate printable chars via normal table
+        // Extended keys (arrows, etc.) should not generate printable chars via normal table,
+        // but they do need their legacy VT sequences (#391).
         if is_extended {
+            if crate::input::manager::raw_mode(crate::input::manager::active_vt()) {
+                return;
+            }
+            if let Some(seq) = extended_vt_sequence(code) {
+                for &b in seq {
+                    if crate::input::push_byte(b).is_err() {
+                        crate::serial_println!(
+                            "[KBD] VT input queue full (4096), byte 0x{:02x} dropped", b
+                        );
+                    }
+                }
+                crate::syscall::wake_blocked_readers();
+            }
             return;
         }
 
@@ -337,6 +355,24 @@ impl NeoKbd {
     }
 }
 
+/// Legacy VT byte sequence for an E0-prefixed extended key make (#391).
+/// Arrows use ANSI CSI A/B/C/D; Home/End use CSI H/F; editing keys use `~`.
+pub fn extended_vt_sequence(code: u8) -> Option<&'static [u8]> {
+    match code & 0x7F {
+        0x48 => Some(&b"\x1b[A"[..]), // Up
+        0x50 => Some(&b"\x1b[B"[..]), // Down
+        0x4D => Some(&b"\x1b[C"[..]), // Right
+        0x4B => Some(&b"\x1b[D"[..]), // Left
+        0x47 => Some(&b"\x1b[H"[..]), // Home
+        0x4F => Some(&b"\x1b[F"[..]), // End
+        0x52 => Some(&b"\x1b[2~"[..]), // Insert
+        0x53 => Some(&b"\x1b[3~"[..]), // Delete
+        0x49 => Some(&b"\x1b[5~"[..]), // PageUp
+        0x51 => Some(&b"\x1b[6~"[..]), // PageDown
+        _ => None,
+    }
+}
+
 lazy_static! {
     pub static ref KBD: Mutex<NeoKbd> = Mutex::new(NeoKbd::new());
 }
@@ -392,6 +428,10 @@ pub fn kbd_init() {
         kbd.state.modifiers |= KBD_CAPS;
         kbd.state.leds |= KBD_LED_CAPS;
     }
+    if kbd.config.scrolllock_on_boot {
+        kbd.state.modifiers |= KBD_SCROLLLOCK;
+        kbd.state.leds |= KBD_LED_SCROLL;
+    }
     let leds = kbd.state.leds;
     kbd.set_leds(leds);
     let layout_name = kbd.config.layout_name.clone();
@@ -400,371 +440,4 @@ pub fn kbd_init() {
     event::register_kbd_event_handler();
 
     kinfo!(LogSubsys::Kbd, "Ready (layout: {})", layout_name);
-}
-
-// ── Tests ──────────────────────────────────────────────────────────
-
-/// Build a minimal `.kbd` image in memory for parser tests. Only the entries
-/// listed in `entries` are mapped; `entries` is `(scancode, normal, shift,
-/// flags)`. `compose` rows are `(dead, base, result)`.
-fn test_kbd_image(
-    version: u32,
-    name: &str,
-    entries: &[(usize, u32, u32, u8)],
-    compose: &[(u32, u32, u32)],
-) -> Vec<u8> {
-    let mut table = [(layout::NONE, layout::NONE, 0u8); 256];
-    for &(sc, normal, shift, flags) in entries {
-        table[sc] = (normal, shift, flags);
-    }
-
-    let mut out = Vec::new();
-    out.extend_from_slice(b"KBD\0");
-    out.extend_from_slice(&version.to_le_bytes());
-
-    let mut name_bytes = [0u8; 32];
-    let nlen = name.len().min(31);
-    name_bytes[..nlen].copy_from_slice(&name.as_bytes()[..nlen]);
-    out.extend_from_slice(&name_bytes);
-
-    let mut tag_bytes = [0u8; 16];
-    tag_bytes[..nlen.min(15)].copy_from_slice(&name.as_bytes()[..nlen.min(15)]);
-    out.extend_from_slice(&tag_bytes);
-    out.extend_from_slice(&256u32.to_le_bytes());
-
-    for (normal, shift, flags) in table {
-        if version == 1 {
-            let v1 = |cp: u32| if cp == layout::NONE { 0xFFFFu16 } else { cp as u16 };
-            out.extend_from_slice(&v1(normal).to_le_bytes());
-            out.extend_from_slice(&v1(shift).to_le_bytes());
-            out.extend_from_slice(&0xFFFFu16.to_le_bytes());
-            out.extend_from_slice(&0xFFFFu16.to_le_bytes());
-            out.push(flags & 0x07);
-            out.extend_from_slice(&[0u8; 7]);
-        } else {
-            out.extend_from_slice(&normal.to_le_bytes());
-            out.extend_from_slice(&shift.to_le_bytes());
-            out.extend_from_slice(&layout::NONE.to_le_bytes());
-            out.extend_from_slice(&layout::NONE.to_le_bytes());
-            out.push(flags & 0x07);
-            out.extend_from_slice(&[0u8; 3]);
-        }
-    }
-
-    out.extend_from_slice(&(compose.len() as u32).to_le_bytes());
-    for &(dead, base, result) in compose {
-        if version == 1 {
-            let v1 = |cp: u32| if cp == layout::NONE { 0xFFFFu16 } else { cp as u16 };
-            out.extend_from_slice(&v1(dead).to_le_bytes());
-            out.extend_from_slice(&v1(base).to_le_bytes());
-            out.extend_from_slice(&v1(result).to_le_bytes());
-        } else {
-            out.extend_from_slice(&dead.to_le_bytes());
-            out.extend_from_slice(&base.to_le_bytes());
-            out.extend_from_slice(&result.to_le_bytes());
-        }
-    }
-    out
-}
-
-pub fn register_tests() {
-    use crate::{test_case, test_eq, test_true};
-
-    // Layout switching: lookup is case-insensitive, switching updates the
-    // active index and canonicalises the persisted config name.
-    test_case!("kbd_switch_layout_by_name", {
-        let mut kbd = NeoKbd::new();
-        let mk = |name: &str| {
-            let mut lay = KbdLayout {
-                name: [0u8; 32],
-                lang_tag: [0u8; 16],
-                entries: [layout::KeyEntry::empty(); 256],
-                compose: Vec::new(),
-            };
-            lay.name[..name.len()].copy_from_slice(name.as_bytes());
-            lay
-        };
-        kbd.layouts.push(mk("en-US"));
-        kbd.layouts.push(mk("es-ES"));
-
-        test_eq!(kbd.find_layout_index("en-US"), Some(0));
-        test_eq!(kbd.find_layout_index("EN-us"), Some(0));
-        test_eq!(kbd.find_layout_index("es-ES"), Some(1));
-        test_eq!(kbd.find_layout_index("de-DE"), None);
-        // Dynamic resolution: legacy aliases map onto the loaded layouts.
-        test_eq!(kbd.resolve_layout_index("Spanish"), Some(1));
-        test_eq!(kbd.resolve_layout_index("SP"), Some(1));
-        test_eq!(kbd.resolve_layout_index("US"), Some(0));
-        test_eq!(kbd.resolve_layout_index("de-DE"), None);
-        test_eq!(kbd.active_layout().map(|l| l.name_str()), Some("en-US"));
-
-        test_true!(kbd.set_layout_by_name("es-ES").is_ok());
-        test_eq!(kbd.state.active_layout_index, 1);
-        test_eq!(kbd.active_layout().map(|l| l.name_str()), Some("es-ES"));
-        test_eq!(kbd.config.layout_name.as_str(), "es-ES");
-    });
-
-    // Both locale-tagged layouts must be present (disk image provides them).
-    test_case!("kbd_locale_layouts_loaded", {
-        let kbd = KBD.lock();
-        test_true!(kbd.find_layout_index("en-US").is_some());
-        test_true!(kbd.find_layout_index("es-ES").is_some());
-    });
-
-    // Regression: XKB-derived layouts on disk leave control keys unmapped
-    // (0xFFFF), which broke line input (Enter/Space did nothing). Loading a
-    // layout merges the built-in table for every entry it does not define.
-    test_case!("kbd_merge_missing_control_keys", {
-        let mut lay = KbdLayout {
-            name: [0u8; 32],
-            lang_tag: [0u8; 16],
-            entries: [layout::KeyEntry::empty(); 256],
-            compose: Vec::new(),
-        };
-        // A key defined by the locale must survive the merge untouched.
-        lay.entries[0x1E].normal = b'a' as u32;
-
-        let mut builtin = [layout::KeyEntry::empty(); 256];
-        builtin[0x01].normal = 0x1B; // Escape
-        builtin[0x0E].normal = 0x08; // Backspace
-        builtin[0x0F].normal = b'\t' as u32; // Tab
-        builtin[0x1C].normal = b'\n' as u32; // Enter
-        builtin[0x1C].shift = b'\n' as u32;
-        builtin[0x39].normal = b' ' as u32; // Space
-
-        layout::merge_missing_entries(&mut lay, &builtin);
-
-        test_eq!(layout::lookup_codepoint(&lay, 0x1C, 0), Some(b'\n' as u32));
-        test_eq!(layout::lookup_codepoint(&lay, 0x1C, KBD_SHIFT), Some(b'\n' as u32));
-        test_eq!(layout::lookup_codepoint(&lay, 0x0E, 0), Some(0x08));
-        test_eq!(layout::lookup_codepoint(&lay, 0x0F, 0), Some(b'\t' as u32));
-        test_eq!(layout::lookup_codepoint(&lay, 0x01, 0), Some(0x1B));
-        test_eq!(layout::lookup_codepoint(&lay, 0x39, 0), Some(b' ' as u32));
-        test_eq!(layout::lookup_codepoint(&lay, 0x1E, 0), Some(b'a' as u32));
-    });
-
-    // #394: typing with the Spanish layout produces Spanish characters.
-    test_case!("kbd_spanish_layout_types", {
-        let idx = KBD.lock().find_layout_index("es-ES");
-        test_true!(idx.is_some());
-        let es = KBD.lock().layouts[idx.unwrap_or(0) as usize].clone();
-
-        // ñ / Ñ / ç and the shifted ; on the Spanish table.
-        test_eq!(layout::lookup_codepoint(&es, 0x27, 0), Some('ñ' as u32));
-        test_eq!(layout::lookup_codepoint(&es, 0x27, KBD_SHIFT), Some('Ñ' as u32));
-        test_eq!(layout::lookup_codepoint(&es, 0x2b, 0), Some('ç' as u32));
-        test_eq!(layout::lookup_codepoint(&es, 0x33, KBD_SHIFT), Some(';' as u32));
-
-        // Dead keys: ` (grave), ´ (acute) and ~ (AltGr+4, `es(deadtilde)`).
-        test_true!(layout::is_dead_key(&es, 0x1a, 0));
-        test_true!(layout::is_dead_key(&es, 0x28, 0));
-        test_true!(layout::is_dead_key(&es, 0x05, KBD_ALTGR));
-
-        // Composition: acute+a, tilde+n, diaeresis+u.
-        test_eq!(layout::compose_in(&es, '´' as u32, 'a' as u32), 'á' as u32);
-        test_eq!(layout::compose_in(&es, '~' as u32, 'n' as u32), 'ñ' as u32);
-        test_eq!(layout::compose_in(&es, '¨' as u32, 'u' as u32), 'ü' as u32);
-    });
-
-    // The English layout keeps its US punctuation.
-    test_case!("kbd_us_layout_types", {
-        let idx = KBD.lock().find_layout_index("en-US");
-        test_true!(idx.is_some());
-        let en = KBD.lock().layouts[idx.unwrap_or(0) as usize].clone();
-        test_eq!(layout::lookup_codepoint(&en, 0x27, 0), Some(';' as u32));
-        test_eq!(layout::lookup_codepoint(&en, 0x27, KBD_SHIFT), Some(':' as u32));
-    });
-
-    // A missing / malformed `.kbd` is rejected rather than panicking.
-    test_case!("kbd_missing_layout_is_rejected", {
-        test_true!(layout::load_kbd("C:\\System\\Keyboard\\does-not-exist.kbd").is_err());
-    });
-
-    // `.kbd` v2 keeps full 32-bit codepoints: a BMP character still round-trips
-    // and encodes to its usual UTF-8 length.
-    test_case!("kbd_format_v2_bmp_roundtrip", {
-        let img = test_kbd_image(
-            2, "fr-FR",
-            &[(0x04, 0x20AC, 0x00F1, 0)], // € / ñ
-            &[],
-        );
-        let lay = layout::parse_kbd(&img).expect("v2 image parses");
-        test_eq!(lay.name_str(), "fr-FR");
-        test_eq!(lay.lang_tag_str(), "fr-FR");
-        test_eq!(layout::lookup_codepoint(&lay, 0x04, 0), Some(0x20AC));
-        test_eq!(layout::lookup_codepoint(&lay, 0x04, KBD_SHIFT), Some(0x00F1));
-        test_eq!(layout::lookup_codepoint(&lay, 0x05, 0), None);
-        test_eq!(unicode::unicode_to_utf8(0x20AC), [0xE2, 0x82, 0xAC, 0]);
-        test_eq!(unicode::unicode_to_utf8(0x00F1), [0xC3, 0xB1, 0, 0]);
-    });
-
-    // `.kbd` v2 carries non-BMP codepoints (u32) and the encoder emits 4 bytes.
-    test_case!("kbd_format_v2_non_bmp", {
-        let img = test_kbd_image(2, "emoji", &[(0x1E, 0x1F600, 0x1F601, 0)], &[]);
-        let lay = layout::parse_kbd(&img).expect("v2 image parses");
-        test_eq!(layout::lookup_codepoint(&lay, 0x1E, 0), Some(0x1F600));
-        test_eq!(layout::lookup_codepoint(&lay, 0x1E, KBD_SHIFT), Some(0x1F601));
-        test_eq!(unicode::unicode_to_utf8(0x1F600), [0xF0, 0x9F, 0x98, 0x80]);
-        // Invalid scalar values fall back to U+FFFD instead of broken UTF-8.
-        test_eq!(unicode::unicode_to_utf8(0xD800), [0xEF, 0xBF, 0xBD, 0]);
-        test_eq!(unicode::unicode_to_utf8(0x110000), [0xEF, 0xBF, 0xBD, 0]);
-    });
-
-    // Version 1 files (u16 codepoints, 0xFFFF sentinel) are still readable.
-    test_case!("kbd_format_v1_still_parses", {
-        let img = test_kbd_image(
-            1, "es-ES",
-            &[(0x27, 0x00F1, 0x00D1, 0)],
-            &[(0x00B4, b'a' as u32, 0x00E1)],
-        );
-        let lay = layout::parse_kbd(&img).expect("v1 image parses");
-        test_eq!(lay.name_str(), "es-ES");
-        test_eq!(layout::lookup_codepoint(&lay, 0x27, 0), Some(0x00F1));
-        test_eq!(layout::lookup_codepoint(&lay, 0x27, KBD_SHIFT), Some(0x00D1));
-        test_eq!(layout::lookup_codepoint(&lay, 0x1E, 0), None);
-        test_eq!(lay.compose.len(), 1);
-        test_eq!(layout::compose_in(&lay, 0x00B4, b'a' as u32), 0x00E1);
-    });
-
-    // Dead-key composition works end to end on a v2 table and can produce a
-    // non-BMP result through the 32-bit pipeline.
-    test_case!("kbd_format_v2_dead_key_compose", {
-        let img = test_kbd_image(
-            2, "dead-test",
-            &[
-                (0x28, 0x00B4, 0x00A8, 0x01),       // acute (dead) / diaeresis
-                (0x1E, b'a' as u32, b'A' as u32, 0), // a / A
-            ],
-            &[(0x00B4, b'a' as u32, 0x1F600)],
-        );
-        let lay = layout::parse_kbd(&img).expect("v2 image parses");
-        test_true!(layout::is_dead_key(&lay, 0x28, 0));
-        test_true!(!layout::is_dead_key(&lay, 0x1E, 0));
-        let dead = layout::lookup_codepoint(&lay, 0x28, 0).expect("dead key mapped");
-        let base = layout::lookup_codepoint(&lay, 0x1E, 0).expect("base key mapped");
-        test_eq!(dead, 0x00B4);
-        let composed = layout::compose_in(&lay, dead, base);
-        test_eq!(composed, 0x1F600);
-        test_eq!(unicode::unicode_to_utf8(composed), [0xF0, 0x9F, 0x98, 0x80]);
-    });
-
-    // #967: the IRQ path already holds KBD. Composing a dead key must not
-    // re-enter the global lock (that used to spin forever with IF=0).
-    test_case!("kbd_dead_key_compose_does_not_reenter_lock", {
-        let mut kbd = KBD.try_lock().ok_or("KBD lock busy")?;
-        let saved_layout = kbd.state.active_layout_index;
-        // Prefer es-ES (it carries the acute dead key); any layout with 'a'
-        // exercises the same path.
-        if let Some(idx) = kbd.find_layout_index("es-ES") {
-            kbd.state.active_layout_index = idx;
-        }
-        kbd.dead_key = Some(0x00B4); // acute
-        kbd.process_scancode(0x1E, true); // 'a'
-        test_eq!(kbd.dead_key, None);
-        // The composition pushes the resulting bytes into the active VT queue;
-        // drain them so later input tests start from a clean state.
-        let vt = crate::input::active_vt();
-        while crate::input::pop_byte_from_vt(vt).is_some() {}
-        kbd.state.active_layout_index = saved_layout;
-    });
-
-    // Unknown `.kbd` versions are rejected rather than misparsed.
-    test_case!("kbd_format_unknown_version_rejected", {
-        let img = test_kbd_image(3, "future", &[], &[]);
-        test_true!(layout::parse_kbd(&img).is_err());
-        let mut short = test_kbd_image(2, "short", &[], &[]);
-        short.truncate(59);
-        test_true!(layout::parse_kbd(&short).is_err());
-    });
-
-    // Repeat delay/rate bounds are enforced by the manager.
-    test_case!("kbd_repeat_bounds", {
-        let mut kbd = NeoKbd::new();
-        test_true!(kbd.set_repeat_delay(99).is_err());
-        test_true!(kbd.set_repeat_delay(100).is_ok());
-        test_true!(kbd.set_repeat_delay(2000).is_ok());
-        test_true!(kbd.set_repeat_delay(2001).is_err());
-        test_true!(kbd.set_repeat_rate(1).is_err());
-        test_true!(kbd.set_repeat_rate(2).is_ok());
-        test_true!(kbd.set_repeat_rate(60).is_ok());
-        test_true!(kbd.set_repeat_rate(61).is_err());
-        test_eq!(kbd.config.repeat_delay, 2000);
-        test_eq!(kbd.config.repeat_rate, 60);
-    });
-
-    // LED state is masked to the three defined bits.
-    test_case!("kbd_leds_masked", {
-        let mut kbd = NeoKbd::new();
-        kbd.set_leds(0xFF);
-        test_eq!(kbd.state.leds, 0x07);
-        kbd.set_leds(0x02);
-        test_eq!(kbd.state.leds, 0x02);
-    });
-
-    // Shift make/break updates the modifier state.
-    test_case!("kbd_shift_toggles_modifier", {
-        let mut kbd = NeoKbd::new();
-        test_eq!(kbd.state.modifiers & KBD_SHIFT, 0);
-        kbd.process_scancode(0x2A, true);
-        test_true!(kbd.state.modifiers & KBD_SHIFT != 0);
-        kbd.process_scancode(0x2A, false);
-        test_eq!(kbd.state.modifiers & KBD_SHIFT, 0);
-    });
-
-    // Make/break decoding: each modifier sets on make and clears on break,
-    // for both sides of the keyboard (left/right Shift).
-    test_case!("kbd_make_break_modifiers", {
-        let mut kbd = NeoKbd::new();
-        for (code, bit) in [
-            (0x2A, KBD_SHIFT),
-            (0x36, KBD_SHIFT),
-            (0x1D, KBD_CTRL),
-            (0x38, KBD_ALT),
-        ] {
-            kbd.process_scancode(code, true);
-            test_true!(kbd.state.modifiers & bit != 0);
-            // Break carries the 0x80 bit; the decoder must pass is_make=false.
-            kbd.process_scancode(code | 0x80, false);
-            test_eq!(kbd.state.modifiers & bit, 0);
-        }
-        test_eq!(kbd.state.modifiers, 0);
-    });
-
-    // Lock keys toggle on make only: the break must not undo the toggle.
-    test_case!("kbd_lock_toggles_on_make_only", {
-        let mut kbd = NeoKbd::new();
-        kbd.process_scancode(0x3A, true);
-        test_true!(kbd.state.modifiers & KBD_CAPS != 0);
-        kbd.process_scancode(0xBA, false);
-        test_true!(kbd.state.modifiers & KBD_CAPS != 0);
-        kbd.process_scancode(0x3A, true);
-        test_eq!(kbd.state.modifiers & KBD_CAPS, 0);
-
-        kbd.process_scancode(0x45, true);
-        test_true!(kbd.state.modifiers & KBD_NUMLOCK != 0);
-        kbd.process_scancode(0xC5, false);
-        test_true!(kbd.state.modifiers & KBD_NUMLOCK != 0);
-
-        kbd.process_scancode(0x46, true);
-        test_true!(kbd.state.modifiers & KBD_SCROLLLOCK != 0);
-        kbd.process_scancode(0xC6, false);
-        test_true!(kbd.state.modifiers & KBD_SCROLLLOCK != 0);
-    });
-
-    // E0 prefix is a one-byte lookahead: it must be consumed by the next key
-    // and must not leak into the modifiers or the following scancode.
-    test_case!("kbd_e0_extended_prefix", {
-        let mut kbd = NeoKbd::new();
-        kbd.process_scancode(0xE0, false);
-        test_true!(kbd.e0_pending);
-        // Extended Up arrow: no modifier change, prefix consumed.
-        kbd.process_scancode(0x48, true);
-        test_eq!(kbd.e0_pending, false);
-        test_eq!(kbd.state.modifiers, 0);
-        // Extended break also consumes the prefix.
-        kbd.process_scancode(0xE0, false);
-        kbd.process_scancode(0xC8, false);
-        test_eq!(kbd.e0_pending, false);
-        test_eq!(kbd.state.modifiers, 0);
-    });
 }

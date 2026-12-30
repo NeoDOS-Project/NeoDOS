@@ -35,10 +35,10 @@ fn ret_unit(val: i64) -> Result<(), i64> {
 }
 
 // ── Inline asm helpers for Ob syscalls ──
-// The kernel ABI: RAX=syscall, RBX=arg0, RCX=arg1, RDX=arg2, R8=arg3.
-// We use push/pop to save rbx/rcx/rdx/r8 and write syscall registers
-// in an order that prevents register overlap (read ptr/tmp registers
-// first, then move to syscall registers).
+// The kernel ABI: RAX=syscall, RBX=arg0, RCX=arg1, RDX=arg2, R8=arg3, R9=arg4.
+// Save/restore the syscall argument registers with push/pop, stage inputs in
+// r10-r14, and explicitly zero every argument register (including unused ones)
+// before `int 0x80` so no stale value leaks to a handler.
 
 // Safe syscall wrappers for Ob (RAX 60-64).
 // Strategy: copy all args to temp registers (r8-r10) first, then
@@ -52,20 +52,33 @@ macro_rules! ob_syscall_2 {
         core::arch::asm!(
             "push rbx",
             "push rcx",
-            "mov r8, {a0}",
-            "mov r9, {a1}",
-            "mov rbx, r8",
-            "mov rcx, r9",
+            "push rdx",
+            "push r8",
+            "push r9",
+            // Stage arguments outside the syscall registers, then explicitly
+            // zero every argument register (used or unused) so stale values
+            // can never reach a handler (e.g. R8=timeout in sys_ob_wait).
+            "mov r10, {a0}",
+            "mov r11, {a1}",
+            "xor rdx, rdx",
+            "xor r8, r8",
+            "xor r9, r9",
+            "mov rbx, r10",
+            "mov rcx, r11",
+            "xor r10, r10",
+            "xor r11, r11",
             "mov rax, {n}",
             "int 0x80",
+            "pop r9",
+            "pop r8",
+            "pop rdx",
             "pop rcx",
             "pop rbx",
             a0 = in(reg) $rbx,
             a1 = in(reg) $rcx,
             n = const $rax,
             out("rax") r,
-            out("r8") _, out("r9") _,
-            options(nostack),
+            out("r10") _, out("r11") _,
         );
         r
     }}
@@ -78,14 +91,23 @@ macro_rules! ob_syscall_3 {
             "push rbx",
             "push rcx",
             "push rdx",
-            "mov r8, {a0}",
-            "mov r9, {a1}",
-            "mov r10, {a2}",
-            "mov rbx, r8",
-            "mov rcx, r9",
-            "mov rdx, r10",
+            "push r8",
+            "push r9",
+            "mov r10, {a0}",
+            "mov r11, {a1}",
+            "mov r12, {a2}",
+            "xor r8, r8",
+            "xor r9, r9",
+            "mov rbx, r10",
+            "mov rcx, r11",
+            "mov rdx, r12",
+            "xor r10, r10",
+            "xor r11, r11",
+            "xor r12, r12",
             "mov rax, {n}",
             "int 0x80",
+            "pop r9",
+            "pop r8",
             "pop rdx",
             "pop rcx",
             "pop rbx",
@@ -94,8 +116,7 @@ macro_rules! ob_syscall_3 {
             a2 = in(reg) $rdx,
             n = const $rax,
             out("rax") r,
-            out("r8") _, out("r9") _, out("r10") _,
-            options(nostack),
+            out("r10") _, out("r11") _, out("r12") _,
         );
         r
     }}
@@ -109,16 +130,23 @@ macro_rules! ob_syscall_4 {
             "push rcx",
             "push rdx",
             "push r8",
-            "mov r9, {a0}",
-            "mov r10, {a1}",
-            "mov r11, {a2}",
-            "mov r12, {a3}",
-            "mov rbx, r9",
-            "mov rcx, r10",
-            "mov rdx, r11",
-            "mov r8, r12",
+            "push r9",
+            "mov r10, {a0}",
+            "mov r11, {a1}",
+            "mov r12, {a2}",
+            "mov r13, {a3}",
+            "xor r9, r9",
+            "mov rbx, r10",
+            "mov rcx, r11",
+            "mov rdx, r12",
+            "mov r8, r13",
+            "xor r10, r10",
+            "xor r11, r11",
+            "xor r12, r12",
+            "xor r13, r13",
             "mov rax, {n}",
             "int 0x80",
+            "pop r9",
             "pop r8",
             "pop rdx",
             "pop rcx",
@@ -129,8 +157,7 @@ macro_rules! ob_syscall_4 {
             a3 = in(reg) $r8,
             n = const $rax,
             out("rax") r,
-            out("r9") _, out("r10") _, out("r11") _, out("r12") _,
-            options(nostack),
+            out("r10") _, out("r11") _, out("r12") _, out("r13") _,
         );
         r
     }}
@@ -143,6 +170,7 @@ macro_rules! ob_syscall_5 {
             "push rbx", "push rcx", "push rdx", "push r8", "push r9",
             "mov r10, {a0}", "mov r11, {a1}", "mov r12, {a2}", "mov r13, {a3}", "mov r14, {a4}",
             "mov rbx, r10", "mov rcx, r11", "mov rdx, r12", "mov r8, r13", "mov r9, r14",
+            "xor r10, r10", "xor r11, r11", "xor r12, r12", "xor r13, r13", "xor r14, r14",
             "mov rax, {n}",
             "int 0x80",
             "pop r9", "pop r8", "pop rdx", "pop rcx", "pop rbx",
@@ -150,7 +178,6 @@ macro_rules! ob_syscall_5 {
             n = const $rax,
             out("rax") r,
             out("r10") _, out("r11") _, out("r12") _, out("r13") _, out("r14") _,
-            options(nostack),
         );
         r
     }}

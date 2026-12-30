@@ -121,7 +121,11 @@ impl IrpPoolInner {
 
     fn free(&mut self, id: IrpId) {
         let idx = (id as usize) % IRP_POOL_SIZE;
-        self.slots.free(idx);
+        // Only release the slot if it still belongs to this generation; a
+        // stale id must never free a newer IRP that reused the slot.
+        if self.slots.get(idx).is_some_and(|irp| irp.id == id) {
+            self.slots.free(idx);
+        }
     }
 
     pub fn get_mut(&mut self, id: IrpId) -> Option<&mut Irp> {
@@ -244,6 +248,9 @@ fn irp_cb_dispatch(data: *mut u8) {
 /// Wake a process waiting on an IRP.
 fn irp_wake_waiter(pid: u32) {
     let magic = IRP_WAIT_MAGIC | pid as u64;
+    let old_irql = unsafe {
+        crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL)
+    };
     let s = crate::scheduler::current_scheduler();
     let mut scheduler = s.lock();
     for k in scheduler.kthreads.iter_mut().flatten() {
@@ -251,10 +258,13 @@ fn irp_wake_waiter(pid: u32) {
             && k.waiting_for == Some(magic)
         {
             k.waiting_for = None;
+            crate::kwait::clear_waiter_timeout(k, magic);
             crate::scheduler::Scheduler::make_thread_ready(k);
             crate::scheduler::request_resched();
         }
     }
+    drop(scheduler);
+    unsafe { crate::hal::irql::lower_irql(old_irql) };
 }
 
 /// Complete an IRP. Sets its status, wakes any waiting process,
@@ -413,6 +423,30 @@ fn test_irp_free_reuse() -> Result<(), &'static str> {
         .ok_or("alloc2 failed")?;
     test_true!(id2 != 0);
     irp_free(id2);
+    Ok(())
+}
+
+fn test_irp_free_stale_id_does_not_free_reused_slot() -> Result<(), &'static str> {
+    let id1 = irp_alloc(IrpOp::Read, 0, 1, core::ptr::null_mut(), 512, None, core::ptr::null_mut())
+        .ok_or("alloc1 failed")?;
+    irp_free(id1);
+    let mut ids = alloc::vec::Vec::new();
+    let mut reused = None;
+    for _ in 0..IRP_POOL_SIZE {
+        let id = irp_alloc(IrpOp::Read, 0, 1, core::ptr::null_mut(), 512, None, core::ptr::null_mut())
+            .ok_or("reuse alloc failed")?;
+        if id as usize % IRP_POOL_SIZE == id1 as usize % IRP_POOL_SIZE {
+            reused = Some(id);
+        }
+        ids.push(id);
+    }
+    let id2 = reused.ok_or("slot was not reused")?;
+    // Stale free of id1 must leave the newer IRP in the same slot alive.
+    irp_free(id1);
+    test_eq!(irp_get_status(id2), IrpStatus::Pending);
+    for id in ids {
+        irp_free(id);
+    }
     Ok(())
 }
 
@@ -698,6 +732,9 @@ pub fn register_tests() {
     test_case!("irp_error_status", { test_irp_error_status()?; });
     test_case!("irp_alloc_unique_ids", { test_irp_alloc_unique_ids()?; });
     test_case!("irp_free_reuse", { test_irp_free_reuse()?; });
+    test_case!("irp_free_stale_id_does_not_free_reused_slot", {
+        test_irp_free_stale_id_does_not_free_reused_slot()?;
+    });
     test_case!("irp_alloc_exhaustion_counted", { test_irp_alloc_exhaustion_counted()?; });
     test_case!("irp_queue_fifo", { test_irp_queue_fifo()?; });
     test_case!("irp_queue_wraparound", { test_irp_queue_wraparound()?; });

@@ -186,10 +186,7 @@ pub fn icmp_ping(dest_ip: crate::net::types::Ipv4Addr, timeout_us: u64) -> Optio
     let src_ip = nic_get_ip(nic_id).unwrap_or(Ipv4Addr::unspecified());
     if src_ip == Ipv4Addr::unspecified() { return None; }
     // Get source MAC
-    let src_mac = {
-        let mut registry = crate::net::nic::nic_registry();
-        registry.get_mut(nic_id)?.mac_address()
-    };
+    let src_mac = crate::net::nic::nic_mac(nic_id)?;
 
     // Next hop (single source of truth, `nic_next_hop`): on-link -> destination;
     // off-link -> configured gateway; off-link without a gateway -> fail cleanly

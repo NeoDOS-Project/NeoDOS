@@ -28,6 +28,18 @@ use crate::redir;
 
 const LINE_BUF_SIZE: usize = 256;
 const ARGS_ADDR: u64 = 0x41F000;
+/// Maximum children one pipeline can create (`MAX_PIPELINE` pipes + 1 stage).
+/// The pending cleanup queue reserves exactly this capacity and external
+/// commands/pipelines are gated while any prior pending child exists.
+const MAX_CHILDREN: usize = MAX_PIPELINE + 1;
+const MAX_PENDING: usize = MAX_CHILDREN;
+
+#[derive(Clone, Copy)]
+struct PendingSlot {
+    fd: Option<u8>,
+    stop_confirmed: bool,
+}
+const EMPTY_PENDING: PendingSlot = PendingSlot { fd: None, stop_confirmed: false };
 
 // ── Public utilities (used by completion.rs) ─────
 
@@ -49,6 +61,9 @@ pub fn first_token(s: &[u8]) -> &[u8] {
 }
 
 pub use libneoutil::to_ob_path;
+use neoshell_lib::input::{parse_input_key, InputKey, KeyParse};
+
+mod commands;
 
 // ── Shell ──────────────────────────────────────
 
@@ -59,6 +74,12 @@ pub struct Shell {
     pending_len: usize,
     env: [EnvVar; MAX_ENV],
     env_count: usize,
+    pid: u32,
+    pipeline_seq: u64,
+    /// Children whose stop/close is not yet confirmed. Handles stay open (and
+    /// retried from idle/readline) until wait confirms quiescence and close
+    /// succeeds; never silently orphan a live child.
+    pending_fds: [PendingSlot; MAX_PENDING],
 }
 
 impl Shell {
@@ -67,6 +88,9 @@ impl Shell {
             line: [0; LINE_BUF_SIZE], pos: 0,
             pending: [0; LINE_BUF_SIZE], pending_len: 0,
             env: [EnvVar { key: [0;32], key_len:0, val:[0;128], val_len:0 }; MAX_ENV], env_count: 0,
+            pid: syscall::sys_getpid(),
+            pipeline_seq: 0,
+            pending_fds: [EMPTY_PENDING; MAX_PENDING],
         };
         let default_path = b"\\Programs";
         if let Ok(fd) = syscall::sys_cm_open_key(
@@ -92,6 +116,82 @@ impl Shell {
         }
         s.env_set(b"PATH", default_path);
         s
+    }
+
+    fn free_pending_slots(&self) -> usize {
+        self.pending_fds.iter().filter(|s| s.fd.is_none()).count()
+    }
+
+    /// Reserve cleanup capacity before creating/activating children. The
+    /// caller refuses to start a new external command/pipeline unless the
+    /// queue can hold every child it may create.
+    fn reserve_pending_capacity(&self, needed: usize) -> bool {
+        self.free_pending_slots() >= needed
+    }
+
+    /// Transfer ownership of an unconfirmed child handle into the persistent
+    /// queue. Capacity is reserved before creation; if it is ever exhausted
+    /// anyway, block and retry existing entries rather than dropping or closing
+    /// the live handle.
+    fn track_pending(&mut self, fd: u8) {
+        loop {
+            for slot in self.pending_fds.iter_mut() {
+                if slot.fd.is_none() {
+                    slot.fd = Some(fd);
+                    slot.stop_confirmed = false;
+                    return;
+                }
+            }
+            // Defensive backpressure: never lose ownership. Retry existing
+            // slots until one frees; report periodically.
+            self.retry_pending();
+            if self.reserve_pending_capacity(1) { continue; }
+            write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+            write_err(b"\r\n");
+            let _ = syscall::sys_sleep_ms(20);
+            let _ = syscall::sys_yield();
+        }
+    }
+
+    fn pending_count(&self) -> usize {
+        self.pending_fds.iter().filter(|s| s.fd.is_some()).count()
+    }
+
+    /// Retry pending stop/close once per slot. A slot distinguishes confirmed
+    /// execution stop (wait returned Ok) from close-pending so a dead child
+    /// with a failed close is not repeatedly terminated. Failures keep the
+    /// handle and slot until both wait and close are confirmed.
+    fn retry_pending(&mut self) {
+        for slot in self.pending_fds.iter_mut() {
+            let Some(fd) = slot.fd else { continue; };
+            if !slot.stop_confirmed {
+                if syscall::ob_terminate_and_reap(fd, 250).is_ok() {
+                    slot.stop_confirmed = true;
+                } else {
+                    continue;
+                }
+            }
+            if slot.stop_confirmed && syscall::sys_close(fd).is_ok() {
+                *slot = EMPTY_PENDING;
+            }
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending_count() > 0
+    }
+
+    /// Keep servicing pending children until all stop/close are confirmed.
+    /// Used by `/C` and startup-script paths so they never exit while a child
+    /// may still be alive (which would let the kernel close handles for us).
+    pub fn drain_pending(&mut self) {
+        while self.has_pending() {
+            self.retry_pending();
+            if self.has_pending() {
+                let _ = syscall::sys_sleep_ms(50);
+                let _ = syscall::sys_yield();
+            }
+        }
     }
 
     fn env_get(&self, key: &[u8]) -> Option<&[u8]> {
@@ -146,37 +246,69 @@ impl Shell {
 
     // ── Readline ────────────────────────────
 
+    fn read_line_key() -> Option<InputKey> {
+        let first = console::read_byte();
+        if first < 0 {
+            return None;
+        }
+        let mut seq = [0u8; 8];
+        seq[0] = first as u8;
+        let mut n = 1usize;
+        loop {
+            match parse_input_key(&seq[..n]) {
+                KeyParse::Key(key, _) => return Some(key),
+                KeyParse::Incomplete => {
+                    if n >= seq.len() {
+                        return Some(InputKey::Unknown);
+                    }
+                    let next = console::read_byte();
+                    if next < 0 {
+                        return Some(InputKey::Escape);
+                    }
+                    seq[n] = next as u8;
+                    n += 1;
+                }
+            }
+        }
+    }
+
     fn readline(&mut self) {
         self.pos = 0;
         let _ = syscall::sys_cursor_blink(true);
         write_str(b"\x5F");
         let mut empty_loops: u64 = 0;
         let mut max_empty: u64 = 0;
+        let mut browsing = false;
         loop {
-            let b = console::read_byte();
-            if b < 0 {
-                empty_loops += 1;
-                if empty_loops > max_empty { max_empty = empty_loops; }
-                // Fase 5: yield to avoid starvation (minimal fix)
-                let _ = syscall::sys_yield();
-                // Fase 4: log only on thresholds to avoid flood
-                if empty_loops == 100_000 || empty_loops == 1_000_000 || empty_loops == 10_000_000 {
-                    write_str(b"\r\n[SHELL_BUSY] empty_loops=");
-                    let mut tmp=[0u8;20]; let mut v=empty_loops; let mut i=19;
-                    if v==0 { tmp[i]=b'0'; } else { while v>0 { tmp[i]=b'0'+(v%10) as u8; v/=10; if i==0 {break;} i-=1; } }
-                    write_str(&tmp[i..]);
-                    write_str(b" max=");
-                    let mut tmp2=[0u8;20]; let mut v2=max_empty; let mut j=19;
-                    if v2==0 { tmp2[j]=b'0'; } else { while v2>0 { tmp2[j]=b'0'+(v2%10) as u8; v2/=10; if j==0 {break;} j-=1; } }
-                    write_str(&tmp2[j..]);
-                    write_str(b"\r\n");
+            let key = match Self::read_line_key() {
+                Some(key) => key,
+                None => {
+                    empty_loops += 1;
+                    if empty_loops > max_empty { max_empty = empty_loops; }
+                    if empty_loops % 4096 == 0 && self.has_pending() {
+                        self.retry_pending();
+                    }
+                    // Fase 5: yield to avoid starvation (minimal fix)
+                    let _ = syscall::sys_yield();
+                    // Fase 4: log only on thresholds to avoid flood
+                    if empty_loops == 100_000 || empty_loops == 1_000_000 || empty_loops == 10_000_000 {
+                        write_str(b"\r\n[SHELL_BUSY] empty_loops=");
+                        let mut tmp=[0u8;20]; let mut v=empty_loops; let mut i=19;
+                        if v==0 { tmp[i]=b'0'; } else { while v>0 { tmp[i]=b'0'+(v%10) as u8; v/=10; if i==0 {break;} i-=1; } }
+                        write_str(&tmp[i..]);
+                        write_str(b" max=");
+                        let mut tmp2=[0u8;20]; let mut v2=max_empty; let mut j=19;
+                        if v2==0 { tmp2[j]=b'0'; } else { while v2>0 { tmp2[j]=b'0'+(v2%10) as u8; v2/=10; if j==0 {break;} j-=1; } }
+                        write_str(&tmp2[j..]);
+                        write_str(b"\r\n");
+                    }
+                    continue;
                 }
-                continue;
-            }
+            };
             empty_loops = 0;
             write_str(b"\x08 \x08");
-            match b as u8 {
-                b'\r' | b'\n' => {
+            match key {
+                InputKey::Enter => {
                     write_str(b"\r\n");
                     if self.pos > 0 {
                         let trimmed = trim_ascii(&self.line[..self.pos]);
@@ -189,12 +321,17 @@ impl Shell {
                     }
                     break;
                 }
-                0x08 | 0x7F => {
+                InputKey::Backspace => {
                     if self.pos > 0 { self.pos -= 1; write_str(b"\x08 \x08"); }
                 }
-                0x01 => { // Up
+                InputKey::Up => {
+                    if !browsing {
+                        self.pending_len = self.pos;
+                        self.pending[..self.pos].copy_from_slice(&self.line[..self.pos]);
+                    }
                     let ptr = console::history_prev();
                     if !ptr.is_null() {
+                        browsing = true;
                         write_str(b"\r");
                         for _ in 0..self.pos { write_str(b" "); }
                         write_str(b"\r");
@@ -208,7 +345,7 @@ impl Shell {
                         write_str(&self.line[..self.pos]);
                     }
                 }
-                0x02 => { // Down
+                InputKey::Down => {
                     let ptr = console::history_next();
                     write_str(b"\r");
                     for _ in 0..self.pos { write_str(b" "); }
@@ -222,12 +359,13 @@ impl Shell {
                         self.pos = s.len().min(LINE_BUF_SIZE - 1);
                         self.line[..self.pos].copy_from_slice(&s[..self.pos]);
                     } else {
+                        browsing = false;
                         self.pos = self.pending_len;
                         self.line[..self.pos].copy_from_slice(&self.pending[..self.pos]);
                     }
                     write_str(&self.line[..self.pos]);
                 }
-                0x09 => { // TAB
+                InputKey::Tab => {
                     let t = trim_ascii(&self.line[..self.pos]);
                     if !t.is_empty() {
                         let word = first_token(t);
@@ -267,7 +405,7 @@ impl Shell {
                         }
                     }
                 }
-                c if c >= 0x20 => {
+                InputKey::Byte(c) if c >= 0x20 => {
                     if self.pos < LINE_BUF_SIZE - 1 {
                         self.line[self.pos] = c;
                         self.pos += 1;
@@ -291,41 +429,71 @@ impl Shell {
 
     // ── Command execution ───────────────────
 
+    /// Build a command path under `dir`. `nested` selects the installed
+    /// package layout `<dir>\<cmd>\<cmd>.nxe`; otherwise `<dir>\<cmd>.nxe`.
+    fn command_candidate(&self, dir: &[u8], cmd: &[u8], nested: bool) -> [u8; 260] {
+        let dr = self.get_drive();
+        let mut f = [0u8; 260];
+        let mut p = 0usize;
+        let is_abs = dir.len() >= 2 && dir[1] == b':'
+            && ((dir[0] >= b'A' && dir[0] <= b'Z') || (dir[0] >= b'a' && dir[0] <= b'z'));
+        if is_abs {
+            for &b in dir { if p < 255 { f[p] = b; p += 1; } }
+        } else {
+            f[p] = dr; p += 1; f[p] = b':'; p += 1;
+            for &b in dir { if p < 255 { f[p] = b; p += 1; } }
+        }
+        if p > 0 && f[p - 1] != b'\\' && p < 255 { f[p] = b'\\'; p += 1; }
+        for pass in 0..if nested { 2 } else { 1 } {
+            for &b in cmd {
+                if p < 255 {
+                    f[p] = if b.is_ascii_uppercase() { b + 32 } else { b };
+                    p += 1;
+                }
+            }
+            if pass == 0 && nested {
+                if p < 255 && f[p - 1] != b'\\' { f[p] = b'\\'; p += 1; }
+            }
+        }
+        if p + 4 < 260 { f[p] = b'.'; f[p+1] = b'n'; f[p+2] = b'x'; f[p+3] = b'e'; p += 4; }
+        f
+    }
+
     fn resolve_path(&self, cmd: &[u8]) -> Result<[u8; 260], ()> {
         let pv = self.env_get(b"PATH").unwrap_or(b"\\Programs");
-        let dr = self.get_drive();
         let mut s = 0usize;
         loop {
             while s < pv.len() && pv[s] == b';' { s += 1; }
             if s >= pv.len() { break; }
             let mut e = s; while e < pv.len() && pv[e] != b';' { e += 1; }
             let dir = &pv[s..e];
-            let mut f = [0u8; 260]; let mut p = 0;
-            let is_abs = dir.len() >= 2 && dir[1] == b':'
-                && ((dir[0] >= b'A' && dir[0] <= b'Z') || (dir[0] >= b'a' && dir[0] <= b'z'));
-            if is_abs {
-                for &b in dir { if p < 255 { f[p] = b; p += 1; } }
-            } else {
-                f[p] = dr; p += 1; f[p] = b':'; p += 1;
-                for &b in dir { if p < 255 { f[p] = b; p += 1; } }
+            // Installed app packages live at `<programs>\<cmd>\<cmd>.nxe`
+            // (side-by-side updates); fall back to the flat system binary.
+            for nested in [true, false] {
+                let f = self.command_candidate(dir, cmd, nested);
+                let n = f.iter().position(|&b| b == 0).unwrap_or(f.len());
+                let fs = core::str::from_utf8(&f[..n]).unwrap_or("");
+                let mut ob = [0u8; 512];
+                let obp = to_ob_path(fs, &mut ob);
+                if let Ok(fd) = syscall::sys_ob_open(obp, syscall::ob_access::READ) {
+                    let _ = syscall::sys_close(fd);
+                    return Ok(f);
+                }
             }
-            if p > 0 && f[p-1] != b'\\' && p < 255 { f[p] = b'\\'; p += 1; }
-            for &b in cmd { if p < 255 { f[p] = if b.is_ascii_uppercase() { b + 32 } else { b }; p += 1; } }
-            if p+4 < 260 { f[p]=b'.'; f[p+1]=b'n'; f[p+2]=b'x'; f[p+3]=b'e'; p+=4; }
-            let fs = core::str::from_utf8(&f[..p]).unwrap_or("");
-            let mut ob = [0u8; 512];
-            let obp = to_ob_path(fs, &mut ob);
-            if let Ok(fd) = syscall::sys_ob_open(obp, syscall::ob_access::READ) { let _ = syscall::sys_close(fd); return Ok(f); }
             s = e + 1;
         }
         let mut cwb = [0u8; 256];
         let cwd = match syscall::sys_getcwd(&mut cwb) { Ok(n) if n>2 => &cwb[..n], _ => return Err(()) };
-        let mut f = [0u8; 260]; let mut p = 0;
-        for &b in cwd { if p < 255 { f[p] = b; p += 1; } }
-        if p > 0 && f[p-1] != b'\\' && p < 255 { f[p] = b'\\'; p += 1; }
-        for &b in cmd { if p < 255 { f[p] = if b.is_ascii_uppercase() { b + 32 } else { b }; p += 1; } }
-        if p+4 < 260 { f[p]=b'.'; f[p+1]=b'n'; f[p+2]=b'x'; f[p+3]=b'e'; p+=4; }
-        let fs = core::str::from_utf8(&f[..p]).unwrap_or("");
+        let f = {
+            let mut f = [0u8; 260]; let mut p = 0;
+            for &b in cwd { if p < 255 { f[p] = b; p += 1; } }
+            if p > 0 && f[p-1] != b'\\' && p < 255 { f[p] = b'\\'; p += 1; }
+            for &b in cmd { if p < 255 { f[p] = if b.is_ascii_uppercase() { b + 32 } else { b }; p += 1; } }
+            if p+4 < 260 { f[p]=b'.'; f[p+1]=b'n'; f[p+2]=b'x'; f[p+3]=b'e'; p+=4; }
+            f
+        };
+        let n = f.iter().position(|&b| b == 0).unwrap_or(f.len());
+        let fs = core::str::from_utf8(&f[..n]).unwrap_or("");
         let mut ob = [0u8; 512];
         let obp = to_ob_path(fs, &mut ob);
         if let Ok(fd) = syscall::sys_ob_open(obp, syscall::ob_access::READ) { let _ = syscall::sys_close(fd); return Ok(f); }
@@ -338,335 +506,16 @@ impl Shell {
         self.execute_line(line);
     }
 
-    fn execute_line(&mut self, line: &[u8]) {
-        let trimmed = trim_ascii(line);
-        if trimmed.is_empty() { return; }
-        let mut pp = [0usize; MAX_PIPELINE];
-        if pipeline::parse_pipeline(trimmed, &mut pp) > 0 {
-            self.execute_pipeline(trimmed, &pp); return;
-        }
-        if trimmed.len() == 2 && trimmed[1] == b':' {
-            let dc = if trimmed[0] >= b'a' && trimmed[0] <= b'z' { trimmed[0] - 32 } else { trimmed[0] };
-            let path = [dc, b':', b'\\'];
-            if let Ok(fd) = syscall::sys_ob_open("\\Global\\Info\\Cwd", syscall::ob_access::WRITE) {
-                let _ = syscall::sys_ob_set_info(fd, syscall::ob_set_info_class::SET_CWD, &path);
-                let _ = syscall::sys_close(fd);
-            } else { write_err(b"\r\n"); write_err(tr_id!(IDS_INVALID_DRIVE).as_bytes()); write_err(b"\r\n"); }
-            return;
-        }
-        let parsed = redir::parse_line(trimmed);
-        if let Some(e) = parsed.error {
-            write_err(b"\r\n"); write_err(e.as_bytes()); write_err(b"\r\n");
-            return;
-        }
-        let cmd_slice = &parsed.cmd[..parsed.cmd_len];
-        let args_slice = &parsed.args[..parsed.args_len];
-        let fds = parsed.fds;
-        let mut cu = [0u8; 32];
-        let cul = { let n = cmd_slice.len().min(31); cu[..n].copy_from_slice(&cmd_slice[..n]); make_ascii_uppercase(&mut cu[..n]); n };
-        match &cu[..cul] {
-            b"CWD" => { fds.close_all(); self.cmd_cwd(); }
-            b"SET" => { fds.close_all(); self.cmd_set(trimmed); }
-            b"LOCALE" | b"LANG" => { fds.close_all(); self.cmd_locale(args_slice); }
-            b"EXIT" => { fds.close_all(); self.cmd_exit(); }
-            // Built-in ECHO: honours stdout redirection in the shell itself.
-            b"ECHO" => {
-                let fd = if fds.stdout_fd != 0xFF { fds.stdout_fd } else { 1 };
-                let _ = syscall::sys_write(fd, args_slice);
-                let _ = syscall::sys_write(fd, b"\r\n");
-                fds.close_all();
-            }
-            b"CALL" => { fds.close_all(); self.cmd_call(trimmed); }
-            b"VTDIAG" => {
-                fds.close_all();
-                unsafe { core::arch::asm!("mov rax, 99", "int 0x80", options(nostack)); }
-                write_str(b"\r\n[VTDIAG] dumped\r\n");
-            }
-            _ => {
-                write_str(b"\r\n");
-                // (alias, target, argument prefix). RUNAS reuses the logon
-                // binary with the `runas` mode argument (#40/#67).
-                const ALIASES: &[(&[u8], &[u8], &[u8])] = &[
-                    (b"HELP", b"COREHELP", b""), (b"DIR", b"COREDIR", b""), (b"CLS", b"CORECLS", b""),
-                    (b"MD", b"COREMD", b""), (b"RD", b"CORERD", b""), (b"DEL", b"COREDEL", b""),
-                    (b"REN", b"COREREN", b""), (b"COPY", b"CORECOPY", b""), (b"TYPE", b"CORETYPE", b""),
-                    (b"TIME", b"DATETIME", b""), (b"DATE", b"DATETIME", b""),
-                    (b"LOGON", b"NEOLOGON", b""), (b"RUNAS", b"NEOLOGON", b"runas "),
-                ];
-                let cmd = &cu[..cul];
-                let alias = ALIASES.iter().find(|(a,_,_)| *a == cmd).map(|(_,t,p)| (*t,*p));
-                let names = if let Some((target, _)) = alias { &[cmd, target] } else { &[cmd][..] };
-                let arg_prefix = alias.map(|(_, p)| p).unwrap_or(b"");
-                unsafe {
-                    let d = ARGS_ADDR as *mut u8;
-                    d.write_bytes(0, 256);
-                    let mut n = 0usize;
-                    let pl = arg_prefix.len().min(255);
-                    core::ptr::copy_nonoverlapping(arg_prefix.as_ptr(), d, pl);
-                    n += pl;
-                    let al = args_slice.len().min(255 - n);
-                    core::ptr::copy_nonoverlapping(args_slice.as_ptr(), d.add(n), al);
-                    n += al;
-                    d.add(n).write(0);
-                }
-                let mut ok = false;
-                for name in names {
-                    if let Ok(full) = self.resolve_path(name) {
-                        let fs = core::str::from_utf8(&full[..full.iter().position(|&b|b==0).unwrap_or(full.len())]).unwrap_or("");
-                        let iscd = {
-                            let fb = fs.as_bytes();
-                            fb.len() >= 7 && fb[fb.len()-7..].eq_ignore_ascii_case(b"\\CD.NXE")
-                        };
-                        let pk = (fds.stdin_fd as u64) | ((fds.stdout_fd as u64) << 8) | ((fds.stderr_fd as u64) << 16);
-                        let mut ob = [0u8; 512];
-                        let obp = to_ob_path(fs, &mut ob);
-                        match syscall::sys_ob_create(obp, syscall::ob_type::PROCESS, None, pk) {
-                            Ok(fd) => {
-                                fds.close_all();
-                                write_str(b"[OB "); write_u64(fd as u64); write_str(b"] "); write_str(cmd_slice); write_str(b"\r\n");
-                                // Explicitly declare this child as the foreground process
-                                // (Ctrl+C target) for this terminal. The kernel no longer
-                                // infers it from ObWait, because NeoInit also waits on
-                                // NeoShell and that would make Ctrl+C kill the shell.
-                                let _ = syscall::sys_ob_set_info(fd, syscall::ob_set_info_class::SET_FOREGROUND, &[]);
-                                if syscall::sys_ob_wait(fd).is_err() { write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes()); write_err(b"\r\n"); }
-                                else if iscd {
-                                    let mut rb = [0u8; 256];
-                                    unsafe { core::ptr::copy_nonoverlapping(ARGS_ADDR as *const u8, rb.as_mut_ptr(), 256); }
-                                    // CD publishes a NUL-padded buffer: trim NULs, not
-                                    // just whitespace, so an empty result is truly empty.
-                                    let r = libneodos::args::trim_ascii(&rb);
-                                    if args_slice.is_empty() {
-                                        // `cd` with no argument: CD published the cwd to display.
-                                        if !r.is_empty() { write_str(b"\r\n"); write_str(r); write_str(b"\r\n"); }
-                                    } else if !r.is_empty() {
-                                        // Commit the canonical path published by CD. The kernel
-                                        // re-validates existence and directory type atomically, so
-                                        // a failure leaves the current directory untouched.
-                                        let p = core::str::from_utf8(r).unwrap_or("");
-                                        let mut committed = false;
-                                        if let Ok(cf) = syscall::sys_ob_open("\\Global\\Info\\Cwd", syscall::ob_access::WRITE) {
-                                            committed = syscall::sys_ob_set_info(cf, syscall::ob_set_info_class::SET_CWD, p.as_bytes()).is_ok();
-                                            let _ = syscall::sys_close(cf);
-                                        }
-                                        if !committed { write_err(tr_id!(IDS_CD_NOT_FOUND).as_bytes()); write_err(b"\r\n"); }
-                                    }
-                                }
-                                let _ = syscall::sys_close(fd);
-                                ok = true;
-                            }
-                            Err(_) => {}
-                        }
-                        break;
-                    }
-                }
-                if !ok {
-                    fds.close_all();
-                    write_err(tr_id!(IDS_BAD_COMMAND).as_bytes()); write_err(b"\r\n");
-                }
-            }
-        }
-    }
-
-    fn execute_pipeline(&mut self, line: &[u8], pp: &[usize]) {
-        let nc = pp.len() + 1;
-        let mut rf = [0xFFu8; MAX_PIPELINE];
-        let mut wf = [0xFFu8; MAX_PIPELINE];
-        for i in 0..pp.len() {
-            let mut fds = [0u64;2];
-            let mut pn = [0u8;16]; pn[..7].copy_from_slice(b"\\Pipe/p");
-            let mut pos = 7; let mut v = i as u64;
-            if v==0 {
-                if pos >= 15 { write_err(b"\r\n"); write_err(tr_id!(IDS_PIPE_ERROR).as_bytes()); write_err(b"\r\n"); for j in 0..i { if rf[j]!=0xFF{let _=syscall::sys_close(rf[j]);} if wf[j]!=0xFF{let _=syscall::sys_close(wf[j]);} } return; }
-                pn[pos]=b'0'; pos+=1;
-            }
-            else {
-                let mut d=[0u8;4]; let mut nd=0; while v>0&&nd<4 { d[nd]=b'0'+(v%10)as u8; v/=10; nd+=1; }
-                if pos + nd >= 15 { write_err(b"\r\n"); write_err(tr_id!(IDS_PIPE_ERROR).as_bytes()); write_err(b"\r\n"); for j in 0..i { if rf[j]!=0xFF{let _=syscall::sys_close(rf[j]);} if wf[j]!=0xFF{let _=syscall::sys_close(wf[j]);} } return; }
-                for di in(0..nd).rev(){ pn[pos]=d[di]; pos+=1; }
-            }
-            if pos >= 16 { write_err(b"\r\n"); write_err(tr_id!(IDS_PIPE_ERROR).as_bytes()); write_err(b"\r\n"); for j in 0..i { if rf[j]!=0xFF{let _=syscall::sys_close(rf[j]);} if wf[j]!=0xFF{let _=syscall::sys_close(wf[j]);} } return; }
-            pn[pos]=0;
-            let ps = unsafe { core::str::from_utf8_unchecked(&pn[..pos]) };
-            if syscall::sys_ob_create(ps,4,Some(&mut fds),0).is_err() {
-                for j in 0..i {
-                    if rf[j] != 0xFF { let _ = syscall::sys_close(rf[j]); rf[j]=0xFF; }
-                    if wf[j] != 0xFF { let _ = syscall::sys_close(wf[j]); wf[j]=0xFF; }
-                }
-                write_err(b"\r\n"); write_err(tr_id!(IDS_PIPE_ERROR).as_bytes()); write_err(b"\r\n"); return;
-            }
-            rf[i]=fds[0] as u8; wf[i]=fds[1] as u8;
-        }
-        let mut err = false; let mut cs = 0;
-        for ci in 0..nc {
-            let ce = if ci<pp.len() { pp[ci] } else { line.len() };
-            let sl = trim_ascii(&line[cs..ce]); cs = ce+1;
-            if sl.is_empty() { write_err(b"\r\n"); write_err(tr_id!(IDS_PIPE_SYNTAX).as_bytes()); write_err(b"\r\n"); err=true; break; }
-            let parsed = redir::parse_line(sl);
-            if let Some(e) = parsed.error {
-                write_err(b"\r\n"); write_err(e.as_bytes()); write_err(b"\r\n"); err=true; break;
-            }
-            let cn = &parsed.cmd[..parsed.cmd_len];
-            let ca = &parsed.args[..parsed.args_len];
-            let pfds = parsed.fds;
-            let mut cu=[0u8;32]; let cl={let n=cn.len().min(31); cu[..n].copy_from_slice(&cn[..n]); make_ascii_uppercase(&mut cu[..n]); n};
-            if BUILTINS.iter().any(|&bi| bi == &cu[..cl]) {
-                pfds.close_all();
-                write_err(b"\r\n"); write_err(tr_id!(IDS_PIPE_BUILTIN).as_bytes()); write_err(b"\r\n"); err=true; break;
-            }
-            match self.resolve_path(&cu[..cl]) {
-                Ok(full) => {
-                    let fs = core::str::from_utf8(&full[..full.iter().position(|&b|b==0).unwrap_or(full.len())]).unwrap_or("");
-                    unsafe { let d=ARGS_ADDR as *mut u8; d.write_bytes(0,256); let n=ca.len().min(255); core::ptr::copy_nonoverlapping(ca.as_ptr(),d,n); d.add(n).write(0); }
-                    let si = if pfds.stdin_fd != 0xFF { pfds.stdin_fd } else if ci==0 { 0xFF } else { rf[ci-1] };
-                    let so = if pfds.stdout_fd != 0xFF { pfds.stdout_fd } else if ci==nc-1 { 0xFF } else { wf[ci] };
-                    let se = if pfds.stderr_fd != 0xFF { pfds.stderr_fd } else { 0xFF };
-                    let pk = (si as u64)|((so as u64)<<8)|((se as u64)<<16);
-                    let mut ob=[0u8;512];
-                    match syscall::sys_ob_create(to_ob_path(fs,&mut ob), syscall::ob_type::PROCESS, None, pk) {
-                        Ok(_) => {
-                            pfds.close_all();
-                            write_str(b"\r\n["); write_u64(0); write_str(b"] "); write_str(cn); write_str(b"\r\n");
-                        }
-                        Err(_) => {
-                            pfds.close_all();
-                            write_err(b"\r\nBad command or file name\r\n"); err=true; break;
-                        }
-                    }
-                }
-                Err(_) => {
-                    pfds.close_all();
-                    write_err(b"\r\nBad command or file name\r\n"); err=true; break;
-                }
-            }
-            if ci>0 && rf[ci-1] != 0xFF { let _=syscall::sys_close(rf[ci-1]); rf[ci-1]=0xFF; }
-            if ci<pp.len() && wf[ci] != 0xFF { let _=syscall::sys_close(wf[ci]); wf[ci]=0xFF; }
-        }
-        if err { for i in 0..pp.len() { if rf[i] != 0xFF { let _=syscall::sys_close(rf[i]); rf[i]=0xFF; } if wf[i] != 0xFF { let _=syscall::sys_close(wf[i]); wf[i]=0xFF; } } }
-    }
-
-    fn cmd_cwd(&self) {
-        let mut b = [0u8; 256];
-        match syscall::sys_getcwd(&mut b) { Ok(n) if n>0 => { write_str(b"\r\n"); write_str(&b[..n]); write_str(b"\r\n"); } _ => { write_str(b"\r\nC:\\\r\n"); } }
-    }
-
-    fn cmd_set(&mut self, line: &[u8]) {
-        let r = after_first_token(line);
-        let mut rb = [0u8; 128]; let rl = r.len().min(127); rb[..rl].copy_from_slice(&r[..rl]);
-        let rs = &rb[..rl];
-        if rs.is_empty() {
-            write_str(b"\r\n");
-            for i in 0..self.env_count { write_str(&self.env[i].key[..self.env[i].key_len]); write_str(b"="); write_str(&self.env[i].val[..self.env[i].val_len]); write_str(b"\r\n"); }
-            return;
-        }
-        if let Some(e) = rs.iter().position(|&b| b==b'=') {
-            let k = &rs[..e]; let v = &rs[e+1..];
-            let mut ku = [0u8; 32]; let kl = k.len().min(31); ku[..kl].copy_from_slice(&k[..kl]); make_ascii_uppercase(&mut ku[..kl]);
-            self.env_set(&ku[..kl], v); write_str(b"\r\n");
-        } else {
-            let mut ku = [0u8; 32]; let kl = rs.len().min(31); ku[..kl].copy_from_slice(&rs[..kl]); make_ascii_uppercase(&mut ku[..kl]);
-            match self.env_get(&ku[..kl]) { Some(v) => { write_str(b"\r\n"); write_str(v); write_str(b"\r\n"); } None => { write_str(b"\r\n"); } }
-        }
-    }
-
-    fn cmd_exit(&self) -> ! { syscall::sys_exit(0) }
-
-    /// `LOCALE` built-in — inspect and change the system locale at runtime.
-    ///
-    /// * `LOCALE`              show the active locale
-    /// * `LOCALE LIST`         list installed locales
-    /// * `LOCALE SET <tag>`    change the locale and reload all tables
-    fn cmd_locale(&mut self, args: &[u8]) {
-        let a = trim_ascii(args);
-        if a.is_empty() {
-            write_str(b"\r\n");
-            write_str(tr_id!(IDS_LOCALE_CURRENT).as_bytes());
-            write_str(i18n::i18n_language().as_bytes());
-            write_str(b"\r\n");
-            return;
-        }
-        let (sub, rest) = match a.iter().position(|&b| b == b' ' || b == b'\t') {
-            Some(p) => (&a[..p], trim_ascii(&a[p + 1..])),
-            None => (a, &[][..]),
-        };
-        if sub.eq_ignore_ascii_case(b"list") {
-            write_str(b"\r\n");
-            write_str(tr_id!(IDS_LOCALE_AVAILABLE).as_bytes());
-            write_str(b"\r\n");
-            let locales = i18n::i18n_available_locales();
-            for loc in locales.split(';') {
-                if !loc.is_empty() {
-                    write_str(b"  ");
-                    write_str(loc.as_bytes());
-                    write_str(b"\r\n");
-                }
-            }
-            return;
-        }
-        if sub.eq_ignore_ascii_case(b"set") && !rest.is_empty() {
-            let tag = match core::str::from_utf8(rest) {
-                Ok(s) => s,
-                Err(_) => { write_err(b"\r\n"); write_err(tr_id!(IDS_LOCALE_SET_ERR).as_bytes()); write_err(b"\r\n"); return; }
-            };
-            let key = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Locale";
-            let mut ok = false;
-            if let Ok(fd) = syscall::sys_cm_open_key(key) {
-                ok = syscall::sys_cm_set_value(fd, "Language", syscall::REG_SZ, tag.as_bytes()).is_ok();
-                let _ = syscall::sys_close(fd);
-            }
-            if ok {
-                i18n::i18n_set_language(tag);
-                i18n::i18n_reload_all();
-                write_str(b"\r\n");
-                write_str(tr_id!(IDS_LOCALE_SET_OK).as_bytes());
-                write_str(i18n::i18n_language().as_bytes());
-                write_str(b"\r\n");
-            } else {
-                write_err(b"\r\n");
-                write_err(tr_id!(IDS_LOCALE_SET_ERR).as_bytes());
-                write_err(b"\r\n");
-            }
-            return;
-        }
-        write_str(b"\r\n");
-        write_str(tr_id!(IDS_LOCALE_USAGE).as_bytes());
-        write_str(b"\r\n");
-    }
-
-    fn cmd_call(&mut self, line: &[u8]) {
-        let r = after_first_token(line);
-        if r.is_empty() { write_str(b"\r\n"); write_str(tr_id!(IDS_CALL_USAGE).as_bytes()); write_str(b"\r\n"); return; }
-        let dr = self.get_drive();
-        let mut fp = [0u8; 260]; let mut pos = 0;
-        fp[pos]=dr; pos+=1; fp[pos]=b':'; pos+=1;
-        if r[0]!=b'\\'&&r[0]!=b'/' {
-            let mut cb = [0u8; 256];
-            if let Ok(n) = syscall::sys_getcwd(&mut cb) {
-                if n>0 { let cwd=&cb[..n]; if cwd.len()>2 { for &b in cwd.iter().skip(2) { if pos<255 { fp[pos]=b; pos+=1; } } } if pos>2&&fp[pos-1]!=b'\\'&&pos<255 { fp[pos]=b'\\'; pos+=1; } }
-            }
-        }
-        for &b in r { if pos<255 { fp[pos]=b; pos+=1; } }
-        let fs = core::str::from_utf8(&fp[..pos]).unwrap_or("");
-        let mut ob = [0u8; 512];
-        let fd = match syscall::sys_ob_open(to_ob_path(fs,&mut ob), syscall::ob_access::READ) {
-            Ok(f) => f, Err(_) => { write_err(b"\r\n"); write_err(tr_id!(IDS_CALL_NOT_FOUND).as_bytes()); write_err(b"\r\n"); return; }
-        };
-        let mut ct = [0u8; 4096];
-        let rl = match syscall::sys_ob_query_info(fd, syscall::ObInfoClass::ReadContent, &mut ct) {
-            Ok(n) => n, Err(_) => { let _=syscall::sys_close(fd); write_err(b"\r\n"); write_err(tr_id!(IDS_CALL_READ_ERROR).as_bytes()); write_err(b"\r\n"); return; }
-        };
-        let _ = syscall::sys_close(fd);
-        let mut ls = 0usize;
-        while ls < rl {
-            let mut le = ls; while le < rl && ct[le]!=b'\n' { le+=1; }
-            let rl2 = trim_ascii(&ct[ls..le]); ls = le+1;
-            if rl2.is_empty() || rl2[0]==b':' || rl2[0]==b'@' { continue; }
-            if rl2.eq_ignore_ascii_case(b"pause") { write_str(tr_id!(IDS_PROMPT_PAUSE).as_bytes()); write_str(b"\r\n"); let _ = syscall::sys_read(0, &mut [0;1]); continue; }
-            self.execute_line(rl2);
-        }
-    }
-
     pub fn run(&mut self) -> ! {
+        // The interactive UI is ready: replace the boot splash with the console.
+        match libneodos::console::try_dismiss_boot_splash() {
+            Ok(()) => write_str(b"[neoshell] ready dismiss=ok\r\n"),
+            Err(e) => {
+                write_str(b"[neoshell] ready dismiss=FAILED errno ");
+                write_u64((-e) as u64);
+                write_str(b"\r\n");
+            }
+        }
         let mut vb = [0u8; 128];
         let ver = if let Ok(fd) = syscall::sys_ob_open("\\Global\\Info\\Version", syscall::ob_access::READ) {
             let b = if let Ok(n) = syscall::sys_ob_query_info(fd, syscall::ObInfoClass::Version, &mut vb) {
@@ -709,6 +558,9 @@ impl Shell {
         }
 
         loop {
+            if self.has_pending() {
+                self.retry_pending();
+            }
             if my_session >= 2 {
                 let path = core::str::from_utf8(&session_path[..session_path_len]).unwrap_or("");
                 let alive = match syscall::sys_ob_open(path, syscall::ob_access::READ) {
@@ -722,6 +574,13 @@ impl Shell {
                     Err(_) => false,
                 };
                 if !alive {
+                    self.retry_pending();
+                    if self.has_pending() {
+                        write_err(tr_id!(IDS_OB_WAIT_ERROR).as_bytes());
+                        write_err(b"\r\n");
+                        let _ = syscall::sys_sleep_ms(100);
+                        continue;
+                    }
                     write_str(b"\r\nSesion finalizada.\r\n");
                     syscall::sys_exit(0);
                 }
@@ -742,6 +601,62 @@ impl Shell {
 }
 
 // ── Internal utilities ──────────────────────────
+
+/// Build a collision-free pipe name `\Pipe\p<pid>_<seq>_<idx>`.
+fn make_pipe_name<'a>(out: &'a mut [u8; 32], pid: u32, seq: u64, idx: u64) -> &'a str {
+    const PREFIX: &[u8] = b"\\Pipe\\p";
+    let mut pos = 0usize;
+    for &b in PREFIX {
+        if pos < out.len() - 1 { out[pos] = b; pos += 1; }
+    }
+    let push_dec = |mut v: u64, out: &mut [u8; 32], pos: &mut usize, sep: u8| {
+        if sep != 0 && *pos < out.len() - 1 { out[*pos] = sep; *pos += 1; }
+        let mut digits = [0u8; 20];
+        let mut nd = 0usize;
+        loop {
+            digits[nd] = b'0' + (v % 10) as u8;
+            nd += 1;
+            v /= 10;
+            if v == 0 { break; }
+        }
+        while nd > 0 && *pos < out.len() - 1 {
+            nd -= 1;
+            out[*pos] = digits[nd];
+            *pos += 1;
+        }
+    };
+    push_dec(pid as u64, out, &mut pos, 0);
+    push_dec(seq, out, &mut pos, b'_');
+    push_dec(idx, out, &mut pos, b'_');
+    out[pos] = 0;
+    unsafe { core::str::from_utf8_unchecked(&out[..pos]) }
+}
+
+/// Terminate and reap created pipeline children after a setup failure.
+fn terminate_children(cf: &mut [u8; MAX_PIPELINE + 1], spawned: usize) -> bool {
+    let mut failed = false;
+    for i in 0..spawned {
+        let fd = cf[i];
+        if fd == 0xFF { continue; }
+        match syscall::ob_terminate_and_reap(fd, 5_000) {
+            Ok(()) => {
+                if syscall::sys_close(fd).is_err() {
+                    failed = true;
+                } else {
+                    cf[i] = 0xFF;
+                }
+            }
+            Err(_) => {
+                // Timeout/terminate/wait error is not success; keep the handle
+                // pending instead of pretending the child was accounted for.
+                failed = true;
+            }
+        }
+    }
+    // Return true when cleanup failed so callers report it (old contract used
+    // inverted `wait_failed`; maintain that meaning: true = error).
+    failed
+}
 
 fn after_first_token(s: &[u8]) -> &[u8] {
     let t = trim_ascii(s);

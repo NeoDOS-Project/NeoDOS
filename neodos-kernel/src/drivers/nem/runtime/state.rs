@@ -5,6 +5,7 @@
 // State machine transition rules:
 //   Loaded → Initialized → Registered → Bound → Active
 //   Active → Unloading (graceful drain in progress)
+//   Faulted → Unloading (cleanup/reload of a failed driver, #1009)
 //   Unloading → Unloaded (completed drain)
 //   Unloaded → Loaded (reload path)
 //   Any state → Faulted | Unloaded (terminal)
@@ -54,8 +55,9 @@ pub(super) fn is_valid_transition(from: DriverState, to: DriverState) -> bool {
         (DriverState::Registered, DriverState::Bound) => true,
         (DriverState::Bound, DriverState::Active) => true,
 
-        // Hot reload: Active → Unloading → Unloaded → Loaded (reload)
+        // Hot reload: Active/Faulted → Unloading → Unloaded → Loaded (reload)
         (DriverState::Active, DriverState::Unloading) => true,
+        (DriverState::Faulted, DriverState::Unloading) => true,
         (DriverState::Unloading, DriverState::Unloaded) => true,
         (DriverState::Unloaded, DriverState::Loaded) => true,
 
@@ -63,7 +65,8 @@ pub(super) fn is_valid_transition(from: DriverState, to: DriverState) -> bool {
         (_, DriverState::Faulted) => true,
         (_, DriverState::Unloaded) => true,
 
-        // Identity (no-op) — always valid
+        // Identity (no-op) — except Unloading, which is an exclusive claim.
+        (DriverState::Unloading, DriverState::Unloading) => false,
         (a, b) if a == b => true,
 
         // Everything else is forbidden

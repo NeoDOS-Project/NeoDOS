@@ -4,6 +4,7 @@
 //! itself remain here.
 
 use lazy_static::lazy_static;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 use crate::scheduler::{current_scheduler, ThreadState};
 use crate::panic_classification::PanicClass;
@@ -15,7 +16,30 @@ use crate::exception::{
     DispatchResult,
     exception_dispatch,
 };
+use crate::hal::x64::irql::{
+    self, IrqlGuard, CLOCK_LEVEL, HIGH_LEVEL, IPI_LEVEL, PROFILE_LEVEL,
+};
 
+
+/// Hook installed by the driver isolation layer for Ring-0 page faults inside
+/// the NEM isolation window (#1008). The arch layer must not depend on drivers;
+/// `boot` registers the handler after initializing isolation.
+static ISOLATION_PF_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_isolation_pf_hook(hook: fn(u64, bool, bool) -> bool) {
+    ISOLATION_PF_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Exception/panic-safe CPU id: returns 0 before per-CPU GS is programmed so
+/// an early exception handler never dereferences a null GS base.
+#[inline]
+fn safe_cpu_id() -> u32 {
+    if crate::hal::safe::GsBase::read() == 0 {
+        0
+    } else {
+        unsafe { crate::arch::x64::cpu_local::this_cpu_id() }
+    }
+}
 
 pub mod panic_classification;
 
@@ -38,6 +62,10 @@ core::arch::global_asm!(
     ".extern syscall_apply_wait_result",
     ".global timer_handler_asm",
     "timer_handler_asm:",
+    // compiler_builtins memmove/memset use std/rep stos assuming DF=0; the
+    // custom asm stub must clear DF before entering Rust (otherwise a timer
+    // interrupting memmove corrupts its own stack -> #UD at low RIP).
+    "cld",
     "push rbp",
     "push r15",
     "push r14",
@@ -55,12 +83,13 @@ core::arch::global_asm!(
     "push rax",
     "mov rdi, rsp",
     "call timer_handler_inner",
-    // Fase 3: trace iretq frame on old stack (stack-based, no r12 dependency)
-    "push rax",
+    // Fase 3: trace iretq frame on old stack (r12 is already saved above and
+    // doubles as scratch; keep RSP 16-byte aligned before the call).
+    "mov r12, rax",
     "mov rdi, rax",
     "add rdi, 120",
     "call timer_trace_iretq_frame",
-    "pop rax",
+    "mov rax, r12",
     "mov rsp, rax",
     // #476: the old stack is physically abandoned here.
     "mov edi, 3",
@@ -96,6 +125,7 @@ core::arch::global_asm!(
     ".extern switch_out_clear",
     ".global syscall_handler_asm",
     "syscall_handler_asm:",
+    "cld",
     "push rbp",
     "push r15",
     "push r14",
@@ -142,9 +172,7 @@ core::arch::global_asm!(
     "jmp exit_to_kernel",
     // Non-last thread exit: check if thread was terminated
     "4:",
-    "push rsp",
     "call is_thread_terminated",
-    "add rsp, 8",
     "test rax, rax",
     "jz 1f",
     // Thread terminated but not last → reschedule (switch to next thread)
@@ -155,7 +183,7 @@ core::arch::global_asm!(
     "mov rsp, rax",
     "mov edi, 1",
     "call switch_out_clear_at",
-    "jmp 3f",
+    "jmp 2f",
     "1:",
     // Check per-CPU NEED_RESCHED via GS segment (offset 0x015 in KPRCB)
     "xor rax, rax",
@@ -307,6 +335,13 @@ lazy_static! {
                 .set_handler_addr(x86_64::VirtAddr::new(ipi_call_function_handler as *const () as u64));
         }
 
+        // Software-triggerable profiling interrupt (vector 0xF3) runs at
+        // PROFILE_LEVEL. Replaces the generic MSI stub for this reserved slot.
+        unsafe {
+            idt[PROFILE_VECTOR as usize]
+                .set_handler_addr(x86_64::VirtAddr::new(profile_interrupt_handler as *const () as u64));
+        }
+
         idt
     };
 }
@@ -396,6 +431,7 @@ fn exception_do_resched() -> ! {
     unsafe {
         crate::arch::x64::fpu::switch_threads(old_thread, next);
         core::arch::asm!(
+            "cld",
             "mov rsp, {0}",
             // #476: old stack abandoned; clear its switch-out marker.
             "call {clr}",
@@ -431,7 +467,7 @@ extern "x86-interrupt" fn divide_error_handler(stack_frame: InterruptStackFrame)
     let rsp = stack_frame.stack_pointer.as_u64();
     crate::raw_serial_println!("[FAULT] v=0 DIVIDE rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
         rip, stack_frame.code_segment, rsp,
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
 
     if is_user_exception(&stack_frame) {
         let result = exception_dispatch(
@@ -456,6 +492,7 @@ extern "x86-interrupt" fn debug_handler(frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
+    let _irql = unsafe { IrqlGuard::raise(HIGH_LEVEL) };
     let rip = stack_frame.instruction_pointer.as_u64();
     let rsp = stack_frame.stack_pointer.as_u64();
     // #997: HPET timer 1 routes its comparator through the IOAPIC as NMI.
@@ -467,7 +504,7 @@ extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
     crate::trace_event!(TraceEvent::Panic, 1, 0, 0, 0);
     crate::raw_serial_println!("[FAULT] v=2 NMI rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
         rip, stack_frame.code_segment, rsp,
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
     crate::crash::dump_nmi(rip, rsp);
     panic_classified!(PanicClass::UnknownCpuException, "Non-maskable interrupt");
 }
@@ -509,7 +546,7 @@ extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFram
     let rsp = stack_frame.stack_pointer.as_u64();
     crate::raw_serial_println!("[FAULT] v=6 INVALID_OPCODE rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
         rip, stack_frame.code_segment, rsp,
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
     if is_user_exception(&stack_frame) {
         let result = exception_dispatch(EXCEPTION_INVALID_OPCODE, rip, rsp, 0, true, 0, 0);
         match result {
@@ -527,9 +564,11 @@ extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFram
             base, rip, stack_frame.code_segment);
         let mut off: u64 = 0;
         while off < 0x180 {
-            let addr = base + off;
-            let v = unsafe { core::ptr::read_volatile(addr as *const u64) };
-            crate::raw_serial_println!("[#UD_STACK] [0x{:x}] = 0x{:x}", addr, v);
+            let addr = base.checked_add(off).unwrap_or(u64::MAX);
+            match crate::arch::x64::paging::safe_read_u64(addr) {
+                Some(v) => crate::raw_serial_println!("[#UD_STACK] [0x{:x}] = 0x{:x}", addr, v),
+                None => crate::raw_serial_println!("[#UD_STACK] [0x{:x}] = <unmapped>", addr),
+            }
             off += 8;
         }
     }
@@ -551,12 +590,13 @@ extern "x86-interrupt" fn device_not_available_handler(stack_frame: InterruptSta
 }
 
 extern "x86-interrupt" fn double_fault_handler(stack_frame: InterruptStackFrame, error_code: u64) -> ! {
+    let _irql = unsafe { IrqlGuard::raise(HIGH_LEVEL) };
     let rip = stack_frame.instruction_pointer.as_u64();
     let rsp = stack_frame.stack_pointer.as_u64();
     crate::raw_serial_println!(
         "[FAULT] v=8 DOUBLE-FAULT err={:#x} rip={:#x} cs={:#x} rsp={:#x} cr2={:#x} cpu={}",
         error_code, rip, stack_frame.code_segment, rsp,
-        crate::hal::read_cr2(), unsafe { crate::arch::x64::cpu_local::this_cpu_id() },
+        crate::hal::read_cr2(), safe_cpu_id(),
     );
     crate::crash::dump_double_fault(rip, rsp, error_code);
     panic_classified!(PanicClass::DoubleFault,
@@ -568,7 +608,7 @@ extern "x86-interrupt" fn invalid_tss_handler(stack_frame: InterruptStackFrame, 
     crate::raw_serial_println!("[FAULT] v=10 INVALID_TSS err=0x{:x} rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
         error_code, stack_frame.instruction_pointer.as_u64(), stack_frame.code_segment,
         stack_frame.stack_pointer.as_u64(),
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
     panic_classified!(PanicClass::InvalidContextSwitch,
         "Invalid TSS: rip={:#x} rsp={:#x} error={:#x}",
         stack_frame.instruction_pointer.as_u64(),
@@ -580,7 +620,7 @@ extern "x86-interrupt" fn segment_not_present_handler(stack_frame: InterruptStac
     crate::raw_serial_println!("[FAULT] v=11 SEGMENT_NOT_PRESENT err=0x{:x} rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
         error_code, stack_frame.instruction_pointer.as_u64(), stack_frame.code_segment,
         stack_frame.stack_pointer.as_u64(),
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
     panic_classified!(PanicClass::MemoryCorruption,
         "Segment not present: rip={:#x} error={:#x}",
         stack_frame.instruction_pointer.as_u64(), error_code);
@@ -590,7 +630,7 @@ extern "x86-interrupt" fn stack_segment_fault_handler(stack_frame: InterruptStac
     crate::raw_serial_println!("[FAULT] v=12 STACK_SEGMENT err=0x{:x} rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
         error_code, stack_frame.instruction_pointer.as_u64(), stack_frame.code_segment,
         stack_frame.stack_pointer.as_u64(),
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
     panic_classified!(PanicClass::StackCorruption,
         "Stack segment fault: rip={:#x} rsp={:#x} error={:#x}",
         stack_frame.instruction_pointer.as_u64(),
@@ -606,7 +646,7 @@ extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_co
     crate::raw_serial_println!(
         "[FAULT] v=13 GPF err={:#x} rip={:#x} cs={:#x} rsp={:#x} rflags={:#x} cr2={:#x} cpu={}",
         error_code, rip, stack_frame.code_segment, rsp, stack_frame.cpu_flags,
-        crate::hal::read_cr2(), unsafe { crate::arch::x64::cpu_local::this_cpu_id() },
+        crate::hal::read_cr2(), safe_cpu_id(),
     );
     crate::scheduler::diag::dump_raw();
     crate::scheduler::diag::sys_dump_raw();
@@ -652,7 +692,8 @@ extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_co
     }
 
     // Fase 3 P2-P6: dump diagnostico FRAME/TD/NETD/FINAL/GDT antes de panic para capturar first invalid
-    crate::raw_serial_println!("[GPF_DIAG] tick={} tid={} rip=0x{:x} rsp=0x{:x} err=0x{:x}", crate::hal::get_ticks(), crate::scheduler::current_tid(), rip, rsp, error_code);
+    let diag_tid = crate::arch::x64::cpu_local::try_per_cpu_tid().unwrap_or(0);
+    crate::raw_serial_println!("[GPF_DIAG] tick={} tid={} rip=0x{:x} rsp=0x{:x} err=0x{:x}", crate::hal::get_ticks(), diag_tid, rip, rsp, error_code);
     frame_dump();
     netd_diag_dump();
     final_iretq_dump();
@@ -715,6 +756,19 @@ extern "x86-interrupt" fn page_fault_handler(
     let rip = stack_frame.instruction_pointer.as_u64();
     let rsp = stack_frame.stack_pointer.as_u64();
 
+    // #1008: Ring-0 faults inside the NEM isolation window. Demand paging can
+    // recover transparently; protection/ownership violations mark Sandbox
+    // drivers Faulted before falling through to the fatal kernel fault path.
+    if !is_user {
+        let hook = ISOLATION_PF_HOOK.load(Ordering::Acquire);
+        if hook != 0 {
+            let handler: fn(u64, bool, bool) -> bool = unsafe { core::mem::transmute(hook) };
+            if handler(virt, is_user, is_write) {
+                return;
+            }
+        }
+    }
+
     // A3.4: Try user-mode SEH dispatch before panic
     if is_user {
         let fault_code = if is_not_present { 0u64 } else { 1u64 }; // 0=not-present, 1=protection
@@ -740,7 +794,7 @@ extern "x86-interrupt" fn page_fault_handler(
         is_user, is_write, is_not_present, error_code.bits(),
         error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH),
         virt, rip, stack_frame.code_segment, rsp,
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() },
+        safe_cpu_id(),
     );
     crate::trace_event!(TraceEvent::Panic, 4, virt, rip, is_write as u64);
     panic_classified!(class,
@@ -756,18 +810,19 @@ extern "x86-interrupt" fn x87_handler(stack_frame: InterruptStackFrame) {
 extern "x86-interrupt" fn alignment_check_handler(stack_frame: InterruptStackFrame, error_code: u64) {
     crate::raw_serial_println!("[FAULT] v=17 ALIGNMENT err=0x{:x} rip=0x{:x} cpu={}",
         error_code, stack_frame.instruction_pointer.as_u64(),
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
     panic_classified!(PanicClass::MemoryCorruption,
         "Alignment check: rip={:#x} error={:#x}",
         stack_frame.instruction_pointer.as_u64(), error_code);
 }
 
 extern "x86-interrupt" fn machine_check_handler(stack_frame: InterruptStackFrame) -> ! {
+    let _irql = unsafe { IrqlGuard::raise(HIGH_LEVEL) };
     let rip = stack_frame.instruction_pointer.as_u64();
     let rsp = stack_frame.stack_pointer.as_u64();
     crate::raw_serial_println!("[FAULT] v=18 MACHINE_CHECK rip=0x{:x} cs=0x{:x} rsp=0x{:x} cpu={}",
         rip, stack_frame.code_segment, rsp,
-        unsafe { crate::arch::x64::cpu_local::this_cpu_id() });
+        safe_cpu_id());
     // #999: MCG_STATUS / MCi_STATUS dump before the panic.  Runs on the #MC
     // IST stack, so a corrupt interrupted RSP cannot prevent the report.
     crate::crash::dump_machine_check(rip, rsp);
@@ -816,6 +871,15 @@ unsafe fn prepare_timer_return(next: *mut crate::scheduler::Kthread) {
 
 #[no_mangle]
 pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
+    // The clock/timer ISR runs at CLOCK_LEVEL (NT x64 level 13), above every
+    // device DIRQL and below IPI/HIGH. It steps down to DISPATCH before
+    // running DPCs and scheduler work. The guard restores the interrupted
+    // context's IRQL on every non-switch return path.
+    let mut irql = unsafe { IrqlGuard::raise(CLOCK_LEVEL) };
+    timer_handler_body(current_rsp, &mut irql)
+}
+
+fn timer_handler_body(current_rsp: u64, irql: &mut IrqlGuard) -> u64 {
     let old_thread = unsafe { crate::arch::x64::cpu_local::this_cpu_current_thread() };
     crate::invariants::timer_irq_enter();
     crate::invariants::irq_enter_check(32);
@@ -863,6 +927,14 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
             }
         }
     }
+
+    // Clock work is done: lower to DISPATCH and drain this CPU's DPC queue
+    // before any scheduler work or early return. DPCs run with no scheduler
+    // lock held and at true DISPATCH_LEVEL; every online CPU drains its own
+    // queue on every tick (not only BSP). Newly re-enqueued DPCs stay for the
+    // next tick (bounded dispatch_all).
+    unsafe { irql.step_down(crate::hal::x64::irql::DISPATCH_LEVEL); }
+    crate::dpc::dpc_dispatch_pending();
 
     // Phase 13: APs stay out of the scheduler until the BSP enables AP
     // scheduling after the boot test suite. Check BEFORE taking the scheduler
@@ -938,7 +1010,7 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
                 crate::scheduler::stack::save_live_rsp_checked(k, current_rsp, "idt_user");
                 k.yield_requested = false;
                 // The CPU actually executing the thread owns its re-enqueue.
-                k.cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
+                k.cpu = safe_cpu_id();
                 crate::scheduler::diag::ev(
                     crate::scheduler::diag::EV_TIMER_SAVE, k.cpu, k.tid, k.rsp,
                     k.state.to_u8() as u64);
@@ -1008,9 +1080,13 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
                 // non-Ring-3 target from this Ring-3 interrupt: it runs in Ring 0
                 // by design with a dispatch frame, so it may be resumed directly
                 // instead of only via the starvation hand-off.
-                let this_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
+                let this_cpu = safe_cpu_id();
                 let handoff = crate::scheduler::Scheduler::take_kernel_handoff(this_cpu);
-                if crate::scheduler::schedule::accept_non_ring3_dispatch(handoff, next) {
+                let current_terminated = scheduler
+                    .find_kthread(tid)
+                    .is_some_and(|k| k.state == ThreadState::Terminated);
+                let accept_idle = current_terminated && unsafe { (*next).is_idle };
+                if crate::scheduler::schedule::accept_non_ring3_dispatch(handoff, next) || accept_idle {
                     if handoff {
                         crate::serial_println!("[K355] timer handoff -> idle tid={}", next_tid);
                     }
@@ -1025,29 +1101,67 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
                     crate::invariants::timer_irq_exit();
                     crate::invariants::irq_exit_clear();
                     audit_iretq_frame(&scheduler, next_rsp, next, "timer_kernel_dispatch");
-                    { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
+                    { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } }
+                    irql.disarm();
+                    unsafe { crate::arch::x64::cpu_local::this_cpu_set_irql(0); }
+                    return next_rsp;
                 }
                 if (tid == 5 || next_tid == 5) && crate::scheduler::sched_forensic_verbose() {
                     crate::serial_println!("[T5_TM] userpreempt REVERT next={} cs=0x{:x} (non-Ring3) keep cur={}",
                         next_tid, next_cs, tid);
                 }
+                let current_terminated = scheduler
+                    .find_kthread(tid)
+                    .is_some_and(|k| k.state == ThreadState::Terminated);
                 unsafe {
                     (*next).state = ThreadState::Ready;
                     crate::scheduler::Scheduler::enqueue_to_cpu_run_queue(&*next);
                 }
+                // A Terminated thread must never be revived to Running. If the
+                // rejected candidate was this CPU's idle and no Ring3 target is
+                // runnable, dispatch idle instead of returning to the dead frame.
+                if current_terminated && unsafe { (*next).is_idle } {
+                    unsafe {
+                        (*next).state = ThreadState::Running;
+                        (*next).time_slice_remaining = crate::scheduler::IDLE_TIME_SLICE;
+                    }
+                    crate::scheduler::Scheduler::remove_from_run_queue(unsafe { &*next });
+                    let idle_ptr = next;
+                    let idle_pid = unsafe { (*idle_ptr).pid };
+                    unsafe {
+                        crate::arch::x64::cpu_local::sync_per_cpu_current(idle_ptr, idle_pid);
+                        crate::arch::x64::cpu_local::this_cpu_inc_context_switch_count();
+                    }
+                    let kroot = crate::arch::x64::paging::kernel_pml4();
+                    if kroot != 0 {
+                        crate::arch::x64::vmm::install_root(kroot);
+                    }
+                    audit_iretq_frame(&scheduler, next_rsp, idle_ptr, "timer_terminated_idle");
+                    crate::hal::ack_irq(32);
+                    crate::invariants::timer_irq_exit();
+                    crate::invariants::irq_exit_clear();
+                    { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, idle_ptr); } }
+                    irql.disarm();
+                    unsafe { crate::arch::x64::cpu_local::this_cpu_set_irql(0); }
+                    return next_rsp;
+                }
+                if current_terminated {
+                    // No idle available: fail closed instead of resuming a
+                    // Terminated context. The scheduler must always own an idle.
+                    panic!("timer user-preempt: Terminated tid={} with no idle fallback", tid);
+                }
                 if let Some(current) = scheduler.find_kthread_mut(tid) {
                     crate::scheduler::Scheduler::remove_from_run_queue(current);
                     crate::scheduler::diag::run_ev(crate::scheduler::diag::RUN_SITE_IDT_REVERT, current);
-                    current.state = ThreadState::Running;
                     // #476: `schedule_with` repointed `KPRCB.current_thread`
                     // at the rejected `next` before this branch decided to
                     // keep running `current` on its own stack. Restore the
-                    // per-CPU identity to match the context the CPU actually
-                    // resumes. Omitting it desynchronises `KPRCB` from the live
-                    // stack: the next timer tick reads `current_thread = next`
-                    // with `current_rsp` still on `current`'s stack and saves
-                    // that foreign stack into `next.rsp`, so a later dispatch
-                    // of `next` iretq's a frame from the wrong kernel stack.
+                    // per-CPU identity and fresh dispatch accounting (slice,
+                    // starvation counter, boosted priority) to match the
+                    // context the CPU actually resumes.
+                    current.state = ThreadState::Running;
+                    crate::scheduler::Scheduler::account_dispatch(current);
+                    current.yield_requested = false;
                     let cur_ptr = current as *const crate::scheduler::Kthread
                         as *mut crate::scheduler::Kthread;
                     let cur_pid = current.pid;
@@ -1144,7 +1258,10 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
 
             audit_iretq_frame(&scheduler, next_rsp, next, "timer_preempt");
             crate::trace_cswitch!(tid as u64, unsafe { (*next).tid } as u64);
-            { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
+            { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } }
+            irql.disarm();
+            unsafe { crate::arch::x64::cpu_local::this_cpu_set_irql(0); }
+            return next_rsp;
         }
 
         // Thread alive and time slice not expired — just set per-CPU NEED_RESCHED
@@ -1170,7 +1287,9 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
     } else if current_is_idle {
         // ── Idle thread preemption ──────────────────────
         // Preempt idle if any other thread is ready
-        let should_preempt = current_state == Some(ThreadState::Ready);
+        let need_resched_idle = unsafe { crate::arch::x64::cpu_local::this_cpu_need_resched() };
+        let should_preempt = (current_state == Some(ThreadState::Ready) || need_resched_idle)
+            && !crate::scheduler::preempt_disabled();
 
         crate::trace_timer_irq!(if should_preempt { 2u8 } else { 3u8 },
             tid, interrupted_cs, has_non_idle as u8);
@@ -1181,6 +1300,14 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
             if let Some(k) = scheduler.current_kthread_mut() {
                 crate::scheduler::diag::rsp_ev(crate::scheduler::diag::SITE_RSP_IDT_IDLE, k, current_rsp);
                 crate::scheduler::stack::save_live_rsp_checked(k, current_rsp, "idt_idle");
+                // The idle thread is not enqueued, but it must not stay
+                // Running while another thread is dispatched on this CPU.
+                // Without this transition the IRQ path (need_resched handoff)
+                // leaves two threads Running on one CPU and corrupts stacks.
+                if k.state == ThreadState::Running {
+                    k.state = ThreadState::Ready;
+                    k.yield_requested = false;
+                }
             }
             let next = scheduler.schedule();
             let next_ks = unsafe { (*next).kernel_stack_top };
@@ -1196,7 +1323,11 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
             unsafe {
                 let nt = &mut *next;
                 let idx = (nt.priority as usize).min(crate::scheduler::PRIORITY_COUNT as usize - 1);
-                nt.time_slice_remaining = crate::scheduler::TIME_SLICES[idx];
+                nt.time_slice_remaining = if nt.is_idle {
+                    crate::scheduler::IDLE_TIME_SLICE
+                } else {
+                    crate::scheduler::TIME_SLICES[idx]
+                };
                 nt.ticks_since_scheduled = 0;
             }
             let next_ks_top = unsafe { (*next).kernel_stack_top };
@@ -1234,7 +1365,10 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
 
             audit_iretq_frame(&scheduler, next_rsp, next, "timer_preempt");
             crate::trace_cswitch!(tid as u64, unsafe { (*next).tid } as u64);
-            { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
+            { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } }
+            irql.disarm();
+            unsafe { crate::arch::x64::cpu_local::this_cpu_set_irql(0); }
+            return next_rsp;
         }
     } else {
         // ── Kernel thread (Ring 0, non-idle) preemption ──
@@ -1259,13 +1393,15 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
         let should_preempt = crate::scheduler::schedule::ring0_publish_is_dispatchable(
             interrupted_cs,
             current_is_kernel_thread,
-        ) && (current_state == Some(ThreadState::Ready) || current_yield)
+        ) && (current_state == Some(ThreadState::Ready)
+            || current_state == Some(ThreadState::Terminated)
+            || current_yield)
             && !crate::scheduler::preempt_disabled();
 
         crate::trace_timer_irq!(if should_preempt { 2u8 } else { 0u8 },
             tid, interrupted_cs, has_non_idle as u8);
 
-        if should_preempt && has_non_idle {
+        if should_preempt && (has_non_idle || current_state == Some(ThreadState::Terminated)) {
             kdebug!(crate::log::LogSubsys::Sched, "[SCHED] PREEMPT kernel tid={} reason=yield_or_expired has_non_idle={}",
                 tid, has_non_idle);
             if let Some(k) = scheduler.current_kthread_mut() {
@@ -1273,7 +1409,7 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
                 crate::scheduler::stack::save_live_rsp_checked(k, current_rsp, "idt_kernel");
                 k.yield_requested = false;
                 // The CPU actually executing the thread owns its re-enqueue.
-                k.cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() };
+                k.cpu = safe_cpu_id();
                 crate::scheduler::diag::ev(
                     crate::scheduler::diag::EV_TIMER_SAVE, k.cpu, k.tid, k.rsp,
                     k.state.to_u8() as u64);
@@ -1372,7 +1508,10 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
             }
             audit_iretq_frame(&scheduler, next_rsp, next, "timer_preempt");
             crate::trace_cswitch!(tid as u64, unsafe { (*next).tid } as u64);
-            { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } return next_rsp; }
+            { unsafe { crate::arch::x64::fpu::switch_threads(old_thread, next); } }
+            irql.disarm();
+            unsafe { crate::arch::x64::cpu_local::this_cpu_set_irql(0); }
+            return next_rsp;
         }
     }
 
@@ -1424,9 +1563,6 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
             0,
         );
 
-        // A2.5: DPC dispatch — process deferred procedures at DISPATCH_LEVEL
-        // after device IRQ handling. This is the DIRQL→DISPATCH transition point.
-        crate::dpc::dpc_dispatch_pending();
     }
 
     current_rsp
@@ -1435,6 +1571,7 @@ pub extern "C" fn timer_handler_inner(current_rsp: u64) -> u64 {
 /// IPI handler for per-CPU reschedule (vector 0xF0).
 /// Called when a remote CPU wakes a thread on this CPU.
 extern "x86-interrupt" fn ipi_reschedule_handler(_: InterruptStackFrame) {
+    let _irql = unsafe { IrqlGuard::raise(IPI_LEVEL) };
     crate::scheduler::handle_resched_ipi();
     crate::hal::ack_irq(crate::arch::x64::ipi::IPI_RESCHEDULE);
 }
@@ -1442,6 +1579,7 @@ extern "x86-interrupt" fn ipi_reschedule_handler(_: InterruptStackFrame) {
 /// IPI handler for TLB shootdown (vector 0xF1).
 /// Invalidates TLB entries for a virtual address range and sends ACK.
 extern "x86-interrupt" fn ipi_tlb_shootdown_handler(_: InterruptStackFrame) {
+    let _irql = unsafe { IrqlGuard::raise(IPI_LEVEL) };
     crate::arch::x64::ipi::ipi_tlb_shootdown_handler_impl();
     crate::hal::ack_irq(crate::arch::x64::ipi::IPI_TLB_SHOOTDOWN);
 }
@@ -1449,6 +1587,7 @@ extern "x86-interrupt" fn ipi_tlb_shootdown_handler(_: InterruptStackFrame) {
 /// IPI handler for cross-CPU function call (vector 0xF2).
 /// Executes a registered function on the receiving CPU and sends ACK.
 extern "x86-interrupt" fn ipi_call_function_handler(_: InterruptStackFrame) {
+    let _irql = unsafe { IrqlGuard::raise(IPI_LEVEL) };
     crate::arch::x64::ipi::ipi_call_function_handler_impl();
     crate::hal::ack_irq(crate::arch::x64::ipi::IPI_CALL_FUNCTION);
 }
@@ -1456,6 +1595,7 @@ extern "x86-interrupt" fn ipi_call_function_handler(_: InterruptStackFrame) {
 
 
 extern "x86-interrupt" fn keyboard_handler(_: InterruptStackFrame) {
+    let _irql = unsafe { IrqlGuard::raise(irql::dirql_for_vector(33)) };
     // Read scancode directly from PS/2 controller
     let status: u8 = crate::hal::inb(0x64);
     let scancode = if (status & 0x01) != 0 {
@@ -1466,7 +1606,7 @@ extern "x86-interrupt" fn keyboard_handler(_: InterruptStackFrame) {
 
     if let Some(scancode) = scancode {
         // Phase 6: record ownership BEFORE decoder (lock-free, no serial).
-        let cpu = if crate::hal::safe::GsBase::read() == 0 { 0 } else { unsafe { crate::arch::x64::cpu_local::this_cpu_id() } };
+        let cpu = if crate::hal::safe::GsBase::read() == 0 { 0 } else { safe_cpu_id() };
         let apic = if crate::hal::safe::GsBase::read() == 0 { 0 } else { unsafe { crate::arch::x64::cpu_local::this_cpu_apic_id() } };
         let tid = crate::scheduler::current_tid();
         let seq = KBD_IRQ_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -1488,6 +1628,7 @@ extern "x86-interrupt" fn keyboard_handler(_: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn serial_handler(_: InterruptStackFrame) {
+    let _irql = unsafe { IrqlGuard::raise(irql::dirql_for_vector(36)) };
     while crate::hal::inb(0x3FD) & 1 != 0 {
         let byte = crate::hal::inb(0x3F8);
         let _ = crate::eventbus::EVENT_BUS.push_event(
@@ -1503,17 +1644,16 @@ extern "x86-interrupt" fn serial_handler(_: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn mouse_handler(_: InterruptStackFrame) {
-    let status: u8 = crate::hal::inb(0x64);
-    if (status & 0x01) != 0 {
+    let _irql = unsafe { IrqlGuard::raise(irql::dirql_for_vector(44)) };
+    // Decode PS/2 mouse bytes directly in the IRQ path into the lock-free
+    // per-VT mouse ring. Avoids EventBus queue pressure/desync on fast motion.
+    for _ in 0..16 {
+        let status: u8 = crate::hal::inb(0x64);
+        if (status & 0x21) != 0x21 {
+            break;
+        }
         let byte = crate::hal::inb(0x60);
-        let _ = crate::eventbus::EVENT_BUS.push_event(
-            crate::eventbus::EVENT_MOUSE_INPUT,
-            crate::eventbus::SOURCE_HAL,
-            4,
-            byte as u64,
-            0,
-            0,
-        );
+        crate::input::mouse::ps2_byte(byte);
     }
     crate::hal::ack_irq(44);
 }
@@ -1600,6 +1740,8 @@ pub fn msi_handler_registered(vector: u8) -> bool {
 /// If no handler is registered the spurious interrupt is silently discarded.
 #[no_mangle]
 pub extern "C" fn msi_dispatch(vector: u8) {
+    // Device MSI handlers execute at their vector's DIRQL (3..=11).
+    let _irql = unsafe { IrqlGuard::raise(irql::dirql_for_vector(vector)) };
     let handler = {
         let table = MSI_HANDLER_TABLE.lock();
         table[vector as usize]
@@ -1643,4 +1785,39 @@ extern "x86-interrupt" fn msi_generic_handler(_frame: InterruptStackFrame) {
         return; // LAPIC unavailable / not an MSI vector
     }
     msi_dispatch(vector);
+}
+
+/// Reserved vector for the software-triggerable profiling interrupt.
+pub const PROFILE_VECTOR: u8 = 0xF3;
+
+static PROFILE_SAMPLES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PROFILE_LAST_RIP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PROFILE_LAST_IRQL: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Profiling interrupt handler: runs at PROFILE_LEVEL and records the sample
+/// point. Higher than any DIRQL, lower than CLOCK/IPI/HIGH.
+extern "x86-interrupt" fn profile_interrupt_handler(frame: InterruptStackFrame) {
+    let _irql = unsafe { IrqlGuard::raise(PROFILE_LEVEL) };
+    PROFILE_SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    PROFILE_LAST_RIP.store(
+        frame.instruction_pointer.as_u64(),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    PROFILE_LAST_IRQL.store(
+        unsafe { crate::hal::x64::irql::current_irql() },
+        core::sync::atomic::Ordering::Release,
+    );
+}
+
+/// Raise a profiling interrupt and return once the sample was recorded.
+/// Returns the observed `(sample_count, sampled_rip, observed_irql)`.
+pub fn request_profile_sample() -> (u64, u64, u8) {
+    unsafe {
+        core::arch::asm!("int $0xF3", options(nostack));
+    }
+    (
+        PROFILE_SAMPLES.load(core::sync::atomic::Ordering::Acquire),
+        PROFILE_LAST_RIP.load(core::sync::atomic::Ordering::Acquire),
+        PROFILE_LAST_IRQL.load(core::sync::atomic::Ordering::Acquire),
+    )
 }

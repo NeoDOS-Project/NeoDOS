@@ -1,9 +1,10 @@
 pub mod vt;
 pub mod manager;
 pub mod kbd;
+pub mod mouse;
 
 pub use vt::VtInputQueue;
-pub use manager::{init, active_vt, switch_vt, push_byte, pop_byte_from_vt, vt_active_occupancy_for, request_shutdown};
+pub use manager::{init, reset_vt_state, active_vt, switch_vt, push_byte, pop_byte_from_vt, vt_active_occupancy_for, request_shutdown};
 pub type InputBuffer = VtInputQueue;
 
 // ── Tests ──────────────────────────────────────────────────────────
@@ -15,6 +16,7 @@ pub fn register_tests() {
 
     // Raw keyboard event ring + VK mapping (#466).
     crate::input::kbd::ring::register_tests();
+    crate::input::mouse::register_tests();
     // Layout switching + locale layouts (#394).
     crate::input::kbd::register_tests();
 

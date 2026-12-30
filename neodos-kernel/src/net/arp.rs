@@ -1,5 +1,5 @@
 use super::types::{MacAddr, Ipv4Addr};
-use spin::Mutex;
+use crate::scheduler::PreemptMutex;
 use lazy_static::lazy_static;
 use alloc::vec::Vec;
 
@@ -173,7 +173,11 @@ impl ArpCache {
 }
 
 lazy_static! {
-    pub static ref ARP_CACHE: Mutex<ArpCache> = Mutex::new(ArpCache::new());
+    /// Preemption-safe like TCP/SOCKET_MANAGER: syscalls (int 0x80) run with
+    /// IF=0 and can reach arp_insert/lookup while netpump calls arp_tick with
+    /// IF=1. A plain spinlock holder preempted on a single vCPU would deadlock
+    /// the syscall spinning with interrupts disabled.
+    pub static ref ARP_CACHE: PreemptMutex<ArpCache> = PreemptMutex::new(ArpCache::new());
 }
 
 pub fn arp_lookup(ip: Ipv4Addr) -> Option<MacAddr> {
@@ -218,11 +222,8 @@ pub fn arp_resolve_on(nic_id: u32, target_ip: Ipv4Addr) -> Option<MacAddr> {
     if let Some(mac) = arp_lookup(target_ip) {
         return Some(mac);
     }
-    let (src_mac, src_ip) = {
-        let mut registry = crate::net::nic::nic_registry();
-        let nic = registry.get_mut(nic_id)?;
-        (nic.mac_address(), nic.ip_address())
-    };
+    let src_mac = crate::net::nic::nic_mac(nic_id)?;
+    let src_ip = crate::net::nic::nic_get_ip(nic_id)?;
 
     let arp_pkt = arp_make_packet(ARP_OP_REQUEST, src_mac, src_ip, MacAddr::zero(), target_ip);
     let arp_bytes = unsafe {
@@ -247,14 +248,8 @@ pub fn arp_resolve(target_ip: Ipv4Addr) -> Option<MacAddr> {
 }
 
 pub fn send_gratuitous_arp(nic_id: u32) {
-    let mut registry = crate::net::nic::nic_registry();
-    let nic = match registry.get_mut(nic_id) {
-        Some(n) => n,
-        None => return,
-    };
-    let src_mac = nic.mac_address();
-    let src_ip = nic.ip_address();
-    drop(registry);
+    let Some(src_mac) = crate::net::nic::nic_mac(nic_id) else { return; };
+    let Some(src_ip) = crate::net::nic::nic_get_ip(nic_id) else { return; };
 
     if src_ip.is_unspecified() {
         ktrace!(crate::log::LogSubsys::Arp, "Gratuitous ARP skipped: no IP assigned");

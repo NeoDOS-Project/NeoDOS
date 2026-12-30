@@ -56,6 +56,19 @@ fn ps2_read_data() -> Option<u8> {
     }
 }
 
+/// Compute the controller configuration byte used during init:
+/// - bits 0/1: enable port 1 and port 2 IRQs
+/// - bits 4/5: clear clock-disable for keyboard and mouse
+/// - bit 6: enable translation
+/// - bit 7: reserved, must be 0
+fn ps2_config_byte(config: u8) -> u8 {
+    ((config | 0x03) & !(0x10 | 0x20 | 0x80)) | 0x40
+}
+
+fn ps2_read_ack() -> bool {
+    ps2_read_data() == Some(0xFA)
+}
+
 pub fn init_ps2() {
     if !ps2_wait_input() { return; }
     crate::hal::outb(0x64, 0xADu8);           // Disable keyboard port
@@ -72,13 +85,21 @@ pub fn init_ps2() {
     crate::hal::outb(0x64, 0x20u8);
     if !ps2_wait_output() { return; }
     let config: u8 = crate::hal::inb(0x60);
-    // Enable port 1 IRQ (bit 0), enable port 2 clock (bit 4=0),
-    // enable port 2 IRQ (bit 1), enable translation (bit 5)
-    let new_config = (config | 0x01 | 0x02) & !0x10 | 0x20;
+    let new_config = ps2_config_byte(config);
     if !ps2_wait_input() { return; }
     crate::hal::outb(0x64, 0x60u8);
     if !ps2_wait_input() { return; }
     crate::hal::outb(0x60, new_config);
+
+    // Re-read and verify the controller accepted the configuration byte.
+    if !ps2_wait_input() { return; }
+    crate::hal::outb(0x64, 0x20u8);
+    if !ps2_wait_output() { return; }
+    let readback: u8 = crate::hal::inb(0x60);
+    if readback != new_config {
+        kwarn!(LogSubsys::Ps2, "PS/2 config mismatch: wrote 0x{:02x}, read 0x{:02x}", new_config, readback);
+        return;
+    }
 
     // Enable mouse port
     if !ps2_wait_input() { return; }
@@ -91,7 +112,9 @@ pub fn init_ps2() {
     // Enable keyboard scanning
     if !ps2_wait_input() { return; }
     crate::hal::outb(0x60, 0xF4u8);
-    if ps2_wait_output() { let _ack: u8 = crate::hal::inb(0x60); }
+    if !ps2_read_ack() {
+        kwarn!(LogSubsys::Ps2, "Keyboard enable-scanning ACK failed");
+    }
 
     // Initialize mouse
     init_mouse();
@@ -104,18 +127,36 @@ pub fn init_ps2() {
 fn init_mouse() {
     // Reset mouse
     if !ps2_write_mouse(0xFF) { return; }
-    // Expect ACK (0xFA) then self-test (0xAA) then device ID (0x00)
-    let _ack = ps2_read_data();
-    let _bat = ps2_read_data();
-    let _dev_id = ps2_read_data();
+    // Expect ACK (0xFA) then self-test (0xAA) then device ID (0x00/0x03)
+    if !ps2_read_ack() {
+        kwarn!(LogSubsys::Ps2, "Mouse reset ACK failed");
+        return;
+    }
+    if ps2_read_data() != Some(0xAA) {
+        kwarn!(LogSubsys::Ps2, "Mouse self-test failed");
+        return;
+    }
+    match ps2_read_data() {
+        Some(0x00) | Some(0x03) => {}
+        _ => {
+            kwarn!(LogSubsys::Ps2, "Mouse device ID not supported");
+            return;
+        }
+    }
 
     // Set default parameters
     if !ps2_write_mouse(0xF6) { return; }
-    let _ack = ps2_read_data();
+    if !ps2_read_ack() {
+        kwarn!(LogSubsys::Ps2, "Mouse set-defaults ACK failed");
+        return;
+    }
 
     // Enable data reporting (stream mode)
     if !ps2_write_mouse(0xF4) { return; }
-    let _ack = ps2_read_data();
+    if !ps2_read_ack() {
+        kwarn!(LogSubsys::Ps2, "Mouse enable-reporting ACK failed");
+        return;
+    }
 
     kinfo!(LogSubsys::Ps2, "Mouse initialized on port 2");
 }
@@ -145,4 +186,28 @@ pub fn read_scancode() -> Option<u8> {
     } else {
         None
     }
+}
+
+pub fn register_tests() {
+    use crate::{test_case, test_eq, test_true};
+
+    test_case!("ps2_config_byte_enables_mouse_clock_and_translation", {
+        let cfg = ps2_config_byte(0x00);
+        test_eq!(cfg & 0x03, 0x03);
+        // Keyboard (bit4) and mouse (bit5) clocks enabled; translation (bit6) on.
+        test_eq!(cfg & 0x10, 0);
+        test_eq!(cfg & 0x20, 0);
+        test_eq!(cfg & 0x40, 0x40);
+        test_eq!(cfg & 0x80, 0);
+
+        // Starts from a byte with mouse clock disabled, no translation, and
+        // preserves the system flag (bit2).
+        let fixed = ps2_config_byte(0x24);
+        test_eq!(fixed, 0x47);
+        test_true!(fixed & 0x20 == 0);
+        test_true!(fixed & 0x40 != 0);
+
+        // Reserved bit7 is always cleared.
+        test_eq!(ps2_config_byte(0xC3) & 0x80, 0);
+    });
 }

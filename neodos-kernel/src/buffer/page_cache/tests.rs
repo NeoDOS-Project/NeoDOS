@@ -2,6 +2,50 @@
 
 use super::*;
 
+/// Heap-allocate a fresh `PageCache` for tests.
+///
+/// `PageCache` embeds 128 × 4 KiB cache slots (~530 KiB). Constructing it on
+/// the kernel stack overflows the reserved bootstrap stack and silently
+/// overwrites buddy-allocated pages below it (observed as BTreeMap corruption
+/// on 1 GiB machines). Allocate it on the heap and initialize fields in place.
+fn new_test_cache() -> alloc::boxed::Box<PageCache> {
+    let layout = core::alloc::Layout::new::<PageCache>();
+    let raw = unsafe { alloc::alloc::alloc(layout) } as *mut PageCache;
+    if raw.is_null() {
+        alloc::alloc::handle_alloc_error(layout);
+    }
+    // SAFETY: `raw` is a fresh, suitably aligned allocation for `PageCache`.
+    // Every field is initialized exactly once before `Box::from_raw` takes
+    // ownership; on panic the allocation leaks but no invalid value is read.
+    unsafe {
+        let slots = core::ptr::addr_of_mut!((*raw).slots) as *mut CacheSlot;
+        for i in 0..CACHE_SIZE {
+            core::ptr::write(slots.add(i), EMPTY_SLOT);
+        }
+        core::ptr::write(core::ptr::addr_of_mut!((*raw).hash), HashTable::new());
+        core::ptr::write(core::ptr::addr_of_mut!((*raw).lru_head), None);
+        core::ptr::write(core::ptr::addr_of_mut!((*raw).lru_tail), None);
+        let ra = core::ptr::addr_of_mut!((*raw).readahead) as *mut ReadaheadState;
+        for i in 0..64 {
+            core::ptr::write(ra.add(i), EMPTY_READAHEAD);
+        }
+        core::ptr::write(core::ptr::addr_of_mut!((*raw).readahead_count), 0);
+        core::ptr::write(core::ptr::addr_of_mut!((*raw).counter), 0);
+        core::ptr::write(core::ptr::addr_of_mut!((*raw).hits), 0);
+        core::ptr::write(core::ptr::addr_of_mut!((*raw).misses), 0);
+        core::ptr::write(core::ptr::addr_of_mut!((*raw).evictions), 0);
+        core::ptr::write(core::ptr::addr_of_mut!((*raw).dirty_flushes), 0);
+        core::ptr::write(core::ptr::addr_of_mut!((*raw).readahead_hits), 0);
+        core::ptr::write(core::ptr::addr_of_mut!((*raw).dirty_count), 0);
+        core::ptr::write(
+            core::ptr::addr_of_mut!((*raw).dirty_limit),
+            CACHE_SIZE as u16,
+        );
+        core::ptr::write(core::ptr::addr_of_mut!((*raw).dirty_discards), 0);
+        alloc::boxed::Box::from_raw(raw)
+    }
+}
+
 // ── Test support ────────────────────────────────────────────────────
 
 /// Minimal in-memory block device for page-cache tests.
@@ -63,51 +107,51 @@ pub fn register_tests() {
     use crate::test_true;
 
     test_case!("page_cache_create_empty", {
-        let pc = PageCache::new();
+        let pc = new_test_cache();
         test_eq!(pc.entry_count(), 0);
         test_eq!(pc.dirty_count(), 0);
     });
 
     test_case!("page_cache_peek_miss", {
-        let pc = PageCache::new();
+        let pc = new_test_cache();
         test_eq!(pc.peek_inode(0, 1, 0), None);
         test_eq!(pc.peek_inode(0, 1, 1), None);
         test_eq!(pc.peek_inode(0, 0, 0), None);
     });
 
     test_case!("page_cache_mark_dirty_adds_dirty", {
-        let mut pc = PageCache::new();
+        let mut pc = new_test_cache();
         test_eq!(pc.dirty_count(), 0);
         pc.mark_dirty(0, 1, 0);
         test_eq!(pc.dirty_count(), 0);
     });
 
     test_case!("page_cache_invalidate_noop_empty", {
-        let mut pc = PageCache::new();
+        let mut pc = new_test_cache();
         pc.invalidate_inode(0, 0, 42);
         test_eq!(pc.entry_count(), 0);
     });
 
     test_case!("page_cache_invalidate_multiple", {
-        let mut pc = PageCache::new();
+        let mut pc = new_test_cache();
         pc.invalidate_inode(0, 0, 1);
         pc.invalidate_inode(0, 0, 2);
         test_eq!(pc.entry_count(), 0);
     });
 
     test_case!("page_cache_entry_count_bounds", {
-        let pc = PageCache::new();
+        let pc = new_test_cache();
         test_true!(pc.entry_count() <= 128);
         test_eq!(pc.dirty_count(), 0);
     });
 
     test_case!("page_cache_dirty_count_never_negative", {
-        let pc = PageCache::new();
+        let pc = new_test_cache();
         test_true!(pc.dirty_count() < usize::MAX);
     });
 
     test_case!("page_cache_peek_returns_none_unknown", {
-        let pc = PageCache::new();
+        let pc = new_test_cache();
         for inode in &[1u32, 2, 3] {
             for block in &[0u32, 1, 5, 10] {
                 test_eq!(pc.peek_inode(0, *inode, *block), None);
@@ -116,14 +160,14 @@ pub fn register_tests() {
     });
 
     test_case!("page_cache_capacity", {
-        let pc = PageCache::new();
+        let pc = new_test_cache();
         test_eq!(pc.capacity(), 128);
         test_eq!(pc.max_capacity(), 2048);
         test_eq!(pc.min_capacity(), 64);
     });
 
     test_case!("page_cache_stats_empty", {
-        let pc = PageCache::new();
+        let pc = new_test_cache();
         let stats = pc.stats();
         test_eq!(stats.hits, 0);
         test_eq!(stats.misses, 0);
@@ -136,17 +180,17 @@ pub fn register_tests() {
     });
 
     test_case!("page_cache_hit_rate_zero", {
-        let pc = PageCache::new();
+        let pc = new_test_cache();
         test_eq!(pc.hit_rate(), 0.0);
     });
 
     test_case!("page_cache_pending_write_count_zero", {
-        let pc = PageCache::new();
+        let pc = new_test_cache();
         test_eq!(pc.pending_write_count(), 0);
     });
 
     test_case!("page_cache_invalidate_leaves_other_inodes", {
-        let mut pc = PageCache::new();
+        let mut pc = new_test_cache();
         pc.invalidate_inode(0, 0, 1);
         pc.invalidate_inode(0, 0, 2);
         test_eq!(pc.entry_count(), 0);
@@ -155,12 +199,12 @@ pub fn register_tests() {
     });
 
     test_case!("page_cache_flush_noop_empty", {
-        let pc = PageCache::new();
+        let pc = new_test_cache();
         test_eq!(pc.dirty_count(), 0);
     });
 
     test_case!("vfs_cache_coherency", {
-        let mut pc = PageCache::new();
+        let mut pc = new_test_cache();
         test_eq!(pc.dirty_count(), 0);
         pc.mark_dirty_sector(0, 0);
         test_eq!(pc.dirty_count(), 0);
@@ -174,7 +218,7 @@ pub fn register_tests() {
     // #709: two devices must not alias on the same LBA, and a dirty page must
     // not be dropped when another device touches that LBA.
     test_case!("page_cache_devices_do_not_alias", {
-        let mut pc = PageCache::new();
+        let mut pc = new_test_cache();
         let mut a = TestDevice { sectors: alloc::vec![[0u8; 512]; 8] };
         let mut b = TestDevice { sectors: alloc::vec![[0u8; 512]; 8] };
 
@@ -194,7 +238,7 @@ pub fn register_tests() {
     });
 
     test_case!("page_cache_flush_range_only_range", {
-        let mut pc = PageCache::new();
+        let mut pc = new_test_cache();
         let mut dev = TestDevice { sectors: alloc::vec![[0u8; 512]; 16] };
         {
             let data = pc.get_page_mut(0, 1, 0, 0, 7, &mut dev).unwrap();
@@ -219,7 +263,7 @@ pub fn register_tests() {
     // page. The old `evict_lru` fell back to the LRU tail even when it belonged
     // to a different device and dropped it without flushing.
     test_case!("page_cache_eviction_preserves_foreign_dirty_page", {
-        let mut pc = PageCache::new();
+        let mut pc = new_test_cache();
         let mut a = TestDevice { sectors: alloc::vec![[0u8; 512]; 16] };
         let mut b = TestDevice { sectors: alloc::vec![[0u8; 512]; 8192] };
 
@@ -242,7 +286,7 @@ pub fn register_tests() {
     // #709: when the whole cache holds dirty pages of another device there is
     // no correct victim. Failing is fine; silently dropping one is not.
     test_case!("page_cache_pressure_fails_instead_of_dropping", {
-        let mut pc = PageCache::new();
+        let mut pc = new_test_cache();
         let mut a = TestDevice { sectors: alloc::vec![[0u8; 512]; 8192] };
         let mut b = TestDevice { sectors: alloc::vec![[0u8; 512]; 8192] };
 
@@ -262,7 +306,7 @@ pub fn register_tests() {
     // #709: a raw write on one device must only invalidate *its* cached pages,
     // never another device's page at the same LBA (which may be dirty).
     test_case!("page_cache_invalidate_range_is_device_scoped", {
-        let mut pc = PageCache::new();
+        let mut pc = new_test_cache();
         let mut a = TestDevice { sectors: alloc::vec![[0u8; 512]; 16] };
         let mut b = TestDevice { sectors: alloc::vec![[0u8; 512]; 16] };
 
@@ -312,7 +356,7 @@ pub fn register_tests() {
         }
 
         let mut dev = Recording { sectors: alloc::vec![[0u8; 512]; 64], writes: alloc::vec::Vec::new() };
-        let mut pc = PageCache::new();
+        let mut pc = new_test_cache();
         pc.get_page_mut(0, 1, 0, 0, 7, &mut dev).unwrap();
         pc.get_page_mut(0, 2, 0, 8, 7, &mut dev).unwrap();
         test_eq!(pc.dirty_count(), 2);
@@ -328,7 +372,7 @@ pub fn register_tests() {
     // #78: dirty ratio throttles new writes by flushing the oldest pages.
     test_case!("page_cache_throttles_above_dirty_limit", {
         let mut dev = TestDevice { sectors: alloc::vec![[0u8; 512]; 256] };
-        let mut pc = PageCache::new();
+        let mut pc = new_test_cache();
         pc.set_dirty_limit(8);
         for i in 0..8u64 {
             pc.get_page_mut(0, i as u32, 0, i * 8, 9, &mut dev).unwrap();

@@ -33,7 +33,7 @@ pub const USER_SLOT_COUNT: u64 = (USER_LIMIT - USER_BASE) / USER_SLOT_SIZE; // 1
 > siendo el plan a largo plazo.
 
 `usermode::MAX_PROCESS_BIN` mirrors the cap. Any `.NXE` larger than 192 KB is
-rejected. The per-process heap is also small (`PROCESS_HEAP_SIZE = 2 MB`,
+rejected. The per-process heap is now 12 MB (`PROCESS_HEAP_SIZE = 12 MB`,
 `MAX_HEAP_SLOTS = 16`), with the mmap region (32 MB) as the overflow path.
 
 ### 1.2 Why It Matters

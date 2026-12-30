@@ -25,8 +25,8 @@ persistence.
   `cm_flush_key`, `cm_flush_all_hives`, `cm_load_hive`, `cm_unload_hive`
 - `src/cm/hive/` — cell buffer and CRUD (`core.rs`, `keys.rs`, `values.rs`,
   `serialize.rs`, `types.rs`)
-- `src/cm/manager.rs` — `CmManager { hives: [Option<Hive>; 8] }`,
-  `encode_cell` / `decode_cell`
+- `src/cm/manager.rs` — `CmManager` mounted hives with stable hive ids,
+  atomic mount reservations, `encode_cell` / `decode_cell`
 - `src/cm/init.rs` — boot init and default values (Phase 3.881)
 - `src/cm/timezone.rs`, `src/cm/cache.rs`, `src/cm/tests.rs`
 - `src/syscall/cm.rs` — syscall handlers for RAX 50-59
@@ -48,8 +48,8 @@ type `ObType::Key (12)`. Register convention: `RBX`=arg0, `RCX`=arg1,
 | 51 | `cm_create_key` | Create subkey under a key handle | rbx=parent_fd, rcx=name → fd |
 | 52 | `cm_query_value` | Read a value by name | rbx=key_fd, rcx=name, rdx=buf, r8=len → size |
 | 53 | `cm_set_value` | Set a value (type + data) | rbx=key_fd, rcx=name, rdx=type, r8=data, r9=len |
-| 54 | `cm_enum_key` | Enumerate subkeys by index | rbx=key_fd, rcx=index, rdx=buf |
-| 55 | `cm_enum_value` | Enumerate values by index | rbx=key_fd, rcx=index, rdx=buf |
+| 54 | `cm_enum_key` | Enumerate subkeys by index | rbx=key_fd, rcx=index, rdx=buf, r8=len |
+| 55 | `cm_enum_value` | Enumerate values by index | rbx=key_fd, rcx=index, rdx=buf, r8=len |
 | 56 | `cm_delete_key` | Delete a key and its subkeys | rbx=key_fd |
 | 57 | `cm_flush_key` | Flush hive to disk | rbx=key_fd |
 | 58 | `cm_load_hive` (admin) | Load a hive file | rbx=name, rcx=mount |

@@ -47,10 +47,10 @@ unsafe impl GlobalAlloc for SbrkAlloc {
 #[global_allocator]
 static ALLOC: SbrkAlloc = SbrkAlloc;
 
-/// Spin budget for the polling fallback (used only when the #364 config-change
-/// notification object is unavailable). Otherwise the applier blocks on the
-/// event with a finite timeout and re-reads the Registry on wake.
-const POLL_SPIN: u32 = 5_000_000;
+/// Sleep interval for the polling fallback (used only when the #364
+/// config-change notification object is unavailable). Otherwise the applier
+/// blocks on the event with a finite timeout and re-reads the Registry on wake.
+const POLL_SLEEP_MS: u64 = 100;
 
 fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
@@ -140,10 +140,25 @@ pub extern "C" fn _start() -> ! {
         // Wait for the next config-change notification; the finite timeout is
         // the polling fallback when notifications are unavailable (#364).
         match ev_fd {
-            Some(fd) => { let _ = syscall::sys_ob_wait_timeout(fd, POLL_FALLBACK_MS); }
+            Some(fd) => match syscall::sys_ob_wait_timeout(fd, POLL_FALLBACK_MS) {
+                Ok(()) => {}
+                Err(e) if e == syscall::ETIMEDOUT => {}
+                Err(_) => {
+                    // Hard wait failure: degrade to the bounded poll fallback
+                    // instead of spinning or ignoring the error.
+                    if syscall::sys_sleep_ms(POLL_SLEEP_MS).is_err() {
+                        for _ in 0..16 {
+                            let _ = syscall::sys_yield();
+                        }
+                    }
+                }
+            },
             None => {
-                for _ in 0..POLL_SPIN { core::hint::spin_loop(); }
-                syscall::sys_yield();
+                if syscall::sys_sleep_ms(POLL_SLEEP_MS).is_err() {
+                    for _ in 0..16 {
+                        let _ = syscall::sys_yield();
+                    }
+                }
             }
         }
     }

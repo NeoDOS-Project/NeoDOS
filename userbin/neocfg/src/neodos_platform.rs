@@ -8,15 +8,22 @@ use core::mem::size_of;
 
 use libneocfg::{
     AboutInfo, CertEntry, CertImport, CertOps, CertRejection, CfgError, CfgPlatform, CpuInfo,
-    DriveInfo, LocaleOps, LocaleScope, LocaleSource, MemInfo, PowerOps, PowerPlan, ServiceInfo,
-    VersionInfo,
+    DriveInfo, LocaleOps, LocaleScope, LocaleSource, MemInfo, NtpStatus, PowerOps, PowerPlan,
+    ServiceInfo, TimeZoneOps, TimeZoneStatus, UpdateOps, UpdateStatus, VersionInfo,
 };
 use libneodos::i18n;
 use libneodos::keyboard;
+use libneodos::registry::RegistryKey;
 use libneodos::syscall::{
     self, ob_access, MemInfo as SysMemInfo, ObEnumEntry, ObInfoClass, ObSetInfoClass,
+    SysTimeZoneConfig,
 };
 use libneodos::sysinfo;
+use libtimezone::{
+    parse_tzdata_version, parse_zone_catalog, zone_file_path, TzError, Tzif, ZoneSource,
+    AVAILABLE_ZONES, INSTALLED_ZONE_ROOT, SYSTEM_ZONE_ROOT, TZDATA_VERSION, TZDATA_VERSION_FILE,
+    ZONE_CATALOG_FILE,
+};
 
 /// Syscall ABI revision (`docs/kernel/syscalls.md`).
 const SYSCALL_ABI: u32 = 8;
@@ -34,6 +41,8 @@ pub struct NeodosPlatform {
     locale: Option<NeodosLocale>,
     certs: NeodosCerts,
     power: NeodosPower,
+    timezone: Option<NeodosTimeZone>,
+    updates: NeodosUpdate,
 }
 
 impl NeodosPlatform {
@@ -44,6 +53,8 @@ impl NeodosPlatform {
             locale: Some(NeodosLocale),
             certs: NeodosCerts,
             power: NeodosPower,
+            timezone: Some(NeodosTimeZone),
+            updates: NeodosUpdate,
         }
     }
 }
@@ -89,6 +100,7 @@ impl CfgPlatform for NeodosPlatform {
             // The kernel does not expose a build date through the Ob namespace;
             // the row is omitted until one exists.
             build_date: None,
+            neocfg_version: String::from(env!("CARGO_PKG_VERSION")),
         })
     }
 
@@ -194,8 +206,16 @@ impl CfgPlatform for NeodosPlatform {
         self.locale.as_ref().map(|l| l as &dyn LocaleOps)
     }
 
+    fn timezone(&self) -> Option<&dyn TimeZoneOps> {
+        self.timezone.as_ref().map(|t| t as &dyn TimeZoneOps)
+    }
+
     fn certificates(&self) -> Option<&dyn CertOps> {
         Some(&self.certs)
+    }
+
+    fn update(&self) -> Option<&dyn UpdateOps> {
+        Some(&self.updates)
     }
 }
 
@@ -341,6 +361,165 @@ impl CertOps for NeodosCerts {
     }
 }
 
+const ZONE_ROOTS: [&str; 2] = [INSTALLED_ZONE_ROOT, SYSTEM_ZONE_ROOT];
+
+fn read_zone_info(root: &str, name: &str) -> Option<Vec<u8>> {
+    let mut path = String::from(root);
+    path.push('\\');
+    path.push_str(name);
+    read_file(&path)
+}
+
+/// Timezone operations over `libtimezone`, Zoneinfo files (installed tzdata
+/// package first, image copy as fallback) and the kernel's
+/// `TimeZoneInfo`/`TimeZone` ABI.
+struct NeodosTimeZone;
+
+impl ZoneSource for NeodosTimeZone {
+    fn by_name(&self, iana: &str) -> Result<Tzif, TzError> {
+        for root in ZONE_ROOTS {
+            let Some(path) = zone_file_path(root, iana) else {
+                return Err(TzError::NotFound);
+            };
+            let Some(bytes) = read_file(&path) else {
+                continue;
+            };
+            if let Ok(tz) = Tzif::parse_named(&bytes, iana) {
+                return Ok(tz);
+            }
+        }
+        Err(TzError::NotFound)
+    }
+
+    fn available(&self) -> &[&str] {
+        AVAILABLE_ZONES
+    }
+
+    fn version(&self) -> Option<&str> {
+        Some(TZDATA_VERSION)
+    }
+
+    fn zone_names(&self) -> Vec<String> {
+        for root in ZONE_ROOTS {
+            if let Some(bytes) = read_zone_info(root, ZONE_CATALOG_FILE) {
+                let zones = parse_zone_catalog(&bytes);
+                if !zones.is_empty() {
+                    return zones;
+                }
+            }
+        }
+        AVAILABLE_ZONES.iter().map(|z| String::from(*z)).collect()
+    }
+
+    fn tzdata_version(&self) -> Option<String> {
+        for root in ZONE_ROOTS {
+            if let Some(bytes) = read_zone_info(root, TZDATA_VERSION_FILE) {
+                if let Some(version) = parse_tzdata_version(&bytes) {
+                    return Some(version);
+                }
+            }
+        }
+        Some(String::from(TZDATA_VERSION))
+    }
+}
+
+impl TimeZoneOps for NeodosTimeZone {
+    fn current(&self) -> Result<TimeZoneStatus, CfgError> {
+        let info = syscall::ob_get_timezone_info().map_err(power_error)?;
+        let end = info
+            .key_name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(info.key_name.len());
+        let raw = core::str::from_utf8(&info.key_name[..end]).unwrap_or("");
+        Ok(TimeZoneStatus {
+            name: if raw.is_empty() { String::from("UTC") } else { String::from(raw) },
+            offset_minutes: info.effective_offset_minutes,
+            dst_active: info.dst_active != 0,
+        })
+    }
+
+    fn available(&self) -> Result<Vec<String>, CfgError> {
+        Ok(NeodosTimeZone.zone_names())
+    }
+
+    fn set_zone(&self, iana: &str) -> Result<(), CfgError> {
+        if iana.len() > 63 {
+            return Err(CfgError::ModuleUnavailable);
+        }
+        let tz = self.by_name(iana).map_err(|_| CfgError::ModuleUnavailable)?;
+        let year = syscall::ob_datetime()
+            .ok()
+            .filter(|d| d.valid != 0)
+            .map(|d| 2000 + d.year as i32)
+            .unwrap_or(2026);
+        let fb = tz.fallback_config(year);
+        let mut cfg = SysTimeZoneConfig::default();
+        cfg.utc_offset_minutes = fb.utc_offset_minutes;
+        cfg.dst_offset_minutes = fb.dst_offset_minutes;
+        cfg.dst_enabled = if fb.dst_enabled { 1 } else { 0 };
+        cfg.dst_start_month = fb.dst_start_month;
+        cfg.dst_start_day = fb.dst_start_day;
+        cfg.dst_start_hour = fb.dst_start_hour;
+        cfg.dst_end_month = fb.dst_end_month;
+        cfg.dst_end_day = fb.dst_end_day;
+        cfg.dst_end_hour = fb.dst_end_hour;
+        cfg.key_name[..iana.len()].copy_from_slice(iana.as_bytes());
+        syscall::ob_set_timezone(&cfg).map_err(power_error)
+    }
+
+    fn ntp_status(&self) -> Result<NtpStatus, CfgError> {
+        const STATUS_KEY: &str =
+            "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Ntpd\\Status";
+        let key = RegistryKey::open(STATUS_KEY).map_err(|_| CfgError::ModuleUnavailable)?;
+        let state = reg_string(&key, "State").unwrap_or_else(|| String::from("Unknown"));
+        let server = reg_string(&key, "Server").filter(|s| !s.is_empty());
+        let last_sync = key.query_dword("LastSync").filter(|v| *v != 0).map(|v| v as i64);
+        let last_error = reg_string(&key, "LastError").filter(|s| !s.is_empty());
+        Ok(NtpStatus {
+            state,
+            server,
+            last_sync,
+            last_error,
+        })
+    }
+
+    fn sync_now(&self) -> Result<(), CfgError> {
+        const NTPD_PROCESS: &str =
+            "\\Global\\FileSystem\\C:\\NeoDOS\\System\\Tools\\ntpd.nxe";
+        libneodos::args::write_args(b"/ONCE");
+        let attrs = 0xFFu64 | (0xFFu64 << 8) | (0xFFu64 << 16);
+        let fd = syscall::sys_ob_create(
+            NTPD_PROCESS,
+            syscall::ob_type::PROCESS,
+            None,
+            attrs,
+        )
+        .map_err(power_error)?;
+        let wait = syscall::sys_ob_wait(fd);
+        let _ = syscall::sys_close(fd);
+        wait.map_err(power_error)?;
+        match self.ntp_status() {
+            Ok(status) if status.state.eq_ignore_ascii_case("Synced") => Ok(()),
+            Ok(_) => Err(CfgError::Io(-1)),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn tzdata_version(&self) -> Option<String> {
+        ZoneSource::tzdata_version(&NeodosTimeZone)
+    }
+}
+
+fn reg_string(key: &RegistryKey, name: &str) -> Option<String> {
+    let mut buf = [0u8; 128];
+    let n = key.query_string(name, &mut buf);
+    if n == 0 {
+        return None;
+    }
+    core::str::from_utf8(&buf[..n]).ok().map(String::from)
+}
+
 /// Locale operations over the runtime i18n subsystem.
 struct NeodosLocale;
 
@@ -392,5 +571,61 @@ impl LocaleOps for NeodosLocale {
             i18n::LocaleSource::User => LocaleSource::User,
             i18n::LocaleSource::System => LocaleSource::System,
         })
+    }
+}
+
+const UPDATE_CONFIG_KEY: &str =
+    "\\Registry\\Machine\\Software\\NeoDOS\\Security\\Packages\\.Config";
+
+fn parse_u64_reg(key: &RegistryKey, name: &str) -> u64 {
+    reg_string(key, name)
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// NeoDOS Update status persisted by `neoupdate` under the package config.
+struct NeodosUpdate;
+
+impl UpdateOps for NeodosUpdate {
+    fn status(&self) -> Result<UpdateStatus, CfgError> {
+        let key = RegistryKey::open(UPDATE_CONFIG_KEY).map_err(|_| CfgError::ModuleUnavailable)?;
+        let last_check = parse_u64_reg(&key, "UpdateLastCheck");
+        Ok(UpdateStatus {
+            last_check: if last_check > 0 {
+                Some(last_check as i64)
+            } else {
+                None
+            },
+            result: reg_string(&key, "UpdateResult").unwrap_or_default(),
+            available: parse_u64_reg(&key, "UpdateAvailable") as u32,
+            last_upgraded: parse_u64_reg(&key, "UpdateLastUpgraded") as u32,
+            last_transaction: parse_u64_reg(&key, "UpdateLastTransaction"),
+            reboot_required: reg_string(&key, "UpdateRebootRequired").as_deref() == Some("1"),
+            installed_packages: parse_u64_reg(&key, "UpdateInstalled") as u32,
+            repositories: parse_u64_reg(&key, "UpdateRepositories") as u32,
+            details: reg_string(&key, "UpdateDetails").unwrap_or_default(),
+        })
+    }
+
+    fn check_now(&self) -> Result<(), CfgError> {
+        const NEUPDATE_PROCESS: &str =
+            "\\Global\\FileSystem\\C:\\NeoDOS\\System\\Tools\\neoupdate.nxe";
+        libneodos::args::write_args(b"/CHECK");
+        let attrs = 0xFFu64 | (0xFFu64 << 8) | (0xFFu64 << 16);
+        let fd = syscall::sys_ob_create(
+            NEUPDATE_PROCESS,
+            syscall::ob_type::PROCESS,
+            None,
+            attrs,
+        )
+        .map_err(power_error)?;
+        let wait = syscall::sys_ob_wait(fd);
+        let _ = syscall::sys_close(fd);
+        wait.map_err(power_error)?;
+        match self.status() {
+            Ok(status) if status.result != "Failed" && !status.result.is_empty() => Ok(()),
+            Ok(_) => Err(CfgError::Io(-1)),
+            Err(err) => Err(err),
+        }
     }
 }

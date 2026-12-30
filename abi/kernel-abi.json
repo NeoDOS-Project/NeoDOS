@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "tools/abi-manifest",
-  "kernel_version": "0.57.0",
+  "kernel_version": "0.59.0",
   "abi": {
     "syscall": 8,
     "nem": {
@@ -9,13 +9,20 @@
       "target": 1,
       "max": 2
     },
-    "nem_format": 3
+    "nem_format": 3,
+    "boot": {
+      "version": 2,
+      "magic": 1313099603,
+      "struct_size": 120,
+      "framebuffer_size": 48,
+      "marker_section": ".neodos.boot"
+    }
   },
   "counts": {
     "syscalls": 37,
-    "ob_types": 24,
-    "ob_info_classes": 62,
-    "ob_set_info_classes": 64
+    "ob_types": 26,
+    "ob_info_classes": 66,
+    "ob_set_info_classes": 70
   },
   "syscalls": [
     { "rax": 0, "name": "exit", "handler": "handler_exit", "permission": "user" },
@@ -80,7 +87,9 @@
     { "value": 20, "name": "Service" },
     { "value": 21, "name": "PowerManager" },
     { "value": 22, "name": "KeyboardDevice" },
-    { "value": 23, "name": "Sam" }
+    { "value": 23, "name": "Sam" },
+    { "value": 24, "name": "Display" },
+    { "value": 25, "name": "Mouse" }
   ],
   "ob_info_classes": [
     { "value": 0, "name": "Basic" },
@@ -144,7 +153,11 @@
     { "value": 58, "name": "StorageDisks" },
     { "value": 59, "name": "StoragePartitions" },
     { "value": 60, "name": "StorageVolumes" },
-    { "value": 61, "name": "StorageMounts" }
+    { "value": 61, "name": "StorageMounts" },
+    { "value": 63, "name": "BootSplash" },
+    { "value": 64, "name": "TimeZoneInfo" },
+    { "value": 65, "name": "DisplayInfo" },
+    { "value": 66, "name": "MousePoll" }
   ],
   "ob_set_info_classes": [
     { "value": 0, "name": "ProcessPriority" },
@@ -210,6 +223,12 @@
     { "value": 67, "name": "AsyncWrite" },
     { "value": 68, "name": "StorageMount" },
     { "value": 69, "name": "StorageFormat" },
-    { "value": 70, "name": "StoragePartition" }
+    { "value": 70, "name": "StoragePartition" },
+    { "value": 71, "name": "DismissBootSplash" },
+    { "value": 72, "name": "ProcessActivate" },
+    { "value": 73, "name": "TimeZone" },
+    { "value": 74, "name": "DisplayMapBuffer" },
+    { "value": 75, "name": "DisplayPresent" },
+    { "value": 76, "name": "DisplayFreeBuffer" }
   ]
 }

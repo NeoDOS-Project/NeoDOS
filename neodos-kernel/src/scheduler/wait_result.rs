@@ -33,9 +33,12 @@ pub extern "C" fn syscall_apply_wait_result(frame_rsp: u64) {
         return;
     }
     let k = unsafe { &*k };
-    if k.timed_out.load(Ordering::Relaxed) {
-        k.timed_out.store(false, Ordering::Relaxed);
-        let value = k.wait_timeout_result.load(Ordering::Relaxed);
+    k.wait_wake_magic.store(0, Ordering::Release);
+    if k.timed_out.load(Ordering::Acquire) {
+        k.timed_out.store(false, Ordering::Release);
+        let value = k.wait_timeout_result.load(Ordering::Acquire);
+        k.wait_timeout_result
+            .store(crate::scheduler::WAIT_RESULT_NONE, Ordering::Release);
         if value != crate::scheduler::WAIT_RESULT_NONE {
             unsafe { *(frame_rsp as *mut u64) = value; }
         }

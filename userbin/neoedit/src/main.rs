@@ -70,11 +70,23 @@ fn load(path: &str) -> Vec<Vec<u8>> {
     let Ok(fd) = syscall::sys_ob_open(ob, syscall::ob_access::READ) else {
         return lines;
     };
-    let mut data = alloc::vec![0u8; 256 * 1024];
-    let n = syscall::sys_ob_query_info(fd, syscall::ObInfoClass::ReadContent, &mut data)
-        .unwrap_or(0);
+    // Read in <=32 KiB chunks: ObQueryInfo(ReadContent) caps each call at
+    // 64 KiB and advances the handle offset. No fixed maximum file size.
+    let mut data: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        match syscall::sys_ob_query_info(fd, syscall::ObInfoClass::ReadContent, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) if n <= chunk.len() => {
+                data.extend_from_slice(&chunk[..n]);
+                if data.len() > 16 * 1024 * 1024 {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
     let _ = syscall::sys_close(fd);
-    data.truncate(n);
     for line in data.split(|&b| b == b'\n') {
         let mut l = line;
         if l.last() == Some(&b'\r') { l = &l[..l.len() - 1]; }
@@ -91,7 +103,16 @@ fn save(path: &str, lines: &[Vec<u8>]) -> bool {
         out.extend_from_slice(line);
     }
     let Ok(fd) = syscall::ob_file_create(path) else { return false; };
-    let ok = syscall::sys_ob_set_info(fd, syscall::ObSetInfoClass::WriteContent, &out).is_ok();
+    let mut ok = true;
+    for part in out.chunks(32 * 1024) {
+        if syscall::sys_ob_set_info(fd, syscall::ObSetInfoClass::WriteContent, part).is_err() {
+            ok = false;
+            break;
+        }
+    }
+    if ok && syscall::ob_flush_file(fd).is_err() {
+        ok = false;
+    }
     let _ = syscall::sys_close(fd);
     ok
 }
@@ -108,8 +129,11 @@ fn show(lines: &[Vec<u8>]) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     i18n::i18n_init();
-    libneodos::embed_catalogs!("neoedit");
-    let _ = i18n::i18n_load(APP_NAME);
+    i18n::i18n_set_app_name(APP_NAME);
+    if i18n::i18n_load_from_package().is_err() {
+        libneodos::embed_catalogs!("neoedit");
+        let _ = i18n::i18n_load(APP_NAME);
+    }
 
     let raw = libneodos::args::read_args();
     let path = core::str::from_utf8(libneodos::args::trim_ascii(&raw)).unwrap_or("");

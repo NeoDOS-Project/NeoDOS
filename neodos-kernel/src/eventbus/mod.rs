@@ -723,15 +723,17 @@ fn tevent_smp_dispatch_serialized() -> Result<(), &'static str> {
     x86_64::instructions::interrupts::enable();
 
     let expected = if cpus > 1 {
-        crate::arch::x64::ipi::call_function_async_start(eb_smp_worker, loops, mask)
-            .map_err(|_| "ipi start failed")?
+        Some(crate::arch::x64::ipi::call_function_async_start(eb_smp_worker, loops, mask)
+            .map_err(|_| "ipi start failed")?)
     } else {
-        0
+        None
     };
     EB_SMP_READY.store(1, Ordering::Release);
     unsafe { eb_smp_worker(loops) };
-    crate::arch::x64::ipi::call_function_async_wait(expected)
-        .map_err(|_| "ipi wait timeout")?;
+    if let Some(token) = expected {
+        crate::arch::x64::ipi::call_function_async_wait(token)
+            .map_err(|_| "ipi wait timeout")?;
+    }
 
     while EB_SMP_BUS.dispatch_pending() > 0 {}
     let pushed = EB_SMP_PUSHED.load(Ordering::Relaxed);

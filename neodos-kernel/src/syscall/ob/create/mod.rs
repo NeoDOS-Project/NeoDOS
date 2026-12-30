@@ -13,9 +13,10 @@ mod ipc;
 mod socket;
 mod service;
 mod driver;
-mod session;
+pub(crate) mod session;
 
 pub(crate) use driver::{authorize_driver_load, is_allowed_driver_path};
+pub use driver::register_driver_create_tests;
 
 /// Map a user-supplied object-type discriminant (`ob_create` RCX) to a concrete
 /// `ObType`. Only these types may be created from user mode.
@@ -61,6 +62,29 @@ pub fn handler_ob_create(regs: crate::syscall::Registers) -> u64 {
         Some(t) => t,
         None => return err_to_u64(SyscallError::Inval),
     };
+
+    // Protected kernel-owned subtrees (\Process, \Ob, \Device, ...) must not
+    // be populated through user ObCreate. VFS directory creation under
+    // \Global\FileSystem is a VFS operation, not Ob namespace insertion;
+    // Process paths are executable VFS paths; Service/Session use their own
+    // admin/owner gates and canonical paths.
+    {
+        use crate::object::ObType;
+        let namespace_user_type = matches!(
+            obj_type,
+            ObType::Event | ObType::Semaphore | ObType::Timer | ObType::Section
+                | ObType::Pipe | ObType::Socket
+                | ObType::Directory
+        );
+        let is_vfs_dir = obj_type == ObType::Directory
+            && path_str.starts_with("\\Global\\FileSystem\\");
+        if namespace_user_type && !is_vfs_dir {
+            let normalized = crate::object::namespace::normalize_path(&path_str);
+            if crate::object::namespace::is_protected_path(&normalized) {
+                return err_to_u64(SyscallError::Perm);
+            }
+        }
+    }
 
     match obj_type {
         _ if process::handles(obj_type) => process::dispatch(obj_type, &path_str, fds_out, attrs),

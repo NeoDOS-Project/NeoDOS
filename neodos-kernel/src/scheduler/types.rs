@@ -34,6 +34,10 @@ pub const IDLE_TID: u32 = 1;
 
 pub const AGING_INTERVAL_TICKS: u64 = 500;
 pub const MAX_STARVATION_TICKS: u64 = 5000;
+/// Hard bound on live KTHREAD slots. Ties the fixed KWait deadline table
+/// capacity to the scheduler so a finite-timeout wait can always register its
+/// deadline and can never park without one.
+pub const MAX_KTHREADS: usize = 1024;
 
 pub const TEB_SIZE: u64 = 0x1000;
 
@@ -143,6 +147,11 @@ impl fmt::Display for KernelName {
     }
 }
 
+/// MmapRegion flags: anonymous lazy mapping.
+pub const MMAP_FLAG_ANON: u16 = 1;
+/// MmapRegion flags: display-owned surface mapping (not user-munmap-able).
+pub const MMAP_FLAG_DISPLAY: u16 = 0x8000;
+
 // MmapRegion
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -154,6 +163,28 @@ pub struct MmapRegion {
     pub drive: u8,
     pub inode: u32,
     pub file_size: u32,
+}
+
+/// Process lifecycle phase (protected by the scheduler lock).
+///
+/// `Initializing` marks a process whose kernel objects exist privately but
+/// whose final token, argv, standard streams and security descriptor have not
+/// yet been installed. It is never published in the `\Process\<pid>` namespace
+/// and cannot be activated. `Suspended` is fully initialized and waiting for
+/// an explicit `ProcessActivate`/`ObWait` hand-off. `Terminating` covers a
+/// forced/deferred kill whose execution quiescence is still being confirmed;
+/// `Quiescent` is published only after every CPU has stopped executing it;
+/// `Reclaimed` is the final slot-recycling state (slot gone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProcessState {
+    Initializing = 0,
+    Suspended = 1,
+    Runnable = 2,
+    Running = 3,
+    Terminating = 4,
+    Quiescent = 5,
+    Reclaimed = 6,
 }
 
 // ThreadState — F-03: waiting_for is now u64 full-width (no 16-bit truncation)
@@ -203,6 +234,20 @@ pub struct Kthread {
     /// (dispatch/tick). `u64::MAX` when the thread is not accumulating.
     pub cpu_time_base: u64,
     pub waiting_for: Option<u64>,
+    /// Monotonic generation for the current/last wait operation on this
+    /// thread. Protected by the scheduler lock. Deadline entries carry the
+    /// generation they were armed for so a stale timeout can never terminate a
+    /// later wait that reuses the same (magic, tid) pair.
+    pub wait_generation: u64,
+    /// ObId of the Event object this waiter is bound to (0 = none/direct).
+    pub wait_event_ob: AtomicU64,
+    /// Wait magic recently woken normally but not yet consumed by the Ring 3
+    /// syscall-return hook; lets a later deferred abort override the wake.
+    pub wait_wake_magic: AtomicU64,
+    /// True only after every CPU has stopped executing this KTHREAD. A thread
+    /// marked `Terminated` on a remote CPU is not join-complete until the
+    /// reaper confirms quiescence and sets this flag.
+    pub execution_stopped: bool,
     pub priority: u8,
     /// Base (un-boosted) priority. Aging temporarily boosts `priority` while a
     /// thread is starved; when the thread runs again it is restored to this
@@ -243,6 +288,10 @@ pub struct Kthread {
     /// timer/syscall switch-out path, which saves `rsp` first and only then
     /// publishes the thread as Ready.
     pub yield_requested: bool,
+    /// True when this Ready thread could not be inserted into its per-CPU
+    /// run queue (queue overflow). The global priority scan is then forced so
+    /// the thread cannot be starved behind lower-priority queued work.
+    pub run_queue_deferred: AtomicBool,
     /// Set by `kwait::deadline_tick` when this thread's finite wait deadline
     /// expired. Consumed by the syscall/timer return hook, which then delivers
     /// `wait_timeout_result` in the saved `RAX` slot of a Ring 3 frame.
@@ -309,6 +358,8 @@ pub struct Eprocess {
     pub mmap_next: u64,
     pub thread_count: u32,
     pub exit_code: i64,
+    /// Explicit process initialization/publication contract (scheduler lock).
+    pub state: ProcessState,
     /// True while a forced kill is waiting for the victim CPU(s) to leave the
     /// process before death becomes visible to waiters/Service Manager (#945).
     pub kill_pending: bool,
@@ -318,4 +369,7 @@ pub struct Eprocess {
     pub token: Token,
     pub vt_num: u8,
     pub args: [u8; 256],
+    /// Authoritative per-thread user-stack ownership (independent of
+    /// `thread_count`); see `scheduler/user_stack.rs`.
+    pub user_stacks: crate::scheduler::user_stack::UserStackTable,
 }

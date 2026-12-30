@@ -7,6 +7,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::log::LogSubsys;
 use crate::test_case;
+use crate::test_eq;
 use crate::test_true;
 
 // ── Constants ──
@@ -266,32 +267,24 @@ fn watchdog_write_dump_to_disk() {
         }
     };
 
-    let ts = header.timestamp;
-    let _path = alloc::format!("C:\\Logs\\WDT_{}.dmp", ts);
-
     // Best-effort, NON-BLOCKING disk write: the watchdog runs from the timer IRQ
     // and must never spin on the VFS lock that an interrupted thread may hold
     // (INV-3, Rule 3.5.1). If the filesystem is busy we skip the disk copy — the
     // dump is already in RAM and on serial.
-    match crate::globals::try_with_vfs(|vfs| {
-        // Ensure C:\Logs exists
-        if vfs.resolve_path("C:\\Logs").is_err() {
-            let _ = vfs.mkdir("C:\\Logs");
-        }
-
-        // Write the dump header to the file (best-effort)
-        let header_bytes = unsafe {
-            core::slice::from_raw_parts(
-                &header as *const crate::crash::CrashDumpHeader as *const u8,
-                core::mem::size_of::<crate::crash::CrashDumpHeader>(),
-            )
-        };
-        let _ = vfs.create("C:\\Logs\\WDT_.dmp");
-        let _ = vfs.write(2, 1, 0, header_bytes);
-    }) {
-        Ok(()) => {
+    let header_bytes = unsafe {
+        core::slice::from_raw_parts(
+            &header as *const crate::crash::CrashDumpHeader as *const u8,
+            core::mem::size_of::<crate::crash::CrashDumpHeader>(),
+        )
+    };
+    match crate::globals::try_write_crash_dump(header.timestamp, header_bytes) {
+        Ok(Ok(())) => {
             WATCHDOG_DUMP_WRITES.fetch_add(1, Ordering::Relaxed);
-            kinfo!(LogSubsys::Watchdog, "Crash dump written");
+            let ts = header.timestamp;
+            kinfo!(LogSubsys::Watchdog, "Crash dump written to C:\\Logs\\WDT_{}.dmp", ts);
+        }
+        Ok(Err(e)) => {
+            kerror!(LogSubsys::Watchdog, "Crash-dump disk write failed: {}", e);
         }
         Err(()) => {
             kerror!(LogSubsys::Watchdog, "VFS busy — skipping crash-dump disk write");
@@ -465,4 +458,6 @@ pub fn register_watchdog_tests() {
         drop(guard);
         test_true!(res.is_err());
     });
+
+
 }

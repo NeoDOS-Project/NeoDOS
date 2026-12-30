@@ -101,7 +101,8 @@ impl IdentifyNs {
         u64::from_le_bytes(self.data[0..8].try_into().unwrap())
     }
     fn flbas(&self) -> u8 {
-        self.data[27] & 0x0F
+        // NVMe Identify Namespace: FLBAS is byte 26, bits 3:0 (#1019).
+        self.data[26] & 0x0F
     }
     fn lbads(&self) -> u8 {
         let flbas = self.flbas();
@@ -128,6 +129,7 @@ pub struct NvmeDriver {
     io_cq_id: u16,
     dma_buf_phys: u64,
     nsid: u32,
+    /// Total device capacity in 512-byte sectors (BlockDevice contract).
     ns_sectors: u64,
     lbads: u8,
     base_lba: u64,
@@ -135,6 +137,10 @@ pub struct NvmeDriver {
     dev: u8,
     func: u8,
     msi_vector: Option<u8>,
+    /// Guard against recursive controller recovery from within recovery.
+    recovering: bool,
+    /// Number of timeout recoveries performed (diagnostics/tests).
+    recovery_count: u32,
 }
 
 unsafe impl Send for NvmeDriver {}
@@ -253,10 +259,36 @@ impl NvmeDriver {
         fence(Ordering::SeqCst);
     }
 
+    /// Consume one completion entry at `cqe_base` if its phase matches.
+    /// Returns `(cdw0, cid, status)` and advances head/phase. The CID is
+    /// reported for diagnostics only; per NVMe 1.4 the CQ is consumed by phase
+    /// and a stale/timed-out completion must not desynchronize the queue
+    /// (#1021).
+    fn consume_cqe_at(cqe_base: u64, head: &mut u16, phase: &mut bool, entries: u16)
+        -> Option<(u32, u16, u16)>
+    {
+        let cqe = (cqe_base + (*head as u64) * CQE_SIZE as u64) as *const u32;
+        let w3 = unsafe { cqe.add(3).read_volatile() };
+        let status_field = (w3 >> 16) as u16;
+        let cqe_phase = (status_field & 0x1) != 0;
+        if cqe_phase != *phase {
+            return None;
+        }
+        let w0 = unsafe { cqe.add(0).read_volatile() };
+        let cid = (w3 & 0xFFFF) as u16;
+        let status = status_field >> 1;
+        *head += 1;
+        if *head >= entries {
+            *head = 0;
+            *phase = !*phase;
+        }
+        Some((w0, cid, status))
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn admin_cmd_raw(asq: u64, acq: u64, sq_doorbell: *mut u32, acq_head: u16, acq_phase: bool,
-                     opcode: u8, nsid: u32, cdw10: u32, cdw11: u32, prp1: u64, _timeout_ms: u32,
+                     opcode: u8, nsid: u32, cdw10: u32, cdw11: u32, prp1: u64, timeout_ms: u32,
                      asq_tail: &mut u16)
         -> Result<(u32, u16, u16, bool), u16>
     {
@@ -264,86 +296,29 @@ impl NvmeDriver {
         let cdw0 = (opcode as u32) | ((cid as u32) << 16);
 
         unsafe {
-            // Write SQE to ASQ entry[asq_tail]
             let sq_entry = asq + (*asq_tail as u64) * SQE_SIZE as u64;
             Self::poke_admin_sqe(sq_entry, cdw0, nsid, prp1, cdw10, cdw11);
-
-            // Ring doorbell: new tail = asq_tail + 1
             fence(Ordering::SeqCst);
             *asq_tail = (*asq_tail + 1) % ASQ_ENTRIES;
             crate::hal::mmio::write32(sq_doorbell as usize, *asq_tail as u32);
 
-            // Poll CQE. A fresh CQE is only valid once its phase bit matches the
-            // expected phase: the zeroed CQ has CID 0 / phase 0, which would
-            // otherwise collide with the first command (cid 0) before the device
-            // has posted the real completion (#682).
-            let cqe = acq + (acq_head as u64) * CQE_SIZE as u64;
-            let cqe32 = cqe as *mut u32;
-            for i in 0..100000000 {
-                let w3 = cqe32.add(3).read_volatile();
-                let cq_cid = (w3 & 0xFFFF) as u16; // CID in DW3 bits 15:0 (QEMU NVMe convention)
-                let cqe_phase = ((w3 >> 16) & 0x1) != 0;
-                if cqe_phase == acq_phase && cq_cid == cid {
-                    let w0 = cqe32.add(0).read_volatile();
-                    let w1 = cqe32.add(1).read_volatile();
-                    let w2 = cqe32.add(2).read_volatile();
-                    let status_field = (w3 >> 16) as u16;
-                    let status = status_field >> 1;
-                    kdebug!(LogSubsys::Nvme, "CQE[{}]: {:08x} {:08x} {:08x} {:08x} cid={} phase={} status={}", acq_head, w0, w1, w2, w3, cq_cid, cqe_phase, status);
-                    let new_head = (acq_head + 1) % ACQ_ENTRIES;
-                    let new_phase = if new_head == 0 { !acq_phase } else { acq_phase };
-                    return Ok((w0, status, new_head, new_phase));
+            let mut head = acq_head;
+            let mut phase = acq_phase;
+            let attempts = timeout_ms.saturating_mul(10).max(1000);
+            for _ in 0..attempts {
+                if let Some((w0, cq_cid, status)) =
+                    Self::consume_cqe_at(acq, &mut head, &mut phase, ACQ_ENTRIES)
+                {
+                    if cq_cid != cid {
+                        kdebug!(LogSubsys::Nvme,
+                            "admin CQE CID mismatch: head cid={} expected={}", cq_cid, cid);
+                    }
+                    return Ok((w0, status, head, phase));
                 }
-                // Yield to QEMU via port 0x80 to let NVMe emulation run (TCG)
-                if i & 0x7FFF == 0 {
-                    crate::hal::raw::raw_debug_port_write(0u8);
-                }
+                wait_tick();
             }
-            let cqe = acq + (acq_head as u64) * CQE_SIZE as u64;
-            let cqe32 = cqe as *mut u32;
-            // Dump ACQ
-            let dump_w0 = cqe32.add(0).read_volatile();
-            let dump_w1 = cqe32.add(1).read_volatile();
-            let dump_w2 = cqe32.add(2).read_volatile();
-            let dump_w3 = cqe32.add(3).read_volatile();
-            kdebug!(LogSubsys::Nvme, "ACQ[0]: {:08x} {:08x} {:08x} {:08x}", dump_w0, dump_w1, dump_w2, dump_w3);
-            for acq_i in 0..4 {
-                let acq_pos = acq as *mut u32;
-                let off = acq_i * 4;
-                kdebug!(LogSubsys::Nvme, "ACQ[{}]: {:08x} {:08x} {:08x} {:08x}", acq_i,
-                    acq_pos.add(off).read_volatile(),
-                    acq_pos.add(off + 1).read_volatile(),
-                    acq_pos.add(off + 2).read_volatile() ,
-                    acq_pos.add(off + 3).read_volatile());
-            }
-            // Dump ASQ entry 0 and 1
-            let sqe = asq as *mut u32;
-            kdebug!(LogSubsys::Nvme, "ASQ[0]: {:08x} {:08x} {:08x} {:08x} | {:08x} {:08x} {:08x} {:08x} | {:08x} {:08x} {:08x} {:08x} | {:08x} {:08x} {:08x} {:08x}", sqe.add(0).read_volatile(), sqe.add(1).read_volatile(),
-                sqe.add(2).read_volatile(), sqe.add(3).read_volatile(),
-                sqe.add(4).read_volatile(), sqe.add(5).read_volatile(),
-                sqe.add(6).read_volatile(), sqe.add(7).read_volatile(),
-                sqe.add(8).read_volatile(), sqe.add(9).read_volatile(),
-                sqe.add(10).read_volatile(), sqe.add(11).read_volatile(),
-                sqe.add(12).read_volatile(), sqe.add(13).read_volatile(),
-                sqe.add(14).read_volatile(), sqe.add(15).read_volatile());
-            let sqe1 = (asq + 64) as *mut u32;
-            kdebug!(LogSubsys::Nvme, "ASQ[1]: {:08x} {:08x} {:08x} {:08x} | {:08x} {:08x} {:08x} {:08x} | {:08x} {:08x} {:08x} {:08x} | {:08x} {:08x} {:08x} {:08x}", sqe1.add(0).read_volatile(), sqe1.add(1).read_volatile(),
-                sqe1.add(2).read_volatile(), sqe1.add(3).read_volatile(),
-                sqe1.add(4).read_volatile(), sqe1.add(5).read_volatile(),
-                sqe1.add(6).read_volatile(), sqe1.add(7).read_volatile(),
-                sqe1.add(8).read_volatile(), sqe1.add(9).read_volatile(),
-                sqe1.add(10).read_volatile(), sqe1.add(11).read_volatile(),
-                sqe1.add(12).read_volatile(), sqe1.add(13).read_volatile(),
-                sqe1.add(14).read_volatile(), sqe1.add(15).read_volatile());
-            let sqe2 = (asq + 128) as *mut u32;
-            kdebug!(LogSubsys::Nvme, "ASQ[2]: {:08x} {:08x} {:08x} {:08x} | {:08x} {:08x} {:08x} {:08x} | {:08x} {:08x} {:08x} {:08x} | {:08x} {:08x} {:08x} {:08x}", sqe2.add(0).read_volatile(), sqe2.add(1).read_volatile(),
-                sqe2.add(2).read_volatile(), sqe2.add(3).read_volatile(),
-                sqe2.add(4).read_volatile(), sqe2.add(5).read_volatile(),
-                sqe2.add(6).read_volatile(), sqe2.add(7).read_volatile(),
-                sqe2.add(8).read_volatile(), sqe2.add(9).read_volatile() ,
-                sqe2.add(10).read_volatile(), sqe2.add(11).read_volatile(),
-                sqe2.add(12).read_volatile(), sqe2.add(13).read_volatile(),
-                sqe2.add(14).read_volatile(), sqe2.add(15).read_volatile());
+            kerror!(LogSubsys::Nvme,
+                "admin CQ timeout op=0x{:x} cid={} head={} phase={}", opcode, cid, head, phase);
             Err(0xFFFF)
         }
     }
@@ -366,10 +341,131 @@ impl NvmeDriver {
                 Ok(cdw0)
             }
             Err(e) => {
-                kerror!(LogSubsys::Nvme, "CMD timeout: op=0x{:x} nsid={} cdw10={} prp1=0x{:x}", opcode, nsid, cdw10, prp1);
+                kerror!(LogSubsys::Nvme, "CMD timeout: op=0x{:x} nsid={} cdw10={} prp1=0x{:x}",
+                    opcode, nsid, cdw10, prp1);
+                if !self.recovering && self.recover_controller_after_timeout() {
+                    kerror!(LogSubsys::Nvme, "Controller reset after admin timeout");
+                }
                 Err(e)
             }
         }
+    }
+
+    /// Reset the controller and reinitialise admin/I/O queues after a timeout
+    /// (#1021).  Leaves the driver usable for subsequent commands when the
+    /// controller answers the reset; otherwise returns false.
+    fn recover_controller_after_timeout(&mut self) -> bool {
+        if self.regs_virt == 0 || self.recovering {
+            return false;
+        }
+        self.recovering = true;
+        let ok = self.do_recover_controller();
+        self.recovering = false;
+        if ok {
+            self.recovery_count = self.recovery_count.wrapping_add(1);
+            kinfo!(LogSubsys::Nvme,
+                "Controller recovered after timeout (count={})", self.recovery_count);
+        } else {
+            kerror!(LogSubsys::Nvme, "Controller recovery failed");
+        }
+        ok
+    }
+
+    fn do_recover_controller(&mut self) -> bool {
+        // Disable controller and wait for RDY=0.
+        let cc = self.mmio_read32(NVME_CC);
+        self.mmio_write32(NVME_CC, cc & !CC_EN);
+        fence(Ordering::SeqCst);
+        if !self.wait_rdy(0) {
+            return false;
+        }
+        // Zero queues and reset software head/tail/phase state.
+        Self::zero_phys(self.asq_phys, ASQ_ENTRIES as u64 * SQE_SIZE as u64);
+        Self::zero_phys(self.acq_phys, ACQ_ENTRIES as u64 * CQE_SIZE as u64);
+        if self.iosq_phys != 0 {
+            Self::zero_phys(self.iosq_phys, IOSQ_ENTRIES as u64 * SQE_SIZE as u64);
+        }
+        if self.iocq_phys != 0 {
+            Self::zero_phys(self.iocq_phys, IOCQ_ENTRIES as u64 * CQE_SIZE as u64);
+        }
+        self.asq_tail = 0;
+        self.acq_head = 0;
+        self.acq_phase = true;
+        self.iosq_tail = 0;
+        self.iocq_head = 0;
+        self.iocq_phase = true;
+
+        // Re-program admin queue registers and enable.
+        unsafe {
+            crate::hal::mmio::write32((self.regs_virt + 0x24) as usize,
+                ((ACQ_ENTRIES as u32 - 1) << 16) | (ASQ_ENTRIES as u32 - 1));
+            crate::hal::mmio::write64((self.regs_virt + 0x28) as usize, self.asq_phys);
+            crate::hal::mmio::write64((self.regs_virt + 0x30) as usize, self.acq_phys);
+        }
+        let cc_val = 1u32 | (6 << 16) | (4 << 20);
+        self.mmio_write32(NVME_CC, cc_val);
+        fence(Ordering::SeqCst);
+        wait_tick();
+        if !self.wait_rdy(CSTS_RDY) {
+            return false;
+        }
+        // Recreate I/O queues if they were allocated (not during initial probe).
+        if self.iosq_phys != 0 && self.iocq_phys != 0 {
+            let cq_cdw10 = (self.io_cq_id as u32) | ((IOCQ_ENTRIES as u32 - 1) << 16);
+            if self.admin_cmd(ADMIN_CREATE_IO_CQ, 0, cq_cdw10, 3, self.iocq_phys).is_err() {
+                return false;
+            }
+            let sq_cdw10 = (self.io_sq_id as u32) | ((IOSQ_ENTRIES as u32 - 1) << 16);
+            let sq_cdw11 = ((self.io_cq_id as u32) << 16) | 1;
+            if self.admin_cmd(ADMIN_CREATE_IO_SQ, 0, sq_cdw10, sq_cdw11, self.iosq_phys).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn alloc_dma_buffer() -> Option<u64> {
+        let phys = crate::memory::allocate_frame()?;
+        Self::zero_phys(phys, PAGE_SIZE_4K);
+        Some(phys)
+    }
+
+    fn validate_lbads(lbads: u8) -> Result<(), ()> {
+        if (9..=12).contains(&lbads) { Ok(()) } else { Err(()) }
+    }
+
+    /// Invoke `f(block_lba, nblocks, byte_offset, byte_len)` for every device
+    /// block range needed to satisfy a 512-byte-sector transfer.  Supports
+    /// sub-block 512-byte accesses on 4Kn namespaces via read-modify-write in
+    /// the caller, and groups full blocks up to one 4 KiB DMA buffer.
+    fn for_each_xfer_chunk(lba512: u64, count: u8, lbads: u8,
+        mut f: impl FnMut(u64, u16, usize, usize) -> Result<(), ()>,
+    ) -> Result<(), ()> {
+        if count == 0 || count > 8 || Self::validate_lbads(lbads).is_err() {
+            return Err(());
+        }
+        let block_size = 1u64 << lbads;
+        let total = (count as u64) * 512;
+        let start_byte = lba512.checked_mul(512).ok_or(())?;
+        let mut done = 0u64;
+        while done < total {
+            let abs_byte = start_byte.checked_add(done).ok_or(())?;
+            let block = abs_byte / block_size;
+            let off = (abs_byte % block_size) as usize;
+            let remaining = total - done;
+            let (nblocks, len) = if off == 0 && remaining >= block_size {
+                let max_blocks = (PAGE_SIZE_4K / block_size) as u64;
+                let full_blocks = remaining / block_size;
+                let nb = full_blocks.min(max_blocks).max(1);
+                (nb as u16, (nb * block_size) as usize)
+            } else {
+                let len = (block_size - off as u64).min(remaining);
+                (1u16, len as usize)
+            };
+            f(block, nblocks, off, len)?;
+            done += len as u64;
+        }
+        Ok(())
     }
 
     pub fn probe_all() -> [Option<NvmeDriver>; 1] {
@@ -420,11 +516,18 @@ impl NvmeDriver {
         if acq_phys == 0 { Self::free_contig(asq_phys, asq_sz); return [None,]; }
         Self::zero_phys(asq_phys, asq_sz);
         Self::zero_phys(acq_phys, acq_sz);
-        // Use DMA buffer at a fixed address outside the kernel heap range (0x1000000-0x2000000)
-        // to avoid potential conflicts with the linked_list allocator. 3MB (0x300000) is safe.
-        let dma_phys = 0x300000u64;
-        let dma_sz = 4096;
-        Self::zero_phys(dma_phys, dma_sz);
+        // DMA bounce buffer owned by this driver instance (#1022).  It is
+        // allocated from the buddy allocator and released in Drop/error paths.
+        let dma_phys = match Self::alloc_dma_buffer() {
+            Some(p) => p,
+            None => {
+                kerror!(LogSubsys::Nvme, "Failed to allocate DMA buffer");
+                Self::free_contig(asq_phys, asq_sz);
+                Self::free_contig(acq_phys, acq_sz);
+                return [None,];
+            }
+        };
+        let dma_sz = PAGE_SIZE_4K;
 
         // Verify ACQ zeroed
         let test_ptr = acq_phys as *mut u32;
@@ -453,7 +556,9 @@ impl NvmeDriver {
         wait_tick();
         if !Self::wait_rdy_raw(bar, timeout_ms, CSTS_RDY) {
             kerror!(LogSubsys::Nvme, "Enable timeout");
-            Self::free_contig(asq_phys, asq_sz); Self::free_contig(acq_phys, acq_sz); Self::free_contig(dma_phys, dma_sz);
+            Self::free_contig(asq_phys, asq_sz);
+            Self::free_contig(acq_phys, acq_sz);
+            crate::memory::free_frame(dma_phys);
             return [None,];
         }
         let cc_after = unsafe { crate::hal::mmio::read32((bar + 0x14) as usize) };
@@ -473,6 +578,7 @@ impl NvmeDriver {
             nsid: 0, ns_sectors: 0, lbads: 9, base_lba: 0,
             bus: info.bus, dev: info.device, func: info.func,
             msi_vector: None,
+            recovering: false, recovery_count: 0,
         };
 
         // Identify Controller
@@ -634,30 +740,36 @@ impl NvmeDriver {
         let nsze = ns.nsze();
         let flbas = ns.flbas();
         let lbads = ns.lbads();
-        // Dump LBAF entries
-        kinfo!(LogSubsys::Nvme, "NS data: nsze={} flbas={} lbads={} ncap={} nuse={}", nsze, flbas, lbads, u64::from_le_bytes(ns.data[8..16].try_into().unwrap()),
-            u64::from_le_bytes(ns.data[16..24].try_into().unwrap()));
-        kinfo!(LogSubsys::Nvme, "NS data: nsze={} flbas={} lbads={} ncap={} nuse={}", nsze, flbas, lbads, u64::from_le_bytes(ns.data[8..16].try_into().unwrap()),
-            u64::from_le_bytes(ns.data[16..24].try_into().unwrap()));
+        if Self::validate_lbads(lbads).is_err() {
+            kerror!(LogSubsys::Nvme,
+                "Namespace {} has unsupported LBA format FLBAS={} LBADS={} (supported 9..=12)",
+                ns_to_try, flbas, lbads);
+            return [None,];
+        }
+        let block_size = 1u64 << lbads;
+        let sectors_per_block = block_size / 512;
+        let ns_sectors = match nsze.checked_mul(sectors_per_block) {
+            Some(v) => v,
+            None => {
+                kerror!(LogSubsys::Nvme, "Namespace {} capacity overflow", ns_to_try);
+                return [None,];
+            }
+        };
+        kinfo!(LogSubsys::Nvme,
+            "NS {}: nsze={} blocks x {}B (flbas={} lbads={}) => {} 512B sectors",
+            ns_to_try, nsze, block_size, flbas, lbads, ns_sectors);
         for i in 0..4 {
             let off = 128 + i * 4;
             kdebug!(LogSubsys::Nvme, "LBAF[{}]: {:02X} {:02X} {:02X} {:02X}", i,
                 ns.data[off], ns.data[off+1], ns.data[off+2], ns.data[off+3]);
         }
-        kdebug!(LogSubsys::Nvme, "RAW[27]={:02X} RAW[26]={:02X} RAW[28]={:02X} RAW[29]={:02X} RAW[30]={:02X}", ns.data[27], ns.data[26], ns.data[28], ns.data[29], ns.data[30]);
-        kinfo!(LogSubsys::Nvme, "NS {}: {} sectors, LBA data size={} bytes", ns_to_try, nsze, 1u64 << lbads);
 
         // Create I/O Completion Queue
         let io_cq_id = 1;
         let (iocq_phys, iocq_sz) = Self::alloc_contig(IOCQ_ENTRIES, CQE_SIZE);
         if iocq_phys == 0 { return [None,]; }
         Self::zero_phys(iocq_phys, iocq_sz);
-
-        // QEMU expects cqid in CDW10[15:0], qsize in CDW10[31:16] (swapped vs spec)
         let cq_cdw10 = (io_cq_id as u32) | ((IOCQ_ENTRIES as u32 - 1) << 16);
-        // PC=1 (physically contiguous), IEN=1 (interrupts enabled, IV=0 →
-        // MSI-X table entry 0). The driver still polls; enabling the interrupt
-        // lets the MSI-X delivery path be exercised.
         let cq_cdw11 = 3u32;
         kinfo!(LogSubsys::Nvme, "Create IOCQ {}...", io_cq_id);
         if drv.admin_cmd(ADMIN_CREATE_IO_CQ, 0, cq_cdw10, cq_cdw11, iocq_phys).is_err() {
@@ -665,16 +777,16 @@ impl NvmeDriver {
             Self::free_contig(iocq_phys, iocq_sz);
             return [None,];
         }
-        drv.iocq_phys = iocq_phys;
-        drv.io_cq_id = io_cq_id;
 
         // Create I/O Submission Queue
         let io_sq_id = 1;
         let (iosq_phys, iosq_sz) = Self::alloc_contig(IOSQ_ENTRIES, SQE_SIZE);
-        if iosq_phys == 0 { return [None,]; }
+        if iosq_phys == 0 {
+            drv.admin_cmd(ADMIN_DELETE_IO_CQ, 0, io_cq_id as u32, 0, 0).ok();
+            Self::free_contig(iocq_phys, iocq_sz);
+            return [None,];
+        }
         Self::zero_phys(iosq_phys, iosq_sz);
-
-        // QEMU expects sqid in CDW10[15:0], qsize in CDW10[31:16] (swapped vs spec)
         let sq_cdw10 = (io_sq_id as u32) | ((IOSQ_ENTRIES as u32 - 1) << 16);
         let sq_cdw11 = (io_cq_id as u32) << 16 | 1; // PC=1, CQID=1
         kinfo!(LogSubsys::Nvme, "Create IOSQ {}...", io_sq_id);
@@ -685,13 +797,16 @@ impl NvmeDriver {
             Self::free_contig(iosq_phys, iosq_sz);
             return [None,];
         }
+        drv.iocq_phys = iocq_phys;
+        drv.io_cq_id = io_cq_id;
         drv.iosq_phys = iosq_phys;
         drv.io_sq_id = io_sq_id;
         drv.nsid = ns_to_try;
-        drv.ns_sectors = nsze;
+        drv.ns_sectors = ns_sectors;
         drv.lbads = lbads;
 
-        kinfo!(LogSubsys::Nvme, "Ready: {} sectors x {}B, QID {}→{}", nsze, 1u64 << lbads, io_sq_id, io_cq_id);
+        kinfo!(LogSubsys::Nvme, "Ready: {} 512B sectors x {}B blocks, QID {}→{}",
+            ns_sectors, block_size, io_sq_id, io_cq_id);
 
         // Prefer MSI-X (QEMU's NVMe exposes cap 0x11 but not baseline MSI cap
         // 0x05); fall back to MSI for devices that only implement it.
@@ -727,27 +842,64 @@ impl NvmeDriver {
 
     fn sector_size(&self) -> u64 { 1u64 << self.lbads }
 
+    fn checked_transfer_lba(&self, lba: u64, count: u8, buf_len: usize) -> Result<u64, ()> {
+        if count == 0 || count > 8 || Self::validate_lbads(self.lbads).is_err() {
+            return Err(());
+        }
+        let need = (count as usize).checked_mul(512).ok_or(())?;
+        if buf_len < need {
+            return Err(());
+        }
+        let abs_lba = self.base_lba.checked_add(lba).ok_or(())?;
+        let end = abs_lba.checked_add(count as u64).ok_or(())?;
+        if end > self.ns_sectors {
+            return Err(());
+        }
+        Ok(abs_lba)
+    }
+
     pub fn read_sectors(&mut self, lba: u64, count: u8, buf: &mut [u8]) -> Result<(), ()> {
-        let lba = lba + self.base_lba;
-        let nlb = count as u16;
-        let sz = self.sector_size();
-        let total = (count as u64) * sz;
-        if count > 8 || (buf.len() as u64) < total || total > PAGE_SIZE_4K { return Err(()); }
-        let prp1 = self.dma_buf_phys;
-        self.io_cmd(IO_READ, lba, nlb, prp1).map_err(|_| ())?;
-        unsafe { core::ptr::copy_nonoverlapping(prp1 as *const u8, buf.as_mut_ptr(), total as usize); }
-        Ok(())
+        let abs_lba = self.checked_transfer_lba(lba, count, buf.len())?;
+        let lbads = self.lbads;
+        let dma = self.dma_buf_phys;
+        let mut done = 0usize;
+        Self::for_each_xfer_chunk(abs_lba, count, lbads, |block, nblocks, off, len| {
+            self.io_cmd(IO_READ, block, nblocks, dma).map_err(|_| ())?;
+            let src = (dma as *const u8).wrapping_add(off);
+            unsafe {
+                core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr().add(done), len);
+            }
+            done += len;
+            Ok(())
+        })
     }
 
     pub fn write_sectors(&mut self, lba: u64, count: u8, buf: &[u8]) -> Result<(), ()> {
-        let lba = lba + self.base_lba;
-        let nlb = count as u16;
-        let sz = self.sector_size();
-        let total = (count as u64) * sz;
-        if count > 8 || (buf.len() as u64) < total || total > PAGE_SIZE_4K { return Err(()); }
-        let prp1 = self.dma_buf_phys;
-        unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), prp1 as *mut u8, total as usize); }
-        self.io_cmd(IO_WRITE, lba, nlb, prp1).map_err(|_| ())
+        let abs_lba = self.checked_transfer_lba(lba, count, buf.len())?;
+        let lbads = self.lbads;
+        let block_size = 1u64 << lbads;
+        let dma = self.dma_buf_phys;
+        let mut done = 0usize;
+        Self::for_each_xfer_chunk(abs_lba, count, lbads, |block, nblocks, off, len| {
+            let full = off == 0 && (len as u64) == (nblocks as u64) * block_size;
+            if full {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        buf.as_ptr().add(done), dma as *mut u8, len);
+                }
+                self.io_cmd(IO_WRITE, block, nblocks, dma).map_err(|_| ())?;
+            } else {
+                // Partial device block (512-byte RMW on 4Kn): read, merge, write.
+                self.io_cmd(IO_READ, block, 1, dma).map_err(|_| ())?;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        buf.as_ptr().add(done), (dma as *mut u8).wrapping_add(off), len);
+                }
+                self.io_cmd(IO_WRITE, block, 1, dma).map_err(|_| ())?;
+            }
+            done += len;
+            Ok(())
+        })
     }
 
     /// NVMe Flush (opcode 0x00) for the namespace (#975).
@@ -755,31 +907,17 @@ impl NvmeDriver {
         self.io_cmd(0x00, 0, 0, 0).map_err(|_| ())
     }
 
-    pub fn set_base_lba(&mut self, lba: u32) { self.base_lba = lba as u64; }
-    pub fn base_lba(&self) -> u32 { self.base_lba as u32 }
+    pub fn set_base_lba(&mut self, lba: u64) { self.base_lba = lba; }
+    pub fn base_lba(&self) -> u64 { self.base_lba }
 
     pub fn read_sector(&mut self, lba: u32) -> Result<[u8; 512], ()> {
         let mut buf = [0u8; 512];
-        let sz = self.sector_size();
-        if !(512..=4096).contains(&sz) { return Err(()); }
-        let total = (sz as usize).max(512);
-        let block_size = (1u64 << self.lbads) as u16;
-        let nlb = (total as u16).div_ceil(block_size);
-        let prp1 = self.dma_buf_phys;
-        self.io_cmd(IO_READ, lba as u64 + self.base_lba, nlb, prp1).map_err(|_| ())?;
-        unsafe { core::ptr::copy_nonoverlapping(prp1 as *const u8, buf.as_mut_ptr(), 512usize.min(total)); }
+        self.read_sectors(lba as u64, 1, &mut buf)?;
         Ok(buf)
     }
 
     pub fn write_sector(&mut self, lba: u32, data: &[u8; 512]) -> Result<(), ()> {
-        let sz = self.sector_size();
-        if !(512..=4096).contains(&sz) { return Err(()); }
-        let total = (sz as usize).max(512);
-        let block_size = (1u64 << self.lbads) as u16;
-        let nlb = (total as u16).div_ceil(block_size);
-        let prp1 = self.dma_buf_phys;
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), prp1 as *mut u8, 512); }
-        self.io_cmd(IO_WRITE, lba as u64 + self.base_lba, nlb, prp1).map_err(|_| ())
+        self.write_sectors(lba as u64, 1, data)
     }
 
     pub fn num_sectors(&self) -> Option<u64> { Some(self.ns_sectors) }
@@ -799,47 +937,60 @@ impl NvmeDriver {
         self.iosq_tail = (self.iosq_tail + 1) % IOSQ_ENTRIES;
         self.ring_sq_db(self.io_sq_id, self.iosq_tail);
 
-        let cqe = self.iocq_phys + (self.iocq_head as u64) * CQE_SIZE as u64;
-        let cqe32 = cqe as *mut u32;
-        for _iter in 0..self.timeout_ms * 10 {
-            let w3 = unsafe { cqe32.add(3).read_volatile() };
-            let status_field = (w3 >> 16) as u16;
-            if ((status_field & 0x1) != 0) == self.iocq_phase && (w3 & 0xFFFF) as u16 == idx {
-                let status = status_field >> 1;
-                self.iocq_head = (self.iocq_head + 1) % IOCQ_ENTRIES;
-                if self.iocq_head == 0 { self.iocq_phase = !self.iocq_phase; }
+        let mut head = self.iocq_head;
+        let mut phase = self.iocq_phase;
+        let attempts = self.timeout_ms.saturating_mul(10).max(1000);
+        for _ in 0..attempts {
+            if let Some((_w0, cid, status)) =
+                Self::consume_cqe_at(self.iocq_phys, &mut head, &mut phase, IOCQ_ENTRIES)
+            {
+                self.iocq_head = head;
+                self.iocq_phase = phase;
                 self.ring_cq_db(self.io_cq_id, self.iocq_head);
+                if cid != idx {
+                    kdebug!(LogSubsys::Nvme,
+                        "IOCQ CID mismatch: head cid={} expected={} (consumed by phase)",
+                        cid, idx);
+                }
                 if status != 0 { return Err(status); }
                 return Ok(());
             }
             wait_tick();
         }
-        kerror!(LogSubsys::Nvme, "IOCQ timeout op={} head={} idx={}", opcode, self.iocq_head, idx);
+        kerror!(LogSubsys::Nvme, "IOCQ timeout op={} head={} idx={} phase={}",
+            opcode, self.iocq_head, idx, self.iocq_phase);
+        if !self.recovering {
+            let ok = self.recover_controller_after_timeout();
+            kerror!(LogSubsys::Nvme, "IOCQ timeout recovery {}", if ok { "OK" } else { "FAILED" });
+        }
         Err(0xFFFF)
     }
 }
 
 impl Drop for NvmeDriver {
     fn drop(&mut self) {
-        // Try to delete I/O queues
-        if self.iosq_phys != 0 && self.io_sq_id != 0 {
-            self.admin_cmd(ADMIN_DELETE_IO_SQ, 0, self.io_sq_id as u32, 0, 0).ok();
-        }
-        if self.iocq_phys != 0 && self.io_cq_id != 0 {
-            self.admin_cmd(ADMIN_DELETE_IO_CQ, 0, self.io_cq_id as u32, 0, 0).ok();
+        if self.regs_virt != 0 {
+            // Try to delete I/O queues
+            if self.iosq_phys != 0 && self.io_sq_id != 0 {
+                self.admin_cmd(ADMIN_DELETE_IO_SQ, 0, self.io_sq_id as u32, 0, 0).ok();
+            }
+            if self.iocq_phys != 0 && self.io_cq_id != 0 {
+                self.admin_cmd(ADMIN_DELETE_IO_CQ, 0, self.io_cq_id as u32, 0, 0).ok();
+            }
+            // Disable controller
+            let cc = self.mmio_read32(NVME_CC);
+            self.mmio_write32(NVME_CC, cc & !CC_EN);
+            self.wait_rdy(0);
         }
 
-        // Disable controller
-        let cc = self.mmio_read32(NVME_CC);
-        self.mmio_write32(NVME_CC, cc & !CC_EN);
-        self.wait_rdy(0);
-
-        // Free resources
+        // Free resources (only what this instance allocated).
         if self.asq_phys != 0 { Self::free_contig(self.asq_phys, ASQ_ENTRIES as u64 * SQE_SIZE as u64); }
         if self.acq_phys != 0 { Self::free_contig(self.acq_phys, ACQ_ENTRIES as u64 * CQE_SIZE as u64); }
         if self.iosq_phys != 0 { Self::free_contig(self.iosq_phys, IOSQ_ENTRIES as u64 * SQE_SIZE as u64); }
         if self.iocq_phys != 0 { Self::free_contig(self.iocq_phys, IOCQ_ENTRIES as u64 * CQE_SIZE as u64); }
-        if self.dma_buf_phys != 0 { Self::free_contig(self.dma_buf_phys, PAGE_SIZE_4K); }
+        if self.dma_buf_phys != 0 {
+            crate::memory::free_frame(self.dma_buf_phys);
+        }
 
         if let Some(vec) = self.msi_vector {
             crate::interrupts::msi::msi_release(self.bus, self.dev, self.func, vec);
@@ -862,4 +1013,146 @@ fn nvme_irq_handler(vector: u8) {
     // Basic MSI handler for NVMe.
     // Right now the driver polls synchronously, so we just acknowledge the interrupt.
     kinfo!(LogSubsys::Nvme, "MSI interrupt fired on vector {}", vector);
+}
+
+pub fn register_tests() {
+    use crate::{test_case, test_eq, test_ne, test_true};
+    use alloc::vec::Vec;
+
+    fn sample_ns(flbas_idx: u8, lbads: u8) -> IdentifyNs {
+        let mut ns = IdentifyNs { data: [0u8; 4096] };
+        ns.data[26] = flbas_idx & 0x0F;
+        ns.data[27] = 0xFF; // MC byte must not be interpreted as FLBAS
+        let off = 128 + (flbas_idx as usize) * 4;
+        ns.data[off + 2] = lbads;
+        ns
+    }
+
+    test_case!("nvme_identify_flbas_reads_byte_26", {
+        let ns = sample_ns(1, 12);
+        test_eq!(ns.flbas(), 1);
+        test_eq!(ns.lbads(), 12);
+        let ns0 = sample_ns(0, 9);
+        test_eq!(ns0.flbas(), 0);
+        test_eq!(ns0.lbads(), 9);
+        // Upper bits of byte 26 are reserved; only FLBAS[3:0] select the format.
+        let mut ns_hi = sample_ns(2, 10);
+        ns_hi.data[26] |= 0xE0;
+        test_eq!(ns_hi.flbas(), 2);
+        test_eq!(ns_hi.lbads(), 10);
+    });
+
+    test_case!("nvme_lbads_validation_512_to_4k", {
+        test_true!(NvmeDriver::validate_lbads(9).is_ok());
+        test_true!(NvmeDriver::validate_lbads(10).is_ok());
+        test_true!(NvmeDriver::validate_lbads(11).is_ok());
+        test_true!(NvmeDriver::validate_lbads(12).is_ok());
+        test_true!(NvmeDriver::validate_lbads(0).is_err());
+        test_true!(NvmeDriver::validate_lbads(8).is_err());
+        test_true!(NvmeDriver::validate_lbads(13).is_err());
+    });
+
+    test_case!("nvme_512_lba_translation_512_and_4kn", {
+        let mut chunks: Vec<(u64, u16, usize, usize)> = Vec::new();
+        NvmeDriver::for_each_xfer_chunk(0, 8, 9, |b, n, o, l| {
+            chunks.push((b, n, o, l)); Ok(())
+        }).unwrap();
+        test_eq!(chunks.len(), 1);
+        test_eq!(chunks[0], (0, 8, 0, 4096));
+
+        chunks.clear();
+        NvmeDriver::for_each_xfer_chunk(0, 8, 12, |b, n, o, l| {
+            chunks.push((b, n, o, l)); Ok(())
+        }).unwrap();
+        test_eq!(chunks.len(), 1);
+        test_eq!(chunks[0], (0, 1, 0, 4096));
+
+        // Sector 7 spans the end of 4K block 0 and start of block 1.
+        chunks.clear();
+        NvmeDriver::for_each_xfer_chunk(7, 2, 12, |b, n, o, l| {
+            chunks.push((b, n, o, l)); Ok(())
+        }).unwrap();
+        test_eq!(chunks.len(), 2);
+        test_eq!(chunks[0], (0, 1, 3584, 512));
+        test_eq!(chunks[1], (1, 1, 0, 512));
+
+        // Unaligned single 512-byte sector inside a 4Kn block: byte offset 512 in block 0.
+        chunks.clear();
+        NvmeDriver::for_each_xfer_chunk(1, 1, 12, |b, n, o, l| {
+            chunks.push((b, n, o, l)); Ok(())
+        }).unwrap();
+        test_eq!(chunks.len(), 1);
+        test_eq!(chunks[0], (0, 1, 512, 512));
+
+        // Sector 8 is block 1 byte 0.
+        chunks.clear();
+        NvmeDriver::for_each_xfer_chunk(8, 8, 12, |b, n, o, l| {
+            chunks.push((b, n, o, l)); Ok(())
+        }).unwrap();
+        test_eq!(chunks.len(), 1);
+        test_eq!(chunks[0], (1, 1, 0, 4096));
+
+        test_true!(NvmeDriver::for_each_xfer_chunk(0, 0, 9, |_,_,_,_| Ok(())).is_err());
+        test_true!(NvmeDriver::for_each_xfer_chunk(0, 9, 9, |_,_,_,_| Ok(())).is_err());
+        test_true!(NvmeDriver::for_each_xfer_chunk(0, 1, 8, |_,_,_,_| Ok(())).is_err());
+    });
+
+    test_case!("nvme_cqe_consumed_by_phase_not_cid", {
+        // Simulate an abandoned CQE (old CID) at head and a newer command's
+        // completion: head must advance by phase without matching CID (#1021).
+        let mut cq = [0u32; 32 * 4];
+        let base = cq.as_mut_ptr() as u64;
+        let mut head: u16 = 0;
+        let mut phase = true;
+        let set = |cq: &mut [u32; 128], idx: usize, cid: u16, ph: bool, status: u16, cdw0: u32| {
+            cq[idx * 4] = cdw0;
+            cq[idx * 4 + 3] = (cid as u32) | ((ph as u32) << 16) | ((status as u32) << 17);
+        };
+        set(&mut cq, 0, 7, true, 0, 0x1111);
+        let r = NvmeDriver::consume_cqe_at(base, &mut head, &mut phase, 32);
+        test_eq!(r, Some((0x1111, 7, 0)));
+        test_eq!(head, 1);
+        test_true!(phase);
+
+        // Empty next slot (stranger phase) is not consumed.
+        test_eq!(NvmeDriver::consume_cqe_at(base, &mut head, &mut phase, 32), None);
+        test_eq!(head, 1);
+
+        // Wrap flips phase at index 31 -> 0.
+        head = 31;
+        set(&mut cq, 31, 9, true, 2, 0x2222);
+        let r = NvmeDriver::consume_cqe_at(base, &mut head, &mut phase, 32);
+        test_eq!(r, Some((0x2222, 9, 2)));
+        test_eq!(head, 0);
+        test_true!(!phase);
+        set(&mut cq, 0, 10, false, 0, 0x3333);
+        let r = NvmeDriver::consume_cqe_at(base, &mut head, &mut phase, 32);
+        test_eq!(r, Some((0x3333, 10, 0)));
+        test_eq!(head, 1);
+    });
+
+    test_case!("nvme_dma_buffer_owned_and_instance_drop", {
+        let p1 = NvmeDriver::alloc_dma_buffer().expect("dma1");
+        let p2 = NvmeDriver::alloc_dma_buffer().expect("dma2");
+        test_ne!(p1, 0);
+        test_ne!(p2, 0);
+        test_ne!(p1, p2);
+        test_true!(!crate::memory::buddy::is_free_frame(p1));
+        test_true!(!crate::memory::buddy::is_free_frame(p2));
+        // Drop only releases the buffer owned by that driver instance.
+        let drv1 = NvmeDriver {
+            regs_virt: 0, dstrd: 0, timeout_ms: 1,
+            asq_phys: 0, acq_phys: 0, asq_tail: 0, acq_head: 0, acq_phase: true,
+            iosq_phys: 0, iocq_phys: 0, iosq_tail: 0, iocq_head: 0, iocq_phase: true,
+            io_sq_id: 0, io_cq_id: 0, dma_buf_phys: p1,
+            nsid: 0, ns_sectors: 0, lbads: 9, base_lba: 0,
+            bus: 0, dev: 0, func: 0, msi_vector: None,
+            recovering: false, recovery_count: 0,
+        };
+        drop(drv1);
+        test_true!(crate::memory::buddy::is_free_frame(p1));
+        test_true!(!crate::memory::buddy::is_free_frame(p2));
+        crate::memory::free_frame(p2);
+        test_true!(crate::memory::buddy::is_free_frame(p2));
+    });
 }

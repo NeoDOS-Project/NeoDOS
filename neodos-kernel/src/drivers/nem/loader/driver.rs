@@ -7,25 +7,43 @@ use alloc::vec::Vec;
 use spin::Mutex;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Driver currently being initialized (0 = kernel context, no driver active).
-/// Atomic (no `static mut`): NEODOS-07 / #637.
-static CURRENT_DRIVER_ID: AtomicU32 = AtomicU32::new(0);
+/// Driver currently executing per CPU (0 = kernel context, no driver active).
+/// Per-CPU avoids SMP callbacks clobbering another CPU's active driver id.
+static CURRENT_DRIVER_IDS: [AtomicU32; crate::arch::x64::cpu_local::MAX_CPUS] =
+    [const { AtomicU32::new(0) }; crate::arch::x64::cpu_local::MAX_CPUS];
+/// Fallback when GS is not yet programmed during very early boot/tests.
+static CURRENT_DRIVER_ID_EARLY: AtomicU32 = AtomicU32::new(0);
+
+fn current_slot() -> Option<usize> {
+    if crate::hal::safe::GsBase::read() == 0 { return None; }
+    let cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as usize;
+    (cpu < crate::arch::x64::cpu_local::MAX_CPUS).then_some(cpu)
+}
 
 /// Set the driver ID that is considered "current" for registration calls.
 /// This is only safe when called from the scheduler task that executes the driver entry.
 pub unsafe fn set_current_driver(id: DriverId) {
-    CURRENT_DRIVER_ID.store(id, Ordering::Release);
+    match current_slot() {
+        Some(cpu) => CURRENT_DRIVER_IDS[cpu].store(id, Ordering::Release),
+        None => CURRENT_DRIVER_ID_EARLY.store(id, Ordering::Release),
+    }
 }
 
 /// Clear the current driver after the driver entry returns.
 pub unsafe fn clear_current_driver() {
-    CURRENT_DRIVER_ID.store(0, Ordering::Release);
+    match current_slot() {
+        Some(cpu) => CURRENT_DRIVER_IDS[cpu].store(0, Ordering::Release),
+        None => CURRENT_DRIVER_ID_EARLY.store(0, Ordering::Release),
+    }
 }
 
 /// Read the current driver ID (0 = kernel context, no driver active).
 /// Used by the capability system to check per-call permissions in hst_* exports.
 pub fn current_driver_id() -> DriverId {
-    CURRENT_DRIVER_ID.load(Ordering::Acquire)
+    match current_slot() {
+        Some(cpu) => CURRENT_DRIVER_IDS[cpu].load(Ordering::Acquire),
+        None => CURRENT_DRIVER_ID_EARLY.load(Ordering::Acquire),
+    }
 }
 
 /// Public function used by driver binaries to register an event callback.

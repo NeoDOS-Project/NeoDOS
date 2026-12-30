@@ -14,7 +14,7 @@ Directory: `src/net/` (13 files, ~2700 lines). Modular protocol stack with socke
 | `ipv4.rs` | ~300 | IPv4 header (20 bytes), header checksum, packet building, classification (loopback/multicast/link-local) |
 | `icmp.rs` | ~100 | ICMP echo request/reply, checksum, `build_port_unreachable()` |
 | `udp.rs` | ~150 | UDP header (8 bytes), pseudo-header checksum, `build_udp_datagram()` |
-| `tcp.rs` | ~800 | TCP state machine (11 states), connection lifecycle, send/recv buffers (16 KB sliding window), segment building |
+| `tcp.rs` | ~800 | TCP state machine (11 states), connection lifecycle, send/recv buffers (64 KB sliding window), segment building |
 | `socket.rs` | ~700 | `SocketManager`, bind/connect/listen/send/recv/close, KWait wake, `udp_dispatch()`, `tcp_dispatch()` |
 | `nic.rs` | ~240 | `NetworkInterface` trait (9 methods), `NicRegistry` (4 slots), IP/next-hop/gateway, `Route` local-routing decision, vendor/device/description per NIC. NICs registered via NEM bridge |
 | `loopback.rs` | ~120 | Loopback interface (127.0.0.0/8, #484): TX queue, `LoopbackInterface`, `loopback_send/pump`, `\Device\Loopback` |
@@ -42,7 +42,7 @@ pub enum TcpState {
 }
 ```
 
-Connection lifecycle: `build_tcp_segment()`, `send_tcp_segment()`, `tcp_send_syn_ack()`, `tcp_handle_ack()`. Send/recv buffers use a 16 KB sliding window.
+Connection lifecycle: `build_tcp_segment()`, `send_tcp_segment()`, `tcp_send_syn_ack()`, `tcp_handle_ack()`. Send/recv buffers use a 64 KB sliding window (maximum unaugmented TCP window).
 
 Data path (#486): `tcp_send()` buffers; `tcp_tick()` (from `net_tick`) flushes
 up to MSS per connection, tracks `send_base`/`send_next`, advances the window
@@ -55,7 +55,10 @@ across protocol actions (nested locks deadlocked SYN handling).
 
 ### Bulk receive (#721)
 
-Three rules keep a download from stalling above one receive window:
+The kernel serializes whole poll+dispatch passes across CPUs (`NET_POLL_LOCK`)
+so concurrent netpump/syscall polling cannot dispatch one RX ring out of
+order, and the e1000 RX ring has 64 descriptors to hold a full 64 KiB TCP
+window burst. Three rules keep a download from stalling above one receive window:
 
 - **Window updates.** `tcp_recv()` records when the application has freed at
   least an MSS while the last advertised window was smaller than one. The ACK
@@ -87,6 +90,14 @@ NIC. `net_handle_incoming_packet(nic_id, frame)` takes the interface id (not a
 borrowed interface) and emits replies through `net_send_frame()`, which routes
 loopback frames through the loopback queue.
 
+NIC driver callbacks (`poll_packet`/`send_packet`) run with the interface
+temporarily borrowed **outside** `NIC_REGISTRY`, so callbacks can re-enter
+the network stack or unregister themselves. Metadata queries (`get_ip`,
+`default_nic_id`, next hop, MAC, counters) remain valid during the callback,
+sends serialize on the borrowed slot, and an external unregister waits for an
+in-flight callback on another CPU while a self-unregister drops the interface
+when the callback returns.
+
 ### RX validation
 
 Received IPv4 datagrams are bounded by the header's total length (so Ethernet
@@ -95,14 +106,36 @@ verified, and TCP/UDP checksums are verified (`tcp_checksum_valid`,
 `udp_checksum_valid`; a zero UDP checksum means "not computed" and is
 accepted). Invalid frames are counted as RX errors and dropped.
 
+### Demultiplexing and accept backlog
+
+`tcp_dispatch` matches listeners and active connections by the full 4-tuple
+(local IP/port, remote IP/port), preferring exact addresses over `0.0.0.0`
+wildcards. Listener SYNs are deduplicated per 4-tuple before allocating a
+child, and listener backlog capacity is checked and published under a single
+`SOCKET_MANAGER` critical section. Connections accepted in `CloseWait` remain
+deliverable so a peer FIN before `accept` does not strand a backlog slot.
+RSTs require the exact expected sequence number for the matched connection,
+and SYN-SENT only completes on SYN|ACK. Initial sequence numbers and ephemeral
+ports are drawn from the kernel CSPRNG (`tcp_random_u32`/`tcp_random_port`).
+If the CSPRNG was seeded only from the non-cryptographic TSC fallback (no
+RDRAND/RDSEED), ISN/port generation fails closed instead of emitting
+predictable values. Consecutive ephemeral allocations also avoid immediate
+collisions. A zero advertised window makes `tcp_tick` send bounded one-byte
+probes until the peer re-announces window space.
+
 ### Connection teardown
 
 `socket_free` calls `tcp_release_connection`: a connection that still has
 buffered/unacknowledged data is not freed immediately — it is marked
 `reap_pending` and `tcp_tick` transmits the remaining payload and FIN before
-reaping it once Closed. Freed immediately only when already drained. This
-prevents losing the last write when an application closes right after `send`.
-There is no TIME_WAIT / delayed-ACK handling yet.
+reaping it once Closed. Orphan connections in FinWait2 are kept for a bounded
+linger so a following peer FIN is still ACKed, then reaped on timeout. Freed
+immediately only when already drained. This prevents losing the last write
+when an application closes right after `send`. Deferred FINs advance
+`SND.NXT` before transmission so loopback ACKs are accepted, and orphan cleanup
+keeps a `TimeWait`/`FinWait2` TCB while a final ACK is still pending or within
+the bounded linger; pending final ACKs are retried before cleanup and duplicate
+FINs are re-ACKed.
 
 ### Socket wait (Ring 3)
 
@@ -183,10 +216,27 @@ The loopback self-tests (`netcli`, `cmdtest` PING) bound their retries and
 print progress: a rare dropped loopback exchange on 2 vCPU must surface as a
 retry, not as a test-runner stall (#920).
 
+### RX pump and TCP tick scheduling on SMP1
+
+`network_poll_all()` drains NIC RX and loopback frames (also from the
+`sys_yield` syscall path), but `tcp_tick()` — payload flush from `send_buf`,
+retransmission, FIN and pending-ACK timers — runs only in `net_tick()` on the
+Ring-0 `netpump` worker. On a single vCPU, userland services (`dhcpd`, `netd`)
+keep calling `sys_yield`, so the syscall-return path must not veto a Ready
+genuine kernel worker behind a Ring-3 fallback; otherwise `netpump` (and
+`asyncio`/`writeback`) are starved, TCP payloads remain queued until the
+bounded `ob_wait` timeouts expire (`tcptest`/`netcli`/`netsrv` fail), and the
+AIO boot probe cannot complete. The scheduler accepts the worker for one turn,
+then re-enqueues it behind Ready Ring-3 threads after its yield.
+
 ### Blocking and timeouts
 
-The TCP connection table, the socket table and the TCP transmit lock are
-`PreemptMutex`es: acquiring them disables scheduler preemption. This matters
+The TCP connection table, the socket table, the ARP cache, the loopback queue
+and the TCP transmit lock are `PreemptMutex`es: acquiring them disables
+scheduler preemption. The ARP cache and loopback queue can be reached from
+the preemptible netpump/tcp path (IF=1) and from ARP/IPv4 RX or socket
+handling inside a syscall (IF=0); a plain spinlock allowed the worker to be
+preempted holding it and the single-vCPU syscall to spin forever on the lock. This matters
 because syscalls run with IF=0 (the `int 0x80` gate), so a plain spinlock held
 by a descheduled kernel thread would make the syscall spin forever on a single
 vCPU while the timer interrupt stays pending (NeoDOS #917). Preemption is
@@ -201,9 +251,10 @@ network progress). The locks are statically initialized; there is no runtime
 acknowledged bytes, and both readers and writers when the peer sends FIN or the
 connection fails. A non-zero `ob_wait` timeout arms a TSC deadline serviced by
 the RX pump (`net_tick` → `kwait::deadline_tick`), which wakes the waiter when
-it expires. **The timeout wake carries no distinct status** (`ob_wait` returns
-0); the caller must re-check readiness. Indefinite waits (`timeout = 0`) are
-unchanged.
+it expires. A finite timeout returns `-ETIMEDOUT` (`-17`) from `sys_ob_wait`
+(#696/#1138); callers treat that as "not ready yet" and re-check readiness.
+Deadlines are tracked per waiter so concurrent socket waiters do not collide.
+Indefinite waits (`timeout = 0`) block until readiness or error.
 
 ### Send / receive return values
 
@@ -211,8 +262,10 @@ unchanged.
 returns `EAGAIN` (16 KiB per connection): wait for space with
 `ob_wait(wait_type = 2)` and retry. Any other send failure is `EIO`.
 `SocketRecv` returns the bytes copied; **`0` means EOF** (the peer's FIN was
-consumed or the socket was closed) and `EAGAIN` means no data is buffered yet.
-The connection state (`TcpStatus`) remains the authoritative diagnostic.
+consumed or the socket was closed cleanly), `EAGAIN` means no data is buffered
+yet, and `EIO` means a terminal TCP failure (peer reset or retransmission
+exhaustion). The connection state (`TcpStatus`) remains the authoritative
+diagnostic.
 Zero-length sends/recvs are rejected as `EINVAL`.
 
 `sys_poll`'s `POLLOUT` now means "TCP send buffer has space" (it previously
@@ -447,10 +500,12 @@ send path (both were latent because DHCP only uses broadcast):
   (`arp_resolve_on(nic_id, target)`) from the socket's bound `nic_id`
   (`ObSetInfoClass::SocketBindNic` = 29), falling back to the default NIC when
   unbound. `icmp_ping` has no socket and keeps using the default NIC.
-- **Datagram dispatch.** `udp_dispatch` matched connected sockets only by
-  `remote.port`; it now matches the socket's **local port** (`dst_port`) and,
-  when set, the remote port, so a previous socket cannot capture replies
-  addressed to a different local port.
+- **Datagram dispatch.** `udp_dispatch` matches the socket's **local port**
+  (`dst_port`) and, when set, the remote port. Connected UDP sockets match
+  `remote.ip` against the source address, except a socket connected to
+  `255.255.255.255` (DHCP clients bind `0.0.0.0:68` and connect `:67`), which
+  accepts the server's unicast reply source; local address specificity and
+  exact remote matches still win over wildcard/broadcast sockets.
 
 Because `netpump` (not the syscall) drives RX polling and there is no blocking
 socket wait syscall, the userland resolver waits for the reply with an RDTSC time

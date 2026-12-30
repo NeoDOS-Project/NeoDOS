@@ -86,14 +86,32 @@ pub(super) fn handler_write(regs: super::Registers) -> u64 {
     }
 
     if entry.is_stdout() || entry.is_stderr() {
-        if let Ok(s) = core::str::from_utf8(slice) {
-            crate::console::print_str(s);
+        // Write to the calling process's VT shadow even when that VT is not
+        // the active physical one; only the active VT touches the framebuffer
+        // (#992). The console decodes UTF-8 streaming per VT and replaces
+        // invalid bytes instead of dropping the whole buffer (#1026).
+        let vt = scheduler::current_vt_num() as usize;
+        crate::console::write_bytes_for_vt(vt, slice);
+        // Preserve the historical serial mirror for valid UTF-8 stdout.
+        if !crate::graphics::emergency_active() {
+            if let Ok(s) = core::str::from_utf8(slice) {
+                crate::serial_print!("{}", s);
+            }
         }
-        len as u64
+        n as u64
     } else if entry.is_pipe_write() {
-        match crate::object::pipe::PIPE_MANAGER.write(entry.native_id().unwrap_or(0) as u8, slice) {
+        let pipe_id = entry.native_id().unwrap_or(0) as u16;
+        match crate::object::pipe::PIPE_MANAGER.write(pipe_id, slice) {
             Ok(n) => n as u64,
-            Err(_) => err_to_u64(SyscallError::Pipe),
+            // Full pipe: park until a reader frees space (or closes) and report
+            // EAGAIN; userland retries. A closed reader is a real EPIPE.
+            Err(crate::object::pipe::PipeWriteError::Full) => {
+                crate::object::pipe::block_current_for_pipe_write(pipe_id);
+                err_to_u64(SyscallError::Again)
+            }
+            Err(crate::object::pipe::PipeWriteError::Closed) => {
+                err_to_u64(SyscallError::Pipe)
+            }
         }
     } else if entry.obj_type() == Some(crate::object::ObType::Filesystem) {
         let Some((drive_idx, inode_num)) = entry.live_fs_target() else {
@@ -163,6 +181,12 @@ pub(super) fn handler_read(regs: super::Registers) -> u64 {
     }
 
     if entry.is_stdin() {
+        if count == 0 {
+            return 0;
+        }
+        if !crate::syscall::util::is_user_ptr_writable(buf_ptr, count as u64) {
+            return err_to_u64(SyscallError::Fault);
+        }
         let vt = crate::scheduler::current_vt_num();
         kdebug!(LogSubsys::Syscall,
             "[READB] enter pid={} tid={} vt={} buf=0x{:x} count={}",
@@ -233,7 +257,15 @@ pub(super) fn handler_read(regs: super::Registers) -> u64 {
             Err(_) => err_to_u64(SyscallError::Fault),
         }
     } else if entry.is_pipe_read() {
-        let pipe_id = entry.native_id().unwrap_or(0) as u8;
+        if count == 0 {
+            return 0;
+        }
+        // Validate the destination before consuming pipe data so a faulting
+        // buffer cannot silently discard bytes.
+        if !crate::syscall::util::is_user_ptr_writable(buf_ptr, count as u64) {
+            return err_to_u64(SyscallError::Fault);
+        }
+        let pipe_id = entry.native_id().unwrap_or(0) as u16;
         let mut temp_buf = alloc::vec![0u8; count];
         match crate::object::pipe::PIPE_MANAGER.read(pipe_id, &mut temp_buf) {
             Ok(0) => {
@@ -272,7 +304,9 @@ pub(super) fn handler_dup2(regs: super::Registers) -> u64 {
 
     // Each fd owns its own reference; close the destination's references and
     // give the duplicate a fresh one (#815).
-    let dup = src_entry.duplicate();
+    let Some(dup) = src_entry.duplicate() else {
+        return err_to_u64(SyscallError::NoMem);
+    };
     let mut dst_entry = current_handle_entry(new_fd);
     if dst_entry.is_open() {
         dst_entry.close();
@@ -284,192 +318,11 @@ pub(super) fn handler_dup2(regs: super::Registers) -> u64 {
 
 pub(super) fn handler_close(regs: super::Registers) -> u64 {
     let fd = regs.rbx as u8;
-    crate::hal::without_interrupts(|| {
-        let s = scheduler::current_scheduler();
-        let mut lock = s.lock();
-        if let Some(ep) = lock.current_eprocess_mut() {
-            ep.handle_table[fd as usize].close();
-        }
-    });
+    let mut entry = super::take_current_handle(fd);
+    if entry.is_open() {
+        entry.close();
+    }
     0
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// Memory handlers
-// ═══════════════════════════════════════════════════════════════════════
-
-pub(super) fn handler_brk(regs: super::Registers) -> u64 {
-    let new_break = regs.rbx;
-    let (heap_base, current_break) = crate::scheduler::current_process_heap_range();
-
-    if heap_base == 0 {
-        return err_to_u64(SyscallError::NoMem);
-    }
-
-    if new_break == 0 {
-        return current_break;
-    }
-
-    let heap_limit = heap_base + crate::arch::x64::paging::PROCESS_HEAP_SIZE;
-
-    if new_break < heap_base || new_break > heap_limit {
-        return err_to_u64(SyscallError::Inval);
-    }
-
-    if new_break > current_break {
-        let start_page = (current_break + 0xFFF) & !0xFFF;
-        // Round *up*: the buffer is zeroed up to `new_break`, so the page that
-        // contains it must be mapped too. Rounding down mapped `[start, end)`
-        // but zeroed `[current, new_break)`, which wrote one page past the
-        // mapping whenever the new break was not page-aligned — the kernel
-        // then took a Ring 0 #PF on the last partial page (#745).
-        let end_page = (new_break + 0xFFF) & !0xFFF;
-        if end_page > start_page {
-            let mut page = start_page;
-            while page < end_page {
-                match crate::arch::x64::paging::heap_alloc_page(page) {
-                    Some(_) => {
-                        // Heap pages are USER_ACCESSIBLE: zero under SMAP (#639).
-                        crate::hal::safe::with_user_access(|| unsafe {
-                            core::ptr::write_volatile(page as *mut u8, 0);
-                        });
-                    }
-                    None => {
-                        // Serialize page frees with user copies (NEODOS-04 / #634).
-                        let _mem = crate::syscall::util::USER_MEMORY_LOCK.lock();
-                        crate::arch::x64::paging::heap_free_range(start_page, page);
-                        drop(_mem);
-                        crate::scheduler::set_current_heap_break(current_break);
-                        return err_to_u64(SyscallError::NoMem);
-                    }
-                }
-                page += crate::arch::x64::paging::PAGE_4K;
-            }
-        }
-        crate::hal::safe::with_user_access(|| unsafe {
-            core::ptr::write_bytes(current_break as *mut u8, 0,
-                (new_break - current_break) as usize);
-        });
-    } else if new_break < current_break {
-        // Freeing user pages while a concurrent copy holds a validated pointer
-        // would be a TOCTOU → Ring-0 #PF. Serialize with USER_MEMORY_LOCK; the
-        // lock is dropped before set_current_heap_break (order SCHEDULER ->
-        // USER_MEMORY_LOCK, never the reverse).
-        let _mem = crate::syscall::util::USER_MEMORY_LOCK.lock();
-        let shrink_start = new_break;
-        let shrink_end = current_break;
-        let start_page = (shrink_start + crate::arch::x64::paging::PAGE_4K - 1)
-            & !(crate::arch::x64::paging::PAGE_4K - 1);
-        let end_page = shrink_end & !(crate::arch::x64::paging::PAGE_4K - 1);
-        let mut page = start_page;
-        while page < end_page {
-            crate::arch::x64::paging::heap_free_page(page);
-            page += crate::arch::x64::paging::PAGE_4K;
-        }
-        drop(_mem);
-    }
-
-    crate::scheduler::set_current_heap_break(new_break);
-    new_break
-}
-
-pub(super) fn handler_mmap(regs: super::Registers) -> u64 {
-    let _addr_hint = regs.rbx;
-    let length = regs.rcx;
-    let prot = regs.rdx as u16;
-    let flags = regs.r8 as u16;
-    let fd = regs.r9 as u8;
-
-    if length == 0 || length > 0x100000 {
-        return err_to_u64(SyscallError::Inval);
-    }
-    if prot & !3 != 0 {
-        return err_to_u64(SyscallError::Inval);
-    }
-
-    let is_anon = (flags & 1) != 0;
-
-    if is_anon {
-        let alloc_size = (length + 0xFFF) & !0xFFF;
-        let region = crate::scheduler::MmapRegion {
-            base: 0,
-            len: alloc_size,
-            prot,
-            flags: 1,
-            drive: 0,
-            inode: 0,
-            file_size: 0,
-        };
-        match crate::scheduler::add_current_mmap_region(region) {
-            Some(base) => base,
-            None => err_to_u64(SyscallError::NoMem),
-        }
-    } else {
-        let (drive_idx, inode_num) = crate::hal::without_interrupts(|| {
-            let s = scheduler::current_scheduler();
-            let mut lock = s.lock();
-            if let Some(ep) = lock.current_eprocess_mut() {
-                let entry = ep.handle_table[fd as usize];
-                if entry.obj_type() == Some(crate::object::ObType::Filesystem) {
-                    if let Some((drive, inode)) = entry.live_fs_target() {
-                        return (drive, inode);
-                    }
-                }
-            }
-            (usize::MAX, 0)
-        });
-
-        if drive_idx == usize::MAX {
-            return err_to_u64(SyscallError::BadF);
-        }
-
-        let file_info = crate::globals::stat(drive_idx, inode_num);
-        let (file_size, file_mode) = match file_info {
-            Ok(node) => (node.size, node.mode),
-            Err(_) => return err_to_u64(SyscallError::NoEnt),
-        };
-        if (file_mode & crate::fs::vfs::MODE_FILE) == 0 {
-            return err_to_u64(SyscallError::IsDir);
-        }
-
-        let alloc_size = (length + 0xFFF) & !0xFFF;
-        let region = crate::scheduler::MmapRegion {
-            base: 0,
-            len: alloc_size,
-            prot,
-            flags: 0,
-            drive: drive_idx as u8,
-            inode: inode_num,
-            file_size,
-        };
-        match crate::scheduler::add_current_mmap_region(region) {
-            Some(base) => base,
-            None => err_to_u64(SyscallError::NoMem),
-        }
-    }
-}
-
-pub(super) fn handler_munmap(regs: super::Registers) -> u64 {
-    let addr = regs.rbx;
-    let length = regs.rcx;
-
-    // #763: base 0 is not a valid mapping and must never free anything.
-    if length == 0 || addr == 0 || addr & 0xFFF != 0 {
-        return err_to_u64(SyscallError::Inval);
-    }
-
-    let region = crate::scheduler::remove_current_mmap_region(addr);
-    match region {
-        Some(r) => {
-            // Free under USER_MEMORY_LOCK so it is serialized with user copies
-            // (NEODOS-04 / #634).
-            let _mem = crate::syscall::util::USER_MEMORY_LOCK.lock();
-            crate::scheduler::free_current_mmap_pages(r.base, r.len);
-            drop(_mem);
-            0
-        }
-        None => err_to_u64(SyscallError::Inval),
-    }
 }
 
 pub(super) fn handler_loadlib(regs: super::Registers) -> u64 {
@@ -544,8 +397,12 @@ pub(super) fn handler_sleep_ex(regs: super::Registers) -> u64 {
     let reason = crate::kwait::WaitReason::Sleep {
         id: crate::scheduler::current_tid(),
     };
-    let _armed = crate::kwait::kwait_block_with_deadline(reason, deadline);
-    0
+    match crate::kwait::kwait_block_with_deadline(reason, deadline) {
+        crate::kwait::KwaitBlockOutcome::DeadlineTableFull => {
+            err_to_u64(SyscallError::NoMem)
+        }
+        _ => 0,
+    }
 }
 
 pub(super) fn handler_set_exception_handler(regs: super::Registers) -> u64 {
@@ -564,18 +421,10 @@ pub(super) fn handler_set_exception_handler(regs: super::Registers) -> u64 {
         return 0;
     }
 
-    if !is_user_ptr_valid(handler_fn_addr, 1) {
-        return err_to_u64(SyscallError::Fault);
-    }
-
-    let handler_fn = unsafe {
-        core::mem::transmute::<u64, extern "C" fn(u32, u64, u64) -> u32>(handler_fn_addr)
-    };
-
-    match crate::exception::set_thread_exception_handler(Some(handler_fn)) {
-        0 => 0,
-        _ => (-1i64) as u64,
-    }
+    // #984: a user exception handler cannot be invoked safely from Ring 0.
+    // Fail closed until handlers are entered at CPL3 via a proper Ring-3
+    // transition; clearing (handler_fn_addr == 0) remains supported.
+    err_to_u64(SyscallError::Inval)
 }
 
 pub(super) fn handler_cursor_blink(regs: super::Registers) -> u64 {
@@ -626,6 +475,13 @@ fn poll_wait_reason(
         return Some(WaitReason::PipeRead {
             pipe_id: fd_entry.native_id().unwrap_or(0) as u16,
         });
+    }
+    if fd_entry.is_pipe_write() {
+        if events & POLLOUT != 0 {
+            return Some(WaitReason::PipeWrite {
+                pipe_id: fd_entry.native_id().unwrap_or(0) as u16,
+            });
+        }
     }
     if fd_entry.obj_type() == Some(crate::object::ObType::Socket) {
         let obj = crate::object::ob_lookup(fd_entry.object_id)?;
@@ -695,7 +551,7 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
                 rev |= POLLOUT;
             }
         } else if entry.is_pipe_read() {
-            let pipe_id = entry.native_id().unwrap_or(0) as u8;
+            let pipe_id = entry.native_id().unwrap_or(0) as u16;
             let ready = crate::object::pipe::pipe_peek_read_ready(pipe_id).unwrap_or(false);
             if ready && fd_entry.events & POLLIN != 0 {
                 rev |= POLLIN;
@@ -704,7 +560,13 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
                 rev |= POLLHUP;
             }
         } else if entry.is_pipe_write() {
-            if fd_entry.events & POLLOUT != 0 {
+            let pipe_id = entry.native_id().unwrap_or(0) as u16;
+            let read_closed = crate::object::pipe::pipe_peek_read_closed(pipe_id).unwrap_or(true);
+            if read_closed {
+                rev |= POLLERR;
+            } else if crate::object::pipe::pipe_peek_writable(pipe_id).unwrap_or(false)
+                && fd_entry.events & POLLOUT != 0
+            {
                 rev |= POLLOUT;
             }
         } else if entry.obj_type() == Some(crate::object::ObType::Filesystem)
@@ -752,11 +614,14 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
     // timeout), not an error. Single-fd polls also block on the object's own
     // wait reason so readiness wakes them early; multi-fd polls can only use
     // the timer (the caller re-evaluates readiness when it resumes).
+    let mut socket_write_wait = false;
     if ready_count == 0 && timeout > 0 {
         let reason = if nfds == 1 {
             let fd_entry = fds[0];
             if fd_entry.fd >= 0 {
                 let entry = current_handle_entry(fd_entry.fd as u8);
+                socket_write_wait = fd_entry.events & POLLOUT != 0
+                    && fd_entry.events & POLLIN == 0;
                 poll_wait_reason(entry, fd_entry.events)
             } else {
                 None
@@ -770,7 +635,61 @@ pub(super) fn handler_poll(regs: super::Registers) -> u64 {
             }
         };
         let deadline = crate::net::tcp::tcp_deadline_from_ms(timeout as u64);
-        let _armed = crate::kwait::kwait_block_with_deadline(reason, deadline);
+        if crate::kwait::kwait_block_with_deadline(reason, deadline)
+            == crate::kwait::KwaitBlockOutcome::DeadlineTableFull
+        {
+            return err_to_u64(SyscallError::NoMem);
+        }
+        // Close the poll check->block race for pipe readiness: if data/space/
+        // close arrived just before we parked, self-wake instead of waiting for
+        // the timeout.
+        match reason {
+            crate::kwait::WaitReason::PipeRead { pipe_id } => {
+                if let Some(result) =
+                    crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, false)
+                {
+                    crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
+                } else if matches!(
+                    crate::object::pipe::pipe_peek_read_ready(pipe_id),
+                    Some(true)
+                ) {
+                    crate::kwait::kwait_wake(&reason);
+                }
+            }
+            crate::kwait::WaitReason::PipeWrite { pipe_id } => {
+                if let Some(result) =
+                    crate::object::pipe::PIPE_MANAGER.wait_abort_result(pipe_id, true)
+                {
+                    crate::scheduler::abort_or_defer_wait(reason.encode_magic(), result);
+                } else if matches!(
+                    crate::object::pipe::pipe_peek_write_ready(pipe_id),
+                    Some(true)
+                ) {
+                    crate::kwait::kwait_wake(&reason);
+                }
+            }
+            crate::kwait::WaitReason::SocketRead { socket_id }
+            | crate::kwait::WaitReason::SocketConnect { socket_id }
+            | crate::kwait::WaitReason::SocketAccept { socket_id }
+            | crate::kwait::WaitReason::SocketWrite { socket_id } => {
+                let write_intent = socket_write_wait
+                    || matches!(reason, crate::kwait::WaitReason::SocketWrite { .. });
+                if crate::net::socket::socket_wait_needs_self_wake(
+                    socket_id, write_intent, reason,
+                ) {
+                    if let Some(result) = crate::object::wait_target_abort_result(
+                        reason.encode_magic(),
+                    ) {
+                        crate::scheduler::abort_or_defer_wait(
+                            reason.encode_magic(), result,
+                        );
+                    } else {
+                        crate::kwait::kwait_wake(&reason);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     ready_count
@@ -795,70 +714,4 @@ pub(super) fn handler_debug_dump(_regs: super::Registers) -> u64 {
     crate::arch::x64::idt::kbd_irq_dump();
     crate::interrupts::ioapic::dump_irq_routing(1);
     0
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// #763 — mmap argument validation
-// ═══════════════════════════════════════════════════════════════════════
-
-pub fn register_mmap_tests() {
-    use crate::syscall::{err_to_u64, Registers, SyscallError};
-    use crate::{test_case, test_eq};
-
-    test_case!("sys_mmap_rejects_invalid_args", {
-        // RBX=hint, RCX=len, RDX=prot, R8=flags, R9=fd.
-        let invalid = [
-            Registers::new(0, 0, 0, 1, 1, 0),          // len 0
-            Registers::new(0, 0, 0x100001, 1, 1, 0),   // > 1 MB
-            Registers::new(0, 0, 0x1000, 4, 1, 0),     // prot bits outside RW
-        ];
-        for regs in invalid {
-            test_eq!(handler_mmap(regs), err_to_u64(SyscallError::Inval));
-        }
-    });
-
-    test_case!("sys_munmap_rejects_zero_and_unaligned", {
-        // RBX=addr, RCX=len.
-        test_eq!(
-            handler_munmap(Registers::new(0, 0, 0x1000, 0, 0, 0)),
-            err_to_u64(SyscallError::Inval)
-        );
-        test_eq!(
-            handler_munmap(Registers::new(0, 0x2000_1001, 0x1000, 0, 0, 0)),
-            err_to_u64(SyscallError::Inval)
-        );
-        test_eq!(
-            handler_munmap(Registers::new(0, 0x2000_1000, 0, 0, 0, 0)),
-            err_to_u64(SyscallError::Inval)
-        );
-        // Not a registered region: EINVAL, never a silent free.
-        test_eq!(
-            handler_munmap(Registers::new(0, 0x2000_1000, 0x1000, 0, 0, 0)),
-            err_to_u64(SyscallError::Inval)
-        );
-    });
-
-    test_case!("sys_poll_rejects_invalid_args_before_blocking", {
-        // RBX=pfds_ptr, RCX=nfds, RDX=timeout_ms. Everything here must fail
-        // before the handler can arm a sleep deadline.
-        let invalid = [
-            Registers::new(0, 0, 1, 0, 0, 0),        // null buffer
-            Registers::new(0, 1, 0, 1, 0, 0),        // nfds == 0
-            Registers::new(0, 1, 257, 1, 0, 0),      // nfds > 256
-        ];
-        for regs in invalid {
-            test_eq!(handler_poll(regs), err_to_u64(SyscallError::Inval));
-        }
-    });
-
-    test_case!("vfs_errors_map_to_syscall_status", {
-        use crate::fs::vfs::VfsError;
-        use crate::syscall::{vfs_err_to_syscall, SyscallError};
-        test_eq!(vfs_err_to_syscall(VfsError::AlreadyExists), SyscallError::Exist);
-        test_eq!(vfs_err_to_syscall(VfsError::NotFound), SyscallError::NoEnt);
-        test_eq!(vfs_err_to_syscall(VfsError::NoSpace), SyscallError::NoMem);
-        test_eq!(vfs_err_to_syscall(VfsError::PermissionDenied), SyscallError::Acces);
-        test_eq!(vfs_err_to_syscall(VfsError::NameTooLong), SyscallError::NameTooLong);
-        test_eq!(vfs_err_to_syscall(VfsError::IOError), SyscallError::Io);
-    });
 }

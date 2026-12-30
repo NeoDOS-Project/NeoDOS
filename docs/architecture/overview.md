@@ -24,14 +24,18 @@ UEFI Firmware (OVMF)
        ↓
 NeoDOS Bootloader (UEFI application)
   - initializes UEFI services + logging
-  - initializes GOP framebuffer info
-  - loads `kernel.elf` from the ESP (FAT32 partition)
+  - initializes GOP framebuffer info (validated RGB/BGR, BltOnly/Bitmask rejected)
+  - loads `kernel.elf` from the ESP (FAT32 partition) and validates its
+    `.neodos.boot` boot ABI marker before loading/jumping
   - loads ELF PT_LOAD segments into memory
   - loads NeoDOS FS image into memory (RAM disk)
+  - reads optional `boot.cfg` (max 4096 bytes, warning + defaults on errors)
   - calls ExitBootServices and captures the final UEFI memory map
-  - calls the kernel entry point as: extern "sysv64" fn(&BootInfo) -> !
+  - calls the kernel entry point as: extern "sysv64" fn(*const BootInfo) -> !
        ↓
 NeoDOS Kernel (x86_64-unknown-none)
+  - entry: validate BootInfo header (magic, boot ABI version, struct_size) from
+    the raw pointer before reading any other field; halt with LED/serial on mismatch
   - graphics init + RAM disk + serial + VGA console
   - CPU structures (GDT/IDT/MSI/PIC)
   - timers: HPET (ACPI, includes ACPI power init: RSDP→FADT→S5/reset) → APIC timer
@@ -130,17 +134,37 @@ The bootloader loads the NeoDOS filesystem image into memory (as a raw byte buff
 
 ## Boot ABI (`BootInfo`)
 
-The bootloader passes a pointer to a `BootInfo` struct using the System V AMD64 ABI:
+The boot ABI types and validation live in the shared `no_std` crate
+`libboot-abi` (`libboot-abi/src/lib.rs`); both the bootloader and the kernel
+depend on it as a path dependency (no duplicated structs).
 
-- `RDI` = `&BootInfo` (first argument)
+The bootloader passes a pointer to `BootInfo` using the System V AMD64 ABI:
 
-`BootInfo` contains:
+- `RDI` = `*const BootInfo`
+
+`BootInfo` (120 bytes for `BOOT_ABI_VERSION = 2`, align 8) starts with a stable
+16-byte `BootHeader`:
 
 - `magic: u32` — must be `0x4E444F53` ("NDOS")
-- `version: u32` — bootloader version code (`0x00MMmmPP`)
-- GOP framebuffer info (base, size, width/height/stride)
+- `abi_version: u32` — `BOOT_ABI_VERSION = 2` (binary layout contract)
+- `struct_size: u32` — `BOOTINFO_STRUCT_SIZE = 120` (must match `size_of`)
+- `release_version: u32` — product release code (`0x00MMmmPP`), informational only
+
+Remaining fields:
+
+- `fb_info: FramebufferInfo` (48 bytes: base, size, width, height, stride, bpp, format, flags)
 - raw pointer to the final UEFI memory map buffer plus its metadata (`size`, `desc_size`, `desc_version`)
 - `fs_image_addr: u64` / `fs_image_size: u64` — RAM disk buffer location
+- `acpi_rsdp_addr: u64` — ACPI RSDP (0 if not found)
+
+`rust_start` rejects null/misaligned pointers and validates magic, boot ABI
+version and `struct_size` from the raw header before creating a `&BootInfo` or
+reading any other field; an incompatible layout is rejected with a distinct LED
+code, raw serial diagnostic and halt. A
+release-version mismatch is only logged as a warning. The bootloader also
+validates the kernel's required `.neodos.boot` marker (`magic = "NDOSABI\0"`,
+ABI version, struct size) from the ELF section table before jumping, so an old
+kernel is rejected before execution.
 
 The memory map buffer is intentionally leaked by the bootloader after `ExitBootServices` so the kernel can read it.
 
@@ -148,7 +172,7 @@ The memory map buffer is intentionally leaked by the bootloader after `ExitBootS
 
 - Kernel link/entry address starts at `0x4000000` (see `neodos-kernel/kernel.ld`).
 - Custom paging identity-maps the first 4 GiB.
-- **User heap**: 32 MB virtual range `0x10000000..0x12000000`, organised as 16 × 2 MB huge pages. At boot `init_heap_demand_paging()` splits each 2 MB huge page into 4 KB page tables. Physical frames are allocated on demand by the page fault handler when user-space touches a new page.
+- **User heap**: 192 MB virtual range `0x10000000..0x1C000000`, organised as 16 × 12 MB slots. At boot `init_heap_demand_paging()` splits each 2 MB huge page into 4 KB page tables. Physical frames are allocated on demand by the page fault handler when user-space touches a new page.
 - **Demand paging**: The page fault handler (`idt.rs`) checks if the faulting address falls in the heap range; if so, it calls `handle_heap_page_fault()` which walks the 4 KB page tables and allocates a physical frame via `allocate_frame()` marked as `USER_ACCESSIBLE`. On heap shrink (`sys_brk`), `heap_free_range()` unmaps pages and returns frames to the frame allocator. `heap_alloc_page()` touches pages to trigger page faults.
 - The frame allocator manages physical memory via a buddy allocator (`memory/buddy.rs`) with 11 order levels (4 KB → 4 MB). Detects total RAM from UEFI memory map — no hard limit, supports >4 GB natively.
 - The `MEM` shell command (Ring 3 `NEOMEM.NXE` from `userbin/neomem/`) reports totals derived from the UEFI memory map with reservations applied:
@@ -611,14 +635,15 @@ Tests run automatically at boot. The kernel runs its `test_case!` suite. After b
 ## Kernel Subsystems (High-Level)
 
 - **apc**: `src/apc/mod.rs` — Asynchronous Procedure Call engine. Per-thread kernel/user APC queues (max 64 each). Kernel APCs dispatched at PASSIVE_LEVEL on syscall return. User APCs dispatched one-at-a-time before IRETQ to Ring 3. Used for IRP completion delivery (DIRQL→DPC→APC flow) and deferred callback execution.
-- **object**: `src/object/` — Object Manager (Ob). Unified object tracking with reference counting, type identification (ObType = 23 variants), Hierarchical object namespace with Directory entries, case-insensitive path lookup, symlinks, and security descriptors. Objects auto-register for lifecycle via `ObOperations::on_destroy`. `KOBJ` via Ring 3 `kobj.nxe` lists all live objects.
+- **object**: `src/object/` — Object Manager (Ob). Unified object tracking with reference counting, type identification (ObType = 26 variants including Display=24 and Mouse=25), Hierarchical object namespace with Directory entries, case-insensitive path lookup, symlinks, and security descriptors. Objects auto-register for lifecycle via `ObOperations::on_destroy`. `KOBJ` via Ring 3 `kobj.nxe` lists all live objects.
+- **display**: `src/display/` — user-mode framebuffer API (#465): `\Device\Display` (ObType::Display=24), back-buffer surfaces mapped in the mmap window, nearest-neighbour scaling/present to GOP, and per-VT graphics ownership with text console suppression (`DisplayInfo=65`, `DisplayMapBuffer=74`, `DisplayPresent=75`, `DisplayFreeBuffer=76`).
 - **kbd**: `src/input/kbd/` — Keyboard Manager (NeoKBD): layout engine, Unicode composition, dead key compose, hotkey dispatch, auto-repeat, Registry-backed config, `ObType::KeyboardDevice(22)`, `\Device\Keyboard` namespace object
 - **power**: `src/services/power/` — Power Manager subsystem: `PowerManager` struct with 3 power plans (Balanced/Performance/PowerSaver), `PowerPlan`/`PowerPolicies`/`CpuPolicy`/`PowerAction` data structures, Registry-backed plan persistence, `coordinator::shutdown()`/`reboot()` for power lifecycle, plus ACPI HAL layer (RSDP discovery, RSDT/XSDT parsing, FADT extraction, S5 sleep, reset register)
 - **arch/x64**: GDT, IDT, PIC, paging (4-level, 2 MB huge pages + 4 KB demand-paging), interrupt handlers (timer IRQ0, keyboard IRQ1, syscall INT 0x80)
 - **drivers**: ATA (PIO boot stub + NEM v3 standalone DMA driver), AHCI, PS/2 keyboard, USB HID, PCI NEM driver (bus scan + Event Bus service), device event infrastructure
 - **buffer**: `buffer/page_cache.rs` — page cache (`CACHE_SIZE = 128` slots, 512 KB; hash map O(1) + LRU for file data I/O, dirty write-back with `flush_batch()`, timer-driven via `NEED_PAGE_CACHE_FLUSH`)
 - **fs**: **VFS layer** (`fs/vfs.rs`) — `Vfs` struct with 26 drive slots (A-Z), `FileSystem` trait (`read`/`write`/`lookup`/`readdir`/`mkdir`/`create`/`stat`/`remove_file`/`remove_dir`/`rename`), `VfsNode { inode, mode, size }`, path resolution with `walk_components`, mount point support. Implementations: `NeoDosFsV2` (native format, mounted on C:), `Fat32Driver` (ESP, mounted on A:). **Mount points** (`vfs/mount.rs`) register `ObType::MountPoint` entries and DosDevices symlinks via `MountManager`.
-- **memory**: frame allocator (bitmap, 4 GiB max), external heap allocator (`linked_list_allocator` 16 MB @ 0x0240_0000), user heap demand-paging (0x10000000..0x12000000, 32 MB, 16 × 2 MB slots → 4 KB PTs)
+- **memory**: frame allocator (bitmap, 4 GiB max), external heap allocator (`linked_list_allocator` 16 MB @ 0x0240_0000), user heap demand-paging (0x10000000..0x1C000000, 192 MB, 16 × 12 MB slots → 4 KB PTs)
 - **process**: `Process` struct with PID, state, registers, `user_slot`, `cwd_drive`/`cwd_path`, `heap_base`/`heap_break`, `waiting_for`, `kernel_stack` (private `Option<Box<AlignedKStack>>`), `handle_table` (unified handle table: files, pipes, devices, events), `mmap_regions`, `ob_id` (optional Ob reference)
 - **scheduler**: round-robin (`schedule()`), timer-driven (`on_timer_tick` every 100 ticks ≈ 5.5 Hz), procesos ilimitados (Vec\<Option\`Eprocess\`\> dinámica), idle process (PID 0) siempre presente. `recycle_terminated(pid)` removes a process from the table, dropping its kernel stack and freeing the slot. `cleanup_terminated_process(pid)` is the public wrapper called from `cmd_run` (sys_exit path) and `sys_waitpid`.
 - **usermode**: Ring 3 execution via `execute_usermode_asm` (IRETQ), process lifecycle in `spawn_usermode`/`wait_for_process`/`sys_exit` → `exit_to_kernel`. On exit: external resources freed in `syscall_dispatch`, then `cmd_run` calls `cleanup_terminated_process(pid)` to recycle the slot and free the kernel stack. The `KILL` command calls `kill_pid()` which does complete cleanup including heap, mmap, pipes, user slot, and kernel stack, then recycles the slot immediately.
@@ -644,7 +669,7 @@ Calling convention: RAX = syscall number, RBX = arg0, RCX = arg1, RDX = arg2, R8
 | 1 | sys_yield | — | Yield CPU |
 | 2 | sys_wait_alertable | — | Alertable wait (dispatch pending APC) |
 | 3 | sys_sleep_ex | — | Alertable sleep |
-| 4 | sys_set_exception_handler | RBX=handler_fn | Set SEH handler |
+| 4 | sys_set_exception_handler | RBX=handler_fn | Clear SEH chain (non-zero rejected until CPL3, #984) |
 | 10 | sys_brk | RBX=new_break | Set program break (demand-paged) |
 | 11 | sys_mmap | RBX=hint, RCX=len, RDX=prot, R8=flags, R9=fd | Lazy mapping (anonymous or file-backed) |
 | 12 | sys_munmap | RBX=addr, RCX=len | Free mmap mapping |

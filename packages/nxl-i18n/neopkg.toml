@@ -1,0 +1,11 @@
+name = "org.neodos/nxl-i18n"
+version = "1.0.0"
+description = "i18n engine NXL (ABI 1)"
+author = "NeoDOS Team"
+license = "MIT"
+kind = "lib"
+release = 1
+min_os = "0.56.0"
+core = true
+artifact = "../../i18n.nxl"
+file = "i18n.nxl"

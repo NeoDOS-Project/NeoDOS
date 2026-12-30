@@ -10,7 +10,8 @@ use crate::i18n::Translator;
 use crate::model::{Intent, View};
 use crate::platform::{
     AboutInfo, CertEntry, CertImport, CertOps, CfgError, CfgPlatform, CpuInfo, DriveInfo,
-    LocaleOps, LocaleScope, LocaleSource, MemInfo, PowerOps, PowerPlan, ServiceInfo, VersionInfo,
+    LocaleOps, LocaleScope, LocaleSource, MemInfo, NtpStatus, PowerOps, PowerPlan, ServiceInfo,
+    TimeZoneOps, TimeZoneStatus, UpdateOps, UpdateStatus, VersionInfo,
 };
 use crate::ui::CfgUi;
 
@@ -260,6 +261,109 @@ impl LocaleOps for MockLocale {
     }
 }
 
+/// Timezone-op recorder.
+pub struct MockTimeZone {
+    pub active: RefCell<String>,
+    available: Vec<String>,
+    pub writes: RefCell<Vec<String>>,
+    pub ntp: RefCell<NtpStatus>,
+    pub sync_calls: Cell<u32>,
+    pub sync_error: RefCell<Option<CfgError>>,
+    pub tzdata_version: Option<String>,
+}
+
+impl MockTimeZone {
+    pub fn new(active: &str, available: &[&str]) -> Self {
+        MockTimeZone {
+            active: RefCell::new(active.to_owned()),
+            available: available.iter().map(|s| String::from(*s)).collect(),
+            writes: RefCell::new(Vec::new()),
+            ntp: RefCell::new(NtpStatus {
+                state: String::from("Synced"),
+                server: None,
+                last_sync: None,
+                last_error: None,
+            }),
+            sync_calls: Cell::new(0),
+            sync_error: RefCell::new(None),
+            tzdata_version: None,
+        }
+    }
+}
+
+impl TimeZoneOps for MockTimeZone {
+    fn current(&self) -> Result<TimeZoneStatus, CfgError> {
+        let name = self.active.borrow().clone();
+        Ok(TimeZoneStatus {
+            name: name.clone(),
+            offset_minutes: if name == "Europe/Madrid" { 60 } else { 0 },
+            dst_active: false,
+        })
+    }
+
+    fn available(&self) -> Result<Vec<String>, CfgError> {
+        Ok(self.available.clone())
+    }
+
+    fn set_zone(&self, iana: &str) -> Result<(), CfgError> {
+        *self.active.borrow_mut() = iana.to_owned();
+        self.writes.borrow_mut().push(iana.to_owned());
+        Ok(())
+    }
+
+    fn ntp_status(&self) -> Result<NtpStatus, CfgError> {
+        Ok(self.ntp.borrow().clone())
+    }
+
+    fn sync_now(&self) -> Result<(), CfgError> {
+        self.sync_calls.set(self.sync_calls.get() + 1);
+        if let Some(err) = self.sync_error.borrow().clone() {
+            return Err(err);
+        }
+        self.ntp.borrow_mut().state = String::from("Synced");
+        Ok(())
+    }
+
+    fn tzdata_version(&self) -> Option<String> {
+        self.tzdata_version.clone()
+    }
+}
+
+/// Update-status double with scripted check result.
+pub struct MockUpdate {
+    pub status: RefCell<UpdateStatus>,
+    pub check_calls: Cell<u32>,
+    pub check_error: RefCell<Option<CfgError>>,
+}
+
+impl Default for MockUpdate {
+    fn default() -> Self {
+        MockUpdate {
+            status: RefCell::new(UpdateStatus::default()),
+            check_calls: Cell::new(0),
+            check_error: RefCell::new(None),
+        }
+    }
+}
+
+impl UpdateOps for MockUpdate {
+    fn status(&self) -> Result<UpdateStatus, CfgError> {
+        Ok(self.status.borrow().clone())
+    }
+
+    fn check_now(&self) -> Result<(), CfgError> {
+        self.check_calls.set(self.check_calls.get() + 1);
+        if let Some(err) = self.check_error.borrow().clone() {
+            return Err(err);
+        }
+        let mut s = self.status.borrow_mut();
+        s.result = String::from("UpToDate");
+        s.available = 0;
+        s.last_check = Some(1_767_000_000);
+        Ok(())
+    }
+}
+
 /// In-memory [`CfgPlatform`] with sensible defaults.
 pub struct MockPlatform {
     pub version: String,
@@ -273,7 +377,9 @@ pub struct MockPlatform {
     pub keyboard: RefCell<String>,
     pub power: Option<MockPower>,
     pub locale: Option<MockLocale>,
+    pub timezone: Option<MockTimeZone>,
     pub certs: Option<MockCerts>,
+    pub updates: Option<MockUpdate>,
     /// When set, `version()` fails with this error (to exercise error paths).
     pub version_error: Option<CfgError>,
 }
@@ -289,6 +395,7 @@ impl Default for MockPlatform {
                 neofs: "NE2 v2".to_owned(),
                 libneodos_abi: 7,
                 build_date: None,
+                neocfg_version: "0.0.0-mock".to_owned(),
             },
             mem: MemInfo {
                 total_kib: 1024 * 1024,
@@ -317,7 +424,9 @@ impl Default for MockPlatform {
             keyboard: RefCell::new("us".to_owned()),
             power: None,
             locale: None,
+            timezone: None,
             certs: None,
+            updates: None,
             version_error: None,
         }
     }
@@ -339,6 +448,12 @@ impl MockPlatform {
     pub fn with_certs(certs: MockCerts) -> Self {
         let mut p = Self::default();
         p.certs = Some(certs);
+        p
+    }
+
+    pub fn with_updates(updates: MockUpdate) -> Self {
+        let mut p = Self::default();
+        p.updates = Some(updates);
         p
     }
 }
@@ -398,8 +513,16 @@ impl CfgPlatform for MockPlatform {
         self.locale.as_ref().map(|l| l as &dyn LocaleOps)
     }
 
+    fn timezone(&self) -> Option<&dyn TimeZoneOps> {
+        self.timezone.as_ref().map(|t| t as &dyn TimeZoneOps)
+    }
+
     fn certificates(&self) -> Option<&dyn CertOps> {
         self.certs.as_ref().map(|c| c as &dyn CertOps)
+    }
+
+    fn update(&self) -> Option<&dyn UpdateOps> {
+        self.updates.as_ref().map(|u| u as &dyn UpdateOps)
     }
 }
 

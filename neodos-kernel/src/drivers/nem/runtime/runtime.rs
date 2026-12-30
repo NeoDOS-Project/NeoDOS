@@ -217,14 +217,18 @@ impl DriverRuntime {
     }
 
     pub fn remove(&mut self, id: DriverId) -> Option<DriverInstance> {
-        for drv in self.drivers.iter_mut().flatten() {
-            if drv.id == id {
-                if let Some(kid) = drv.obj_id {
+        for i in 0..MAX_DRIVERS {
+            if self.drivers[i].as_ref().is_some_and(|drv| drv.id == id) {
+                if let Some(kid) = self.drivers[i].as_ref().and_then(|drv| drv.obj_id) {
                     let _ = object::ob_destroy_object(kid);
                 }
-                let removed = core::mem::take(drv);
-                self.count -= 1;
-                return Some(removed);
+                // Actually clear the slot (mem::take on DriverInstance left a
+                // Some(default) entry behind and exhausted MAX_DRIVERS).
+                let removed = self.drivers[i].take();
+                if removed.is_some() {
+                    self.count = self.count.saturating_sub(1);
+                }
+                return removed;
             }
         }
         None

@@ -8,6 +8,23 @@ use core::sync::atomic::{fence, Ordering};
 
 pub const VRING_DESC_F_NEXT: u16 = 1;
 pub const VRING_DESC_F_WRITE: u16 = 2;
+pub const VRING_AVAIL_F_NO_INTERRUPT: u16 = 1;
+pub const VRING_USED_F_NO_NOTIFY: u16 = 1;
+
+/// Alignment of the used ring (and of the whole legacy vring) in bytes.
+/// Virtio 1.0 legacy queues are page-granular (PFN-addressed); the modern
+/// transport writes three explicit addresses, which are also laid out with
+/// this alignment so every part of the ring is safely aligned.
+pub const VRING_ALIGN: usize = 4096;
+/// Extra `used_event` field at the end of the available ring.
+pub const VRING_AVAIL_USED_EVENT_SIZE: usize = 2;
+/// Extra `avail_event` field at the end of the used ring.
+pub const VRING_USED_AVAIL_EVENT_SIZE: usize = 2;
+
+/// Round `value` up to the next multiple of `align` (must be a power of two).
+pub const fn align_up(value: usize, align: usize) -> usize {
+    (value + align - 1) & !(align - 1)
+}
 
 /// virtq_desc — 16 bytes
 #[derive(Clone, Copy)]
@@ -29,29 +46,78 @@ pub struct SplitVring {
 }
 
 impl SplitVring {
-    /// Calculate the vring used ring offset for legacy mode.
-    /// QEMU uses: align(num*16 + 4 + 2 + num*2, 4096/2)
-    pub fn legacy_used_offset(num: u16) -> usize {
-        let desc_sz = num as usize * 16;
-        let avail_sz = 4 + num as usize * 2;
-        let total = desc_sz + avail_sz;
-        // align to 2048 (half page)
-        (total + 2047) & !2047
+    /// Size of the descriptor table: `num * 16` bytes.
+    pub const fn desc_size(num: u16) -> usize {
+        num as usize * 16
+    }
+
+    /// Size of the available ring including the trailing `used_event` field:
+    /// flags(2) + idx(2) + ring(num * 2) + used_event(2).
+    pub const fn avail_size(num: u16) -> usize {
+        4 + num as usize * 2 + VRING_AVAIL_USED_EVENT_SIZE
+    }
+
+    /// Size of the used ring including the trailing `avail_event` field:
+    /// flags(2) + idx(2) + ring(num * 8) + avail_event(2).
+    pub const fn used_size(num: u16) -> usize {
+        4 + num as usize * 8 + VRING_USED_AVAIL_EVENT_SIZE
+    }
+
+    /// Used ring offset: end of avail ring (including `used_event`) aligned
+    /// up to 4096. QEMU derives this same layout from the legacy queue PFN.
+    pub const fn used_offset(num: u16) -> usize {
+        align_up(Self::desc_size(num) + Self::avail_size(num), VRING_ALIGN)
+    }
+
+    /// Backwards-compatible name for the legacy layout used-ring offset.
+    pub const fn legacy_used_offset(num: u16) -> usize {
+        Self::used_offset(num)
+    }
+
+    /// Total bytes required for the whole vring (`used_offset + used_size`).
+    pub const fn total_size(num: u16) -> usize {
+        Self::used_offset(num) + Self::used_size(num)
+    }
+
+    /// Number of 4 KiB pages required for the whole vring.
+    pub const fn page_count(num: u16) -> usize {
+        align_up(Self::total_size(num), VRING_ALIGN) / VRING_ALIGN
+    }
+
+    /// Smallest power-of-two buddy order that holds the whole vring.
+    pub const fn allocation_order(num: u16) -> usize {
+        let pages = Self::page_count(num);
+        let mut order = 0usize;
+        let mut cap = 1usize;
+        while cap < pages {
+            cap <<= 1;
+            order += 1;
+        }
+        order
     }
 
     pub fn new(num: u16, queue_phys: u64, legacy: bool) -> Self {
-        let desc_sz = num as usize * 16;
-        let avail_sz = 4 + num as usize * 2;
+        let desc_sz = Self::desc_size(num) as u64;
+        let used_off = Self::used_offset(num) as u64;
 
-        let (desc_phys, avail_phys, used_phys) = if legacy {
-            let used_off = Self::legacy_used_offset(num);
-            (queue_phys, queue_phys + desc_sz as u64, queue_phys + used_off as u64)
-        } else {
-            (queue_phys, queue_phys + desc_sz as u64,
-             queue_phys + desc_sz as u64 + avail_sz as u64)
-        };
+        // Legacy devices derive avail/used from the PFN using this same
+        // page-aligned layout; modern devices receive all three addresses
+        // explicitly via the common configuration registers.
+        let _ = legacy;
+        let (desc_phys, avail_phys, used_phys) =
+            (queue_phys, queue_phys + desc_sz, queue_phys + used_off);
 
         SplitVring { num, desc_phys, avail_phys, used_phys, last_used_idx: 0 }
+    }
+
+    /// Physical address of the `used_event` field inside the available ring.
+    pub fn avail_used_event_phys(&self) -> u64 {
+        self.avail_phys + Self::avail_size(self.num) as u64 - VRING_AVAIL_USED_EVENT_SIZE as u64
+    }
+
+    /// Physical address of the `avail_event` field inside the used ring.
+    pub fn used_avail_event_phys(&self) -> u64 {
+        self.used_phys + Self::used_size(self.num) as u64 - VRING_USED_AVAIL_EVENT_SIZE as u64
     }
 
     /// Write a single descriptor entry (volatile store).

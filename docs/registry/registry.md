@@ -10,8 +10,8 @@ All implemented as `handler_cm_*` in `src/syscall/cm.rs`. Operate on Ob objects 
 | 51 | `cm_create_key` | Create subkey under key handle | rbx = parent_fd, rcx = name_ptr -> returns new fd |
 | 52 | `cm_query_value` | Read value by name | rbx = key_fd, rcx = name_ptr, rdx = buf_ptr, r8 = buf_len -> returns written size |
 | 53 | `cm_set_value` | Set value (type + data) | rbx = key_fd, rcx = name_ptr, rdx = value_type, r8 = data_ptr, r9 = data_len |
-| 54 | `cm_enum_key` | Enumerate subkeys by index | rbx = key_fd, rcx = index (u32), rdx = buf_ptr -> returns key name |
-| 55 | `cm_enum_value` | Enumerate values by index | rbx = key_fd, rcx = index (u32), rdx = buf_ptr -> returns value info |
+| 54 | `cm_enum_key` | Enumerate subkeys by index | rbx = key_fd, rcx = index (u32), rdx = buf_ptr, r8 = buf_len -> returns name length incl. NUL (0 at end, EINVAL if short) |
+| 55 | `cm_enum_value` | Enumerate values by index | rbx = key_fd, rcx = index (u32), rdx = buf_ptr, r8 = buf_len -> returns name length incl. NUL (0 at end, EINVAL if short) |
 | 56 | `cm_delete_key` | Delete key and all subkeys | rbx = key_fd (u64) |
 | 57 | `cm_flush_key` | Flush hive to disk | rbx = key_fd (u64) |
 | 58 | `cm_load_hive` | Load hive from file (admin) | rbx = name_ptr, rcx = mount_ptr |
@@ -89,6 +89,13 @@ Root path: `\Registry\Machine` maps to an `ObType::Key` object in the Ob namespa
       \Interfaces
         \0
           DHCPEnabled
+    \Software
+      \NeoDOS
+        \Boot
+          BootloaderVersion      (REG_SZ, written at boot from BootInfo)
+          BootloaderReleaseCode  (REG_DWORD, 0x00MMmmPP)
+          BootAbiVersion         (REG_DWORD)
+          BootInfoStructSize     (REG_DWORD)
     \Control
       \ComputerName
         \ComputerName
@@ -101,8 +108,11 @@ Root path: `\Registry\Machine` maps to an `ObType::Key` object in the Ob namespa
         DaylightEnabled
         DaylightStartMonth
         DaylightStartDay
+        DaylightStartHour
         DaylightEndMonth
         DaylightEndDay
+        DaylightEndHour
+        TimeZoneKeyName
       \Library
         math      C:\System\Libraries\math.nxl
         net       C:\System\Libraries\net.nxl
@@ -116,6 +126,11 @@ resolve it with `libneodos::nxl::library_path`.
 ### CmManager
 
 File: `src/cm/manager.rs`. `CmManager` maintains mounted hives (`Vec<HiveMount>`); each hive is backed by a `HiveBuffer` and registered as an ObObject.
+Each mount carries a stable hive id used in `encode_cell(id, cell)`; the id is
+reserved atomically at mount time and never changes when another hive is
+unmounted. The core SYSTEM and SOFTWARE hives cannot be unloaded. Dirty hives
+carry a mutation generation so a flush only marks the hive clean when no write
+raced it (#982, #983).
 
 ```rust
 pub struct CmManager {
@@ -129,7 +144,7 @@ Default keys created at boot (Phase 3.881):
 - `\Registry\Machine\Network\Interfaces\0\DHCPEnabled` = `1` (REG_DWORD)
 - `\Registry\Machine\Control\WaitForNetwork` = `0` (REG_DWORD)
 - `\Registry\Machine\System\CurrentControlSet\Control\ComputerName\ComputerName` = `"NeoDOS-PC"` (REG_SZ)
-- `\Registry\Machine\System\CurrentControlSet\Control\TimeZoneInformation\UtcOffsetMinutes` = `0` (REG_DWORD, signed minutes; `local = UTC + offset`). DST fields (`DaylightOffsetMinutes`, `DaylightEnabled`, `DaylightStartMonth/Day`, `DaylightEndMonth/Day`) default to disabled (#357).
+- `\Registry\Machine\System\CurrentControlSet\Control\TimeZoneInformation\UtcOffsetMinutes` = `0` (REG_DWORD, signed minutes; `local = UTC + offset`). DST fields (`DaylightOffsetMinutes`, `DaylightEnabled`, `DaylightStartMonth/Day/Hour`, `DaylightEndMonth/Day/Hour`) default to disabled (#357). `TimeZoneKeyName` (REG_SZ) holds the selected IANA id (e.g. `Europe/Madrid`), empty = UTC/no zone; `Libtimezone` uses it with TZif files under `C:\NeoDOS\System\Zoneinfo` for precise conversion. Writes go through `ObSetInfoClass::TimeZone = 73` (admin-only, validated and flushed).
 
 ### Power Plan Registry Structure (Phase 3.883, PM-PHASE2)
 

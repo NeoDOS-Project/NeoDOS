@@ -2,6 +2,7 @@
 
 use crate::io::cstr_len;
 use crate::{INPUT_MAX, HISTORY_MAX, HISTORY_LINE_MAX};
+use libneoutil::input::{history_step, HistoryAction, HistoryStep};
 
 // ── History state ──────────────────────────────
 
@@ -57,28 +58,31 @@ pub unsafe extern "C" fn history_add(text: *const u8) {
 #[no_mangle]
 pub extern "C" fn history_prev() -> *const u8 {
     unsafe {
-        if HIST.count == 0 { return core::ptr::null(); }
-        if HIST.browse_pos == -1 {
-            HIST.browse_pos = (HIST.count - 1) as i16;
-        } else if HIST.browse_pos > 0 {
-            HIST.browse_pos -= 1;
-        } else { return core::ptr::null(); }
-        let idx = entry_index(HIST.browse_pos as u16);
-        HIST.entries[idx].as_ptr()
+        match history_step(HIST.browse_pos, HIST.count, HistoryAction::Previous) {
+            HistoryStep::Entry(pos) => {
+                HIST.browse_pos = pos;
+                let idx = entry_index(pos as u16);
+                HIST.entries[idx].as_ptr()
+            }
+            _ => core::ptr::null(),
+        }
     }
 }
 
 #[no_mangle]
 pub extern "C" fn history_next() -> *const u8 {
     unsafe {
-        if HIST.count == 0 || HIST.browse_pos == -1 { return core::ptr::null(); }
-        if HIST.browse_pos < (HIST.count - 1) as i16 {
-            HIST.browse_pos += 1;
-            let idx = entry_index(HIST.browse_pos as u16);
-            HIST.entries[idx].as_ptr()
-        } else {
-            HIST.browse_pos = -1;
-            core::ptr::null()
+        match history_step(HIST.browse_pos, HIST.count, HistoryAction::Next) {
+            HistoryStep::Entry(pos) => {
+                HIST.browse_pos = pos;
+                let idx = entry_index(pos as u16);
+                HIST.entries[idx].as_ptr()
+            }
+            HistoryStep::RestorePending => {
+                HIST.browse_pos = -1;
+                core::ptr::null()
+            }
+            _ => core::ptr::null(),
         }
     }
 }

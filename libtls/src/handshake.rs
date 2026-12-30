@@ -292,6 +292,19 @@ pub fn extract_zero_salt(ikm: &[u8]) -> [u8; 32] {
     libcrypto::hkdf_extract(&zero, ikm)
 }
 
+/// X25519 shared secret, rejecting the all-zero output that low-order peer
+/// points produce (RFC 8446 §7.4.2).
+pub fn x25519_shared_secret(
+    private: &[u8; 32],
+    peer_public: &[u8; 32],
+) -> Result<[u8; 32], TlsError> {
+    let shared = libcrypto::x25519(private, peer_public);
+    if shared == [0u8; 32] {
+        return Err(TlsError::Protocol);
+    }
+    Ok(shared)
+}
+
 /// `Derive-Secret(secret, "derived", "")`.
 pub fn derive_handshake_secret(early: &[u8], ecdhe: &[u8]) -> [u8; 32] {
     let empty_hash = libcrypto::Sha256::digest(&[]);
@@ -368,6 +381,23 @@ mod tests {
         ] {
             assert!(types.contains(&expected), "missing extension {expected:#06x}");
         }
+    }
+
+    #[test]
+    fn shared_secret_rejects_all_zero_x25519_output() {
+        let private = [7u8; 32];
+        assert_eq!(
+            x25519_shared_secret(&private, &[0u8; 32]),
+            Err(TlsError::Protocol)
+        );
+        // A valid peer key share still produces a non-zero secret.
+        let mut base = [0u8; 32];
+        base[0] = 9;
+        let peer = libcrypto::x25519(&[3u8; 32], &base);
+        assert_ne!(
+            x25519_shared_secret(&private, &peer).unwrap(),
+            [0u8; 32]
+        );
     }
 
     #[test]

@@ -5,6 +5,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod input;
+
 /// Prefix of every path in the Object Manager filesystem namespace.
 pub const OB_FS_PREFIX: &[u8] = b"\\Global\\FileSystem\\";
 

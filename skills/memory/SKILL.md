@@ -33,7 +33,7 @@ introducing leaks/corruption.
 | `kernel_heap` | 0x2400000 | 16 MB | Kernel linked-list heap |
 | `kernel_image` | 0x4000000 | ~1.2 MB | Kernel `.text/.rodata/.data/.bss` |
 | `crash_dump` | 0xF000000 | 16 MB | Panic-time crash dump |
-| `user_heap` | 0x10000000 | 32 MB | Per-process heap (16 × 2 MB) |
+| `user_heap` | 0x10000000 | 192 MB | Per-process heap (16 × 12 MB) |
 | `nxl_region` | 0x1E000000 | 2 MB | NXL user libraries |
 | `mmap_region` | 0x20000000 | 32 MB | Anonymous + file-backed mmap |
 | `driver_iso` | 0x30000000 | 16 MB | Isolated NEM driver slots |
@@ -48,7 +48,7 @@ detected physical memory.
    - **Physical init / regions**: `src/memory/mod.rs`, `src/memory/layout.rs`.
    - **Slab**: `src/memory/slab.rs` (9 size classes, per-CPU hot cache).
    - **Page tables / demand paging**: `src/arch/x64/paging.rs`.
-   - **Heap**: user heap at `0x10000000..0x12000000`.
+   - **Heap**: user heap at `0x10000000..0x1C000000` (12 MB per process).
    - **Mmap**: `0x20000000..0x22000000`.
 
 2. **Read `docs/memory/memory.md`** — buddy invariants, slab hot-cache policy,
@@ -81,6 +81,12 @@ detected physical memory.
      `shootdown_single_page()` / `shootdown_range()` build an all-others mask and
      send IPI 0xF1 (lock-free mask builder; see
      `docs/investigation/smp331-exit-tlb-shootdown-self-deadlock.md`).
+   - Framebuffer mappings (`configure_framebuffer`): validate/plan the whole
+     range before any table write, reject process-private windows and >4 GiB
+     out-of-window, set UC- supervisor-only flags, propagate low PDEs / high
+     PDPTs to process roots, drop `PAGE_TABLE_LOCK` before the shootdown and
+     roll back on verification/shootdown failure. Renderer access stays
+     blocked until `graphics::commit_mapping()`.
 
 6. **Heap/mmap bound changes** (`src/memory/layout.rs`)
    Update the region descriptors and ensure no overlap with kernel image, stack,

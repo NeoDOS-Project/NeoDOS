@@ -17,8 +17,8 @@
 //! Known limitations (tracked as Issues):
 //! * the clock is applied with a direct step; there is no slew/drift discipline
 //!   and no smoothing.
-//! * there is no timed sleep in userland, so periodic waits use an RDTSC budget
-//!   (same workaround as the DNS resolver).
+//! * backoff/interval waits use bounded `sys_sleep_ms` chunks; only the shared
+//!   bounded UDP reply poll (libnet) runs between network queries.
 //! * the RTC has one-second resolution, which bounds offset accuracy.
 
 #![no_std]
@@ -107,11 +107,10 @@ const DEFAULT_TIMEOUT_MS: u32 = 3000;
 const MIN_INTERVAL: u32 = 16;
 const INITIAL_BACKOFF_SECS: u32 = 5;
 const MAX_BACKOFF_SECS: u32 = 300;
-/// Conservative TSC ticks-per-millisecond budget. The exact frequency is not
-/// exposed to userland; this under-estimates on typical 2–3 GHz parts, so waits
-/// are slightly short — acceptable until a timed-wait API exists (#283/#307).
+/// Conservative TSC ticks-per-millisecond budget for the UDP receive window.
+/// The exact frequency is not exposed to userland; this under-estimates on
+/// typical 2–3 GHz parts, so the exchange timeout is slightly short (#283/#307).
 const TICKS_PER_MS: u64 = 2_000_000;
-const YIELD_BATCH: u32 = 64;
 
 // ── Output helpers ──
 
@@ -202,31 +201,52 @@ fn write_ip(ip: [u8; 4]) {
 
 // ── Timing ──
 
-fn rdtsc() -> u64 {
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
-
-/// Wait approximately `secs` seconds by spinning on the TSC while yielding.
+/// Wait approximately `secs` seconds using bounded blocking sleeps.
 ///
-/// #358: the wait is interruptible. It periodically enters an alertable wait
-/// and checks for a graceful-shutdown request; it returns `true` when shutdown
-/// was requested so the caller can clean up and exit voluntarily.
+/// #358: the wait stays responsive to graceful shutdown by checking between
+/// short sleep slices; it returns `true` when shutdown was requested so the
+/// caller can clean up and exit voluntarily. The process stays blocked between
+/// checks instead of consuming a CPU with yield/spin loops.
+const WAIT_SLICE_MS: u64 = 100;
+
 fn wait_seconds(secs: u32) -> bool {
-    let budget = secs as u64 * 1000 * TICKS_PER_MS;
-    let start = rdtsc();
+    let total_ms = (secs as u64).saturating_mul(1000);
+    let started = syscall::ob_uptime_ms().ok();
+    let mut fallback_remaining = total_ms;
     loop {
         if libneodos::service::shutdown_requested() {
             return true;
         }
-        if rdtsc().wrapping_sub(start) >= budget {
-            return false;
+        let now = syscall::ob_uptime_ms().ok();
+        let remaining = match (started, now) {
+            (Some(start), Some(now)) => total_ms.saturating_sub(now.saturating_sub(start)),
+            _ => fallback_remaining,
+        };
+        if remaining == 0 {
+            break;
         }
-        for _ in 0..YIELD_BATCH {
-            // Alertable yield: cedes the CPU and dispatches a pending user APC
-            // (the shutdown notification) without blocking indefinitely.
-            let _ = syscall::sys_sleep_ex();
+        let slice = remaining.min(WAIT_SLICE_MS);
+        match syscall::sys_sleep_ms(slice) {
+            Ok(()) => {
+                // sys_sleep_ms returns Ok also on early APC alert; when the
+                // monotonic clock is unavailable only then consume budget.
+                if started.is_none() || now.is_none() {
+                    fallback_remaining = fallback_remaining.saturating_sub(slice);
+                }
+            }
+            Err(_) => {
+                // Full deadline table: yield to let timers drain; keep the
+                // requested backoff governed by the monotonic clock.
+                for _ in 0..16 {
+                    let _ = syscall::sys_yield();
+                }
+                if started.is_none() || now.is_none() {
+                    fallback_remaining = fallback_remaining.saturating_sub(1);
+                }
+            }
         }
     }
+    libneodos::service::shutdown_requested()
 }
 
 /// Finish a voluntary shutdown: publish final state and exit Ring 3.
@@ -577,7 +597,12 @@ pub extern "C" fn _start() -> ! {
             if libneodos::service::shutdown_requested() {
                 graceful_exit();
             }
-            let _ = syscall::sys_sleep_ex();
+            if syscall::sys_sleep_ms(WAIT_SLICE_MS).is_err() {
+                // Full deadline table: yield and retry, then re-check shutdown.
+                for _ in 0..16 {
+                    let _ = syscall::sys_yield();
+                }
+            }
         }
     }
 

@@ -1,0 +1,12 @@
+[package]
+name = "libtimezone"
+version = "0.2.0"
+edition = "2021"
+description = "TZif time-zone parser and UTC/local conversion for NeoDOS (no_std, host-testable)"
+
+[lib]
+name = "libtimezone"
+path = "src/lib.rs"
+crate-type = ["lib"]
+
+[dependencies]

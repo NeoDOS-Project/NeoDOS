@@ -80,6 +80,8 @@ pub struct AboutInfo {
     pub libneodos_abi: u32,
     /// Build date, when the platform exposes one.
     pub build_date: Option<String>,
+    /// NeoCfg application version (to verify package updates).
+    pub neocfg_version: String,
 }
 
 /// Power plan (mirrors the Power Manager's plan index).
@@ -162,6 +164,51 @@ pub trait LocaleOps {
     }
 }
 
+/// Current timezone state exposed to the panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeZoneStatus {
+    /// IANA id (e.g. `Europe/Madrid`) or `UTC`.
+    pub name: String,
+    /// Effective UTC offset in minutes for the current instant.
+    pub offset_minutes: i32,
+    pub dst_active: bool,
+}
+
+/// Last published status of the `ntpd` service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NtpStatus {
+    /// `Synced`, `WaitingNetwork`, `Error`, `Disabled`, `Stopped` or `Unknown`.
+    pub state: String,
+    /// Server that produced the status, when known.
+    pub server: Option<String>,
+    /// Unix timestamp (UTC) of the last successful synchronization.
+    pub last_sync: Option<i64>,
+    /// Last error reported by `ntpd`, when present.
+    pub last_error: Option<String>,
+}
+
+/// Optional timezone/clock operations. `None` while the subsystem is absent.
+pub trait TimeZoneOps {
+    fn current(&self) -> Result<TimeZoneStatus, CfgError>;
+    fn available(&self) -> Result<Vec<String>, CfgError>;
+    fn set_zone(&self, iana: &str) -> Result<(), CfgError>;
+
+    /// Published NTP daemon status. Default: unavailable.
+    fn ntp_status(&self) -> Result<NtpStatus, CfgError> {
+        Err(CfgError::ModuleUnavailable)
+    }
+
+    /// Run one immediate NTP synchronization. Default: unavailable.
+    fn sync_now(&self) -> Result<(), CfgError> {
+        Err(CfgError::ModuleUnavailable)
+    }
+
+    /// Active tzdata release, when the source exposes one.
+    fn tzdata_version(&self) -> Option<String> {
+        None
+    }
+}
+
 /// One trust anchor as the UI shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertEntry {
@@ -220,6 +267,32 @@ pub trait CertOps {
     fn remove(&self, fingerprint: &str) -> Result<(), CfgError>;
 }
 
+/// Published summary of the last NeoDOS Update check/install.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateStatus {
+    /// Unix timestamp of the last check, when it ran.
+    pub last_check: Option<i64>,
+    /// `UpToDate`, `UpdatesAvailable`, `Updated`, `RolledBack`, `Failed` or empty.
+    pub result: String,
+    pub available: u32,
+    pub last_upgraded: u32,
+    pub last_transaction: u64,
+    pub reboot_required: bool,
+    pub installed_packages: u32,
+    pub repositories: u32,
+    pub details: String,
+}
+
+/// Optional NeoDOS Update operations. `None` while the updater is absent.
+pub trait UpdateOps {
+    fn status(&self) -> Result<UpdateStatus, CfgError>;
+
+    /// Run `neoupdate /CHECK` and refresh the published status.
+    fn check_now(&self) -> Result<(), CfgError> {
+        Err(CfgError::ModuleUnavailable)
+    }
+}
+
 /// Everything NeoCfg needs from the host system.
 pub trait CfgPlatform {
     fn version(&self) -> Result<VersionInfo, CfgError>;
@@ -242,8 +315,16 @@ pub trait CfgPlatform {
     fn power(&self) -> Option<&dyn PowerOps>;
     /// Locale/i18n operations, or `None` when the runtime is not present.
     fn locale(&self) -> Option<&dyn LocaleOps>;
+    /// Timezone operations, or `None` when the timezone subsystem is absent.
+    fn timezone(&self) -> Option<&dyn TimeZoneOps> {
+        None
+    }
     /// Trust store operations, or `None` when the trust store is absent.
     fn certificates(&self) -> Option<&dyn CertOps> {
+        None
+    }
+    /// NeoDOS Update status operations, or `None` when unavailable.
+    fn update(&self) -> Option<&dyn UpdateOps> {
         None
     }
 }

@@ -90,8 +90,8 @@ Authentication is off by default (no `Key`), so an unconfigured system behaves
 exactly as before.
 
 The Registry is the **single source of truth**. `ntpd` never writes
-configuration; a future `neocfg` NTP module (see ADM-5 #30 / TOOL-NEOCFG #98)
-edits these values.
+configuration; the NeoCfg **Date and time** panel shows `Status` and can run
+`ntpd /ONCE` for an immediate synchronization.
 
 If the `Parameters` key is absent, `ntpd` falls back to the built-in defaults
 above and keeps running, so a missing hive entry never disables time sync
@@ -117,6 +117,9 @@ Stopped → Starting → Running → Stopping → Stopped
   waits, publishes `State=Stopped`, and exits voluntarily. If it does not exit
   within the bounded timeout, the Service Manager force-terminates it (see
   `docs/design/service-manager-design.md` §3.10).
+- Backoff and interval waits block in bounded `sys_sleep_ms` slices (100 ms)
+  and re-check shutdown between slices; the daemon does not busy-spin between
+  network attempts (the shared UDP exchange still uses a bounded reply poll).
 
 ### Failure handling
 
@@ -197,9 +200,9 @@ logs `[ntpd] cold start: stepped clock to <secs> stratum=N`.
 | Limitation | Tracking |
 | ----------- | ---------- |
 | No clock discipline: no slew, no drift compensation, no step threshold. Each sync is a hard step. | New Issue: clock discipline |
-| Timezone/DST: NTP time is UTC and is written to the RTC directly; no local-time offset is applied. | New Issue: timezone support |
+| Timezone/DST: NTP time is UTC and is written to the RTC directly; local-time offset is applied by the separate timezone layer, not by `ntpd`. | Implemented: kernel TimeZone/TimeZoneInfo + `libtimezone` (TZif) + `datetime /TZ:<iana>` |
 | RTC resolution is 1 second, bounding offset accuracy; `libntp` still computes sub-second offsets. | This document |
-| No timed sleep in userland; periodic waits use an RDTSC budget. | #283, #307 |
+| The shared UDP request/reply path still uses a bounded RDTSC reply poll. | #283, #307 |
 | Symmetric-key MD5 MAC supported (RFC 5905, #361); **NTS (RFC 8915) is not** — no TLS in the userland stack. MD5 is not collision-resistant. | #361 (MAC done), NTS out of scope |
 | Service shutdown is now graceful (notification + bounded timeout). | #358 (resolved) |
 

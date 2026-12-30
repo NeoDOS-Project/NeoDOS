@@ -1,0 +1,11 @@
+name = "org.neodos/nxl-fs"
+version = "8.0.0"
+description = "Core syscall gateway NXL (ABI 8, libneodos)"
+author = "NeoDOS Team"
+license = "MIT"
+kind = "lib"
+release = 1
+min_os = "0.56.0"
+core = true
+artifact = "../../libneodos.nxl"
+file = "fs.nxl"

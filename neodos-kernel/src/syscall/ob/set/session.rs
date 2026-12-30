@@ -5,7 +5,7 @@
 //! restricted to an administrator or to the session's own identity.
 
 use crate::object::types::ObSetInfoClass;
-use crate::security::session::{self, SessionState};
+use crate::security::session;
 use crate::syscall::ob::types::ObSessionCredentials;
 use crate::syscall::{copy_from_user, err_to_u64, SyscallError};
 
@@ -14,22 +14,6 @@ pub(super) fn handles(info_class: u32) -> bool {
         || info_class == ObSetInfoClass::SessionLock as u32
         || info_class == ObSetInfoClass::SessionLogoff as u32
         || info_class == ObSetInfoClass::SessionUnlock as u32
-}
-
-fn session_id_of(entry: crate::handle::HandleEntry) -> Option<u32> {
-    if entry.object_id == 0 {
-        return None;
-    }
-    let obj = crate::object::ob_lookup(entry.object_id)?;
-    if obj.obj_type != crate::object::ObType::Session {
-        return None;
-    }
-    session::id_for_ob(entry.object_id)
-}
-
-fn caller_controls(session_id: u32) -> bool {
-    let token = crate::security::current_token();
-    token.is_admin_token() || token.session_id == session_id
 }
 
 /// Extract a NUL-terminated UTF-8 field from a fixed-size credentials buffer.
@@ -45,12 +29,27 @@ pub(super) fn dispatch(
     buf_ptr: u64,
     buf_size: usize,
 ) -> u64 {
-    let Some(session_id) = session_id_of(entry) else {
+    if entry.object_id == 0 {
         return err_to_u64(SyscallError::Inval);
+    }
+    let Some((session_id, session_generation)) =
+        session::lifetime_for_ob(entry.object_id)
+    else {
+        return err_to_u64(SyscallError::Inval);
+    };
+    let require_write = |entry: &crate::handle::HandleEntry| -> bool {
+        if entry.object_id == 0 { return false; }
+        let token = crate::security::current_token();
+        entry.access & crate::security::acl::ACCESS_WRITE != 0
+            && crate::object::ob_check_access(
+                entry.object_id, &token, crate::security::acl::ACCESS_WRITE)
     };
 
     match info_class {
         _ if info_class == ObSetInfoClass::SessionLogon as u32 => {
+            if !require_write(&entry) {
+                return err_to_u64(SyscallError::Perm);
+            }
             let size = core::mem::size_of::<ObSessionCredentials>();
             if buf_size < size {
                 return err_to_u64(SyscallError::Inval);
@@ -69,7 +68,13 @@ pub(super) fn dispatch(
                 return err_to_u64(SyscallError::Inval);
             }
 
-            match session::logon(session_id, username, password.as_bytes()) {
+            match session::logon_for_ob(
+                entry.object_id,
+                session_id,
+                session_generation,
+                username,
+                password.as_bytes(),
+            ) {
                 Ok(token) => {
                     crate::serial_println!(
                         "[SEC] session {} logged on as {} (admin={})",
@@ -81,6 +86,7 @@ pub(super) fn dispatch(
                 }
                 Err(session::SessionError::NotFound) => err_to_u64(SyscallError::NoEnt),
                 Err(session::SessionError::AlreadyActive) => err_to_u64(SyscallError::Exist),
+                Err(session::SessionError::AccessDenied) => err_to_u64(SyscallError::Perm),
                 Err(session::SessionError::Auth(_)) => {
                     crate::serial_println!("[SEC] session {} logon failed", session_id);
                     err_to_u64(SyscallError::Perm)
@@ -89,29 +95,48 @@ pub(super) fn dispatch(
             }
         }
         _ if info_class == ObSetInfoClass::SessionLock as u32 => {
-            if !caller_controls(session_id) {
-                return err_to_u64(SyscallError::Perm);
-            }
-            match session::set_state(session_id, SessionState::Locked) {
+            let token = crate::security::current_token();
+            let pid = crate::hal::without_interrupts(|| {
+                crate::scheduler::current_scheduler().lock().current_pid()
+            });
+            match session::lock_for_caller(
+                entry.object_id,
+                session_id,
+                session_generation,
+                &token,
+                pid,
+            ) {
                 Ok(()) => 0,
                 Err(session::SessionError::NotFound) => err_to_u64(SyscallError::NoEnt),
+                Err(session::SessionError::AccessDenied) => err_to_u64(SyscallError::Perm),
                 Err(_) => err_to_u64(SyscallError::Inval),
             }
         }
         _ if info_class == ObSetInfoClass::SessionLogoff as u32 => {
-            if !caller_controls(session_id) {
-                return err_to_u64(SyscallError::Perm);
-            }
-            match session::logoff(session_id) {
+            let token = crate::security::current_token();
+            let pid = crate::hal::without_interrupts(|| {
+                crate::scheduler::current_scheduler().lock().current_pid()
+            });
+            match session::logoff_for_caller(
+                entry.object_id,
+                session_id,
+                session_generation,
+                &token,
+                pid,
+            ) {
                 Ok(()) => {
                     crate::serial_println!("[SEC] session {} logged off", session_id);
                     0
                 }
                 Err(session::SessionError::NotFound) => err_to_u64(SyscallError::NoEnt),
+                Err(session::SessionError::AccessDenied) => err_to_u64(SyscallError::Perm),
                 Err(_) => err_to_u64(SyscallError::Inval),
             }
         }
         _ if info_class == ObSetInfoClass::SessionUnlock as u32 => {
+            if !require_write(&entry) {
+                return err_to_u64(SyscallError::Perm);
+            }
             let size = core::mem::size_of::<ObSessionCredentials>();
             if buf_size < size {
                 return err_to_u64(SyscallError::Inval);
@@ -123,12 +148,18 @@ pub(super) fn dispatch(
             let mut password = [0u8; 64];
             password.copy_from_slice(&raw[32..96]);
             let password = field_str(&password);
-            match session::unlock(session_id, password.as_bytes()) {
+            match session::unlock_for_ob(
+                entry.object_id,
+                session_id,
+                session_generation,
+                password.as_bytes(),
+            ) {
                 Ok(()) => {
                     crate::serial_println!("[SEC] session {} unlocked", session_id);
                     0
                 }
                 Err(session::SessionError::NotFound) => err_to_u64(SyscallError::NoEnt),
+                Err(session::SessionError::AccessDenied) => err_to_u64(SyscallError::Perm),
                 Err(session::SessionError::Auth(_)) => err_to_u64(SyscallError::Perm),
                 Err(_) => err_to_u64(SyscallError::Inval),
             }

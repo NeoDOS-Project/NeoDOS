@@ -77,8 +77,8 @@ const META_CACHE_LEN: usize = 512;
 
 pub struct Fat32Driver {
     pub boot_sector: BootSector,
-    io_stack: IoStack,
-    meta_cache: [Option<(u32, u16, u32)>; META_CACHE_LEN],
+    pub(crate) io_stack: IoStack,
+    pub(crate) meta_cache: [Option<(u32, u16, u32)>; META_CACHE_LEN],
 }
 
 impl Fat32Driver {
@@ -107,14 +107,14 @@ impl Fat32Driver {
         Err(Fat32Error::NotFat32)
     }
 
-    fn cache_meta(&mut self, inode: u32, mode: u16, size: u32) {
+    pub(crate) fn cache_meta(&mut self, inode: u32, mode: u16, size: u32) {
         if inode == 0 {
             return;
         }
         self.meta_cache[inode as usize % META_CACHE_LEN] = Some((inode, mode, size));
     }
 
-    fn cached_meta(&self, inode: u32) -> Option<(u16, u32)> {
+    pub(crate) fn cached_meta(&self, inode: u32) -> Option<(u16, u32)> {
         if inode == 0 {
             return None;
         }
@@ -128,7 +128,7 @@ impl Fat32Driver {
     }
 
     /// Number of addressable data clusters (cluster numbers start at 2).
-    fn data_clusters(&self) -> u32 {
+    pub(crate) fn data_clusters(&self) -> u32 {
         let data_start = self.boot_sector.data_start();
         let sectors = self.boot_sector.total_sectors_32.saturating_sub(data_start);
         let spc = self.boot_sector.sectors_per_cluster as u32;
@@ -136,16 +136,16 @@ impl Fat32Driver {
     }
 
     /// Data cluster numbers are `2..2+data_clusters()`.
-    fn is_valid_cluster(&self, cluster: u32) -> bool {
+    pub(crate) fn is_valid_cluster(&self, cluster: u32) -> bool {
         cluster >= 2 && (cluster - 2) < self.data_clusters()
     }
 
     /// Inode 0 is the VFS root; map it to the FAT32 `root_cluster`.
-    fn inode_to_cluster(&self, inode: u32) -> u32 {
+    pub(crate) fn inode_to_cluster(&self, inode: u32) -> u32 {
         if inode == 0 { self.boot_sector.root_cluster } else { inode }
     }
 
-    fn read_sectors(&self, lba: u32, count: u32, buf: &mut [u8]) -> Result<(), Fat32Error> {
+    pub(crate) fn read_sectors(&self, lba: u32, count: u32, buf: &mut [u8]) -> Result<(), Fat32Error> {
         self.io_stack.read_sectors(lba as u64, count as u64, buf).map_err(|_| Fat32Error::NotFound)
     }
 
@@ -558,29 +558,15 @@ impl From<Fat32Error> for VfsError {
 
 impl FileSystem for Fat32Driver {
     fn read(&self, inode: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
-        crate::serial_println!("[FAT32_READ] alloc {} bytes", buf.len() + offset as usize);
-        let mut temp_buf = alloc::vec![0u8; buf.len() + offset as usize];
-        crate::serial_println!("[FAT32_READ] alloc OK, read_file_by_cluster inode={}", inode);
-        let mut read = self.read_file_by_cluster(inode, &mut temp_buf)?;
-        // The cluster chain is rounded up to whole clusters; never report or
-        // copy the padding beyond the directory entry's size (#974).
-        if let Some((_, size)) = self.cached_meta(inode) {
-            read = read.min(size as usize);
-        }
-
-        if offset as usize >= read {
-            return Ok(0);
-        }
-
-        let available = read - offset as usize;
-        let to_copy = available.min(buf.len());
-        buf[..to_copy].copy_from_slice(&temp_buf[offset as usize..offset as usize + to_copy]);
-
-        Ok(to_copy)
+        crate::fs::fat32_write::read_existing(self, inode, offset, buf)
     }
 
-    fn write(&mut self, _inode: u32, _offset: u64, _buf: &[u8]) -> Result<usize, VfsError> {
-        Err(VfsError::PermissionDenied)
+    fn write(&mut self, inode: u32, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
+        crate::fs::fat32_write::write_existing(self, inode, offset, buf)
+    }
+
+    fn flush(&mut self, _inode: u32) -> Result<(), VfsError> {
+        self.io_stack.flush().map_err(|_| VfsError::IOError)
     }
 
     fn lookup(&mut self, dir_inode: u32, name: &str) -> Result<VfsNode, VfsError> {

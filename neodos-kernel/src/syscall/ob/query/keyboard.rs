@@ -76,13 +76,19 @@ pub(super) fn dispatch(
         if out.is_empty() {
             // Block once; the caller re-issues the read after the wake.
             let reason = crate::kwait::WaitReason::Keyboard { vt: vt as u32 };
-            if timeout_ms > 0 {
-                crate::kwait::register_deadline(
-                    reason.encode_magic(),
-                    crate::net::tcp::tcp_deadline_from_ms(timeout_ms as u64),
-                );
+            let deadline = if timeout_ms > 0 {
+                crate::net::tcp::tcp_deadline_from_ms(timeout_ms as u64)
+            } else {
+                0
+            };
+            // Arms/clears the per-waiter deadline atomically with blocking so
+            // an earlier deadline cannot fire this wait and an SMP sweep
+            // cannot consume the deadline before the thread is published.
+            if crate::kwait::kwait_block_with_deadline(reason, deadline)
+                == crate::kwait::KwaitBlockOutcome::DeadlineTableFull
+            {
+                return err_to_u64(SyscallError::NoMem);
             }
-            crate::kwait::kwait_block(reason);
             return 0;
         }
         if copy_to_user(buf_ptr, &out).is_err() {

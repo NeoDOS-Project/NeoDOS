@@ -25,6 +25,15 @@ fn write_str(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
 }
 
+fn write_marker(s: &[u8]) {
+    let mut buf = [0u8; 256];
+    let n = s.len().min(250);
+    buf[..2].copy_from_slice(b"\r\n");
+    buf[2..2 + n].copy_from_slice(&s[..n]);
+    buf[2 + n..4 + n].copy_from_slice(b"\r\n");
+    write_str(&buf[..4 + n]);
+}
+
 fn write_u64(mut v: u64) {
     let mut buf = [0u8; 20];
     let mut i = buf.len();
@@ -261,7 +270,7 @@ fn self_test() -> u32 {
         && syscall::storage_list_volumes(fd, &mut volumes).unwrap_or(0) >= 1
         && syscall::storage_list_mounts(fd, &mut mounts).unwrap_or(0) >= 1;
     let _ = syscall::sys_close(fd);
-    if ok { write_str(b"[NEODISK] SELFTEST PASS\r\n"); EXIT_OK } else { write_str(b"[NEODISK] SELFTEST FAIL\r\n"); EXIT_IO }
+    if ok { write_marker(b"[NEODISK] SELFTEST PASS"); EXIT_OK } else { write_marker(b"[NEODISK] SELFTEST FAIL"); EXIT_IO }
 }
 
 /// `/CONTRACTTEST` (#500): verifies the CLI contract without touching any
@@ -308,10 +317,10 @@ fn contract_test() -> u32 {
     check!(parse_letter("ab") == None, b"letter.invalid");
 
     if ok {
-        write_str(b"[NEODISK] CONTRACT PASS\r\n");
+        write_marker(b"[NEODISK] CONTRACT PASS");
         EXIT_OK
     } else {
-        write_str(b"[NEODISK] CONTRACT FAIL\r\n");
+        write_marker(b"[NEODISK] CONTRACT FAIL");
         EXIT_IO
     }
 }
@@ -417,8 +426,12 @@ fn format_test() -> u32 {
     let ob_path = "\\Global\\FileSystem\\C:\\Programs\\neoshell.nxe";
     match syscall::sys_ob_create(ob_path, 1, None, attrs) {
         Ok(fd) => {
-            let _ = syscall::sys_ob_wait(fd);
+            let wait_res = syscall::sys_ob_wait(fd);
             let _ = syscall::sys_close(fd);
+            if wait_res.is_err() {
+                write_str(b"[NEODISK] SHELLTEST FAIL wait\r\n");
+                return EXIT_IO;
+            }
         }
         Err(_) => {
             write_str(b"[NEODISK] SHELLTEST FAIL spawn\r\n");

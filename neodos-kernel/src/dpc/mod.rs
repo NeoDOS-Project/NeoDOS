@@ -117,8 +117,13 @@ impl DpcQueue {
             return 0;
         }
         self.depth += 1;
-        let mut count = 0;
-        while let Some(entry) = self.dequeue() {
+        // Snapshot the number of entries queued at entry: a callback that
+        // re-enqueues work must not extend this dispatch indefinitely. New
+        // entries stay queued for the next tick/dispatch point.
+        let budget = self.count as usize;
+        let mut count = 0usize;
+        while count < budget {
+            let Some(entry) = self.dequeue() else { break; };
             (entry.function)(entry.context);
             count += 1;
         }
@@ -190,7 +195,14 @@ pub fn dpc_dropped_count() -> u64 {
 /// Returns the number of DPCs executed.
 #[inline]
 pub fn dpc_dispatch_pending() -> usize {
-    this_cpu_dpc_queue().dispatch_all()
+    // Enforce the DPC contract even when called from a return hook whose
+    // hardware IF is 0 but software IRQL is still PASSIVE.
+    let old_irql = unsafe {
+        crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL)
+    };
+    let n = this_cpu_dpc_queue().dispatch_all();
+    unsafe { crate::hal::irql::lower_irql(old_irql) };
+    n
 }
 
 /// Check if the current CPU has pending DPCs.
@@ -267,8 +279,15 @@ fn test_dpc_nesting_depth_limit() -> Result<(), &'static str> {
     test_true!(q.enqueue(nested_dpc, q_ptr as *mut u8));
 
     let count = q.dispatch_all();
-    test_true!(count >= 1);
+    // The callback re-enqueued itself once; the drain must be bounded to the
+    // snapshot existing at entry and leave the new entry pending for later.
+    test_eq!(count, 1);
     test_eq!(q.depth, 0);
+    test_eq!(q.pending_count(), 1);
+    // Drain the remaining entry once (it re-enqueues another) and prove
+    // repeated calls each do bounded work rather than looping forever.
+    test_eq!(q.dispatch_all(), 1);
+    test_eq!(q.pending_count(), 1);
     Ok(())
 }
 

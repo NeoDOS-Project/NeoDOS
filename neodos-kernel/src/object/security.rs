@@ -15,6 +15,9 @@ pub fn ob_can_set_security(
     id: ObId,
     token: &crate::security::token::Token,
 ) -> bool {
+    if !crate::security::session::token_session_valid(token) {
+        return false;
+    }
     if token.is_admin_token() {
         return true;
     }

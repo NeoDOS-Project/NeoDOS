@@ -114,6 +114,8 @@ ID; pipes keep their per-entry refcount/KOBJ lifecycle inside the slot table.
 | 21 | PowerManager | Power management (kernel-created, `\System\PowerManager`) |
 | 22 | KeyboardDevice | Keyboard device — NeoKBD (kernel-created, `\Device\Keyboard`) |
 | 23 | Sam | Security Accounts Manager (`\Security\Sam`; account CRUD via `ObSetInfo`, admin-only) |
+| 24 | Display | User-mode display/framebuffer device (`\Device\Display`, kernel-created, #465) |
+| 25 | Mouse | Relative mouse input device (`\Device\Mouse`, kernel-created) |
 
 ## Namespace Hierarchy
 
@@ -141,6 +143,9 @@ ID; pipes keep their per-entry refcount/KOBJ lifecycle inside the slot table.
 │   ├── EspVolume0                 — ESP FAT32 volume
 │   ├── Keyboard                   — keyboard device (NeoKBD, ObType::KeyboardDevice)
 │   ├── Random                     — kernel CSPRNG (query classes 48/49, #712/M8)
+│   ├── Display                    — user-mode framebuffer API (ObType::Display, query 65; set 74-76, #465)
+│   ├── Mouse                      — relative mouse input (ObType::Mouse, query 66)
+│   ├── DebugLog                   — serial-only diagnostic log device (write forwards to COM1, never to the VT)
 │   └── ...
 ├── \Driver\                       — NEM driver objects
 │   ├── Ahci                       — AHCI NEM driver
@@ -211,7 +216,7 @@ enumerating `\Resource\<app>` is not implemented.
 1. Validate ObType — only user-creatable types: Process(1), Driver(2), Pipe(4),
    Directory(11), Event(13), Semaphore(14), Timer(15), Thread(16), Section(17),
    Service(20).
-   PowerManager(21) and KeyboardDevice(22) are kernel-created only.
+   PowerManager(21), KeyboardDevice(22), Display(24) and Mouse(25) are kernel-created only.
 2. Call `ob_create_object()` in the global table with given name + type
 3. Insert into namespace at the given path
 4. Allocate handle entries for any returned fds (pipe creates bidirectional pair)
@@ -275,12 +280,16 @@ Supports the following info classes:
 | 39 | ProcessArgs | Per-process command-line args (256 bytes, null-terminated) — any valid handle, returns current process args copied atomically at `sys_ob_create(PROCESS)` from `0x41F000` (fixes `0x41F000` data race in pipelines) |
 | 40 | TimeZone | `SysTimeZone` (16 bytes: standard/DST offsets + DST window) read from the Registry — `\Global\Info\DateTime` (#357) |
 | 41 | LocalDateTime | `SysDateTime` (7 bytes) with the RTC UTC time converted to local using the configured timezone — `\Global\Info\DateTime` (#357) |
+| 64 | TimeZoneInfo | `SysTimeZoneInfo` (84 bytes): full fixed config, transition hours, `TimeZoneKeyName` (IANA), effective offset and `dst_active`/`valid` for the current UTC instant — `\Global\Info\DateTime` |
 | 42 | ProcessShutdownState | 1 byte: `0` = normal execution, `1` = graceful shutdown requested. Any valid handle; answers for the *calling* process. Set by the Service Manager `stop_service()` and cleared on process exit — #358 |
 | 32 | PowerState | PowerSystemState u32 (Active/ShuttingDown/Rebooting/Suspending/Hibernating/Off) — `\System\PowerManager`; returned as a little-endian `u32`. |
 | 54 | PowerPlanInfo | `ObPowerPlanInfo` (64 bytes: `active_index`, `plan_count`, `display_timeout_minutes`, `sleep_timeout_minutes`, `hibernate_enabled`, `cpu_policy`, `lid_action`, `power_button_action`, `name[32]`) — active plan snapshot on `\System\PowerManager` (#62). |
 | 48 | Random | Fill the buffer from `\Device\Random` (kernel ChaCha20 DRBG). Returns the byte count; at most 4096 bytes per call (#712/M8). |
 | 49 | RandomCaps | `SysRandomCaps` (4 bytes: `hw_rdrand`, `hw_rdseed`, `pool_ready`, pad) — `\Device\Random`. Consumers that need a CSPRNG (TLS) fail closed unless a hardware source is reported (#712/M8). |
 | 50 | FileSecurity | `ObFileSecurity` (88 bytes: security_id, owner/group length, flags, owner/group SID bytes) for files/directories. Additive ABI extension; `security_id=0` reports the default descriptor (SYSTEM/Administrators). |
+| 63 | BootSplash | 1 byte on `\Global\Info\VtInfo` (Key `native_id = 11`): `1` while the bootloader splash is active, `0` when dismissed or never shown. Requires a handle opened with READ access and revalidates the current DACL/token like DismissBootSplash (#1146). |
+| 65 | DisplayInfo | `DisplayInfo` (32 bytes: `fb_width`, `fb_height`, `fb_stride`, `fb_format`, `surface_width`, `surface_height`, `flags`, pad) — `\Device\Display`; requires READ access (#465). |
+| 66 | MousePoll | Non-blocking drain of 16-byte `MouseEvent` records (`dx: i32`, `dy: i32`, `buttons: u32`, `flags: u32`) from the caller VT mouse ring — `\Device\Mouse`; requires READ access. Returns bytes written (0 when empty). |
 
 ### SMP observability (CpuStats = 24, ThreadStats = 25)
 
@@ -467,7 +476,7 @@ The struct layout is unchanged.
 
 ### ob_set_info (RAX=43)
 
-Supports 45 set classes:
+Supported set classes:
 
 | Class | Name | Description |
 | ------- | ------ | ------------- |
@@ -488,7 +497,7 @@ Supports 45 set classes:
 | 14 | SectionUnmapView | Unmap Section view |
 | 15 | FileCreate | Create VFS file |
 | 16 | FileDelete | Delete VFS file |
-| 17 | SetProcessVt | Switch virtual terminal |
+| 17 | SetProcessVt | Switch virtual terminal (requires a WRITE handle on `\Global\Info\VtInfo` and a current DACL grant for the caller token) |
 | 18 | SocketConnect | Connect TCP socket |
 | 19 | SocketBind | Bind UDP/TCP socket |
 | 20 | SocketListen | Listen on TCP socket |
@@ -518,6 +527,16 @@ Supports 45 set classes:
 | 49 | SetHostname | Set system hostname (REG_SZ) — any Ob object, admin only |
 | 50 | DateTime | Set the system (RTC) clock from a `SysDateTime` (7 bytes) — `\Global\Info\DateTime` only, admin only |
 | 51 | SetForegroundProcess | Mark the target Process as the caller VT's foreground process (Ctrl+C target) — used by NeoShell |
+| 71 | DismissBootSplash | Dismiss the boot splash and reveal the interactive console (empty payload; target `\Global\Info\VtInfo`; requires `ACCESS_WRITE` on the handle plus a current DACL grant — SYSTEM/Administrators full, interactive sessions write, Users read-only). Idempotent and safe under concurrent calls. — NeoShell/NeoLogon/NeoUI |
+| 72 | ProcessActivate | Publish a freshly created suspended process's initial thread Ready (`Suspended -> Ready`) so pipeline stages can start concurrently after setup. Empty payload; target a Process object; idempotent (already active/finished is a no-op success). — NeoShell |
+| 73 | TimeZone | Set the validated timezone configuration (`SysTimeZoneConfig`, 84 bytes) and persist it to the Registry; admin only — `\Global\Info\DateTime` |
+| 74 | DisplayMapBuffer | Map a writable XRGB8888 surface into the caller's mmap region (`DisplayMap` 16 bytes; returns surface base VA) — `\Device\Display`; requires WRITE access and claims the caller's VT (#465) |
+| 75 | DisplayPresent | Present the caller's surface to the GOP framebuffer (`DisplayPresent` 24 bytes; optional damage rect via flags bit0); no-op when the surface VT is inactive — `\Device\Display` (#465) |
+| 76 | DisplayFreeBuffer | Release the caller's display surface, unmap its pages and return the VT to text mode (empty payload; idempotent) — `\Device\Display` (#465) |
+
+Process objects carry an explicit lifecycle state (`Initializing`, `Suspended`, `Runnable`, `Running`, `Terminating`, `Quiescent`, `Reclaimed`). `Initializing` processes are private to the kernel scheduler: they are not inserted into `\Process\<pid>`, cannot be opened through the namespace, and both `ProcessActivate` and `ObWait` refuse activation until finalization installs the child security token, argv, inherited standard streams and a per-process SecurityDescriptor. `ProcessActivate` requires a handle opened with `ACCESS_WRITE` and revalidates the current DACL against the caller token; `ObWait` requires `ACCESS_READ` (and `ACCESS_WRITE` for automatic activation of a suspended process). `ProcessTerminate`, `SetForegroundProcess` and priority changes enforce the same handle-right + DACL contract. The per-process DACL grants SYSTEM/Administrators full control, the creator and child tokens full control, and ordinary Users read/query access. Failed finalization/creation rolls back the private objects, namespace entry, user slot and heap slot.
+
+Process creation (`sys_ob_create(PROCESS)`): the child is created `Suspended` and its streams (inherited `0xFF` or explicit open fds), token and argv are installed atomically before the handle is returned. Invalid argv user memory returns `EFAULT` before any process is created; explicit closed stream fds return `EBADF`; failures after process creation terminate/reap the suspended child and release inherited references so no orphan or leaked pipe/object reference remains. Activation happens via `ObWait` or `ObSetInfo(ProcessActivate=72)`.
 
 ### ob_enum (RAX=44)
 
@@ -538,17 +557,43 @@ pub struct ObEnumEntry {
 
 ### ob_wait (RAX=45)
 
-Wait on up to N handles, with wait type (`0`=ANY, `1`=ALL, `2`=writable) and
-timeout in ms.
+Wait on one handle (`count` must be `1`), with wait type (`0` = default/read,
+`2` = writable; other values are rejected) and timeout in ms (`0` =
+indefinite).
 
-- **Process**: signaled when child exits (exit code in native_id)
-- **Pipe**: signaled when data is available (pipe read end)
-- **Event**: signaled on `set` (manual-reset stays set until cleared)
-- **Timer**: signaled on expiry
-- **Thread**: signaled on termination (join)
-- **Semaphore**: signaled when count > 0
+- **Process**: signaled when the child exits; an already-exited process returns
+  immediately. ObWait is also the activation hand-off for a newly created
+  `Suspended` child.
+- **Pipe**: signaled when data is available (pipe read end).
+- **Event**: signaled on `set` (manual-reset stays set until cleared). Each
+  Event wait records its exact `ObId`; destroying that object aborts only its
+  bound waiters with `WAIT_ABORT_RESULT_NOT_FOUND` (using an ObId-specific
+  deferred ring when the scheduler lock is contended). Type-level liveness is
+  reserved for direct kernel waits by event type, and post-block object lookup
+  closes the check-then-destroy race.
+- **Timer**: signaled on expiry against an absolute monotonic deadline in ms,
+  so contended/skipped ticks catch up without drift; periodic timers advance to
+  the next future period and coalesce pending. `TimerCancel` cancels only a
+  `Running` timer (returns false for Idle/Expired/free) and does not clear an
+  already-expired one-shot signal; `TimerStart` re-arms and clears it. Public
+  timer ids are never reused. Expiry publishes a consumable pending signal
+  under the timer manager; `ObWait` atomically consumes it or blocks with its
+  deadline armed under `SCHEDULER -> TIMER_MANAGER`, so an expiry before
+  registration is never lost. Periodic expiries wake one waiter per consumable
+  signal; an expired one-shot stays latched for all waiters until Start/free.
+- **Thread**: signaled on termination (join); an already-terminated or absent
+  thread returns immediately (#1138).
+- **Semaphore**: signaled when count > 0.
 - **Socket**: Connect/Accept/Read by default; with type `2`, Write (TCP send
-  buffer has space). A timeout returns `0` without a distinct status.
+  buffer has space).
+
+Returns `0` when signaled, `-ETIMEDOUT` (`-17`) when a finite timeout expires,
+`-EBADF` for closed/invalid handles, and other negative errors for invalid
+arguments or unsupported object types. Finite deadlines are tracked per waiter
+(`magic + tid`) so concurrent waits on the same object do not collide; real
+readiness wakes clear the timeout state and deadline. The caller must pass an
+explicit `R8` value (0 for indefinite) — uninitialized argument registers are
+never inherited from userspace stubs (#1138).
 
 Non-blocking check: Pipe, Semaphore, and Timer perform an immediate check
 before entering the KWait block path. This prevents unnecessary context
@@ -574,6 +619,41 @@ URN is a frontend of Ob — all URI schemes (`file://`, `device://`,
 
 `UrnHandle` wraps a kernel fd returned by `ob_open_path()`. There are 19
 dedicated URN tests.
+
+## Display Object (`\Device\Display`, #465)
+
+`\Device\Display` is a kernel-created singleton (`ObType::Display = 24`) that
+exposes a user-mode software surface and presenter:
+
+- `ObOpen` with READ gives `DisplayInfo` (class 65); WRITE is required for
+  map/present/free.
+- `DisplayMapBuffer` (74) accepts `{ width, height, format, pad }` (0 = native
+  framebuffer dimensions, format `1 = XRGB8888`), claims the caller's VT in
+  graphics mode, allocates a process-owned VMA in `0x2000_0000..0x2100_0000`
+  and returns its base VA. Mapping twice with the same geometry returns the
+  existing VA.
+- `DisplayPresent` (75) scales nearest-neighbour from the surface to the
+  current GOP mode (e.g. 320×200 → 800×600) and converts XRGB8888 to the
+  framebuffer format. It is a no-op while the surface VT is inactive.
+- `DisplayFreeBuffer` (76) unmaps/frees the surface and returns the VT to text
+  mode; process exit performs the same cleanup automatically. While a VT is in
+  graphics mode the text console updates its shadow buffer but suppresses
+  framebuffer output, cursor blinking and text redraws; switching back redraws
+  from the shadow buffer.
+
+## Mouse Input Object (`\Device\Mouse`)
+
+`\Device\Mouse` is a kernel-created input device (`ObType::Mouse = 25`).
+PS/2 mouse packets are decoded directly from the IRQ12 path (like the keyboard
+IRQ path) into a bounded per-VT lock-free ring drained by `MousePoll`
+(class 66). NEM input drivers may also inject normalized events via the HST
+`hst_push_mouse_event` bridge:
+
+- `dx`/`dy` are relative screen deltas (positive right/down), `buttons` is a
+  bitmask (`1` left, `2` right, `4` middle), `flags` is reserved (0).
+- `MousePoll` drains up to `buf_size / 16` events and returns bytes written,
+  or 0 when the ring is empty. It is non-blocking and requires a READ handle
+  on `\Device\Mouse`; events go to the caller's active VT.
 
 ## ObError Codes
 
@@ -631,3 +711,27 @@ The following are locked decisions for the Ob architecture (archived from
    migration. No flag day.
 10. **ObOperations trait is the extension point.** Custom `on_destroy` for
     type-specific cleanup. The trait can grow new methods as needed.
+
+## Stabilization contract (audit follow-up)
+
+- `ObQueryInfo(Process)` requires handle `ACCESS_READ` plus live `ob_check_access`; a missing/reclaimed EPROCESS or a `Terminating`/`Quiescent`/`Reclaimed` lifecycle state reports `state = 3` (Terminated), while `Initializing`/`Suspended` reports `2` (Blocked). Only non-terminated threads participate in live-state aggregation. `ObQueryInfo(Thread)` accepts Process or Thread handles, requires READ + live DACL, and reports `state = 4` (Terminated) rather than Ready when no live KTHREAD exists.
+- Process finalization installs SD/token/argv/stdio and reserves the creator handle/reference under one scheduler critical section before `\Process\<pid>` becomes visible; every failure path rolls back state, stdio entries, handle slots and namespace insertion.
+- Per-process user stacks are owned by a `UserStackTable` independent of
+  `thread_count`: unique disjoint regions with guard pages are reserved before
+  creation, activated only after mapping, and returned to `Free` only after the
+  reaper confirms quiescence and sanitizes the pages. Kernel stacks are
+  registered in the live-stack registry and allocated without large stack
+  temporaries; the kernel heap range is reserved from the buddy allocator.
+- Session tokens carry a monotonic `session_generation` validated against the
+  lock-free per-slot `(generation, active)` record; destroy, logoff and rebind
+  advance/invalidate it so stale or inherited tokens never revalidate across
+  session-id reuse. Lock clears the published Active bit (revoking tokens) for
+  the same still-bound incarnation; Unlock re-authenticates and restores Active
+  only for that exact object/generation. Legacy SYSTEM/session 0/1 tokens remain valid.
+- Page-table frames are registered in a lock-free ownership bitmap; root
+  installation is serialized with teardown, map rollbacks validate current
+  entries and retry shootdown before freeing, and failed shoots quarantine
+  frames instead of returning them to the buddy allocator.
+- `ObCreate(Thread)` creates a single authoritative Thread object (`thread/<tid>`) with an owner/DACL, validates that the entry lies in the process code slot, allocates a distinct 64 KiB stack slice under the process stack top (initial + 3 additional threads), reserves the caller handle and only then publishes the thread Ready. Multiple user threads beyond the four slots fail with `NoMem` rather than sharing a stack.
+- User `ObCreate` rejects protected namespace paths (`\Process`, `\Ob`, `\Device`, `\Service`, `\Session`, ... except trusted internal Session/Service paths and VFS directory operations under `\Global\FileSystem`). Process image loading validates every ancestor directory for `ACCESS_EXECUTE` and the image for `ACCESS_READ|ACCESS_EXECUTE` using the caller token; a non-root caller with a vanished parent fails closed instead of inheriting SYSTEM.
+- Socket waits are level-triggered: post-block rechecks wake normally on readiness or wait-reason change (`SocketConnect` to `SocketRead`), while socket disappearance aborts with a staged `EBADF` result (never synthetic success). `ObType::Socket` objects register `SocketObOps` so final reference release (generic handle close, ObClose, or process teardown) atomically marks the socket and current accepted children closed, closes open TCP connections, frees the native sockets and aborts blocked waiters; explicit `SocketClose` uses the same destroy path and remains idempotent. `socket_free` aborts every removed socket and accepted child (deferred abort when SCHEDULER is held); UDP delivery wakes readers; `socket_connect` returns failure if TCP has no connection object or `tcp_connect` fails.

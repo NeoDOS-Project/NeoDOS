@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use crate::object::{ObId, ObType};
 use crate::log::LogSubsys;
-use spin::Mutex;
+use crate::hal::x64::irql::IfMutex;
 use lazy_static::lazy_static;
 
 mod path;
@@ -39,7 +39,7 @@ impl ObNamespace {
 }
 
 lazy_static! {
-    pub static ref OB_NAMESPACE: Mutex<ObNamespace> = Mutex::new(ObNamespace::new());
+    pub static ref OB_NAMESPACE: IfMutex<ObNamespace> = IfMutex::new(ObNamespace::new());
 }
 
 pub fn init_object_namespace() {

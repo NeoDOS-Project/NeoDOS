@@ -4,10 +4,10 @@ version = 4
 
 [[package]]
 name = "datetime"
-version = "0.1.2"
+version = "0.3.0"
 dependencies = [
  "libneodos",
- "libntp",
+ "libtimezone",
 ]
 
 [[package]]
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "libneodos"
-version = "0.8.0"
+version = "0.11.0"
 dependencies = [
  "libconsole-abi",
  "libi18n",
@@ -54,5 +54,5 @@ name = "libntargs"
 version = "0.1.0"
 
 [[package]]
-name = "libntp"
-version = "0.1.0"
+name = "libtimezone"
+version = "0.2.0"

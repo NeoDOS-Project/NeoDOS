@@ -39,14 +39,20 @@ fn mount_user_hive() {
     let name = "USER";
     let mount_path = "\\Registry\\User";
 
+    let reservation = match CM_MANAGER.lock().reserve_mount(mount_path) {
+        Some(r) => r,
+        None => return,
+    };
     let hive = load_hive_from_vfs(name).unwrap_or_else(|| Hive::new(name));
-    let hive_idx = CM_MANAGER.lock().hive_count() as u32;
-    let encoded = encode_cell(hive_idx, 0);
-    if let Ok(ob_id) = object::ob_create_object(ObType::Key, "User", encoded, 0, None) {
-        let _ = namespace::ob_create_directory(mount_path);
-        let _ = namespace::ob_insert_object(mount_path, ob_id);
-        let mut cm = CM_MANAGER.lock();
-        cm.mount(name, mount_path, hive, ob_id);
+    let encoded = encode_cell(reservation.id, 0);
+    match object::ob_create_object(ObType::Key, "User", encoded, 0, None) {
+        Ok(ob_id) => {
+            let _ = namespace::ob_create_directory(mount_path);
+            let _ = namespace::ob_insert_object(mount_path, ob_id);
+            let mut cm = CM_MANAGER.lock();
+            cm.complete_mount(reservation, name, hive, ob_id);
+        }
+        Err(_) => CM_MANAGER.lock().cancel_mount(&reservation),
     }
 }
 
@@ -54,14 +60,20 @@ fn mount_software_hive() {
     let name = "SOFTWARE";
     let mount_path = "\\Registry\\Machine\\Software";
 
+    let reservation = match CM_MANAGER.lock().reserve_mount(mount_path) {
+        Some(r) => r,
+        None => return,
+    };
     let hive = load_hive_from_vfs(name).unwrap_or_else(|| Hive::new(name));
-    let hive_idx = CM_MANAGER.lock().hive_count() as u32;
-    let encoded = encode_cell(hive_idx, 0);
-    if let Ok(ob_id) = object::ob_create_object(ObType::Key, "Software", encoded, 0, None) {
-        let _ = namespace::ob_create_directory(mount_path);
-        let _ = namespace::ob_insert_object(mount_path, ob_id);
-        let mut cm = CM_MANAGER.lock();
-        cm.mount(name, mount_path, hive, ob_id);
+    let encoded = encode_cell(reservation.id, 0);
+    match object::ob_create_object(ObType::Key, "Software", encoded, 0, None) {
+        Ok(ob_id) => {
+            let _ = namespace::ob_create_directory(mount_path);
+            let _ = namespace::ob_insert_object(mount_path, ob_id);
+            let mut cm = CM_MANAGER.lock();
+            cm.complete_mount(reservation, name, hive, ob_id);
+        }
+        Err(_) => CM_MANAGER.lock().cancel_mount(&reservation),
     }
 }
 
@@ -69,21 +81,27 @@ fn mount_system_hive() {
     let name = "SYSTEM";
     let mount_path = "\\Registry\\Machine\\System";
 
+    let reservation = match CM_MANAGER.lock().reserve_mount(mount_path) {
+        Some(r) => r,
+        None => return,
+    };
     let hive = load_hive_from_vfs(name).unwrap_or_else(|| Hive::new(name));
-    let hive_idx = CM_MANAGER.lock().hive_count() as u32;
-    let encoded = encode_cell(hive_idx, 0);
-    if let Ok(ob_id) = object::ob_create_object(
+    let encoded = encode_cell(reservation.id, 0);
+    match object::ob_create_object(
         ObType::Key,
         "System",
         encoded,
         0,
         None,
     ) {
-        let _ = namespace::ob_create_directory("\\Registry\\Machine\\System");
-        let _ = namespace::ob_insert_object("\\Registry\\Machine\\System", ob_id);
+        Ok(ob_id) => {
+            let _ = namespace::ob_create_directory("\\Registry\\Machine\\System");
+            let _ = namespace::ob_insert_object("\\Registry\\Machine\\System", ob_id);
 
-        let mut cm = CM_MANAGER.lock();
-        cm.mount(name, mount_path, hive, ob_id);
+            let mut cm = CM_MANAGER.lock();
+            cm.complete_mount(reservation, name, hive, ob_id);
+        }
+        Err(_) => CM_MANAGER.lock().cancel_mount(&reservation),
     }
 }
 
@@ -153,11 +171,86 @@ pub fn ensure_language_default() {
     }
 }
 
+/// Publish the running UEFI bootloader's release/ABI in the SOFTWARE hive
+/// under `\Registry\Machine\Software\NeoDOS\Boot` for userland updaters.
+/// Values are refreshed only when changed so a normal boot does not dirty the
+/// hive.
+pub fn record_bootloader_info(release_code: u32, abi_version: u32, struct_size: u32) {
+    use crate::cm::hive;
+    let Some(sw) = crate::cm::cm_hive_root_native_id("\\Registry\\Machine\\Software") else {
+        return;
+    };
+    let neo = crate::cm::cm_open_key(sw, "NeoDOS")
+        .or_else(|_| crate::cm::cm_create_key(sw, "NeoDOS"));
+    let Ok(neo) = neo else { return; };
+    let boot = crate::cm::cm_open_key(neo, "Boot")
+        .or_else(|_| crate::cm::cm_create_key(neo, "Boot"));
+    let Ok(boot) = boot else { return; };
+
+    let version = alloc::format!(
+        "{}.{}.{}",
+        (release_code >> 16) & 0xFF,
+        (release_code >> 8) & 0xFF,
+        release_code & 0xFF
+    );
+    set_boot_value(boot, "BootloaderVersion", hive::REG_SZ, version.as_bytes());
+    set_boot_value(
+        boot,
+        "BootloaderReleaseCode",
+        hive::REG_DWORD,
+        &release_code.to_le_bytes(),
+    );
+    set_boot_value(
+        boot,
+        "BootAbiVersion",
+        hive::REG_DWORD,
+        &abi_version.to_le_bytes(),
+    );
+    set_boot_value(
+        boot,
+        "BootInfoStructSize",
+        hive::REG_DWORD,
+        &struct_size.to_le_bytes(),
+    );
+}
+
+fn set_boot_value(key: u64, name: &str, value_type: u32, data: &[u8]) {
+    if let Ok(existing) = crate::cm::cm_query_value(key, name) {
+        if existing.value_type == value_type && existing.data.as_slice() == data {
+            return;
+        }
+    }
+    let _ = crate::cm::cm_set_value(key, name, value_type, data);
+}
+
 /// Ensure critical boot defaults exist in the SYSTEM hive.
 /// Called at boot to guarantee the system can start even with
 /// an empty or corrupted registry hive (tolerance policy).
 pub fn ensure_boot_defaults() {
     use crate::cm::hive;
+
+    // ── Keyboard — persisted NeoKBD configuration (#388) ──
+    let keyboard = crate::cm::cm_open_key(0, "Keyboard")
+        .or_else(|_| crate::cm::cm_create_key(0, "Keyboard"));
+    if let Ok(keyboard) = keyboard {
+        let dwords: [(&str, u32); 5] = [
+            ("RepeatDelay", 500),
+            ("RepeatRate", 30),
+            ("NumLockOnBoot", 1),
+            ("CapsLockOnBoot", 0),
+            ("ScrollLockOnBoot", 0),
+        ];
+        if crate::cm::cm_query_value(keyboard, "Layout").is_err() {
+            let _ = crate::cm::cm_set_value(keyboard, "Layout", hive::REG_SZ, b"en-US");
+        }
+        for (name, value) in dwords {
+            if crate::cm::cm_query_value(keyboard, name).is_err() {
+                let _ = crate::cm::cm_set_value(
+                    keyboard, name, hive::REG_DWORD, &value.to_le_bytes(),
+                );
+            }
+        }
+    }
 
     // ── CurrentControlSet\Control\Locale — language ──
     let ctrl = crate::cm::cm_open_key(0, "CurrentControlSet\\Control")
@@ -199,19 +292,24 @@ pub fn ensure_boot_defaults() {
     let tz = crate::cm::cm_open_key(ctrl, "TimeZoneInformation")
         .or_else(|_| crate::cm::cm_create_key(ctrl, "TimeZoneInformation"));
     if let Ok(tz) = tz {
-        let defaults: [(&str, i32); 7] = [
+        let defaults: [(&str, i32); 9] = [
             ("UtcOffsetMinutes", 0),
             ("DaylightOffsetMinutes", 0),
             ("DaylightEnabled", 0),
             ("DaylightStartMonth", 3),
             ("DaylightStartDay", 1),
+            ("DaylightStartHour", 2),
             ("DaylightEndMonth", 10),
             ("DaylightEndDay", 1),
+            ("DaylightEndHour", 3),
         ];
         for (name, value) in defaults {
             if crate::cm::cm_query_value(tz, name).is_err() {
                 let _ = crate::cm::cm_set_value(tz, name, hive::REG_DWORD, &value.to_le_bytes());
             }
+        }
+        if crate::cm::cm_query_value(tz, "TimeZoneKeyName").is_err() {
+            let _ = crate::cm::cm_set_value(tz, "TimeZoneKeyName", hive::REG_SZ, b"");
         }
     }
 

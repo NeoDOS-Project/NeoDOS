@@ -65,7 +65,10 @@ memory map, not hard-coded. Initialization sequence:
    range mapped **read-only** by firmware W^X. The kernel still runs on the UEFI
    tables until `init_custom_page_tables()`, so reusing those frames would fault
    on write or corrupt paging (#714)
-5. Supports physical RAM above 4 GiB natively
+5. Supports physical RAM above 4 GiB natively: `init_custom_page_tables`
+   identity-maps firmware RAM up to the 68 GiB `PD_HIGH` window with supervisor
+   2 MiB pages, while the buddy bitmap itself is always placed below 4 GiB in
+   the base identity map (5 GiB machines allocate from high RAM safely).
 
 Reservations made after `init_from_regions` (firmware page tables, kernel heap,
 crash-dump area) flip bitmap bits and then rebuild the order free lists, so the
@@ -93,7 +96,7 @@ on overlap detection. `init_default()` defines the canonical layout:
 | user_window  | 0x400000  | 32 MB    | Ring 3 code + stack slots       |
 | kernel_heap  | 0x2400000 | 16 MB    | Kernel linked-list heap         |
 | crash_dump   | 0xF000000 | 16 MB    | Panic-time crash dump region    |
-| user_heap    | 0x10000000| 32 MB    | Per-process heap (2 MB x16)     |
+| user_heap    | 0x10000000| 192 MB   | Per-process heap (12 MB x16)    |
 | nxl_region   | 0x1E000000| 2 MB     | NXL user libraries              |
 | mmap_region  | 0x20000000| 32 MB    | 16 MB mmap + 16 MB section views |
 | driver_iso   | 0x30000000| 16 MB    | Isolated NEM driver slots       |
@@ -101,6 +104,20 @@ on overlap detection. `init_default()` defines the canonical layout:
 `validate_layout_consistency()` asserts boot-time invariants: no overlap between
 any two reserved regions, all regions fit within detected physical memory, and
 critical regions (kernel_image, kernel_heap) are non-overlapping.
+
+The `driver_iso` virtual window (`0x30000000..0x31000000`), fixed alias/heap
+windows, and the crash-dump range are subtracted from the clean usable segments
+before bitmap placement and are also reserved in the buddy bitmap during
+`memory::init()`. Usable firmware descriptors are validated for page alignment
+and overflow, sorted/merged, and tracked with enough segment capacity for
+fragmented maps; capacity exhaustion or invalid reservation ranges fail closed
+with a diagnostic instead of exposing reserved frames. The NEM isolation layer
+remaps `0x30000000..0x31000000` to per-driver 4 KB frames in the shared kernel
+page tables, so physical frames from that numeric range must never be allocated
+as user or page-table memory. Regressions:
+`memory_driver_iso_window_reserved`,
+`memory_bitmap_clean_segments_split_around_windows`,
+`memory_clean_segments_fragmented_and_capacity`.
 
 ### Ventana de usuario 4–36 MB (#761) y raíces por proceso
 
@@ -248,7 +265,7 @@ present.
 
 ### Heap Page Management
 
-Every Ring 3 process gets a 2 MB heap at `PROCESS_HEAP_BASE + slot_idx *
+Every Ring 3 process gets a 12 MB heap at `PROCESS_HEAP_BASE + slot_idx *
 PROCESS_HEAP_SIZE`. The heap region's huge pages are split at process creation.
 On first write to any 4 KB-aligned heap address, the page fault handler allocates
 a physical frame and maps it as USER_ACCESSIBLE.
@@ -346,6 +363,46 @@ la espera del shootdown. Un fallo de teardown
 de root por raíz aún activa conserva el EPROCESS y reencola el zombie para
 reintentar; los roots de proceso no activos se destruyen solo tras comprobar
 que ninguna CPU los tiene instalados.
+
+### Framebuffer mapping lifecycle (low + >4 GiB)
+
+Source: `configure_framebuffer` / `fb_mapping_plan` in
+`arch/x64/paging.rs`. The bootloader framebuffer is recorded with
+`graphics::early_init` under `SplashState::Inactive`; no pixel write or
+renderer access is allowed until the paging layer validates the range and
+`graphics::commit_mapping()` publishes it.
+
+- **Plan before write**: reject zero/overflowing ranges, ranges overlapping a
+  process-private 2 MiB page (low 2 MiB/TEB, user window, heap, NXL, mmap) and
+  >4 GiB ranges outside the 4..68 GiB identity window. Existing low PDE/PTE
+  mappings must be present identity entries without `USER_ACCESSIBLE`.
+- **Low (<4 GiB)**: normalize the covering 2 MiB huge PDE or each 4 KiB leaf of
+  an already-split PT to UC- (`PCD=1, PWT=0, PAT=0`, with PAT at bit 12 for huge
+  pages and bit 7 for 4 KiB leaves); never change the mapped address. Hardware
+  Accessed/Dirty bits are preserved. Verification checks the effective leaf
+  (split-leaf PCD is not required on the parent PDE) and rejects conflicting
+  aliases.
+- **High (>=4 GiB)**: link `PDPT[4..68] = PD_HIGH[..]` and install 2 MiB identity
+  leaves with `PRESENT|WRITABLE|HUGE|NO_CACHE` (supervisor-only, no USER).
+  Existing identity leaves are accepted after A/D are set; flags are normalized
+  without clobbering A/D.
+- **Propagation**: low 2 MiB PDE edits in 0..2 GiB are propagated to the private
+  PD copy of every registered process root (`propagate_kernel_pde`); high PDPT
+  edits are propagated to every registered root (`propagate_kernel_pdpt`). New
+  roots clone the updated tables.
+- **TLB**: `PAGE_TABLE_LOCK` is dropped before the TLB shootdown. Local+remote
+  invalidation covers both the low and high ranges and requires ACKs from all
+  online CPUs (IPI 0xF1).
+- **Rollback/fallback**: verification failure or shootdown timeout restores the
+  old table entries (including process-root propagation), flushes locally,
+  re-invalidates remote TLBs and returns `false`; boot then calls
+  `graphics::disable()` and continues on serial. If even the restore shootdown
+  cannot be confirmed, the range is quarantined permanently for this boot and
+  future configure attempts on it fail closed.
+- **Panic safety**: `kernel_identity_range_mapped()` walks the active four-level
+  page tables and requires a present, supervisor-only, identity leaf for every
+  page (plus explicit crash-area readiness before writing RAM dumps), rather
+  than trusting a numeric range alone.
 
 ## v0.57.0 baseline
 
