@@ -263,7 +263,7 @@ fn execute_ansi_csi(state: &mut ConsoleState, vt: usize, active: bool, cmd: u8) 
                 state.row = 0;
                 state.col = 0;
                 crate::input::manager::clear_shadow_for(vt);
-                if active {
+                if active && !crate::input::manager::vt_is_graphics(vt) {
                     let bg = current_bg_rgb_for(state);
                     crate::graphics::with_renderer(|r| {
                         if let Some(r) = r {
@@ -315,7 +315,7 @@ fn execute_ansi_csi(state: &mut ConsoleState, vt: usize, active: bool, cmd: u8) 
                     start_col,
                     max_col.min(crate::input::vt::VT_CONSOLE_COLS),
                 );
-                if active {
+                if active && !crate::input::manager::vt_is_graphics(vt) {
                     let bg = current_bg_rgb_for(state);
                     crate::graphics::with_renderer(|r| {
                         let Some(r) = r else { return };

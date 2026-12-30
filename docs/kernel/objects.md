@@ -114,6 +114,7 @@ ID; pipes keep their per-entry refcount/KOBJ lifecycle inside the slot table.
 | 21 | PowerManager | Power management (kernel-created, `\System\PowerManager`) |
 | 22 | KeyboardDevice | Keyboard device — NeoKBD (kernel-created, `\Device\Keyboard`) |
 | 23 | Sam | Security Accounts Manager (`\Security\Sam`; account CRUD via `ObSetInfo`, admin-only) |
+| 24 | Display | User-mode display/framebuffer device (`\Device\Display`, kernel-created, #465) |
 
 ## Namespace Hierarchy
 
@@ -141,6 +142,7 @@ ID; pipes keep their per-entry refcount/KOBJ lifecycle inside the slot table.
 │   ├── EspVolume0                 — ESP FAT32 volume
 │   ├── Keyboard                   — keyboard device (NeoKBD, ObType::KeyboardDevice)
 │   ├── Random                     — kernel CSPRNG (query classes 48/49, #712/M8)
+│   ├── Display                    — user-mode framebuffer API (ObType::Display, query 65; set 74-76, #465)
 │   └── ...
 ├── \Driver\                       — NEM driver objects
 │   ├── Ahci                       — AHCI NEM driver
@@ -211,7 +213,7 @@ enumerating `\Resource\<app>` is not implemented.
 1. Validate ObType — only user-creatable types: Process(1), Driver(2), Pipe(4),
    Directory(11), Event(13), Semaphore(14), Timer(15), Thread(16), Section(17),
    Service(20).
-   PowerManager(21) and KeyboardDevice(22) are kernel-created only.
+   PowerManager(21), KeyboardDevice(22) and Display(24) are kernel-created only.
 2. Call `ob_create_object()` in the global table with given name + type
 3. Insert into namespace at the given path
 4. Allocate handle entries for any returned fds (pipe creates bidirectional pair)
@@ -283,6 +285,7 @@ Supports the following info classes:
 | 49 | RandomCaps | `SysRandomCaps` (4 bytes: `hw_rdrand`, `hw_rdseed`, `pool_ready`, pad) — `\Device\Random`. Consumers that need a CSPRNG (TLS) fail closed unless a hardware source is reported (#712/M8). |
 | 50 | FileSecurity | `ObFileSecurity` (88 bytes: security_id, owner/group length, flags, owner/group SID bytes) for files/directories. Additive ABI extension; `security_id=0` reports the default descriptor (SYSTEM/Administrators). |
 | 63 | BootSplash | 1 byte on `\Global\Info\VtInfo` (Key `native_id = 11`): `1` while the bootloader splash is active, `0` when dismissed or never shown. Requires a handle opened with READ access and revalidates the current DACL/token like DismissBootSplash (#1146). |
+| 65 | DisplayInfo | `DisplayInfo` (32 bytes: `fb_width`, `fb_height`, `fb_stride`, `fb_format`, `surface_width`, `surface_height`, `flags`, pad) — `\Device\Display`; requires READ access (#465). |
 
 ### SMP observability (CpuStats = 24, ThreadStats = 25)
 
@@ -523,6 +526,9 @@ Supported set classes:
 | 71 | DismissBootSplash | Dismiss the boot splash and reveal the interactive console (empty payload; target `\Global\Info\VtInfo`; requires `ACCESS_WRITE` on the handle plus a current DACL grant — SYSTEM/Administrators full, interactive sessions write, Users read-only). Idempotent and safe under concurrent calls. — NeoShell/NeoLogon/NeoUI |
 | 72 | ProcessActivate | Publish a freshly created suspended process's initial thread Ready (`Suspended -> Ready`) so pipeline stages can start concurrently after setup. Empty payload; target a Process object; idempotent (already active/finished is a no-op success). — NeoShell |
 | 73 | TimeZone | Set the validated timezone configuration (`SysTimeZoneConfig`, 84 bytes) and persist it to the Registry; admin only — `\Global\Info\DateTime` |
+| 74 | DisplayMapBuffer | Map a writable XRGB8888 surface into the caller's mmap region (`DisplayMap` 16 bytes; returns surface base VA) — `\Device\Display`; requires WRITE access and claims the caller's VT (#465) |
+| 75 | DisplayPresent | Present the caller's surface to the GOP framebuffer (`DisplayPresent` 24 bytes; optional damage rect via flags bit0); no-op when the surface VT is inactive — `\Device\Display` (#465) |
+| 76 | DisplayFreeBuffer | Release the caller's display surface, unmap its pages and return the VT to text mode (empty payload; idempotent) — `\Device\Display` (#465) |
 
 Process objects carry an explicit lifecycle state (`Initializing`, `Suspended`, `Runnable`, `Running`, `Terminating`, `Quiescent`, `Reclaimed`). `Initializing` processes are private to the kernel scheduler: they are not inserted into `\Process\<pid>`, cannot be opened through the namespace, and both `ProcessActivate` and `ObWait` refuse activation until finalization installs the child security token, argv, inherited standard streams and a per-process SecurityDescriptor. `ProcessActivate` requires a handle opened with `ACCESS_WRITE` and revalidates the current DACL against the caller token; `ObWait` requires `ACCESS_READ` (and `ACCESS_WRITE` for automatic activation of a suspended process). `ProcessTerminate`, `SetForegroundProcess` and priority changes enforce the same handle-right + DACL contract. The per-process DACL grants SYSTEM/Administrators full control, the creator and child tokens full control, and ordinary Users read/query access. Failed finalization/creation rolls back the private objects, namespace entry, user slot and heap slot.
 
@@ -609,6 +615,27 @@ URN is a frontend of Ob — all URI schemes (`file://`, `device://`,
 
 `UrnHandle` wraps a kernel fd returned by `ob_open_path()`. There are 19
 dedicated URN tests.
+
+## Display Object (`\Device\Display`, #465)
+
+`\Device\Display` is a kernel-created singleton (`ObType::Display = 24`) that
+exposes a user-mode software surface and presenter:
+
+- `ObOpen` with READ gives `DisplayInfo` (class 65); WRITE is required for
+  map/present/free.
+- `DisplayMapBuffer` (74) accepts `{ width, height, format, pad }` (0 = native
+  framebuffer dimensions, format `1 = XRGB8888`), claims the caller's VT in
+  graphics mode, allocates a process-owned VMA in `0x2000_0000..0x2100_0000`
+  and returns its base VA. Mapping twice with the same geometry returns the
+  existing VA.
+- `DisplayPresent` (75) scales nearest-neighbour from the surface to the
+  current GOP mode (e.g. 320×200 → 800×600) and converts XRGB8888 to the
+  framebuffer format. It is a no-op while the surface VT is inactive.
+- `DisplayFreeBuffer` (76) unmaps/frees the surface and returns the VT to text
+  mode; process exit performs the same cleanup automatically. While a VT is in
+  graphics mode the text console updates its shadow buffer but suppresses
+  framebuffer output, cursor blinking and text redraws; switching back redraws
+  from the shadow buffer.
 
 ## ObError Codes
 

@@ -20,7 +20,7 @@ pub mod snapshot;
 pub mod accounting;
 pub mod diag;
 
-pub use types::{Kthread, Eprocess, ThreadState, ProcessState, MmapRegion, KernelName, NAME_MAX, KERNEL_STACK_SIZE, IDLE_STACK_SIZE, IDLE_TIME_SLICE, PRIORITY_HIGH, PRIORITY_ABOVE_NORMAL, PRIORITY_NORMAL, PRIORITY_IDLE, PRIORITY_COUNT, TIME_SLICES, BOOT_TID, IDLE_TID, AGING_INTERVAL_TICKS, MAX_STARVATION_TICKS, MAX_KTHREADS, TEB_SIZE, STACK_CANARY, WAIT_RESULT_NONE};
+pub use types::{Kthread, Eprocess, ThreadState, ProcessState, MmapRegion, MMAP_FLAG_ANON, MMAP_FLAG_DISPLAY, KernelName, NAME_MAX, KERNEL_STACK_SIZE, IDLE_STACK_SIZE, IDLE_TIME_SLICE, PRIORITY_HIGH, PRIORITY_ABOVE_NORMAL, PRIORITY_NORMAL, PRIORITY_IDLE, PRIORITY_COUNT, TIME_SLICES, BOOT_TID, IDLE_TID, AGING_INTERVAL_TICKS, MAX_STARVATION_TICKS, MAX_KTHREADS, TEB_SIZE, STACK_CANARY, WAIT_RESULT_NONE};
 pub use stack::{AlignedKStack, check_kernel_stack_canary, check_kernel_stack_canary_sized, kernel_stack_canary_addr, spawn_net_kthread, init_ring3_frame};
 pub use schedule::{sched_forensic_enable, sched_forensic_verbose_enable, sched_forensic_verbose};
 pub use snapshot::{
@@ -1263,10 +1263,50 @@ pub fn remove_current_mmap_region(base: u64) -> Option<MmapRegion> {
     let mut lock = current_scheduler().lock();
     let _mem_guard = crate::syscall::util::USER_MEMORY_LOCK.lock();
     let result = if let Some(ep) = lock.current_eprocess_mut() {
-        ep.mmap_remove(base)
+        // Display surfaces own their VMA and are freed through DisplayFreeBuffer
+        // or process exit, never a generic munmap (#465).
+        if ep
+            .mmap_regions
+            .iter()
+            .any(|r| r.base == base && r.flags & MMAP_FLAG_DISPLAY != 0)
+        {
+            None
+        } else {
+            ep.mmap_remove(base)
+        }
     } else {
         None
     };
+    drop(_mem_guard);
+    drop(lock);
+    unsafe { crate::hal::irql::lower_irql(old_irql) };
+    result
+}
+
+/// Remove a VMA and unmap/free its owned pages under SCHEDULER +
+/// USER_MEMORY_LOCK. `allow_display` gates display-owned VMAs so normal munmap
+/// cannot reach them; display free/rollback passes true.
+pub fn free_current_mmap_region(base: u64, allow_display: bool) -> Option<MmapRegion> {
+    let old_irql = unsafe { crate::hal::irql::raise_irql(crate::hal::irql::DISPATCH_LEVEL) };
+    let mut lock = current_scheduler().lock();
+    let _mem_guard = crate::syscall::util::USER_MEMORY_LOCK.lock();
+    let result = if let Some(ep) = lock.current_eprocess_mut() {
+        let idx = ep.mmap_regions.iter().position(|r| {
+            r.base == base && (allow_display || r.flags & MMAP_FLAG_DISPLAY == 0)
+        });
+        idx.map(|i| {
+            let region = ep.mmap_regions.remove(i);
+            if ep.mmap_next == region.base.saturating_add(region.len) {
+                ep.mmap_next = region.base;
+            }
+            region
+        })
+    } else {
+        None
+    };
+    if let Some(region) = result {
+        crate::arch::x64::paging::mmap_free_range(region.base, region.base + region.len);
+    }
     drop(_mem_guard);
     drop(lock);
     unsafe { crate::hal::irql::lower_irql(old_irql) };

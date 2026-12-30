@@ -20,9 +20,9 @@
   },
   "counts": {
     "syscalls": 37,
-    "ob_types": 24,
-    "ob_info_classes": 64,
-    "ob_set_info_classes": 67
+    "ob_types": 25,
+    "ob_info_classes": 65,
+    "ob_set_info_classes": 70
   },
   "syscalls": [
     { "rax": 0, "name": "exit", "handler": "handler_exit", "permission": "user" },
@@ -87,7 +87,8 @@
     { "value": 20, "name": "Service" },
     { "value": 21, "name": "PowerManager" },
     { "value": 22, "name": "KeyboardDevice" },
-    { "value": 23, "name": "Sam" }
+    { "value": 23, "name": "Sam" },
+    { "value": 24, "name": "Display" }
   ],
   "ob_info_classes": [
     { "value": 0, "name": "Basic" },
@@ -153,7 +154,8 @@
     { "value": 60, "name": "StorageVolumes" },
     { "value": 61, "name": "StorageMounts" },
     { "value": 63, "name": "BootSplash" },
-    { "value": 64, "name": "TimeZoneInfo" }
+    { "value": 64, "name": "TimeZoneInfo" },
+    { "value": 65, "name": "DisplayInfo" }
   ],
   "ob_set_info_classes": [
     { "value": 0, "name": "ProcessPriority" },
@@ -222,6 +224,9 @@
     { "value": 70, "name": "StoragePartition" },
     { "value": 71, "name": "DismissBootSplash" },
     { "value": 72, "name": "ProcessActivate" },
-    { "value": 73, "name": "TimeZone" }
+    { "value": 73, "name": "TimeZone" },
+    { "value": 74, "name": "DisplayMapBuffer" },
+    { "value": 75, "name": "DisplayPresent" },
+    { "value": 76, "name": "DisplayFreeBuffer" }
   ]
 }

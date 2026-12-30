@@ -44,6 +44,7 @@ pub use permission::SyscallPermission;
 use self::handlers::*;
 use self::handlers_mem::*;
 use self::ob::*;
+pub(crate) use self::ob::{handler_ob_query_info, handler_ob_set_info};
 use self::cm::*;
 pub use self::tests::{register_syscall_table_tests, register_sync_tests, register_path_tests, register_cm_syscall_tests};
 pub use self::ob::register_ob_stats_tests;

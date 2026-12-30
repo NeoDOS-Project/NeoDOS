@@ -19,6 +19,7 @@ pub mod macros;
 pub mod args;
 pub mod seh;
 pub mod console;
+pub mod display;
 pub mod keyboard;
 pub mod i18n;
 pub mod i18n_keymap;

@@ -163,6 +163,9 @@ pub fn restore_state(state: &ConsoleState) {
 pub(crate) fn redraw_from_shadow_unlocked(shadow: &crate::input::vt::VtShadowBuffer) {
     // Caller holds CONSOLE_LOCK (VT switch now runs from deferred work, never
     // directly from the keyboard IRQ). Hold the renderer once, IRQ-safe.
+    if crate::input::manager::vt_is_graphics(crate::input::active_vt()) {
+        return;
+    }
     crate::graphics::with_renderer(|r| {
         let Some(r) = r else { return };
         r.clear(ANSI_COLORS[0]);
@@ -339,7 +342,7 @@ pub fn write_bytes_for_vt(vt: usize, bytes: &[u8]) -> usize {
 fn draw_char_at(state: &ConsoleState, vt: usize, active: bool, c: u8, row: usize, col: usize) {
     let fg = current_fg_rgb_for(state);
     let bg = current_bg_rgb_for(state);
-    if active {
+    if active && !crate::input::manager::vt_is_graphics(vt) {
         let x = col * font::FONT_WIDTH;
         let y = row * font::FONT_HEIGHT;
         font::draw_char(c, x, y, fg, bg);
@@ -352,7 +355,7 @@ fn scroll_for_vt(state: &ConsoleState, vt: usize, active: bool) {
     // Keep the VT shadow coherent even while graphical rendering is suppressed
     // (splash active / no framebuffer) so VT switches redraw the right content.
     crate::input::manager::scroll_shadow_for(vt);
-    if !active {
+    if !active || crate::input::manager::vt_is_graphics(vt) {
         return;
     }
     let bg_rgb = current_bg_rgb_for(state);
@@ -392,8 +395,12 @@ pub fn print_str(s: &str) {
 
 pub fn draw_cursor(visible: bool) {
     // Never paint the cursor over the boot splash, during the dismiss
-    // transition, before the mapping is published or during an emergency.
+    // transition, before the mapping is published, during an emergency, or on
+    // a VT owned by a graphics client (#465).
     if !crate::graphics::console_ready() {
+        return;
+    }
+    if crate::input::manager::vt_is_graphics(crate::input::active_vt()) {
         return;
     }
     // Cursor blinking is driven from the BSP timer IRQ (`cursor_timer_tick`).
@@ -446,6 +453,9 @@ pub fn cursor_timer_tick() {
     if !CURSOR_BLINK_ENABLED.load(Ordering::Relaxed) {
         return;
     }
+    if crate::input::manager::vt_is_graphics(crate::input::active_vt()) {
+        return;
+    }
     let cnt = CURSOR_BLINK_COUNTER.fetch_add(1, Ordering::Relaxed);
     if cnt.is_multiple_of(CURSOR_BLINK_INTERVAL) {
         let visible = !CURSOR_VISIBLE.load(Ordering::Relaxed);
@@ -468,11 +478,13 @@ pub fn clear_screen() {
         state.col = 0;
         crate::input::manager::clear_shadow_for(vt);
         let bg = current_bg_rgb_for(&state);
-        crate::graphics::with_renderer(|r| {
-            if let Some(r) = r {
-                r.clear(bg);
-            }
-        });
+        if !crate::input::manager::vt_is_graphics(vt) {
+            crate::graphics::with_renderer(|r| {
+                if let Some(r) = r {
+                    r.clear(bg);
+                }
+            });
+        }
         store_active_state_unlocked(&state);
     });
 }
@@ -528,6 +540,20 @@ pub fn emergency_print_args(args: Arguments) {
     }
     let mut w = EmergencyWriter;
     let _ = Write::write_fmt(&mut w, args);
+}
+
+/// Restore the text console after the active VT's graphics client released it
+/// (free buffer or process exit). Caller must have cleared the VT mode first.
+pub fn restore_text_after_graphics(vt: usize) {
+    if vt != crate::input::active_vt() {
+        return;
+    }
+    with_console_lock(|| {
+        let state = crate::input::manager::vt_console_state(vt)
+            .unwrap_or_else(ConsoleState::new);
+        restore_state_unlocked(&state);
+        crate::input::manager::redraw_vt_shadow(vt);
+    });
 }
 
 pub(crate) fn console_width() -> usize {

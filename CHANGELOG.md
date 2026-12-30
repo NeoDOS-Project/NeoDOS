@@ -2,6 +2,17 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## Unreleased — User-mode display API (#465)
+
+- **Ring-3 display/framebuffer:** added `\Device\Display` (`ObType::Display=24`)
+  with `DisplayInfo=65`, `DisplayMapBuffer=74`, `DisplayPresent=75` and
+  `DisplayFreeBuffer=76`; surfaces are XRGB8888 back buffers mapped into the
+  process mmap window and scaled nearest-neighbour into the GOP framebuffer.
+- Per-VT graphics ownership suppresses text console output/cursor/redraws
+  (shadow buffers stay coherent), re-presents on VT switch, and releases on
+  free or process exit; added `libneodos::display` (`Display`, `Surface`,
+  `blit_indexed8`), ABI manifest update and kernel regression tests.
+
 ## Unreleased — Security and bug hardening
 
 - **TLS:** reject all-zero X25519 shared secrets (`#1037`), fail closed on a

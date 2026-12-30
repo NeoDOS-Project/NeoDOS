@@ -313,9 +313,9 @@ Open an Ob namespace object by path. Security access check, allocates handle.
 
 Create an Ob object. Types: 1=Process, 2=Driver, 4=Pipe, 11=Directory,
 13=Event, 14=Semaphore, 15=Timer, 16=Thread, 17=Section, 18=Socket,
-21=PowerManager, 22=KeyboardDevice.
+21=PowerManager, 22=KeyboardDevice, 24=Display.
 
-- Kernel-created (NOT user-creatable): `PowerManager(21)`, `KeyboardDevice(22)`.
+- Kernel-created (NOT user-creatable): `PowerManager(21)`, `KeyboardDevice(22)`, `Display(24)`.
 - **Args**: `RBX`=path_ptr, `RCX`=type, `RDX`=fds_out, `R8`=attrs.
 - **Returns**: fd, or error code.
 - **Driver**: returns a process handle for the created `Driver` object; `Close`
@@ -345,6 +345,14 @@ Set object info by fd and set-info class (see `ObSetInfoClass`).
 - **Returns**: `0` on success, or error code.
 - **Limit**: `size` is capped at 64 KiB (`MAX_OB_IO_BUF`); larger payloads
   return `EINVAL` before any kernel allocation (#764).
+- **Display (#465)**: `\Device\Display` is kernel-created (`ObType::Display=24`).
+  `ObInfoClass::DisplayInfo = 65` returns `DisplayInfo` (32 bytes);
+  `ObSetInfoClass::DisplayMapBuffer = 74` maps a writable surface and returns
+  its VA; `DisplayPresent = 75` presents/scales it to the GOP framebuffer;
+  `DisplayFreeBuffer = 76` releases it and the VT. Requires READ for info and
+  WRITE for map/present/free. While a VT has a graphics owner the text console
+  shadows writes but does not touch the framebuffer; `DisplayPresent` is a
+  no-op on inactive VTs.
 - **Time zone**: `ObInfoClass::TimeZoneInfo = 64` returns
   `SysTimeZoneInfo` (84 bytes: fixed config, transition hours, IANA
   `TimeZoneKeyName`, effective offset, DST/valid flags) from

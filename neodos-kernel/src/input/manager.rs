@@ -1,4 +1,4 @@
-use crate::input::vt::{VtInputQueue, VtShadowBuffer, VtCellAttr, ConsoleState, VT_COUNT};
+use crate::input::vt::{VtInputQueue, VtShadowBuffer, VtCellAttr, ConsoleState, VtMode, VT_COUNT};
 use crate::input::kbd::ring::{KeyEvent, KeyEventRing};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -16,6 +16,8 @@ pub struct InputManager {
     /// Per-VT raw mode: when on, scancodes go to `key_rings` instead of cooked
     /// bytes on stdin (#466).
     raw_mode: [AtomicBool; VT_COUNT],
+    /// Per-VT graphics owner encoded as `pid + 1` (0 = Text mode, #465).
+    graphics_owner: [AtomicU32; VT_COUNT],
 }
 
 static mut INPUT_MANAGER: InputManager = InputManager::new();
@@ -50,6 +52,7 @@ impl InputManager {
                 KeyEventRing::new(),
             ],
             raw_mode: [const { AtomicBool::new(false) }; VT_COUNT],
+            graphics_owner: [const { AtomicU32::new(0) }; VT_COUNT],
         }
     }
 
@@ -97,10 +100,78 @@ impl InputManager {
         crate::console::with_console_lock(|| {
             let old_vt = self.active_vt();
             self.vt_states[old_vt] = crate::console::save_state_unlocked();
-            crate::console::restore_state_unlocked(&self.vt_states[vt_num]);
+            // Publish the new active VT before restoring state so cursor
+            // drawing observes the target VT's graphics/text mode (#465).
             self.active_vt.store(vt_num, Ordering::Release);
-            crate::console::redraw_from_shadow_unlocked(&self.vt_shadow[vt_num]);
+            crate::console::restore_state_unlocked(&self.vt_states[vt_num]);
+            if matches!(
+                self.vt_mode(vt_num),
+                VtMode::Graphics { .. }
+            ) {
+                // A graphics VT keeps its surface: re-present it instead of
+                // painting the text shadow over the game.
+                crate::display::on_vt_activated(vt_num);
+            } else {
+                crate::console::redraw_from_shadow_unlocked(&self.vt_shadow[vt_num]);
+            }
         });
+    }
+
+    /// Current mode of VT `vt` (#465).
+    pub fn vt_mode(&self, vt: usize) -> VtMode {
+        if vt >= VT_COUNT {
+            return VtMode::Text;
+        }
+        let encoded = self.graphics_owner[vt].load(Ordering::Acquire);
+        if encoded == 0 {
+            VtMode::Text
+        } else {
+            VtMode::Graphics { owner_pid: encoded - 1 }
+        }
+    }
+
+    /// Claim VT `vt` for graphics PID `pid`. Idempotent for the same owner;
+    /// fails with false when another PID owns the VT.
+    pub fn claim_graphics(&self, vt: usize, pid: u32) -> bool {
+        if vt >= VT_COUNT || pid == u32::MAX {
+            return false;
+        }
+        let desired = pid + 1;
+        match self.graphics_owner[vt].compare_exchange(
+            0, desired, Ordering::AcqRel, Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(cur) => cur == desired,
+        }
+    }
+
+    /// Release graphics ownership of VT `vt` if it belongs to `pid`.
+    pub fn release_graphics(&self, vt: usize, pid: u32) -> bool {
+        if vt >= VT_COUNT || pid == u32::MAX {
+            return false;
+        }
+        let desired = pid + 1;
+        self.graphics_owner[vt]
+            .compare_exchange(desired, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Release every VT owned by `pid`; returns a bitmask of released VTs.
+    pub fn release_graphics_for_pid(&self, pid: u32) -> u8 {
+        if pid == u32::MAX {
+            return 0;
+        }
+        let desired = pid + 1;
+        let mut mask = 0u8;
+        for vt in 0..VT_COUNT {
+            if self.graphics_owner[vt]
+                .compare_exchange(desired, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                mask |= 1 << vt;
+            }
+        }
+        mask
     }
 
     pub fn push_byte(&self, byte: u8) -> Result<(), ()> {
@@ -261,6 +332,37 @@ pub fn scroll_shadow_for(vt: usize) {
 }
 pub fn active_vt() -> usize { unsafe { INPUT_MANAGER.active_vt() } }
 pub fn switch_vt(vt: usize) { unsafe { INPUT_MANAGER.switch_vt(vt); } }
+
+/// Current mode of VT `vt` (#465).
+pub fn vt_mode(vt: usize) -> VtMode { unsafe { INPUT_MANAGER.vt_mode(vt) } }
+
+/// True when VT `vt` is owned by a graphics client (#465).
+pub fn vt_is_graphics(vt: usize) -> bool { vt_mode(vt).is_graphics() }
+
+/// Claim VT `vt` for graphics PID `pid` (#465).
+pub fn claim_vt_graphics(vt: usize, pid: u32) -> bool {
+    unsafe { INPUT_MANAGER.claim_graphics(vt, pid) }
+}
+
+/// Release graphics ownership of VT `vt` for PID `pid` (#465).
+pub fn release_vt_graphics(vt: usize, pid: u32) -> bool {
+    unsafe { INPUT_MANAGER.release_graphics(vt, pid) }
+}
+
+/// Release every graphics VT owned by `pid`; returns a bitmask (#465).
+pub fn release_vt_graphics_for_pid(pid: u32) -> u8 {
+    unsafe { INPUT_MANAGER.release_graphics_for_pid(pid) }
+}
+
+/// Redraw VT `vt`'s text shadow into the framebuffer (caller holds the console
+/// lock and the VT is no longer in graphics mode).
+pub fn redraw_vt_shadow(vt: usize) {
+    if vt >= VT_COUNT { return; }
+    unsafe {
+        let im = &*input_manager_ptr();
+        crate::console::redraw_from_shadow_unlocked(&im.vt_shadow[vt]);
+    }
+}
 pub fn push_byte(b: u8) -> Result<(), ()> { unsafe { INPUT_MANAGER.push_byte(b) } }
 pub fn pop_byte_from_vt(vt: usize) -> Option<u8> { unsafe { INPUT_MANAGER.pop_byte_from_vt(vt) } }
 

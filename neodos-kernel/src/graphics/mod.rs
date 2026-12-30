@@ -656,6 +656,11 @@ pub fn register_tests() {
 }
 
 /// Framebuffer physical range for the paging layer (avoids arch -> graphics).
+/// Current committed framebuffer geometry, if a valid renderer exists.
+pub fn framebuffer_info() -> Option<FramebufferInfo> {
+    crate::hal::without_interrupts(|| RENDERER.lock().as_ref().map(|r| r.fb))
+}
+
 pub fn framebuffer_range() -> Option<(u64, u64)> {
     crate::hal::without_interrupts(|| {
         RENDERER.lock().as_ref().map(|r| (r.fb.base_address, r.fb.size as u64))

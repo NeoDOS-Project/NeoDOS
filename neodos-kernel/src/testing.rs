@@ -414,6 +414,7 @@ pub fn register_tests() {
     crate::drivers::hw::ps2::register_tests();
     crate::drivers::hw::nvme::register_tests();
     crate::graphics::register_tests();
+    crate::display::register_display_tests();
     // B2.1 Z6: Registry hive database (Cm) tests
     crate::cm::register_cm_tests();
     crate::cm::timezone::register_timezone_tests();

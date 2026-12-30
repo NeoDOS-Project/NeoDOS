@@ -9,6 +9,21 @@ pub const VT_DIAG_RING_SIZE: usize = 64;
 
 pub use crate::console::ConsoleState;
 
+/// Per-VT display mode: normal text console or a Ring-3 graphics client that
+/// owns the VT framebuffer (#465).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VtMode {
+    Text,
+    Graphics { owner_pid: u32 },
+}
+
+impl VtMode {
+    #[inline]
+    pub const fn is_graphics(self) -> bool {
+        matches!(self, VtMode::Graphics { .. })
+    }
+}
+
 // ── Fase 1: Ring buffer diagnóstico sin serial por push ──
 #[derive(Clone, Copy)]
 pub struct VtDiagEntry {
