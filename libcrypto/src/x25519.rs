@@ -163,13 +163,13 @@ fn fe_from_bytes(bytes: &[u8; 32]) -> Fe {
 
 fn fe_to_bytes(fe: &Fe) -> [u8; 32] {
     let mut h = fe_reduce(*fe);
-    // Final subtraction of p if needed (constant time enough for our use).
-    let mut q = (h[4] + 19) >> 51;
-    q = (h[0] + q) >> 51;
+    // Subtract p if h >= p: h + 19 carries past 2^255 exactly when h >= p.
+    // Propagate that carry from the least significant limb.
+    let mut q = (h[0] + 19) >> 51;
     q = (h[1] + q) >> 51;
     q = (h[2] + q) >> 51;
     q = (h[3] + q) >> 51;
-    let q = (h[4] + q) >> 51;
+    q = (h[4] + q) >> 51;
     h[0] += 19 * q;
     let mut c = h[0] >> 51;
     h[0] &= MASK51;
@@ -295,6 +295,29 @@ mod tests {
         let shared_b = x25519(&b, &a_pub);
         assert_eq!(hex(&shared_a), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
         assert_eq!(shared_a, shared_b);
+    }
+
+    #[test]
+    fn x25519_low_order_points_produce_all_zero() {
+        // RFC 7748 §6.1 low-order points must yield the all-zero shared
+        // secret for any clamped scalar.
+        for point in [
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        ] {
+            for scalar in [[7u8; 32], [0x11u8; 32], [0xffu8; 32]] {
+                assert_eq!(
+                    x25519(&scalar, &unhex32(point)),
+                    [0u8; 32],
+                    "point {point}"
+                );
+            }
+        }
     }
 
     #[test]
