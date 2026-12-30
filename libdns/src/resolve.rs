@@ -4,10 +4,11 @@ use crate::*;
 
 // ── Query execution ──
 
-/// Global next DNS query ID.
+/// Fallback query ID sequence for transports that do not supply their own
+/// random source (the production UDP transport uses the kernel CSPRNG).
 static NEXT_DNS_ID: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(1);
 
-fn next_id() -> u16 {
+pub(crate) fn fallback_id() -> u16 {
     let id = NEXT_DNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if id == 0 {
         NEXT_DNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
@@ -26,7 +27,7 @@ pub fn query_server<T: DnsTransport>(
     let query = build_query(hostname, id);
     let mut buf = [0u8; 512];
     let len = transport.exchange(server, &query, &mut buf)?;
-    parse_response(&buf[..len], id)
+    parse_response_for(&buf[..len], id, hostname)
 }
 
 /// Query one server, retrying transient failures (timeout / unreachable).
@@ -38,7 +39,8 @@ pub fn query_server_with_retries<T: DnsTransport>(
 ) -> Result<DnsAnswer, DnsError> {
     let mut last = DnsError::Timeout;
     for _ in 0..=retries {
-        match query_server(transport, hostname, server, next_id()) {
+        let id = transport.next_query_id();
+        match query_server(transport, hostname, server, id) {
             Ok(answer) => return Ok(answer),
             Err(err @ (DnsError::Timeout | DnsError::ServerUnreachable)) => last = err,
             Err(err) => return Err(err),

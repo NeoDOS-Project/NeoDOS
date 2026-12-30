@@ -30,6 +30,7 @@ pub fn decode_name(data: &[u8], offset: usize) -> Result<(String, usize), DnsErr
     let mut pos = offset;
     let mut jumped = false;
     let mut end = offset;
+    let mut jumps = 0usize;
 
     loop {
         if pos >= data.len() {
@@ -50,12 +51,22 @@ pub fn decode_name(data: &[u8], offset: usize) -> Result<(String, usize), DnsErr
                 return Err(DnsError::MalformedResponse);
             }
             let ptr = ((len & 0x3F) << 8) | data[pos + 1] as usize;
+            // Compression pointers must reference an earlier position in the
+            // message. Requiring a strictly backward target makes cycles
+            // (including self-pointers) impossible and bounds the walk.
+            if ptr >= pos || ptr >= data.len() || jumps >= 128 {
+                return Err(DnsError::MalformedResponse);
+            }
+            jumps += 1;
             if !jumped {
                 end = pos + 2;
                 jumped = true;
             }
             pos = ptr;
             continue;
+        }
+        if len & 0xC0 != 0 {
+            return Err(DnsError::MalformedResponse);
         }
 
         if offset_plus(pos, len + 1) > data.len() {
@@ -101,9 +112,35 @@ pub fn build_query(name: &str, id: u16) -> Vec<u8> {
     pkt
 }
 
+/// Normalize a DNS name for case-insensitive Question comparison.
+fn names_equal(a: &str, b: &str) -> bool {
+    let a = a.strip_suffix('.').unwrap_or(a);
+    let b = b.strip_suffix('.').unwrap_or(b);
+    a.eq_ignore_ascii_case(b)
+}
+
 /// Parse a DNS response and extract the A records for the queried name,
 /// following a CNAME chain when necessary. Returns all matching A records.
 pub fn parse_response(data: &[u8], expected_id: u16) -> Result<DnsAnswer, DnsError> {
+    parse_response_inner(data, expected_id, None)
+}
+
+/// Parse a DNS response for a specific query, validating that the Question
+/// section matches `expected_name` (A/IN). This prevents an on-path attacker
+/// from poisoning the resolver cache with an answer for a different name.
+pub fn parse_response_for(
+    data: &[u8],
+    expected_id: u16,
+    expected_name: &str,
+) -> Result<DnsAnswer, DnsError> {
+    parse_response_inner(data, expected_id, Some(expected_name))
+}
+
+fn parse_response_inner(
+    data: &[u8],
+    expected_id: u16,
+    expected_name: Option<&str>,
+) -> Result<DnsAnswer, DnsError> {
     if data.len() < 12 {
         return Err(DnsError::MalformedResponse);
     }
@@ -135,16 +172,29 @@ pub fn parse_response(data: &[u8], expected_id: u16) -> Result<DnsAnswer, DnsErr
     let mut offset = 12usize;
 
     // Question section: remember the first QNAME so we can follow CNAMEs.
+    if qdcount == 0 {
+        return Err(DnsError::MalformedResponse);
+    }
     let mut qname = String::new();
     for q in 0..qdcount {
         let (name, next) = decode_name(data, offset)?;
-        if q == 0 {
-            qname = name;
-        }
-        offset = offset_plus(next, 4); // QTYPE + QCLASS
-        if offset > data.len() {
+        if offset_plus(next, 4) > data.len() {
             return Err(DnsError::MalformedResponse);
         }
+        let qtype = u16::from_be_bytes([data[next], data[next + 1]]);
+        let qclass = u16::from_be_bytes([data[next + 2], data[next + 3]]);
+        if q == 0 {
+            if qtype != DNS_TYPE_A || qclass != DNS_CLASS_IN {
+                return Err(DnsError::MalformedResponse);
+            }
+            if let Some(expected) = expected_name {
+                if !names_equal(&name, expected) {
+                    return Err(DnsError::MalformedResponse);
+                }
+            }
+            qname = name;
+        }
+        offset = next + 4;
     }
 
     // Answer section: collect A records (owner -> address) and CNAMEs.

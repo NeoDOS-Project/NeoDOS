@@ -70,4 +70,10 @@ pub trait DnsTransport {
         query: &[u8],
         resp: &mut [u8],
     ) -> Result<usize, DnsError>;
+
+    /// Next 16-bit DNS transaction ID. Production transports should draw
+    /// this from a CSPRNG; the default keeps deterministic tests simple.
+    fn next_query_id(&mut self) -> u16 {
+        crate::resolve::fallback_id()
+    }
 }
