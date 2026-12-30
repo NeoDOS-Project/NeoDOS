@@ -1,7 +1,7 @@
 # NeoDOS — Un Sistema Operativo Moderno en Rust para x86-64
 
-[![Version](https://img.shields.io/badge/version-v0.58.0-blue.svg)](CHANGELOG.md)
-[![Tests](https://img.shields.io/badge/tests-1605-green.svg)](neodos-kernel/src/testing.rs)
+[![Version](https://img.shields.io/badge/version-v0.59.0-blue.svg)](CHANGELOG.md)
+[![Tests](https://img.shields.io/badge/tests-1709-green.svg)](neodos-kernel/src/testing.rs)
 [![Rust](https://img.shields.io/badge/rust-nightly-orange.svg)](neodos-kernel/rust-toolchain.toml)
 [![Organization](https://img.shields.io/badge/org-NeoDOS--Project-blueviolet.svg)](https://github.com/NeoDOS-Project)
 
@@ -33,7 +33,7 @@ El kernel se organiza en 5 capas verticales:
 
 | Aspecto | Estado |
 | --------- | -------- |
-| **Kernel** | v0.58.0 — SSDT RAX 0-99, 31 fases de boot |
+| **Kernel** | v0.59.0 — SSDT RAX 0-99, 31 fases de boot |
 | **Drivers NEM** | Drivers standalone NEM v3 (PS/2, serial, RTC, ACPI, PCI, ATA, AHCI, virtio-blk) + referencia |
 | **User-mode** | NeoShell Ring 3, utilidades .NXE y bibliotecas compartidas .NXL |
 | **Object Manager** | Ob unificado: handles, KOBJ, URN, seguridad (RAX 60-66) |

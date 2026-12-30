@@ -169,10 +169,10 @@ pub(crate) fn redraw_from_shadow_unlocked(shadow: &crate::input::vt::VtShadowBuf
     crate::graphics::with_renderer(|r| {
         let Some(r) = r else { return };
         r.clear(ANSI_COLORS[0]);
-        let max_row = (r.fb.height / font::FONT_HEIGHT)
+        let max_row = (r.fb.height / font::cell_height())
             .clamp(1, VGA_HEIGHT)
             .min(crate::input::vt::VT_CONSOLE_ROWS);
-        let max_col = (r.fb.width / font::FONT_WIDTH)
+        let max_col = (r.fb.width / font::cell_width())
             .clamp(1, VGA_WIDTH)
             .min(crate::input::vt::VT_CONSOLE_COLS);
         for row in 0..max_row {
@@ -181,7 +181,7 @@ pub(crate) fn redraw_from_shadow_unlocked(shadow: &crate::input::vt::VtShadowBuf
                 if ch != 0 {
                     let attr = shadow.attrs[row][col];
                     font::draw_char_on(
-                        r, ch, col * font::FONT_WIDTH, row * font::FONT_HEIGHT,
+                        r, ch, col * font::cell_width(), row * font::cell_height(),
                         attr.fg, attr.bg);
                 }
             }
@@ -191,7 +191,7 @@ pub(crate) fn redraw_from_shadow_unlocked(shadow: &crate::input::vt::VtShadowBuf
 
 pub(crate) fn console_max_row() -> usize {
     crate::graphics::with_renderer(|r| match r {
-        Some(r) => (r.fb.height / font::FONT_HEIGHT).clamp(1, VGA_HEIGHT),
+        Some(r) => (r.fb.height / font::cell_height()).clamp(1, VGA_HEIGHT),
         None => VGA_HEIGHT,
     })
 }
@@ -343,8 +343,8 @@ fn draw_char_at(state: &ConsoleState, vt: usize, active: bool, c: u8, row: usize
     let fg = current_fg_rgb_for(state);
     let bg = current_bg_rgb_for(state);
     if active && !crate::input::manager::vt_is_graphics(vt) {
-        let x = col * font::FONT_WIDTH;
-        let y = row * font::FONT_HEIGHT;
+        let x = col * font::cell_width();
+        let y = row * font::cell_height();
         font::draw_char(c, x, y, fg, bg);
     }
     let attr = crate::input::vt::VtCellAttr { fg, bg, bold: state.bold };
@@ -363,7 +363,7 @@ fn scroll_for_vt(state: &ConsoleState, vt: usize, active: bool) {
         let Some(r) = r else { return };
         let fb = r.fb.base_address as *mut u32;
         let stride = r.fb.stride;
-        let row_h = font::FONT_HEIGHT;
+        let row_h = font::cell_height();
         let fb_height_pixels = r.fb.height;
         let visible_rows = fb_height_pixels / row_h;
         if visible_rows < 2 { return; }
@@ -421,12 +421,12 @@ pub fn draw_cursor(visible: bool) {
     let Some(r) = guard.as_ref() else { return };
     // Read the framebuffer geometry from the held guard instead of calling
     // `console_max_row`/`console_width`, which would take the lock again.
-    let max_row = (r.fb.height / font::FONT_HEIGHT).clamp(1, VGA_HEIGHT);
-    let max_col = (r.fb.width / font::FONT_WIDTH).clamp(1, VGA_WIDTH);
+    let max_row = (r.fb.height / font::cell_height()).clamp(1, VGA_HEIGHT);
+    let max_col = (r.fb.width / font::cell_width()).clamp(1, VGA_WIDTH);
     let row = ROW.load(Ordering::SeqCst).min(max_row - 1);
     let col = COL.load(Ordering::SeqCst).min(max_col - 1);
-    let x = col * font::FONT_WIDTH;
-    let y = row * font::FONT_HEIGHT;
+    let x = col * font::cell_width();
+    let y = row * font::cell_height();
     if visible {
         font::draw_char_on(r, b'_', x, y, current_fg_rgb(), current_bg_rgb());
     } else {
@@ -558,7 +558,7 @@ pub fn restore_text_after_graphics(vt: usize) {
 
 pub(crate) fn console_width() -> usize {
     crate::graphics::with_renderer(|r| match r {
-        Some(r) => (r.fb.width / font::FONT_WIDTH).clamp(1, VGA_WIDTH),
+        Some(r) => (r.fb.width / font::cell_width()).clamp(1, VGA_WIDTH),
         None => VGA_WIDTH,
     })
 }

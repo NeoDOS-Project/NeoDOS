@@ -23,6 +23,7 @@ pub mod display;
 pub mod debuglog;
 pub mod keyboard;
 pub mod mouse;
+pub mod font;
 pub mod i18n;
 pub mod i18n_keymap;
 pub mod res;

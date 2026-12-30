@@ -359,6 +359,15 @@ Set object info by fd and set-info class (see `ObSetInfoClass`).
   ring and returns bytes written (0 when empty). Requires READ access. PS/2
   bytes are decoded directly in the IRQ12 path; `libneodos::mouse` wraps the
   open/poll/drop lifecycle.
+- **Fonts**: `\Font\<name>` objects are kernel-created (`ObType::Font=26`,
+  PSF1/PSF2 fonts). `ObInfoClass::FontMetrics = 67` returns `FontMetricsInfo`
+  (24 bytes); `FontGlyph = 68` takes a 16-byte `FontGlyphQuery` and returns a
+  16-byte `FontGlyphResult` followed by the glyph bitmap. Both require READ.
+  `ObSetInfoClass::FontLoad = 77` loads a PSF file from VFS (admin only;
+  `path[256]` + `name[64]` + `flags: u32`) and `FontSetDefault = 78` selects
+  the default font by name (admin only). System fonts are configured by
+  `FontManager\FontPath` and `FontManager\DefaultFont` in the SYSTEM hive;
+  `libneodos::font` wraps the open/query/load/default lifecycle.
 - **Time zone**: `ObInfoClass::TimeZoneInfo = 64` returns
   `SysTimeZoneInfo` (84 bytes: fixed config, transition hours, IANA
   `TimeZoneKeyName`, effective offset, DST/valid flags) from

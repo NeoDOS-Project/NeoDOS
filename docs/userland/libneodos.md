@@ -284,6 +284,28 @@ for ev in &events[..n] {
 `poll` returns 0. Button bits are `MOUSE_BUTTON_LEFT` (1), `RIGHT` (2) and
 `MIDDLE` (4).
 
+### Font (`src/font.rs`)
+
+User-mode API over `\Font\<name>` objects (PSF1/PSF2 bitmap fonts):
+
+```rust
+let font = libneodos::font::Font::open("Vga8x16")?;
+let metrics = font.metrics()?;           // width, height, ascent, descent, num_glyphs
+let mut buf = [0u8; 16 + 16 * 64];       // FontGlyphResult + bitmap
+let glyph = font.glyph(b'A' as u32, &mut buf)?;
+// buf[16..16 + glyph.data_size] is the bitmap, row_stride bytes per row
+
+libneodos::font::load_font(r"C:\NeoDOS\System\Fonts\vga8x8.psf", "Vga8x8", false)?;
+libneodos::font::set_default("Vga8x8")?; // admin only; switches console default
+```
+
+`Font::open` resolves `\Font\<name>` with READ access; metrics and glyph
+queries map to `ObInfoClass::FontMetrics` (67) and `FontGlyph` (68).
+`load_font` / `set_default` map to the admin-only `FontLoad` (77) and
+`FontSetDefault` (78) classes. The default face for GUI rendering is read
+from `\Registry\Machine\System\CurrentControlSet\Services\FontManager\DefaultFont`
+by `ui-kit`.
+
 ### DebugLog (`src/debuglog.rs`)
 
 Serial-only diagnostic log over `\Device\DebugLog`:

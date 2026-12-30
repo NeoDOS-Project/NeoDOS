@@ -117,6 +117,10 @@ pub enum ObInfoClass {
     DisplayInfo = 65,
     /// Non-blocking relative mouse event poll: array of 16-byte `MouseEvent`.
     MousePoll = 66,
+    /// Font metrics on `\Font\<name>`: 24-byte `FontMetricsInfo`.
+    FontMetrics = 67,
+    /// Glyph bitmap lookup on `\Font\<name>`.
+    FontGlyph = 68,
 }
 
 pub mod ob_type {
@@ -131,6 +135,7 @@ pub mod ob_type {
     pub const SERVICE: u32 = 20;
     pub const DISPLAY: u32 = 24;
     pub const MOUSE: u32 = 25;
+    pub const FONT: u32 = 26;
 }
 
 /// Well-known kernel event types (mirror of `eventbus`).
@@ -266,6 +271,10 @@ pub enum ObSetInfoClass {
     DisplayPresent = 75,
     /// Release the caller's display surface and release its VT (#465).
     DisplayFreeBuffer = 76,
+    /// Load a PSF font from VFS into `\Font\<name>` (admin only).
+    FontLoad = 77,
+    /// Select the default font object by name (admin only).
+    FontSetDefault = 78,
 }
 
 /// Backward-compatible constants for `ObSetInfoClass`.
