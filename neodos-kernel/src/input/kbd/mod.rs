@@ -470,6 +470,8 @@ fn test_kbd_image(
 pub fn register_tests() {
     use crate::{test_case, test_eq, test_true};
 
+    hotkey::register_tests();
+
     // Layout switching: lookup is case-insensitive, switching updates the
     // active index and canonicalises the persisted config name.
     test_case!("kbd_switch_layout_by_name", {

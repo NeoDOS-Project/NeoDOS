@@ -501,6 +501,57 @@ pub fn register_sync_tests() {
         test_true!(crate::object::ob_lookup(ob).is_none());
     });
 
+    // #992 + #1026: sys_write(stdout) targets the process VT shadow even when
+    // inactive, streams split UTF-8 across calls, replaces invalid bytes and
+    // returns the exact accepted byte count.
+    test_case!("handler_write_stdout_uses_process_vt_and_streams_utf8", {
+        use crate::arch::x64::paging::USER_BASE;
+        use crate::input::manager;
+        use crate::input::vt::ConsoleState;
+        let active = crate::input::active_vt();
+        let target = if active == 0 { 1 } else { 0 };
+        let saved_target_state = manager::vt_console_state(target).unwrap();
+        crate::console::with_console_lock(|| {
+            manager::clear_shadow_for(target);
+            manager::set_vt_console_state(target, ConsoleState::new());
+        });
+        let saved = crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            let ep = lock.find_eprocess_mut(0).expect("boot eprocess");
+            let saved = (ep.handle_table.clone(), ep.vt_num);
+            ep.vt_num = target as u8;
+            ep.handle_table.set(1, crate::handle::HandleEntry::stdout());
+            saved
+        });
+        let res: Result<(), &'static str> = with_test_user_root(|_root| {
+            crate::syscall::copy_to_user(USER_BASE, &[0xE2, 0x82]).unwrap();
+            let r1 = syscall_dispatch(20, 1, USER_BASE, 2, 0, 0);
+            test_eq!(r1, 2);
+            // First half of '€' is pending: nothing emitted yet.
+            test_eq!(manager::shadow_cell(target, 0, 0).unwrap().0, 0);
+            crate::syscall::copy_to_user(USER_BASE, &[0xAC, 0xFF]).unwrap();
+            let r2 = syscall_dispatch(20, 1, USER_BASE, 2, 0, 0);
+            test_eq!(r2, 2);
+            test_eq!(manager::shadow_cell(target, 0, 0).unwrap().0, 0x80);
+            test_eq!(manager::shadow_cell(target, 0, 1).unwrap().0, b'?');
+            Ok(())
+        });
+        crate::hal::without_interrupts(|| {
+            let s = crate::scheduler::current_scheduler();
+            let mut lock = s.lock();
+            if let Some(ep) = lock.find_eprocess_mut(0) {
+                ep.handle_table = saved.0.clone();
+                ep.vt_num = saved.1;
+            }
+        });
+        crate::console::with_console_lock(|| {
+            manager::clear_shadow_for(target);
+            manager::set_vt_console_state(target, saved_target_state);
+        });
+        res?;
+    });
+
 }
 
 // ── DOS path canonicalization tests (cd/chdir resolution) ──────────────

@@ -18,6 +18,7 @@ pub mod table;
 pub mod usermode;
 pub mod permission;
 mod handlers;
+mod handlers_mem;
 mod ob;
 pub(crate) use ob::create::session::SESSION_OPS as TEST_SESSION_OPS;
 pub(crate) use ob::set::fs::revalidate_path;
@@ -40,6 +41,7 @@ pub use permission::SyscallPermission;
 
 // Import handler functions from sub-modules for SSDT registration
 use self::handlers::*;
+use self::handlers_mem::*;
 use self::ob::*;
 use self::cm::*;
 pub use self::tests::{register_syscall_table_tests, register_sync_tests, register_path_tests, register_cm_syscall_tests};
@@ -48,7 +50,7 @@ pub use self::ob::register_ob_set_tests;
 pub use self::ob::query::register_ob_query_tests;
 pub use self::ob::register_ob_boundary_tests;
 pub use self::ob::register_ob_wait_tests;
-pub use self::handlers::register_mmap_tests;
+pub use self::handlers_mem::register_mmap_tests;
 
 
 // ── Syscall Number Constants (frozen ABI) ──

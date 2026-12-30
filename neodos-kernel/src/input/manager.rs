@@ -1,4 +1,4 @@
-use crate::input::vt::{VtInputQueue, VtShadowBuffer, ConsoleState, VT_COUNT};
+use crate::input::vt::{VtInputQueue, VtShadowBuffer, VtCellAttr, ConsoleState, VT_COUNT};
 use crate::input::kbd::ring::{KeyEvent, KeyEventRing};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -144,51 +144,120 @@ pub fn init() {
     unsafe { INPUT_MANAGER.vt_states[0] = crate::console::save_state(); }
 }
 
+#[inline]
+fn input_manager_ptr() -> *mut InputManager {
+    core::ptr::addr_of_mut!(INPUT_MANAGER)
+}
+
 /// Reset every VT's shadow buffer and saved console state. Used once when the
 /// boot splash hands off to the interactive console: boot output was emitted
 /// to serial only and must not leak into any VT.
 pub fn reset_vt_state() {
     crate::hal::without_interrupts(|| unsafe {
+        let im = &mut *input_manager_ptr();
         for vt in 0..VT_COUNT {
-            INPUT_MANAGER.vt_states[vt] = ConsoleState::new();
-            for row in INPUT_MANAGER.vt_shadow[vt].chars.iter_mut() {
-                for ch in row.iter_mut() {
-                    *ch = 0;
-                }
-            }
+            im.vt_states[vt] = ConsoleState::new();
+            im.vt_shadow[vt].clear();
         }
     });
+}
+
+/// Snapshot a VT's saved console state (cursor, colors, parser, UTF-8).
+/// Caller must hold the console lock.
+pub fn vt_console_state(vt: usize) -> Option<ConsoleState> {
+    if vt >= VT_COUNT {
+        return None;
+    }
+    unsafe { Some((*input_manager_ptr()).vt_states[vt]) }
+}
+
+/// Replace a VT's saved console state. Caller must hold the console lock.
+pub fn set_vt_console_state(vt: usize, state: ConsoleState) {
+    if vt >= VT_COUNT {
+        return;
+    }
+    unsafe { (*input_manager_ptr()).vt_states[vt] = state; }
+}
+
+/// Mutate an inactive VT's console state in place. Caller must hold the console
+/// lock (this never runs concurrently with VT switch or active console writes).
+pub fn modify_vt_console_state<R>(vt: usize, f: impl FnOnce(&mut ConsoleState) -> R) -> Option<R> {
+    if vt >= VT_COUNT {
+        return None;
+    }
+    unsafe {
+        let im = &mut *input_manager_ptr();
+        Some(f(&mut im.vt_states[vt]))
+    }
+}
+
+/// Store one shadow cell (character + attribute) for VT `vt`.
+/// Caller must hold the console lock.
+pub fn shadow_put_cell(vt: usize, row: usize, col: usize, ch: u8, attr: VtCellAttr) {
+    if vt >= VT_COUNT
+        || row >= crate::input::vt::VT_CONSOLE_ROWS
+        || col >= crate::input::vt::VT_CONSOLE_COLS
+    {
+        return;
+    }
+    unsafe {
+        let shadow = &mut (*input_manager_ptr()).vt_shadow[vt];
+        shadow.chars[row][col] = ch;
+        shadow.attrs[row][col] = attr;
+    }
+}
+
+/// Read one shadow cell for VT `vt`.
+/// Caller must hold the console lock (or accept a snapshot while no writer runs).
+pub fn shadow_cell(vt: usize, row: usize, col: usize) -> Option<(u8, VtCellAttr)> {
+    if vt >= VT_COUNT
+        || row >= crate::input::vt::VT_CONSOLE_ROWS
+        || col >= crate::input::vt::VT_CONSOLE_COLS
+    {
+        return None;
+    }
+    unsafe {
+        let shadow = &(*input_manager_ptr()).vt_shadow[vt];
+        Some((shadow.chars[row][col], shadow.attrs[row][col]))
+    }
 }
 
 /// Clear the active VT's shadow buffer (console clear / ED 2).
 /// Caller must hold the console lock.
 pub fn clear_active_shadow() {
+    clear_shadow_for(active_vt());
+}
+
+/// Clear a specific VT's shadow buffer. Caller must hold the console lock.
+pub fn clear_shadow_for(vt: usize) {
+    if vt >= VT_COUNT {
+        return;
+    }
+    unsafe { (*input_manager_ptr()).vt_shadow[vt].clear(); }
+}
+
+/// Erase part of a row in a specific VT's shadow. Caller holds console lock.
+pub fn clear_shadow_line_for(vt: usize, row: usize, start_col: usize, end_col: usize) {
+    if vt >= VT_COUNT {
+        return;
+    }
     unsafe {
-        let vt = INPUT_MANAGER.active_vt();
-        if vt < VT_COUNT {
-            for row in INPUT_MANAGER.vt_shadow[vt].chars.iter_mut() {
-                for ch in row.iter_mut() {
-                    *ch = 0;
-                }
-            }
-        }
+        (*input_manager_ptr()).vt_shadow[vt].clear_line_from(row, start_col, end_col);
     }
 }
 
 /// Scroll the active VT's shadow buffer up one row and blank the last row.
 /// Caller must hold the console lock.
 pub fn scroll_active_shadow() {
-    unsafe {
-        let vt = INPUT_MANAGER.active_vt();
-        if vt >= VT_COUNT {
-            return;
-        }
-        let chars = &mut INPUT_MANAGER.vt_shadow[vt].chars;
-        for row in 1..crate::input::vt::VT_CONSOLE_ROWS {
-            chars[row - 1] = chars[row];
-        }
-        chars[crate::input::vt::VT_CONSOLE_ROWS - 1].fill(0);
+    scroll_shadow_for(active_vt());
+}
+
+/// Scroll a specific VT's shadow buffer (chars + attrs). Caller holds console lock.
+pub fn scroll_shadow_for(vt: usize) {
+    if vt >= VT_COUNT {
+        return;
     }
+    unsafe { (*input_manager_ptr()).vt_shadow[vt].scroll_up(); }
 }
 pub fn active_vt() -> usize { unsafe { INPUT_MANAGER.active_vt() } }
 pub fn switch_vt(vt: usize) { unsafe { INPUT_MANAGER.switch_vt(vt); } }
