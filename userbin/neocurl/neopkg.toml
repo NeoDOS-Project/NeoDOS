@@ -1,9 +1,0 @@
-name = "org.neodos/neocurl"
-version = "0.1.8"
-description = "HTTP/HTTPS client for NeoDOS"
-author = "NeoDOS Team"
-license = "MIT"
-kind = "app"
-release = 1
-min_os = "0.56.0"
-deps = ["org.neodos/nxl-fs:^8.0.0", "org.neodos/nxl-net:^1.0.0"]

@@ -1,0 +1,4 @@
+[submodule "userbin"]
+	path = userbin
+	url = https://github.com/NeoDOS-Project/NeoUserland.git
+	branch = main

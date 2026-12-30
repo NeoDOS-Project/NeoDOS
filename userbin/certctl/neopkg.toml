@@ -1,9 +1,0 @@
-name = "org.neodos/certctl"
-version = "0.1.4"
-description = "Trust store administration (import/list/remove CAs)"
-author = "NeoDOS Team"
-license = "MIT"
-kind = "app"
-release = 1
-min_os = "0.56.0"
-deps = ["org.neodos/nxl-fs:^8.0.0"]

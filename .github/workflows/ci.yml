@@ -70,6 +70,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: recursive
 
       # NeoDev is an external tool (NeoDOS-Project/NeoDev) with no published
       # release, so it is built from a pinned revision and cached by that rev.

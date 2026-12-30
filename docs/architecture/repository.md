@@ -8,6 +8,9 @@
 > que aparecen abajo son históricas: `scripts/mcp_server/` vive ahora en
 > `neodos-dev-server` (`neodos-mcp`), `scripts/check_deps.py` es `neodev check-deps`,
 > `scripts/gen_nlt*.py` es `tools/nltc` y `scripts/gen_system_hiv.py` es `tools/gen-hiv`.
+> `userbin/` se extrajo a [NeoUserland](https://github.com/NeoDOS-Project/NeoUserland)
+> y se monta como submódulo en ese mismo path, de modo que las rutas relativas y
+> NeoDev siguen funcionando sin cambios.
 
 This document contains the complete audit of the NeoDOS monorepo and a proposal for
 future multi-repository organization under the [NeoDOS-Project](https://github.com/NeoDOS-Project) organization.
@@ -26,7 +29,7 @@ neodos/
 ├── libconsole-nxl/         # NXL DLL — console/progress
 ├── libnet-nxl/             # NXL DLL — networking
 ├── libnet/                 # User-mode networking library
-├── userbin/                # 61 user binaries (PID 1, shell, utilities)
+├── userbin/                # submódulo → NeoUserland (61 user binaries)
 ├── drivers/                # 10 standalone NEM drivers
 ├── tools/                  # Rust host tools (crash dump, hives, i18n, keyboard, HTTP E2E) + nem-pack.py
 │   ├── crashdump/          # Crash dump decoder
@@ -136,13 +139,14 @@ kbdcompile (host)   ───→ data/keyboard (layout sources)
 | `libconsole-nxl` | Loaded by kernel at fixed address. |
 | `libnet-nxl` | Loaded by kernel, net ABI tied to kernel. |
 | `libnet` | Wraps libnet-nxl + libneodos. |
-| `userbin/*` | Every binary depends on libneodos. Tight release coupling. |
+| `userbin/*` | **Moved to `NeoUserland`.** Every binary depends on libneodos, so the submodule pointer stays release-coupled. |
 
 ### 3.2 Candidato a repositorio independiente
 
 | Component | Repository | Reasoning |
 |-----------|-----------|-----------|
 | `neodev` | [`NeoDev`](https://github.com/NeoDOS-Project/NeoDev) | Fully standalone host tool. Standard Rust deps (clap, anyhow, serde). Changes at own pace. Can version independently. Build/test/image creation for any repo. |
+| `userbin/*` | [`NeoUserland`](https://github.com/NeoDOS-Project/NeoUserland) | **Migrated as submodule at `userbin/`.** Own CI/issues/PRs while keeping relative `../../libneodos` paths and NeoDev discovery; bump the submodule pointer in NeoDOS. |
 | `neodos-lsp` + `scripts/mcp_server` | `NeoDOS Dev Server` (merged) | **Migrated.** LSP + MCP merged into single Rust workspace at [neodos-dev-server](https://github.com/NeoDOS-Project/neodos-dev-server). Shared toolkit (neodos-toolkit) + LSP binary + MCP binary. |
 | `nltc, kbdcompile, xkbcompile` | `NeoToolchain` or separate | Host-side compilers for OS data formats. Can evolve independently of kernel version. |
 | `nxdump, nxeinfo, nxpkg` | [`NeoTools`](https://github.com/NeoDOS-Project/NeoTools) | UX-focused analysis tools. Independent release cycle. Useful for OS analysis even without building kernel. |
@@ -166,8 +170,9 @@ kbdcompile (host)   ───→ data/keyboard (layout sources)
 
 ```text
 NeoDOS-Project/
-├── NeoDOS                    # Kernel, bootloader, libneodos, NXLs, userbin, drivers, scripts, docs
-│                              # (core OS — tightly coupled components)
+├── NeoDOS                    # Kernel, bootloader, libneodos, NXLs, drivers, scripts, docs
+│                              # (core OS — tightly coupled components; userbin/ is a submodule)
+├── NeoUserland               # .NXE user binaries, shared libs and resources (submodule userbin/)
 ├── NeoDev                    # Build/run/test toolchain (migrated → NeoDev repo)
 ├── neodos-dev-server         # LSP server + MCP server + shared toolkit (merged)
 ├── NeoTools                  # nxdump, nxeinfo, nxpkg (OS analysis tools)
@@ -181,7 +186,7 @@ NeoDOS-Project/
 
 | Attribute | Value |
 |-----------|-------|
-| Contents | Kernel, bootloader, libneodos, all NXLs, userbin/, drivers/, core scripts (build, check_deps), core docs |
+| Contents | Kernel, bootloader, libneodos, all NXLs, drivers/, core scripts (build, check_deps), core docs; `userbin/` submodule → NeoUserland |
 | Dependencies | None (self-contained) |
 | Versioning | Semantic v0.x.x (current: v0.55.0) |
 | Release strategy | Tagged releases, CHANGELOG-driven |
@@ -347,6 +352,7 @@ No immediate migration. All proposals are for **post-v1.0** unless otherwise not
 - Extract `neodev` to standalone repo ✅
 - Merge `neodos-lsp` + `NeoMCP` into single `neodos-dev-server` Rust workspace ✅
 - Rewrite MCP server from Python to Rust ✅
+- Extract `userbin/` to `NeoUserland` as a submodule ✅
 
 ### Phase 3 (v1.0+ — major separation)
 
@@ -360,8 +366,8 @@ No immediate migration. All proposals are for **post-v1.0** unless otherwise not
 - `neodos-kernel` — core OS, must stay
 - `neodos-bootloader` — tied to kernel ABI
 - `libneodos` — syscall API lockstep
-- `userbin/*` — all depend on libneodos, tight coupling
 - `lib*-nxl` — loaded by kernel at fixed addresses
+- `userbin/` stays pinned as the NeoUserland submodule to keep syscall/NXL ABI lockstep
 
 ---
 

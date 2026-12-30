@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+### Repository
+
+- **Userland extracted to NeoUserland:** `userbin/` now lives in
+  [NeoUserland](https://github.com/NeoDOS-Project/NeoUserland) and is mounted as
+  a git submodule at the same path. Clone with `--recurse-submodules` (or run
+  `git submodule update --init --recursive`); CI initializes the submodule for
+  `check-deps`, and userland-only PRs are reviewed in NeoUserland before the
+  submodule pointer is bumped here.
+
 ### Font Manager
 
 - **PSF1/PSF2 Font Manager:** replaced the hardcoded 8x16 bitmap with a

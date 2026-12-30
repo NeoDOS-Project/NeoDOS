@@ -53,15 +53,21 @@ NeoDOS is now developed under the [NeoDOS-Project](https://github.com/NeoDOS-Pro
 | Repository | Description |
 |------------|-------------|
 | [NeoDOS](https://github.com/NeoDOS-Project/NeoDOS) | Main repository (kernel, bootloader, drivers, tools, docs) |
+| [NeoUserland](https://github.com/NeoDOS-Project/NeoUserland) | User binaries (`.NXE`), shared libs and resources, mounted at `userbin/` |
 | [.github](https://github.com/NeoDOS-Project/.github) | Community health files, issue and PR templates |
 
 ---
 
 ## Quick Start
 
-NeoDev es una herramienta de desarrollo externa; instálala primero:
+NeoDev es una herramienta de desarrollo externa; instálala primero. El árbol
+`userbin/` es el submódulo [NeoUserland](https://github.com/NeoDOS-Project/NeoUserland):
 
 ```bash
+git clone --recurse-submodules https://github.com/NeoDOS-Project/NeoDOS.git
+# o en un clon existente:
+git submodule update --init --recursive
+
 cargo install --git https://github.com/NeoDOS-Project/NeoDev.git
 
 neodev build --image     # bootloader + kernel + user binaries + GPT disk image

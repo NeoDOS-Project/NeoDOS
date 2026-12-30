@@ -91,6 +91,11 @@ neodev clean                     # clean artifacts
 
 Install: `cargo install --git https://github.com/NeoDOS-Project/NeoDev.git`
 
+`userbin/` is the [`NeoUserland`](https://github.com/NeoDOS-Project/NeoUserland)
+git submodule. Initialize it with `git submodule update --init --recursive`;
+userland-only changes are reviewed in NeoUserland and land here as a submodule
+pointer bump (ABI-coupled changes in the same coordinated PR/release).
+
 ## GitHub Workflow (SSOT)
 
 **GitHub Issues es el sistema oficial de planificación, seguimiento e histórico.**

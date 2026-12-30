@@ -1,9 +1,0 @@
-name = "org.neodos/neoget"
-version = "0.2.4"
-description = "NeoDOS package manager"
-author = "NeoDOS Team"
-license = "MIT"
-kind = "app"
-release = 4
-min_os = "0.56.0"
-deps = ["org.neodos/nxl-fs:^8.0.0", "org.neodos/nxl-i18n:^1.0.0"]

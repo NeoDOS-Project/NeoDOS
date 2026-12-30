@@ -5,6 +5,7 @@
 ```markdown
 # Prerequisites: Rust nightly, QEMU, OVMF
 rustup toolchain install nightly
+git submodule update --init --recursive   # initializes userbin/ (NeoUserland)
 cargo install --git https://github.com/NeoDOS-Project/NeoDev.git
 
 # Build and run
@@ -24,6 +25,7 @@ neodev run
 - All inline assembly confined to `src/hal/raw/`
 - New syscalls must be `sys_ob_*` — every syscall operates on Ob objects and takes/returns Ob handles (no numeric threshold)
 - No Ring 0 shell commands — user binaries go in `userbin/` as `.NXE`
+- `userbin/` is the [`NeoUserland`](https://github.com/NeoDOS-Project/NeoUserland) submodule: open userland-only changes there, then bump the submodule pointer here
 
 ## Pull Request Process
 
