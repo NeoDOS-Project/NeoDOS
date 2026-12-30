@@ -2,6 +2,7 @@
 // Supports legacy I/O BAR (PCI 0.95 / 1.0 transitional) and modern MMIO BAR (VirtIO 1.0+).
 
 use core::sync::atomic::{fence, Ordering};
+use crate::drivers::virtio::vring::SplitVring;
 use crate::hal::pci::pci_config_read_word;
 use crate::hal::pci::pci_config_read_dword;
 use crate::hal::pci::pci_config_write_word;
@@ -214,14 +215,55 @@ impl VirtioTransport {
         (hi as u64) << 32 | lo as u64
     }
 
+    /// Read the queue size offered by the device for `queue_idx`.
+    ///
+    /// Legacy transports have a fixed queue size (`QueueNum`). Modern
+    /// transports expose the maximum size in `queue_size`; the driver selects
+    /// a power-of-two size no larger than this value when setting it up.
+    pub fn queue_size(&self, queue_idx: u16) -> u16 {
+        match self {
+            VirtioTransport::Legacy { .. } => {
+                self.outw(LEGACY_QUEUE_SEL, queue_idx);
+                fence(Ordering::SeqCst);
+                self.inw(LEGACY_QUEUE_NUM)
+            }
+            VirtioTransport::Modern { common, .. } => {
+                self.mmio_write32(*common, MOD_QUEUE_SEL, queue_idx as u32);
+                fence(Ordering::SeqCst);
+                self.mmio_read32(*common, MOD_QUEUE_SIZE) as u16
+            }
+        }
+    }
+
     /// Set up a virtqueue.
+    ///
+    /// `size` must be the queue size used to build the vring (from
+    /// [`VirtioTransport::queue_size`]). Legacy devices derive the avail/used
+    /// offsets from the PFN using the legacy layout, so the caller's addresses
+    /// and size must match that layout exactly. Modern devices receive the
+    /// three ring addresses explicitly.
     pub fn setup_queue(&self, queue_idx: u16, desc_phys: u64, avail_phys: u64, used_phys: u64, size: u16) -> bool {
+        if size < 2 || !size.is_power_of_two() {
+            return false;
+        }
         match self {
             VirtioTransport::Legacy { .. } => {
                 self.outw(LEGACY_QUEUE_SEL, queue_idx);
                 fence(Ordering::SeqCst);
                 let qsize = self.inw(LEGACY_QUEUE_NUM);
-                if qsize == 0 { return false; }
+                if qsize == 0 || size != qsize {
+                    return false;
+                }
+                // Legacy PFN is a 32-bit page number; the whole vring must be
+                // laid out as the device expects from that PFN.
+                if desc_phys >> 32 != 0 || desc_phys & 0xFFF != 0 {
+                    return false;
+                }
+                let expected_avail = desc_phys + SplitVring::desc_size(size) as u64;
+                let expected_used = desc_phys + SplitVring::used_offset(size) as u64;
+                if avail_phys != expected_avail || used_phys != expected_used {
+                    return false;
+                }
                 let pfn = (desc_phys >> 12) as u32;
                 self.outl(LEGACY_QUEUE_PFN, pfn);
                 fence(Ordering::SeqCst);
@@ -230,6 +272,14 @@ impl VirtioTransport {
             VirtioTransport::Modern { common, .. } => {
                 self.mmio_write32(*common, MOD_QUEUE_SEL, queue_idx as u32);
                 fence(Ordering::SeqCst);
+                let max_size = self.mmio_read32(*common, MOD_QUEUE_SIZE) as u16;
+                if size > max_size {
+                    return false;
+                }
+                // Descriptor table 16-byte aligned, avail 2-byte, used 4-byte.
+                if desc_phys & 0xF != 0 || avail_phys & 1 != 0 || used_phys & 3 != 0 {
+                    return false;
+                }
                 self.mmio_write32(*common, MOD_QUEUE_SIZE, size as u32);
                 fence(Ordering::SeqCst);
                 self.mmio_write64(*common, MOD_QUEUE_DESC, desc_phys);
