@@ -369,11 +369,12 @@ pub fn register_tests() {
     crate::test_case!("acpi_rsdp_scan_ignores_bad_extended_checksum", {
         extern crate alloc;
         use alloc::alloc::{alloc_zeroed, Layout};
-        // Two 16-byte aligned candidate slots: first has bad extended checksum.
-        let buf = unsafe { alloc_zeroed(Layout::from_size_align(64, 16).unwrap()) };
+        // Two 16-byte aligned candidate slots 48 bytes apart (a v2 RSDP is
+        // 36 bytes long, so closer candidates would overlap each other).
+        let buf = unsafe { alloc_zeroed(Layout::from_size_align(128, 16).unwrap()) };
         crate::test_true!(!buf.is_null());
         for slot in 0..2usize {
-            let base = unsafe { buf.add(slot * 16) };
+            let base = unsafe { buf.add(slot * 48) };
             unsafe {
                 core::ptr::copy_nonoverlapping(RSDP_SIGNATURE.as_ptr(), base, 8);
                 *base.add(15) = 2;
@@ -387,8 +388,8 @@ pub fn register_tests() {
         // Break only the extended checksum of the first candidate.
         unsafe { *buf.add(32) = (*buf.add(32)).wrapping_add(1); }
         let start = buf as u64;
-        let found = scan_range_for_rsdp(start, start + 32).unwrap() as *const Rsdp as u64;
-        crate::test_eq!(found, start + 16);
+        let found = scan_range_for_rsdp(start, start + 64).unwrap() as *const Rsdp as u64;
+        crate::test_eq!(found, start + 48);
     });
 
     crate::test_case!("acpi_sdt_validation_rejects_malformed_tables", {
