@@ -1,0 +1,9 @@
+name = "org.neodos/doomrs"
+version = "0.1.0"
+description = "DoomRS - Rust Doom engine for NeoDOS"
+author = "NeoDOS Team"
+license = "GPL-2.0-only"
+kind = "app"
+release = 1
+min_os = "0.59.0"
+deps = ["org.neodos/nxl-fs:^8.0.0"]

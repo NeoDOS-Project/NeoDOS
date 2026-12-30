@@ -21,7 +21,7 @@ const SLACK: usize = 24;
 static FREE: [AtomicPtr<u8>; CLASSES] = [const { AtomicPtr::new(core::ptr::null_mut()) }; CLASSES];
 /// Power-of-two large classes: 64 KiB .. 8 MiB (these dominate package I/O).
 const LARGE_MIN: usize = 64 * 1024;
-const LARGE_CLASSES: usize = 8;
+const LARGE_CLASSES: usize = 5;
 static LARGE_FREE: [AtomicPtr<u8>; LARGE_CLASSES] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; LARGE_CLASSES];
 

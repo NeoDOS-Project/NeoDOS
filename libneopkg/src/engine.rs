@@ -298,20 +298,30 @@ impl<'a> Engine<'a> {
         data: &[u8],
         opts: InstallOptions,
     ) -> Result<InstallReport, Error> {
+        self.install_local_owned(data.to_vec(), opts)
+    }
+
+    /// Like `install_local`, but takes ownership of the package bytes to avoid
+    /// duplicating multi-megabyte packages in the 12 MiB guest heap.
+    pub fn install_local_owned(
+        &mut self,
+        data: Vec<u8>,
+        opts: InstallOptions,
+    ) -> Result<InstallReport, Error> {
         self.ensure_admin()?;
-        let insp = self.inspect(data)?;
+        let insp = self.inspect(&data)?;
         let meta = insp.meta.clone();
         let old = self.store.get_package(&meta.name)?;
         let mut replaced = self.check_policy(&meta, old.as_ref(), &opts)?;
 
         if meta.deps.is_empty() && meta.replaces.is_empty() {
-            return self.apply_packages(&[data.to_vec()], &replaced, &opts, "install");
+            return self.apply_packages(&[data], &replaced, &opts, "install");
         }
 
         // Dependency resolution over cached repository indexes plus this local
         // package.
         let mut available = self.available_entries()?;
-        let mut local_entry = self.entry_from_meta(&meta, data)?;
+        let mut local_entry = self.entry_from_meta(&meta, &data)?;
         local_entry.repo = "__local".to_string();
         // Ensure the local candidate is considered first for equal versions.
         available.insert(0, local_entry);
@@ -328,15 +338,22 @@ impl<'a> Engine<'a> {
             }
         }
         let mut packages = Vec::new();
+        let mut local = Some(data);
         for entry in &plan.install {
             if entry.name == meta.name && entry.version == meta.version {
-                packages.push(data.to_vec());
+                if let Some(data) = local.take() {
+                    packages.push(data);
+                } else {
+                    packages.push(self.fetch_verified_entry(entry)?);
+                }
             } else {
                 packages.push(self.fetch_verified_entry(entry)?);
             }
         }
         if packages.is_empty() {
-            packages.push(data.to_vec());
+            if let Some(data) = local.take() {
+                packages.push(data);
+            }
         }
         self.apply_packages(&packages, &replaced, &opts, "install")
     }
@@ -381,7 +398,7 @@ impl<'a> Engine<'a> {
             if target.ends_with(".nxb") {
                 return self.install_bundle(&data, opts);
             }
-            return self.install_local(&data, opts);
+            return self.install_local_owned(data, opts);
         }
         if target.ends_with(".nxp")
             || target.ends_with(".nxb")
@@ -392,7 +409,7 @@ impl<'a> Engine<'a> {
             if target.ends_with(".nxb") {
                 return self.install_bundle(&data, opts);
             }
-            return self.install_local(&data, opts);
+            return self.install_local_owned(data, opts);
         }
         let req = VersionReq::any();
         self.install_from_repo(target, &req, opts)
@@ -548,13 +565,13 @@ impl<'a> Engine<'a> {
         let mut dest_set: Vec<String> = Vec::new();
         let mut record_puts: Vec<PackageRecord> = Vec::new();
         let mut record_deletes: Vec<String> = Vec::new();
-        let mut cache_writes: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut cache_targets: Vec<(String, usize)> = Vec::new();
         let mut new_names: Vec<String> = Vec::new();
         let mut removed_names: Vec<String> = extra_removed.to_vec();
         let mut report_pkgs: Vec<(String, Version)> = Vec::new();
         let mut versions: Vec<String> = Vec::new();
 
-        for data in packages {
+        for (pkg_idx, data) in packages.iter().enumerate() {
             let insp = self.inspect(data)?;
             let meta = insp.meta.clone();
             if new_names.contains(&meta.name) {
@@ -607,7 +624,7 @@ impl<'a> Engine<'a> {
             versions.push(meta.version.to_string());
             let cache = cache_package_path(&meta);
             if !self.fs.exists(&cache) {
-                cache_writes.push((cache, data.clone()));
+                cache_targets.push((cache, pkg_idx));
             }
         }
 
@@ -635,13 +652,23 @@ impl<'a> Engine<'a> {
             files: tx_files,
             record_puts,
             record_deletes: record_deletes.clone(),
-            cache_writes,
+            cache_writes: Vec::new(),
             action: action.to_string(),
             name: new_names.join(","),
             version: versions.join(","),
             retain_backup: action == "upgrade",
         };
         let outcome = transaction::apply(self.store, self.fs, &req)?;
+        // Populate the package cache from the original buffers (no clone).
+        for (cache, pkg_idx) in cache_targets {
+            if !self.fs.exists(&cache) {
+                if let Some(parent) = cache.rsplit_once('\\').map(|(p, _)| p) {
+                    let _ = self.fs.mkdir_all(parent);
+                }
+                let _ = self.fs.write(&cache, &packages[pkg_idx]);
+                let _ = self.fs.sync_file(&cache);
+            }
+        }
         Ok(InstallReport {
             packages: report_pkgs,
             removed: record_deletes,

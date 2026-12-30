@@ -49,6 +49,23 @@
   every second) instead of the hardcoded `12:34`. Bumped `desktop 0.4.0` /
   `neotop 0.2.2`.
 
+### Userland games — DoomRS + NXP
+
+- **DoomRS (`userbin/doomrs`):** ported the safe-Rust DOOM engine to no_std
+  NeoDOS over the Ring 3 Display, raw keyboard, mouse, monotonic clock and VFS
+  APIs. Runs the shareware `doom1.wad` at 320×200 with menus, demos, HUD,
+  movement/weapons and automap (`/WARP:<ep>:<map>`, `/SKILL:<1-5>`,
+  `/TICS:<n>`, `/IWAD:<path>`). Added a fixed 11.5 MiB arena allocator, mmap
+  chunk WAD cache and Codex-designed `NEM_ICON` metadata.
+- **NXP package + resources:** `org.neodos/doomrs` (`neopkg.toml`) is built and
+  signed by `neodev build --image`; NeoDev now packages app `resources/**` into
+  the NXP and copies them beside the image binary (large data files >1 MiB
+  stay image-only). `neoget` reads local packages with an exact-size buffer,
+  moves local package bytes without cloning, writes the cache from the
+  original buffer after commit, and uses exact large allocations to stay
+  inside the 12 MiB guest heap. Bumped `neoget 0.2.4`, `libneopkg 0.4.1`,
+  `neoupdate 0.3.1` and `nxptest 0.1.2`.
+
 ## v0.59.0 — 2026-12-30
 
 Release con userland gráfico Ring 3: API de display/framebuffer, ratón,

@@ -225,9 +225,11 @@ Each NXE may embed a real 48x48 32-bit uncompressed Windows ICO in its
 `.note.neodos` metadata as TLV tag `NEM_ICON` (`0x0012`). Set it at build time
 with `[package.metadata.nxe] icon = "resources/icons/app.ico"`; NeoDev reads
 the file relative to `Cargo.toml`, embeds the raw ICO bytes and keeps the SVG
-source beside it in the crate (`userbin/neotop/resources/icons/app.{ico,svg}`).
-The desktop reads `neotop.nxe`, extracts the `NeoDOS` note/TLV and decodes the
-ICO through `ui-kit/icon.rs` (`extract_nxe_icon` + `decode_ico_48`), with the
+source beside it in the crate (`userbin/neotop/resources/icons/app.{ico,svg}`,
+`userbin/neoshell/resources/icons/app.{ico,svg}`,
+`userbin/doomrs/resources/icons/app.{ico,svg}`). The desktop or another app
+reads the NXE metadata, extracts the `NeoDOS` note/TLV and decodes the ICO
+through `ui-kit/icon.rs` (`extract_nxe_icon` + `decode_ico_48`), with the
 procedural glyph as fallback. Icons therefore travel inside the NXE itself;
 package `resources/` remain for larger optional assets and locales.
 
