@@ -116,6 +116,7 @@ suppressed errors, so a spawn loop cannot flood the serial log.
 | `NEM_BUILD_TIMESTAMP` | 0x000F | u64 LE | Unix build timestamp |
 | `NEM_GIT_HASH` | 0x0010 | String | Git commit hash |
 | `NEM_SIGNATURE` | 0x0011 | blob (64) | Ed25519 signature over the canonical range (§5) |
+| `NEM_ICON` | 0x0012 | blob | Application icon: 48x48 32-bpp uncompressed Windows ICO (BMP DIB) |
 
 `NEM_PRODUCT_NAME` and `NEM_PRODUCT_VER` are required when the note is
 present; every other tag is optional. Images without the note remain valid.
@@ -204,6 +205,7 @@ language = "en-US"
 min-kernel = "0.56.0"
 manifest-flags = ["singleton"] # core | boot | noaslr | singleton
 resource-dir = "resources"
+icon = "resources/icons/app.ico" # embedded NEM_ICON (0x0012) blob
 enabled = true                 # false skips generation
 ```
 
@@ -216,6 +218,7 @@ enabled = true                 # false skips generation
 | `dependencies` | string or array | 0x000B |
 | `manifest-flags` | array or integer | 0x000D |
 | `original-filename` | string | 0x000E |
+| `icon` | path (relative to `Cargo.toml`) | 0x0012 (raw ICO blob) |
 
 `package.name` and `package.version` are required and must be valid
 `MAJOR.MINOR.PATCH`; generation fails with a path-qualified error otherwise.

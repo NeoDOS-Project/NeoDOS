@@ -302,6 +302,32 @@ impl<'a> Canvas<'a> {
         self.draw_text_face(x, y, text, color, face, shadow);
     }
 
+    /// Draw a decoded 48x48 ARGB icon (`0xAARRGGBB`), nearest-neighbour
+    /// scaled to `size` square at `(x, y)`.
+    pub fn draw_argb_icon(&mut self, x: i32, y: i32, size: i32, pixels: &[u32]) {
+        const SRC: i32 = 48;
+        if size <= 0 || pixels.len() < (SRC * SRC) as usize {
+            return;
+        }
+        for dy in 0..size {
+            let sy = dy * SRC / size;
+            for dx in 0..size {
+                let sx = dx * SRC / size;
+                let p = pixels[(sy * SRC + sx) as usize];
+                let a = (p >> 24) & 0xFF;
+                if a == 0 {
+                    continue;
+                }
+                let rgb = p & 0x00FF_FFFF;
+                if a == 255 {
+                    self.put(x + dx, y + dy, rgb);
+                } else {
+                    self.blend(x + dx, y + dy, rgb, (a * 256 + 127) / 255);
+                }
+            }
+        }
+    }
+
     pub fn draw_icon(&mut self, x: i32, y: i32, s: i32, kind: u8) {
         match kind {
             0 => {

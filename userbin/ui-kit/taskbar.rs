@@ -16,7 +16,7 @@ pub fn hit_task_button(c: &Canvas, title: &[u8], px: i32, py: i32) -> bool {
     px >= x && px < x + w && py >= y && py < y + h
 }
 
-pub fn draw(c: &mut Canvas, task: Option<(&[u8], u8, bool)>) {
+pub fn draw(c: &mut Canvas, task: Option<(&[u8], u8, bool)>, icon_pixels: Option<&[u32]>) {
     let w = c.w;
     let h = c.h;
     let ty = h - TASKBAR_H;
@@ -39,14 +39,35 @@ pub fn draw(c: &mut Canvas, task: Option<(&[u8], u8, bool)>) {
         } else {
             bevel_raised(c, bx, by, bw, bh);
         }
-        c.draw_icon(bx + 4, by + 3, 16, kind);
+        if let Some(pixels) = icon_pixels {
+            c.draw_argb_icon(bx + 4, by + 3, 16, pixels);
+        } else {
+            c.draw_icon(bx + 4, by + 3, 16, kind);
+        }
         c.draw_text(bx + 24, by + 3, title, 0x000000, 1, false);
     }
 
-    // System tray clock.
+    // System tray clock: local wall-clock time from the RTC/Registry.
     let tray_w = 90;
     let tx = w - tray_w - 2;
     bevel_sunken(c, tx, ty + 3, tray_w, 23);
     c.fill_circle(tx + 10, ty + 14, 3, 0x008000);
-    c.draw_text(tx + 34, ty + 6, b"12:34", 0x000000, 1, false);
+    let clock = current_time();
+    c.draw_text(tx + 34, ty + 6, &clock, 0x000000, 1, false);
+}
+
+/// Current local wall-clock time formatted as `HH:MM` (24-hour, NUL-free).
+/// Falls back to `--:--` when the RTC is unavailable.
+pub fn current_time() -> [u8; 5] {
+    let mut out = *b"--:--";
+    if let Ok(dt) = libneodos::syscall::ob_get_local_datetime() {
+        if dt.valid != 0 && dt.hour < 24 && dt.minute < 60 {
+            out[0] = b'0' + dt.hour / 10;
+            out[1] = b'0' + dt.hour % 10;
+            out[2] = b':';
+            out[3] = b'0' + dt.minute / 10;
+            out[4] = b'0' + dt.minute % 10;
+        }
+    }
+    out
 }

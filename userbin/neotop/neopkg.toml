@@ -1,5 +1,5 @@
 name = "org.neodos/neotop"
-version = "0.2.1"
+version = "0.2.2"
 description = "System process and thread monitor"
 author = "NeoDOS Team"
 license = "MIT"

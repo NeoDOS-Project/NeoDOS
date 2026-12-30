@@ -26,11 +26,16 @@ pub fn draw_frame(
     h: i32,
     title: &[u8],
     icon_kind: u8,
+    icon_pixels: Option<&[u32]>,
     maximized: bool,
 ) {
     bevel_raised(c, x, y, w, h);
     c.fill_hgrad(x + FRAME_BORDER, y + FRAME_BORDER, w - 8, TITLE_BAR_H, 0x000080, 0x1084D0);
-    c.draw_icon(x + 8, y + 7, 16, icon_kind);
+    if let Some(pixels) = icon_pixels {
+        c.draw_argb_icon(x + 8, y + 7, 16, pixels);
+    } else {
+        c.draw_icon(x + 8, y + 7, 16, icon_kind);
+    }
     c.draw_text(x + 28, y + 8, title, 0xFFFFFF, 1, true);
 
     let bx = x + w - 22;
