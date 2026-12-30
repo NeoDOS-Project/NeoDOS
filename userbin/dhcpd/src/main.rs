@@ -210,6 +210,20 @@ fn write_ip(ip: u32) {
     let _ = write_str(&buf[..n]);
 }
 
+fn random_xid() -> u32 {
+    let mut bytes = [0u8; 4];
+    if syscall::ob_random(&mut bytes).is_ok() {
+        let value = u32::from_be_bytes(bytes);
+        if value != 0 {
+            return value;
+        }
+    }
+    // CSPRNG unavailable: still derive a non-constant transaction id.
+    let t = config::now_unix() as u32;
+    let mixed = t ^ t.rotate_left(13) ^ 0xA5A5_5A5A;
+    if mixed != 0 { mixed } else { 1 }
+}
+
 fn yield_for(batches: u32) {
     for _ in 0..batches {
         for _ in 0..YIELD_BATCH {
@@ -561,6 +575,7 @@ impl DhcpClient {
         loop {
             match self.state {
                 DhcpState::Init => {
+                    self.xid = random_xid();
                     write_str(b"\r\n[dhcpd] DISCOVER xid=");
                     write_hex(self.xid);
                     write_str(b"\r\n");
@@ -596,6 +611,7 @@ impl DhcpClient {
                             return 0;
                         }
                         write_str(b"\r\n[dhcpd] Retry DISCOVER\r\n");
+                        self.xid = random_xid();
                         self.send_dhcp(DHCP_DISCOVER, None);
                         self.ticks_in_state = 0;
                     } else {
@@ -631,6 +647,7 @@ impl DhcpClient {
                                 return 0;
                             }
                             write_str(b"\r\n[dhcpd] Retry REQUEST\r\n");
+                            self.xid = random_xid();
                             self.send_dhcp(DHCP_REQUEST, Some(self.offered_ip));
                             self.ticks_in_state = 0;
                         } else {
@@ -659,12 +676,21 @@ impl DhcpClient {
             let data = &buf[..len];
 
             let hdr: &DhcpHeader = unsafe { &*(data.as_ptr() as *const DhcpHeader) };
+            if hdr.op != DHCP_OP_REPLY {
+                return None;
+            }
             let pkt_xid = u32::from_be(hdr.xid);
             if pkt_xid != self.xid {
                 return None;
             }
-            if hdr.op != DHCP_OP_REPLY {
+            if hdr.htype != 1 || hdr.hlen != 6 {
                 return None;
+            }
+            let chaddr = core::ptr::addr_of!(hdr.chaddr).cast::<u8>();
+            for i in 0..6 {
+                if unsafe { *chaddr.add(i) } != self.mac[i] {
+                    return None;
+                }
             }
 
             let opts = parse_dhcp_options(data)?;
@@ -672,8 +698,12 @@ impl DhcpClient {
             match opts.msg_type {
                 DHCP_OFFER => {
                     if self.server_ip == 0 && self.offered_ip == 0 {
+                        let offered = u32::from_be_bytes(hdr.yiaddr);
+                        if offered == 0 || opts.server_id == 0 {
+                            return None;
+                        }
                         self.server_ip = opts.server_id;
-                        self.offered_ip = u32::from_be_bytes(hdr.yiaddr);
+                        self.offered_ip = offered;
                         self.subnet_mask = opts.subnet_mask;
                         if opts.gateway != 0 { self.gateway = opts.gateway; }
                         if opts.dns_count > 0 { self.dns = opts.dns; self.dns_count = opts.dns_count; }
@@ -685,6 +715,22 @@ impl DhcpClient {
                 }
                 DHCP_ACK => {
                     let yiaddr = u32::from_be_bytes(hdr.yiaddr);
+                    if yiaddr == 0 && self.offered_ip == 0 {
+                        return None;
+                    }
+                    if yiaddr != 0 && self.offered_ip != 0 && yiaddr != self.offered_ip {
+                        return None;
+                    }
+                    if opts.server_id == 0 {
+                        return None;
+                    }
+                    if self.server_ip != 0
+                        && (self.state == DhcpState::Requesting
+                            || self.state == DhcpState::Renewing)
+                        && opts.server_id != self.server_ip
+                    {
+                        return None;
+                    }
                     let ip = if yiaddr != 0 { yiaddr } else { self.offered_ip };
                     self.offered_ip = ip;
                     self.server_ip = opts.server_id;
@@ -846,7 +892,8 @@ fn find_lease_idx(leases: &[NicLease; MAX_LEASES], server: u32, ip: u32) -> Opti
 /// broadcast rebind, inline re-discovery on NAK/expiry. Never returns.
 fn supervise_all(sock_fd: i32, xid: u32, leases: &mut [NicLease; MAX_LEASES]) -> ! {
     use config::{rebind_at, renew_at};
-    let mut tmp = DhcpClient::new(xid, sock_fd, [0; 6]);
+    let _ = xid;
+    let mut tmp = DhcpClient::new(random_xid(), sock_fd, [0; 6]);
     let mut tick = 0u32;
     loop {
         tick = tick.wrapping_add(1);
@@ -869,6 +916,11 @@ fn supervise_all(sock_fd: i32, xid: u32, leases: &mut [NicLease; MAX_LEASES]) ->
                         write_str(b", unicast renew\r\n");
                         let _ = syscall::ob_socket_bind_nic(sock_fd as u8, lease.nic_id);
                         reconnect(sock_fd, lease.server_ip);
+                        tmp.mac = lease.mac;
+                        tmp.offered_ip = lease.offered_ip;
+                        tmp.server_ip = lease.server_ip;
+                        tmp.state = DhcpState::Renewing;
+                        tmp.xid = random_xid();
                         tmp.send_dhcp(DHCP_REQUEST, None);
                         lease.state = DhcpState::Renewing;
                         lease.last_send = tick;
@@ -878,6 +930,11 @@ fn supervise_all(sock_fd: i32, xid: u32, leases: &mut [NicLease; MAX_LEASES]) ->
                         write_str(b", broadcast rebind\r\n");
                         let _ = syscall::ob_socket_bind_nic(sock_fd as u8, lease.nic_id);
                         reconnect(sock_fd, 0xFFFF_FFFF);
+                        tmp.mac = lease.mac;
+                        tmp.offered_ip = lease.offered_ip;
+                        tmp.server_ip = lease.server_ip;
+                        tmp.state = DhcpState::Rebinding;
+                        tmp.xid = random_xid();
                         tmp.send_dhcp(DHCP_REQUEST, None);
                         lease.state = DhcpState::Rebinding;
                         lease.last_send = tick;
@@ -902,6 +959,11 @@ fn supervise_all(sock_fd: i32, xid: u32, leases: &mut [NicLease; MAX_LEASES]) ->
                 } else {
                     reconnect(sock_fd, 0xFFFF_FFFF);
                 }
+                tmp.mac = lease.mac;
+                tmp.offered_ip = lease.offered_ip;
+                tmp.server_ip = lease.server_ip;
+                tmp.state = lease.state;
+                tmp.xid = random_xid();
                 tmp.send_dhcp(DHCP_REQUEST, None);
                 lease.last_send = tick;
             }
@@ -1126,7 +1188,7 @@ pub extern "C" fn _start() -> ! {
         loop { syscall::sys_yield(); }
     }
 
-    let xid = 0x12345678;
+    let xid = random_xid();
 
     // Enumerate physical NICs (skip loopback) and run DORA on each.
     // One shared socket (port 68); the NIC is selected per round (#536).
