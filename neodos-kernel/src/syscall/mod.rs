@@ -31,7 +31,7 @@ pub(crate) use util::{is_user_ptr_valid, copy_user_string, copy_from_user, copy_
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use lazy_static::lazy_static;
 use crate::log::LogSubsys;
 use crate::scheduler::{self, ThreadState};
@@ -289,7 +289,6 @@ pub(crate) fn unload_driver_by_id(id: u32, force: bool) -> Result<String, &'stat
 }
 
 pub use crate::scheduler::NEED_RESCHED;
-pub static KEYBOARD_LAYOUT: AtomicU8 = AtomicU8::new(1);
 
 pub fn set_need_resched() {
     crate::scheduler::request_resched();

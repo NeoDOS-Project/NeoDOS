@@ -260,6 +260,28 @@ pub fn register_cm_tests() {
         }
     });
 
+    // #388: ensure_boot_defaults must materialize the Keyboard key and all
+    // persisted NeoKBD configuration values (including ScrollLockOnBoot).
+    test_case!("cm_keyboard_defaults_created", {
+        let key = crate::cm::cm_open_key(0, "Keyboard")
+            .map_err(|_| "Keyboard key missing")?;
+        let layout = crate::cm::cm_query_value(key, "Layout")
+            .map_err(|_| "Layout missing")?;
+        test_eq!(layout.as_str(), Some("en-US"));
+        let expected = [
+            ("RepeatDelay", 500u32),
+            ("RepeatRate", 30),
+            ("NumLockOnBoot", 1),
+            ("CapsLockOnBoot", 0),
+            ("ScrollLockOnBoot", 0),
+        ];
+        for (name, value) in expected {
+            let v = crate::cm::cm_query_value(key, name)
+                .map_err(|_| "keyboard value missing")?;
+            test_eq!(v.as_dword(), Some(value));
+        }
+    });
+
     test_case!("cm_set_value_persist_roundtrip", {
         let mut original = Hive::new("TestRoundtrip");
         let root = original.root_cell();

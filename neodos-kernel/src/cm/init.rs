@@ -229,6 +229,29 @@ fn set_boot_value(key: u64, name: &str, value_type: u32, data: &[u8]) {
 pub fn ensure_boot_defaults() {
     use crate::cm::hive;
 
+    // ── Keyboard — persisted NeoKBD configuration (#388) ──
+    let keyboard = crate::cm::cm_open_key(0, "Keyboard")
+        .or_else(|_| crate::cm::cm_create_key(0, "Keyboard"));
+    if let Ok(keyboard) = keyboard {
+        let dwords: [(&str, u32); 5] = [
+            ("RepeatDelay", 500),
+            ("RepeatRate", 30),
+            ("NumLockOnBoot", 1),
+            ("CapsLockOnBoot", 0),
+            ("ScrollLockOnBoot", 0),
+        ];
+        if crate::cm::cm_query_value(keyboard, "Layout").is_err() {
+            let _ = crate::cm::cm_set_value(keyboard, "Layout", hive::REG_SZ, b"en-US");
+        }
+        for (name, value) in dwords {
+            if crate::cm::cm_query_value(keyboard, name).is_err() {
+                let _ = crate::cm::cm_set_value(
+                    keyboard, name, hive::REG_DWORD, &value.to_le_bytes(),
+                );
+            }
+        }
+    }
+
     // ── CurrentControlSet\Control\Locale — language ──
     let ctrl = crate::cm::cm_open_key(0, "CurrentControlSet\\Control")
         .or_else(|_| crate::cm::cm_create_key(0, "CurrentControlSet\\Control"));

@@ -894,8 +894,11 @@ together with a real HST event path and no duplicate decoding.
 `\Device\Keyboard` with a layout name string (e.g., "es-ES", "en-US"). The `neokey.nxe`
 binary provides the user interface: `NEOKEY layout <name>`, `NEOKEY layouts`, `NEOKEY show`.
 
-**Rule 11.6.4**: Keyboard configuration (active layout, repeat delay/rate, NumLock/CapsLock
-on boot) is persisted in `\Registry\Machine\System\Keyboard\*` and applied at boot.
+**Rule 11.6.4**: Keyboard configuration (active layout, repeat delay/rate,
+NumLock/CapsLock/ScrollLock on boot) is persisted in
+`\Registry\Machine\System\Keyboard\*` through Cm key APIs (`Layout`,
+`RepeatDelay`, `RepeatRate`, `NumLockOnBoot`, `CapsLockOnBoot`,
+`ScrollLockOnBoot`) and applied at boot after `ensure_boot_defaults`.
 
 ---
 

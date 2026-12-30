@@ -4,6 +4,7 @@ use core::arch::asm;
 use crate::io::{cstr_len, read_byte, sys_write, trim_input, write_str};
 use crate::history::{entry_index, history_add, HIST};
 use crate::{INPUT_MAX, HISTORY_LINE_MAX};
+use libneoutil::input::{history_step, parse_input_key, HistoryStep, InputKey, KeyParse};
 
 // ── Completion handler ─────────────────────────
 
@@ -39,6 +40,32 @@ fn find_word_start(buf: &[u8], pos: usize) -> usize {
     p
 }
 
+fn read_input_key() -> Option<InputKey> {
+    let first = read_byte();
+    if first < 0 {
+        return None;
+    }
+    let mut seq = [0u8; 8];
+    seq[0] = first as u8;
+    let mut n = 1usize;
+    loop {
+        match parse_input_key(&seq[..n]) {
+            KeyParse::Key(key, _) => return Some(key),
+            KeyParse::Incomplete => {
+                if n >= seq.len() {
+                    return Some(InputKey::Unknown);
+                }
+                let next = read_byte();
+                if next < 0 {
+                    return Some(InputKey::Escape);
+                }
+                seq[n] = next as u8;
+                n += 1;
+            }
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn console_readline(prompt: *const u8, output: *mut u8, max_out: i32) -> i32 {
     let plen = core::cmp::min(cstr_len(prompt, 128), 128);
@@ -53,13 +80,15 @@ pub unsafe extern "C" fn console_readline(prompt: *const u8, output: *mut u8, ma
     clear_and_rewrite(prompt_slice, &[]);
 
     loop {
-        let key = read_byte();
-        match key {
-            -1 => {
+        let key = match read_input_key() {
+            Some(key) => key,
+            None => {
                 unsafe { asm!("mov rax, 1", "int 0x80"); }
                 continue;
             }
-            0x0D | 0x0A => {
+        };
+        match key {
+            InputKey::Enter => {
                 write_str(b"\r\n");
                 if len > 0 {
                     let trimmed = trim_input(&buf[..len]);
@@ -78,54 +107,46 @@ pub unsafe extern "C" fn console_readline(prompt: *const u8, output: *mut u8, ma
                 }
                 return len as i32;
             }
-            0x08 | 0x7F if pos > 0 && len > 0 => {
+            InputKey::Backspace if pos > 0 && len > 0 => {
                 for i in pos..len { buf[i - 1] = buf[i]; }
                 pos -= 1;
                 len -= 1;
                 clear_and_rewrite(prompt_slice, &buf[..len]);
             }
-            0x01 => {
-                unsafe {
-                    if HIST.count == 0 { continue; }
-                    if HIST.browse_pos == -1 {
-                        let plen = core::cmp::min(len, INPUT_MAX - 1);
-                        HIST.pending[..plen].copy_from_slice(&buf[..plen]);
-                        HIST.pending[plen] = 0;
-                        HIST.pending_len = plen as u16;
-                        HIST.browse_pos = (HIST.count - 1) as i16;
-                    } else if HIST.browse_pos > 0 {
-                        HIST.browse_pos -= 1;
-                    } else { continue; }
-                    let idx = entry_index(HIST.browse_pos as u16);
-                    let entry = &HIST.entries[idx];
-                    let entry_len = entry.iter().position(|&b| b == 0).unwrap_or(HISTORY_LINE_MAX);
-                    len = core::cmp::min(entry_len, maxlen);
-                    buf[..len].copy_from_slice(&entry[..len]);
-                    pos = len;
-                    clear_and_rewrite(prompt_slice, &buf[..len]);
-                }
-            }
-            0x02 => {
-                unsafe {
-                    if HIST.count == 0 || HIST.browse_pos == -1 { continue; }
-                    if HIST.browse_pos < (HIST.count - 1) as i16 {
-                        HIST.browse_pos += 1;
-                        let idx = entry_index(HIST.browse_pos as u16);
+            InputKey::Up | InputKey::Down => unsafe {
+                let action = match key.history_action() {
+                    Some(a) => a,
+                    None => continue,
+                };
+                match history_step(HIST.browse_pos, HIST.count, action) {
+                    HistoryStep::Ignore => {}
+                    HistoryStep::RestorePending => {
+                        HIST.browse_pos = -1;
+                        let plen = (HIST.pending_len as usize).min(maxlen);
+                        len = plen;
+                        buf[..len].copy_from_slice(&HIST.pending[..len]);
+                        pos = len;
+                        clear_and_rewrite(prompt_slice, &buf[..len]);
+                    }
+                    HistoryStep::Entry(new_pos) => {
+                        if HIST.browse_pos == -1 {
+                            let plen = core::cmp::min(len, INPUT_MAX - 1);
+                            HIST.pending[..plen].copy_from_slice(&buf[..plen]);
+                            HIST.pending[plen] = 0;
+                            HIST.pending_len = plen as u16;
+                        }
+                        HIST.browse_pos = new_pos;
+                        let idx = entry_index(new_pos as u16);
                         let entry = &HIST.entries[idx];
                         let entry_len = entry.iter().position(|&b| b == 0).unwrap_or(HISTORY_LINE_MAX);
                         len = core::cmp::min(entry_len, maxlen);
                         buf[..len].copy_from_slice(&entry[..len]);
-                    } else {
-                        HIST.browse_pos = -1;
-                        let plen = HIST.pending_len as usize;
-                        len = plen;
-                        buf[..len].copy_from_slice(&HIST.pending[..len]);
+                        pos = len;
+                        clear_and_rewrite(prompt_slice, &buf[..len]);
                     }
-                    pos = len;
-                    clear_and_rewrite(prompt_slice, &buf[..len]);
                 }
-            }
-            0x09 => {
+            },
+            InputKey::Tab => {
                 unsafe {
                     if let Some(handler) = COMPLETION_HANDLER {
                         let mut cand_buf = [0u8; 512];
@@ -171,17 +192,28 @@ pub unsafe extern "C" fn console_readline(prompt: *const u8, output: *mut u8, ma
                     }
                 }
             }
-            0x1B => {
-                let n1 = read_byte();
-                if n1 == b'[' as i32 {
-                    let n2 = read_byte();
-                    if n2 == b'A' as i32 || n2 == b'B' as i32 { continue; }
+            InputKey::Left => {
+                if pos > 0 { pos -= 1; }
+            }
+            InputKey::Right => {
+                if pos < len { pos += 1; }
+            }
+            InputKey::Home => {
+                pos = 0;
+            }
+            InputKey::End => {
+                pos = len;
+            }
+            InputKey::Delete => {
+                if pos < len {
+                    for i in pos..len - 1 { buf[i] = buf[i + 1]; }
+                    len -= 1;
+                    clear_and_rewrite(prompt_slice, &buf[..len]);
                 }
             }
-            c if (0x20..=0x7E).contains(&c) && len < maxlen => {
-                let cb = c as u8;
+            InputKey::Byte(c) if (0x20..=0x7E).contains(&c) && len < maxlen => {
                 for i in (pos..len).rev() { buf[i + 1] = buf[i]; }
-                buf[pos] = cb;
+                buf[pos] = c;
                 pos += 1;
                 len += 1;
                 clear_and_rewrite(prompt_slice, &buf[..len]);
