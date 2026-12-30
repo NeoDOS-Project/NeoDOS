@@ -999,10 +999,12 @@ pub fn tcp_tick() {
                     if matches!(conn.state, TcpState::Established | TcpState::CloseWait)
                         && unsent > 0
                     {
+                        // The peer's advertised window bounds total
+                        // unacknowledged bytes, not just this segment (#961).
+                        let usable = (conn.window as usize).saturating_sub(in_flight);
                         let n = unsent
                             .min(TCP_MSS)
-                            .min(conn.window as usize)
-                            .min(in_flight.saturating_add(unsent));
+                            .min(usable);
                         // Copy the first `n` unsent bytes (send_buf holds
                         // unsent + unacked; unacked prefix length = in_flight).
                         let skip = in_flight.min(total);

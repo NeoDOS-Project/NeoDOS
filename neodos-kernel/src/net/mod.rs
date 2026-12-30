@@ -210,6 +210,41 @@ pub fn net_nic_ip(nic_id: u32) -> crate::net::types::Ipv4Addr {
     crate::net::nic::nic_get_ip(nic_id).unwrap_or(crate::net::types::Ipv4Addr::unspecified())
 }
 
+/// Destination-address policy for received IPv4 datagrams (#1031).
+///
+/// A frame may only be delivered to the transport/ICMP handlers when its IPv4
+/// destination is:
+/// - this interface's configured unicast address (or its directed subnet
+///   broadcast),
+/// - limited broadcast (`255.255.255.255`) or multicast (`224.0.0.0/4`),
+/// - loopback (`127.0.0.0/8`) on the loopback interface only.
+fn ipv4_dst_allowed(nic_id: u32, our_ip: crate::net::types::Ipv4Addr,
+    dst_ip: crate::net::types::Ipv4Addr) -> bool {
+    use crate::net::types::Ipv4Addr;
+    if dst_ip.is_broadcast() || dst_ip.is_multicast() {
+        return true;
+    }
+    if nic_id == loopback::LOOPBACK_NIC_ID && dst_ip.is_loopback() {
+        return true;
+    }
+    if our_ip.is_unspecified() {
+        return false;
+    }
+    if dst_ip == our_ip {
+        return true;
+    }
+    // Directed subnet broadcast, e.g. 10.0.0.255 for 10.0.0.10/24.
+    if let Some(mask) = crate::net::nic::nic_get_mask(nic_id) {
+        if !mask.is_unspecified() && !mask.is_broadcast() {
+            let directed = Ipv4Addr::from_u32(our_ip.to_u32() | !mask.to_u32());
+            if dst_ip == directed {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Dispatch one received Ethernet frame.
 ///
 /// Must be called **without** holding `NIC_REGISTRY`: protocol handlers emit
@@ -339,6 +374,18 @@ pub fn net_handle_incoming_packet(nic_id: u32, packet: &[u8]) {
             if let Some(slot) = slot { crate::net::counters::note_rx_err(slot); }
             return;
         }
+        let src_ip = ip_hdr.src_ip();
+        let dst_ip = ip_hdr.dst_ip();
+        let local_ip = net_nic_ip(nic_id);
+        // Reject foreign destinations before learning ARP or dispatching to a
+        // transport handler (#1031). Only our unicast/broadcast/multicast (or
+        // loopback on lo) addresses are local to this interface.
+        if !ipv4_dst_allowed(nic_id, local_ip, dst_ip) {
+            if let Some(slot) = slot { crate::net::counters::note_rx_err(slot); }
+            crate::net::counters::COUNTERS.ipv4_dst_drops
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         let payload = &packet[ip_offset + header_len..ip_offset + total_len];
 
         // Learn the sender's L2 address from unicast IPv4 traffic. Its source
@@ -347,27 +394,38 @@ pub fn net_handle_incoming_packet(nic_id: u32, packet: &[u8]) {
         // entry cannot expire while data keeps arriving (#721).
         let eth_src = eth_hdr.src_mac();
         if !eth_src.is_broadcast() && !eth_src.is_zero() {
-            arp::arp_insert(ip_hdr.src_ip(), eth_src);
+            arp::arp_insert(src_ip, eth_src);
         }
 
         if ip_hdr.protocol() == crate::net::ipv4::IPV4_PROTO_UDP {
-            if payload.len() < core::mem::size_of::<crate::net::udp::UdpHeader>() { return; }
-            if !crate::net::udp::udp_checksum_valid(ip_hdr.src, ip_hdr.dst, payload) {
+            // Honour the declared UDP length (#963): it must cover at least
+            // the header and fit in the IPv4 payload. Any trailing padding is
+            // not part of the datagram; checksum validation and delivery use
+            // only the declared bytes.
+            let Some(udp_len) = crate::net::udp::declared_datagram_len(payload) else {
+                if let Some(slot) = slot { crate::net::counters::note_rx_err(slot); }
+                return;
+            };
+            let udp_datagram = &payload[..udp_len];
+            if !crate::net::udp::udp_checksum_valid(src_ip.0, dst_ip.0, udp_datagram) {
                 if let Some(slot) = slot { crate::net::counters::note_rx_err(slot); }
                 return;
             }
             let udp_hdr: &crate::net::udp::UdpHeader = unsafe {
-                &*(payload.as_ptr() as *const crate::net::udp::UdpHeader)
+                &*(udp_datagram.as_ptr() as *const crate::net::udp::UdpHeader)
             };
-            let udp_data = &payload[core::mem::size_of::<crate::net::udp::UdpHeader>()..];
-            socket::udp_dispatch(ip_hdr.src_ip(), ip_hdr.dst_ip(), udp_hdr.src_port(), udp_hdr.dst_port(), udp_data);
+            let udp_data = &udp_datagram[crate::net::udp::UDP_HDR_LEN..];
+            socket::udp_dispatch(src_ip, dst_ip, udp_hdr.src_port(), udp_hdr.dst_port(), udp_data);
         } else if ip_hdr.protocol() == crate::net::ipv4::IPV4_PROTO_TCP {
             if payload.len() < 20 { return; }
             if !crate::net::tcp::tcp_checksum_valid(ip_hdr.src, ip_hdr.dst, payload) {
                 if let Some(slot) = slot { crate::net::counters::note_rx_err(slot); }
                 return;
             }
-            socket::tcp_dispatch(ip_hdr.src_ip(), ip_hdr.dst_ip(), payload);
+            // For wildcard listeners the accepted child must use this
+            // interface's real address, never an attacker-controlled
+            // destination (broadcast/multicast) (#1031).
+            socket::tcp_dispatch_local(src_ip, dst_ip, local_ip, payload);
         } else if ip_hdr.protocol() == crate::net::ipv4::IPV4_PROTO_ICMP {
             if payload.len() < core::mem::size_of::<crate::net::icmp::IcmpHeader>() { return; }
             let icmp_hdr: &crate::net::icmp::IcmpHeader = unsafe {
@@ -394,8 +452,8 @@ pub fn net_handle_incoming_packet(nic_id: u32, packet: &[u8]) {
                     icmp_hdr.echo_identifier(), icmp_hdr.echo_sequence(), reply_icmp.len());
 
                 let reply_ip = crate::net::ipv4::build_ipv4_header(
-                    ip_hdr.dst_ip(),
-                    ip_hdr.src_ip(),
+                    local_ip,
+                    src_ip,
                     crate::net::ipv4::IPV4_PROTO_ICMP,
                     reply_icmp.len(),
                     0,

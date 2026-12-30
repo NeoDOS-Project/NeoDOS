@@ -107,6 +107,8 @@ mod socket_scripted;
 mod socket_extra;
 mod socket_edge;
 mod nictcp;
+mod rx_validation;
+mod tcp_window;
 
 pub fn register_net_tests() {
 
@@ -188,4 +190,6 @@ pub fn register_net_tests() {
     socket_extra::register();
     socket_edge::register();
     nictcp::register();
+    rx_validation::register();
+    tcp_window::register();
 }

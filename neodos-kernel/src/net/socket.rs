@@ -1449,6 +1449,20 @@ fn tcp_accept_ready(tcp_id: u32) -> bool {
 /// holding SOCKET_MANAGER across them deadlocked SYN handling (#486), since
 /// the reply path locks it again.
 pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
+    tcp_dispatch_local(src_ip, dst_ip, dst_ip, segment);
+}
+
+/// Like [`tcp_dispatch`], but with the interface's actual local IPv4 address
+/// supplied separately. Listener matching still uses the packet destination
+/// (`dst_ip`), while an accepted child connection is bound to `local_ip` so a
+/// wildcard listener never adopts a broadcast/multicast/foreign destination
+/// as its source address (#1031).
+pub fn tcp_dispatch_local(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    local_ip: Ipv4Addr,
+    segment: &[u8],
+) {
     use super::types::TcpState;
     let parsed = crate::net::tcp::parse_tcp_segment(segment);
     let Some((src_port, dst_port, seq, ack, flags, window, payload)) = parsed else { return };
@@ -1568,7 +1582,7 @@ pub fn tcp_dispatch(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
     if is_pure_syn {
         // The listener stays in `Listen`; a distinct socket is created for the
         // incoming connection and queued for `accept`.
-        socket_accept_incoming(hit.socket_id, dst_ip, dst_port, src_ip, src_port, seq);
+        socket_accept_incoming(hit.socket_id, local_ip, dst_port, src_ip, src_port, seq);
         return;
     }
     // A reset tears the connection down immediately; its sequence/ack fields
