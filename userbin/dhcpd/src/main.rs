@@ -6,6 +6,7 @@ extern crate alloc;
 use core::alloc::{GlobalAlloc, Layout};
 use libneodos::{i18n, mem, syscall, tr_id};
 use libnet::config;
+use dhcpd_lib::{valid_ack, valid_offer, valid_reply_header};
 
 struct SbrkAlloc;
 
@@ -676,21 +677,18 @@ impl DhcpClient {
             let data = &buf[..len];
 
             let hdr: &DhcpHeader = unsafe { &*(data.as_ptr() as *const DhcpHeader) };
-            if hdr.op != DHCP_OP_REPLY {
-                return None;
-            }
-            let pkt_xid = u32::from_be(hdr.xid);
-            if pkt_xid != self.xid {
-                return None;
-            }
-            if hdr.htype != 1 || hdr.hlen != 6 {
-                return None;
-            }
             let chaddr = core::ptr::addr_of!(hdr.chaddr).cast::<u8>();
-            for i in 0..6 {
-                if unsafe { *chaddr.add(i) } != self.mac[i] {
-                    return None;
-                }
+            let chaddr_slice = unsafe { core::slice::from_raw_parts(chaddr, 16) };
+            if !valid_reply_header(
+                hdr.op,
+                hdr.htype,
+                hdr.hlen,
+                u32::from_be(hdr.xid),
+                self.xid,
+                &self.mac,
+                chaddr_slice,
+            ) {
+                return None;
             }
 
             let opts = parse_dhcp_options(data)?;
@@ -699,7 +697,7 @@ impl DhcpClient {
                 DHCP_OFFER => {
                     if self.server_ip == 0 && self.offered_ip == 0 {
                         let offered = u32::from_be_bytes(hdr.yiaddr);
-                        if offered == 0 || opts.server_id == 0 {
+                        if !valid_offer(offered, opts.server_id) {
                             return None;
                         }
                         self.server_ip = opts.server_id;
@@ -715,20 +713,16 @@ impl DhcpClient {
                 }
                 DHCP_ACK => {
                     let yiaddr = u32::from_be_bytes(hdr.yiaddr);
-                    if yiaddr == 0 && self.offered_ip == 0 {
-                        return None;
-                    }
-                    if yiaddr != 0 && self.offered_ip != 0 && yiaddr != self.offered_ip {
-                        return None;
-                    }
-                    if opts.server_id == 0 {
-                        return None;
-                    }
-                    if self.server_ip != 0
+                    let enforce_server = self.server_ip != 0
                         && (self.state == DhcpState::Requesting
-                            || self.state == DhcpState::Renewing)
-                        && opts.server_id != self.server_ip
-                    {
+                            || self.state == DhcpState::Renewing);
+                    if !valid_ack(
+                        self.offered_ip,
+                        yiaddr,
+                        opts.server_id,
+                        self.server_ip,
+                        enforce_server,
+                    ) {
                         return None;
                     }
                     let ip = if yiaddr != 0 { yiaddr } else { self.offered_ip };
