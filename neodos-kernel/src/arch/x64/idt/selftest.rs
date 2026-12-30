@@ -7,7 +7,7 @@
 //! the #996 bug — the CPU loads a null RSP and triple-faults here, which is
 //! exactly the regression this test must catch.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use x86_64::structures::DescriptorTablePointer;
 use x86_64::structures::idt::InterruptStackFrame;
@@ -25,6 +25,34 @@ const IDT_ENTRY_SIZE: usize = 16;
 /// Number of probe invocations (shared by every IST vector under test).
 static INT_HITS: AtomicUsize = AtomicUsize::new(0);
 
+/// #999: valid RSP captured by the deliberately invalid-RSP `int 2` helper.
+/// The probe handler copies it back into the CPU-pushed interrupt frame so
+/// `iretq` returns to the real call stack instead of the non-canonical value.
+#[no_mangle]
+static SELFTEST_RECOVER_RSP: AtomicU64 = AtomicU64::new(0);
+
+core::arch::global_asm!(
+    ".global selftest_int2_with_bad_rsp",
+    "selftest_int2_with_bad_rsp:",
+    // rdi = deliberately invalid RSP.  Save the real call stack first so the
+    // probe handler can restore it into the saved frame.
+    "mov [rip + SELFTEST_RECOVER_RSP], rsp",
+    "mov rsp, rdi",
+    "int 2",
+    ".global selftest_int2_with_bad_rsp_after_int",
+    "selftest_int2_with_bad_rsp_after_int:",
+    "ret",
+);
+
+extern "C" {
+    fn selftest_int2_with_bad_rsp(bad_rsp: u64);
+}
+
+static NMI_BAD_RSP_HITS: AtomicUsize = AtomicUsize::new(0);
+static NMI_BAD_RSP_ENTRY: AtomicU64 = AtomicU64::new(0);
+static NMI_BAD_RSP_SAVED: AtomicU64 = AtomicU64::new(0);
+static NMI_BAD_RSP_FIXED: AtomicU64 = AtomicU64::new(0);
+
 #[repr(C, align(16))]
 struct TestIdt([u8; IDT_MAX_SIZE]);
 
@@ -33,6 +61,31 @@ static mut TEST_IDT: TestIdt = TestIdt([0; IDT_MAX_SIZE]);
 /// Returns from the software-raised interrupt; records the delivery.
 extern "x86-interrupt" fn ist_probe_handler(_frame: InterruptStackFrame) {
     INT_HITS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// #999: probe for the invalid-RSP NMI test.  It records the IST stack RSP it
+/// was entered on, verifies the CPU saved the deliberately invalid RSP, and
+/// repairs the saved frame before returning so `iretq` is safe.
+extern "x86-interrupt" fn nmi_bad_rsp_probe_handler(mut frame: InterruptStackFrame) {
+    let entry_rsp: u64;
+    unsafe {
+        core::arch::asm!(
+            "mov {}, rsp",
+            out(reg) entry_rsp,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    let saved_rsp = frame.stack_pointer.as_u64();
+    let recover_rsp = SELFTEST_RECOVER_RSP.load(Ordering::Acquire);
+    NMI_BAD_RSP_ENTRY.store(entry_rsp, Ordering::Release);
+    NMI_BAD_RSP_SAVED.store(saved_rsp, Ordering::Release);
+    NMI_BAD_RSP_FIXED.store(recover_rsp, Ordering::Release);
+    unsafe {
+        frame.as_mut().update(|f| {
+            f.stack_pointer = VirtAddr::new(recover_rsp);
+        });
+    }
+    NMI_BAD_RSP_HITS.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Restores the original IDTR when the test scope ends, even on early return.
@@ -126,7 +179,7 @@ fn exercise_vector(vector: usize) -> Result<(), &'static str> {
         core::ptr::copy_nonoverlapping(saved.base.as_u64() as *const u8, dst, size);
         patch_gate_offset(
             dst.add(vector * IDT_ENTRY_SIZE),
-            ist_probe_handler as usize as u64,
+            ist_probe_handler as *const () as usize as u64,
         );
         let test_idtr = DescriptorTablePointer {
             limit: saved.limit,
@@ -150,9 +203,67 @@ fn expect_delivery(vector: usize, label: &'static str) -> Result<(), &'static st
     Ok(())
 }
 
+/// Deliver `int 2` with RSP set to `bad_rsp` through a private IDT whose #2
+/// gate keeps the real NMI IST index but points at `nmi_bad_rsp_probe_handler`.
+fn exercise_int2_with_bad_rsp(bad_rsp: u64) -> Result<(), &'static str> {
+    let saved = sidt();
+    let size = saved.limit as usize + 1;
+    if size > IDT_MAX_SIZE || 3 * IDT_ENTRY_SIZE > size {
+        return Err("vector 2 outside the IDT");
+    }
+    let dst = unsafe { core::ptr::addr_of_mut!(TEST_IDT.0) as *mut u8 };
+    unsafe {
+        core::ptr::copy_nonoverlapping(saved.base.as_u64() as *const u8, dst, size);
+        patch_gate_offset(
+            dst.add(2 * IDT_ENTRY_SIZE),
+            nmi_bad_rsp_probe_handler as *const () as usize as u64,
+        );
+        let test_idtr = DescriptorTablePointer {
+            limit: saved.limit,
+            base: VirtAddr::new(dst as u64),
+        };
+        let _guard = IdtGuard { saved };
+        core::arch::asm!("lidt [{}]", in(reg) &test_idtr, options(nostack));
+        selftest_int2_with_bad_rsp(bad_rsp);
+    }
+    Ok(())
+}
+
 /// Per-AP #DF IST self-test result (0 = ok, 1 = bad gate, 2 = bad TSS top,
 /// 3 = int $8 delivery failed).
 static AP_DF_RESULT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Per-AP IST self-test result for the generic NMI/#MC worker.
+static AP_IST_RESULT: AtomicU64 = AtomicU64::new(0);
+
+/// Run the dynamic IST gate/TSS/delivery check on the CPU receiving this IPI
+/// for vector 2 (NMI), 8 (#DF) or 18 (#MC).
+unsafe extern "C" fn ap_ist_worker(arg: u64) {
+    let vector = arg as usize;
+    let expected = match vector {
+        2 => gdt::NMI_IST_INDEX,
+        8 => gdt::DOUBLE_FAULT_IST_INDEX,
+        18 => gdt::MACHINE_CHECK_IST_INDEX,
+        _ => {
+            AP_IST_RESULT.store(4, Ordering::Release);
+            return;
+        }
+    };
+    let code = match gate_software_ist(vector) {
+        Ok(idx) if idx == expected => {
+            let top = gdt::ist_stack_top(expected);
+            if top == 0 || top % 16 != 0 {
+                2
+            } else if expect_delivery(vector, "int on AP did not reach probe").is_ok() {
+                0
+            } else {
+                3
+            }
+        }
+        _ => 1,
+    };
+    AP_IST_RESULT.store(code, Ordering::Release);
+}
 
 /// Run the #996 dynamic check on the CPU receiving this IPI call-function.
 unsafe extern "C" fn ap_df_ist_worker(_arg: u64) {
@@ -180,6 +291,36 @@ impl Drop for SchedModeGuard {
     }
 }
 
+/// Verify gate, TSS stack top and software delivery for `vector` on every
+/// online AP, mirroring the #DF-only test above.
+fn check_ist_on_all_online_cpus(vector: usize) -> Result<(), &'static str> {
+    let online = crate::arch::x64::cpu_local::online_mask();
+    let remotes = online & !1u64;
+    if remotes == 0 {
+        return Ok(());
+    }
+    crate::scheduler::SCHED_TEST_MODE.store(true, Ordering::Release);
+    let _mode = SchedModeGuard;
+    x86_64::instructions::interrupts::enable();
+    let mut bits = remotes;
+    while bits != 0 {
+        let cpu = bits.trailing_zeros();
+        bits &= bits - 1;
+        AP_IST_RESULT.store(9, Ordering::Release);
+        let target = 1u64 << cpu;
+        let expected = crate::arch::x64::ipi::call_function_async_start(
+            ap_ist_worker, vector as u64, target,
+        )
+        .map_err(|_| "call_function_async_start failed")?;
+        crate::arch::x64::ipi::call_function_async_wait(expected)
+            .map_err(|_| "AP did not ack IST test")?;
+        if AP_IST_RESULT.load(Ordering::Acquire) != 0 {
+            return Err("AP IST check failed");
+        }
+    }
+    Ok(())
+}
+
 pub fn register_tests() {
     // ── #996: #DF gate and TSS entry must reference the same IST slot ──
     test_case!("idt_df_ist_gate_matches_tss", {
@@ -192,7 +333,7 @@ pub fn register_tests() {
         // probe test below swaps only the offset on a private copy of the IDT.
         test_eq!(
             gate_handler_offset(8)?,
-            super::double_fault_handler as usize as u64
+            super::double_fault_handler as *const () as usize as u64
         );
     });
 
@@ -234,6 +375,10 @@ pub fn register_tests() {
         let top = gdt::ist_stack_top(gdt::NMI_IST_INDEX);
         test_ne!(top, 0);
         test_eq!(top % 16, 0);
+        test_eq!(
+            gate_handler_offset(2)?,
+            super::nmi_handler as *const () as usize as u64
+        );
     });
 
     test_case!("idt_nmi_delivery_uses_ist", {
@@ -246,10 +391,47 @@ pub fn register_tests() {
         let top = gdt::ist_stack_top(gdt::MACHINE_CHECK_IST_INDEX);
         test_ne!(top, 0);
         test_eq!(top % 16, 0);
+        test_eq!(
+            gate_handler_offset(18)?,
+            super::machine_check_handler as *const () as usize as u64
+        );
     });
 
     test_case!("idt_mc_delivery_uses_ist", {
         expect_delivery(18, "int $0x12 did not reach the probe handler")?;
+    });
+
+    // #999: the same IST gate/TSS/delivery contract on every online AP.
+    test_case!("idt_nmi_uses_ist_on_all_online_cpus", {
+        check_ist_on_all_online_cpus(2)?;
+    });
+
+    test_case!("idt_mc_uses_ist_on_all_online_cpus", {
+        check_ist_on_all_online_cpus(18)?;
+    });
+
+    // #999: NMI with an unusable RSP must switch to the NMI IST stack, run the
+    // handler and return cleanly after the probe repairs the saved frame.
+    test_case!("idt_nmi_invalid_rsp_uses_ist_and_returns", {
+        let gate_ist = gate_software_ist(2)?;
+        test_eq!(gate_ist, gdt::NMI_IST_INDEX);
+        let (lo, hi) = gdt::ist_stack_bounds(gdt::NMI_IST_INDEX)
+            .ok_or("NMI IST bounds unavailable")?;
+        test_true!(hi > lo);
+        const BAD_RSP: u64 = 0x0000_8000_0000_0000; // non-canonical
+        NMI_BAD_RSP_HITS.store(0, Ordering::SeqCst);
+        NMI_BAD_RSP_ENTRY.store(0, Ordering::SeqCst);
+        NMI_BAD_RSP_SAVED.store(0, Ordering::SeqCst);
+        NMI_BAD_RSP_FIXED.store(0, Ordering::SeqCst);
+        exercise_int2_with_bad_rsp(BAD_RSP)?;
+        let recover_rsp = SELFTEST_RECOVER_RSP.load(Ordering::Acquire);
+        test_ne!(recover_rsp, 0);
+        test_ne!(recover_rsp, BAD_RSP);
+        test_eq!(NMI_BAD_RSP_HITS.load(Ordering::SeqCst), 1);
+        test_eq!(NMI_BAD_RSP_SAVED.load(Ordering::Acquire), BAD_RSP);
+        test_eq!(NMI_BAD_RSP_FIXED.load(Ordering::Acquire), recover_rsp);
+        let entry_rsp = NMI_BAD_RSP_ENTRY.load(Ordering::Acquire);
+        test_true!(entry_rsp >= lo && entry_rsp < hi);
     });
 
     // ── #999: MCA status registers are readable when CPUID advertises MCA ──
@@ -258,6 +440,48 @@ pub fn register_tests() {
         test_true!(banks <= 255);
         // Must not #GP: the helper checks CPUID before touching the MSRs.
         let _ = crate::crash::machine_check_global_status();
+    });
+
+    // ── #998: #GP diagnostics reach completion with SCHEDULER held ──
+    test_case!("gpf_diag_with_scheduler_lock_held_completes", {
+        let outer_if = crate::hal::x64::interrupts_enabled();
+        let (started_off, ended_off, inside_if_after, panic_locked) =
+            crate::hal::without_interrupts(|| {
+                let started_off = !crate::hal::x64::interrupts_enabled();
+                let sched = crate::scheduler::current_scheduler();
+                let _held = sched.lock();
+                // The panic path must detect the held lock without blocking.
+                let panic_locked = crate::scheduler::try_lock_for_panic().is_none();
+                // Same lock-free diagnostics as gpf_handler, lock held.
+                crate::raw_serial_println!(
+                    "[TEST] #GP diagnostics with SCHEDULER held");
+                crate::scheduler::diag::dump_raw();
+                crate::scheduler::diag::sys_dump_raw();
+                crate::scheduler::diag::frame_dump_raw();
+                crate::scheduler::diag::ctx_dump_raw();
+                crate::scheduler::diag::rsp_dump_raw();
+                crate::scheduler::diag::dr_dump_raw();
+                crate::scheduler::diag::kcpu_dump_raw();
+                let _ = crate::scheduler::diag::dr_last_seq();
+                super::frame_dump();
+                super::netd_diag_dump();
+                super::final_iretq_dump();
+                super::gdt_dump();
+                super::decode_gpf_error(0);
+                super::timer_diag_dump();
+                super::diag::timer::timer_diag_dump_secondary();
+                (
+                    started_off,
+                    !crate::hal::x64::interrupts_enabled(),
+                    crate::hal::x64::interrupts_enabled(),
+                    panic_locked,
+                )
+            });
+        test_true!(started_off);
+        test_true!(ended_off);
+        test_false!(inside_if_after);
+        test_true!(panic_locked);
+        test_eq!(crate::hal::x64::interrupts_enabled(), outer_if);
     });
 
     // ── #998: GPF diagnostics must not leave IF enabled ──
@@ -290,5 +514,66 @@ pub fn register_tests() {
         test_true!(gpf_dispatch_is_user(0x1B, user_base + 0x1000));
         // Ring 0 CS outside the window also stays kernel.
         test_false!(gpf_dispatch_is_user(0x08, 0xffff_ffff_8000_0000));
+    });
+
+    // #1000: explicitly construct/validate a manipulated iretq frame.  Ring-0
+    // CS + user-window RIP fails the user-thread audit and stays on the kernel
+    // panic path (CS RPL decides), never terminating a user thread.
+    test_case!("gpf_manipulated_iretq_frame_stays_kernel", {
+        use crate::scheduler::diag::iretq::{
+            validate, Frame, IretqBad, KERNEL_CS, USER_CS, USER_SS,
+        };
+        let ks_base = 0x24b0000u64;
+        let ks_top = 0x24b4000u64;
+        let frame_addr = ks_base + 0x200;
+        let user_rip = crate::arch::x64::paging::USER_BASE + 0x1000;
+        // Manipulated iretq frame: Ring-0 CS with RIP inside the user window.
+        let manipulated = Frame {
+            rip: user_rip,
+            cs: KERNEL_CS,
+            rflags: 0x202,
+            rsp: 0,
+            ss: 0,
+        };
+        // The user-return audit rejects it as a ring-mismatched frame.
+        test_eq!(
+            validate(frame_addr, ks_base, ks_top, &manipulated, true),
+            Some(IretqBad::RingMismatch)
+        );
+        // #GP dispatch consults CS only, so it must not take the user path.
+        test_false!(gpf_dispatch_is_user(manipulated.cs, manipulated.rip));
+        // Malformed user frames are rejected by the iretq validator too.
+        let bad_kernel_rip = Frame {
+            rip: 0xffff_8000_0000_0000,
+            cs: USER_CS,
+            rflags: 0x202,
+            rsp: 0x10_0000,
+            ss: USER_SS,
+        };
+        test_eq!(
+            validate(frame_addr, ks_base, ks_top, &bad_kernel_rip, true),
+            Some(IretqBad::InvalidRip)
+        );
+        let bad_user_rsp = Frame {
+            rip: 0x0040_1000,
+            cs: USER_CS,
+            rflags: 0x202,
+            rsp: 0x0000_8000_0000_0000,
+            ss: USER_SS,
+        };
+        test_eq!(
+            validate(frame_addr, ks_base, ks_top, &bad_user_rsp, true),
+            Some(IretqBad::InvalidRsp)
+        );
+        // A well-formed Ring-3 frame still dispatches as a user exception.
+        let good_user = Frame {
+            rip: 0x0040_1000,
+            cs: USER_CS,
+            rflags: 0x202,
+            rsp: 0x10_0000,
+            ss: USER_SS,
+        };
+        test_eq!(validate(frame_addr, ks_base, ks_top, &good_user, true), None);
+        test_true!(gpf_dispatch_is_user(good_user.cs, good_user.rip));
     });
 }
