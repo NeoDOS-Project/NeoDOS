@@ -20,9 +20,9 @@
   },
   "counts": {
     "syscalls": 37,
-    "ob_types": 26,
-    "ob_info_classes": 66,
-    "ob_set_info_classes": 70
+    "ob_types": 27,
+    "ob_info_classes": 68,
+    "ob_set_info_classes": 72
   },
   "syscalls": [
     { "rax": 0, "name": "exit", "handler": "handler_exit", "permission": "user" },
@@ -89,7 +89,8 @@
     { "value": 22, "name": "KeyboardDevice" },
     { "value": 23, "name": "Sam" },
     { "value": 24, "name": "Display" },
-    { "value": 25, "name": "Mouse" }
+    { "value": 25, "name": "Mouse" },
+    { "value": 26, "name": "Font" }
   ],
   "ob_info_classes": [
     { "value": 0, "name": "Basic" },
@@ -157,7 +158,9 @@
     { "value": 63, "name": "BootSplash" },
     { "value": 64, "name": "TimeZoneInfo" },
     { "value": 65, "name": "DisplayInfo" },
-    { "value": 66, "name": "MousePoll" }
+    { "value": 66, "name": "MousePoll" },
+    { "value": 67, "name": "FontMetrics" },
+    { "value": 68, "name": "FontGlyph" }
   ],
   "ob_set_info_classes": [
     { "value": 0, "name": "ProcessPriority" },
@@ -229,6 +232,8 @@
     { "value": 73, "name": "TimeZone" },
     { "value": 74, "name": "DisplayMapBuffer" },
     { "value": 75, "name": "DisplayPresent" },
-    { "value": 76, "name": "DisplayFreeBuffer" }
+    { "value": 76, "name": "DisplayFreeBuffer" },
+    { "value": 77, "name": "FontLoad" },
+    { "value": 78, "name": "FontSetDefault" }
   ]
 }

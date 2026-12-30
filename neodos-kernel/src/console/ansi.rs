@@ -320,8 +320,8 @@ fn execute_ansi_csi(state: &mut ConsoleState, vt: usize, active: bool, cmd: u8) 
                     crate::graphics::with_renderer(|r| {
                         let Some(r) = r else { return };
                         for col in start_col..max_col {
-                            let x = col * font::FONT_WIDTH;
-                            let y = row * font::FONT_HEIGHT;
+                            let x = col * font::cell_width();
+                            let y = row * font::cell_height();
                             font::draw_char_on(r, b' ', x, y, bg, bg);
                         }
                     });

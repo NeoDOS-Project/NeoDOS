@@ -1,6 +1,6 @@
 # NeoDOS Documentation
 
-> **Version:** v0.59 | **Tests:** 1703 (kernel) | **ABI:** v8
+> **Version:** v0.59 | **Tests:** 1709 (kernel) | **ABI:** v8
 
 ## Architecture
 
@@ -179,7 +179,7 @@
 | [Signed Updates (libupdate + neoupdate)](design/libupdate-neoupdate-design.md) | Manifest, Ed25519 trust model, safe transaction |
 | [NXP Packages, NXB Bundles & Package Management](design/nxp-msi-package-management-design.md) | `.nxp` format, NeoDOS `.nxb` bundles, libneopkg/neoget, trust, transactions |
 | [Raw Keyboard API](design/raw-keyboard-api-design.md) | Raw keyboard event API (#466) |
-| [Font Manager](design/font-manager-design.md) | Font manager design proposal |
+| [Font Manager](design/font-manager-design.md) | PSF1/PSF2 font manager (kernel, ui-kit, Registry) |
 | [i18n NXL](design/i18n-nxl-design.md) | Centralized internationalization service (`i18n.nxl`) |
 | [NeoCfg](design/neocfg-design.md) | Configuration system design |
 | [NeoKBD](design/neokbd-design.md) | Keyboard system design |

@@ -74,6 +74,9 @@ Root path: `\Registry\Machine` maps to an `ObType::Key` object in the Ob namespa
         \Services
           \NeoInit
             \DefaultShell
+          \FontManager
+            DefaultFont           (REG_SZ, "Vga8x16")
+            FontPath              (REG_SZ, "C:\\NeoDOS\\System\\Fonts")
           \Ntpd
             \Parameters
               Enabled
@@ -141,6 +144,7 @@ pub struct CmManager {
 Default keys created at boot (Phase 3.881):
 
 - `\Registry\Machine\System\CurrentControlSet\Services\NeoInit\DefaultShell` = `"shell.nxe"`
+- `\Registry\Machine\System\CurrentControlSet\Services\FontManager\DefaultFont` = `"Vga8x16"` (REG_SZ) and `FontManager\FontPath` = `"C:\NeoDOS\System\Fonts"` (REG_SZ). The kernel Font Manager enumerates every `.psf` under `FontPath`, registers `\Font\<file-stem>`, and activates `DefaultFont`; `ui-kit` reads `DefaultFont` for GUI text.
 - `\Registry\Machine\Network\Interfaces\0\DHCPEnabled` = `1` (REG_DWORD)
 - `\Registry\Machine\Control\WaitForNetwork` = `0` (REG_DWORD)
 - `\Registry\Machine\System\CurrentControlSet\Control\ComputerName\ComputerName` = `"NeoDOS-PC"` (REG_SZ)

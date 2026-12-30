@@ -21,6 +21,7 @@ mod time;
 mod session;
 mod sam;
 mod display;
+mod font;
 
 /// Privilege gate for `ObSetInfo` classes that change system configuration
 /// (services, NIC address/gateway, volume label, fsck repair).
@@ -50,6 +51,7 @@ pub fn set_class_handled(info_class: u32) -> bool {
         || session::handles(info_class)
         || sam::handles(info_class)
         || display::handles(info_class)
+        || font::handles(info_class)
 }
 
 /// Set-info classes that carry no payload: the operation ignores the buffer, so
@@ -135,6 +137,7 @@ pub fn handler_ob_set_info(regs: crate::syscall::Registers) -> u64 {
         _ if session::handles(info_class) => session::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ if sam::handles(info_class) => sam::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ if display::handles(info_class) => display::dispatch(info_class, fd, entry, buf_ptr, buf_size),
+        _ if font::handles(info_class) => font::dispatch(info_class, fd, entry, buf_ptr, buf_size),
         _ => err_to_u64(SyscallError::Inval),
     }
 }
@@ -355,7 +358,7 @@ pub fn register_ob_set_tests() {
         for c in 0..=crate::object::types::ObInfoClass::PowerPlanInfo as u32 {
             test_true!(crate::syscall::ob::query::info_class_handled(c));
         }
-        for c in (55..=61u32).chain([63, 64, 65, 66]) {
+        for c in (55..=61u32).chain([63, 64, 65, 66, 67, 68]) {
             test_true!(crate::syscall::ob::query::info_class_handled(c));
         }
         // Every defined ObSetInfoClass variant must be routed.
@@ -363,7 +366,7 @@ pub fn register_ob_set_tests() {
             0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
             22, 23, 24, 25, 26, 27, 28, 29, 33, 34, 35, 36, 37, 38, 39, 41, 42, 43, 44, 45,
             46, 47, 49, 50, 51, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
-            70, 71, 72, 73, 74, 75, 76,
+            70, 71, 72, 73, 74, 75, 76, 77, 78,
         ] {
             test_true!(set_class_handled(c));
         }

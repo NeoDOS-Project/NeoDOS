@@ -1,7 +1,7 @@
 # NeoDOS — Un Sistema Operativo Moderno en Rust para x86-64
 
 [![Version](https://img.shields.io/badge/version-v0.59.0-blue.svg)](CHANGELOG.md)
-[![Tests](https://img.shields.io/badge/tests-1703-green.svg)](neodos-kernel/src/testing.rs)
+[![Tests](https://img.shields.io/badge/tests-1709-green.svg)](neodos-kernel/src/testing.rs)
 [![Rust](https://img.shields.io/badge/rust-nightly-orange.svg)](neodos-kernel/rust-toolchain.toml)
 [![Organization](https://img.shields.io/badge/org-NeoDOS--Project-blueviolet.svg)](https://github.com/NeoDOS-Project)
 

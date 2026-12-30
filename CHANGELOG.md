@@ -2,6 +2,26 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## Unreleased
+
+### Font Manager
+
+- **PSF1/PSF2 Font Manager:** replaced the hardcoded 8x16 bitmap with a
+  kernel/userland PSF parser and font registry; removed `build_font.py` and
+  the legacy glyph arrays. Console cell layout, cursor, ANSI scroll/clear and
+  GTK-free UI text rendering now consume font metrics and glyph bitmaps.
+- **Registry and image:** the SYSTEM hive exposes
+  `CurrentControlSet\Services\FontManager\DefaultFont` and `FontPath`; the
+  kernel enumerates `C:\NeoDOS\System\Fonts` at boot and `ui-kit` reads the
+  default face. NeoDev packs the PSF assets from `data/fonts/` into
+  `/NeoDOS/System/Fonts` (`Vga8x8`, `Vga8x16`, `Vga16x32`).
+- **ABI and APIs:** added `ObType::Font=26`, `FontMetrics=67`, `FontGlyph=68`,
+  `FontLoad=77` and `FontSetDefault=78` with `libneodos::font`; added Font
+  Object docs and Registry documentation (`desktop 0.3.0`, `neotop 0.2.1`).
+- **Tests:** PSF1/PSF2 parse, corrupt-font rejection, metrics/glyph queries,
+  Registry defaults, system font loading from the image, and hive-generator
+  FontManager coverage.
+
 ## v0.59.0 — 2026-12-30
 
 Release con userland gráfico Ring 3: API de display/framebuffer, ratón,

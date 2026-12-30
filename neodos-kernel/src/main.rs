@@ -37,6 +37,7 @@ mod storage;
 pub use fs::vfs;
 mod input;
 mod graphics;
+mod font_manager;
 mod display;
 // Font now lives under `graphics/font`; keep the historical `crate::font`.
 pub use graphics::font;

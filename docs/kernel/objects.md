@@ -116,6 +116,7 @@ ID; pipes keep their per-entry refcount/KOBJ lifecycle inside the slot table.
 | 23 | Sam | Security Accounts Manager (`\Security\Sam`; account CRUD via `ObSetInfo`, admin-only) |
 | 24 | Display | User-mode display/framebuffer device (`\Device\Display`, kernel-created, #465) |
 | 25 | Mouse | Relative mouse input device (`\Device\Mouse`, kernel-created) |
+| 26 | Font | Bitmap font resource (`\Font\<name>`, kernel-created, PSF1/PSF2) |
 
 ## Namespace Hierarchy
 
@@ -151,6 +152,10 @@ ID; pipes keep their per-entry refcount/KOBJ lifecycle inside the slot table.
 │   ├── Ahci                       — AHCI NEM driver
 │   ├── E1000                      — e1000 NIC driver
 │   └── ...
+├── \Font\                         — PSF bitmap fonts (ObType::Font, kernel-created)
+│   ├── Default                    — sentinel resolving to the active default font
+│   ├── Cascade\                   — reserved fallback directory
+│   └── <name>                     — loaded fonts (Vga8x8, Vga8x16, Vga16x32, ...)
 ├── \System\                       — system objects
 │   └── PowerManager               — power management (ObType::PowerManager, selo shutdown/reboot via ob_set_info)
 ├── \Registry\                     — registry keys (Cm)
@@ -290,6 +295,8 @@ Supports the following info classes:
 | 63 | BootSplash | 1 byte on `\Global\Info\VtInfo` (Key `native_id = 11`): `1` while the bootloader splash is active, `0` when dismissed or never shown. Requires a handle opened with READ access and revalidates the current DACL/token like DismissBootSplash (#1146). |
 | 65 | DisplayInfo | `DisplayInfo` (32 bytes: `fb_width`, `fb_height`, `fb_stride`, `fb_format`, `surface_width`, `surface_height`, `flags`, pad) — `\Device\Display`; requires READ access (#465). |
 | 66 | MousePoll | Non-blocking drain of 16-byte `MouseEvent` records (`dx: i32`, `dy: i32`, `buttons: u32`, `flags: u32`) from the caller VT mouse ring — `\Device\Mouse`; requires READ access. Returns bytes written (0 when empty). |
+| 67 | FontMetrics | `FontMetricsInfo` (24 bytes: `height`, `width`, `ascent`, `descent`, `num_glyphs`, `is_fixed_width`, pad) — any `\Font\<name>` or `\Font\Default`; requires READ access. |
+| 68 | FontGlyph | `FontGlyphQuery` (16 bytes: `codepoint`, `buf_size`, pad) overwritten by `FontGlyphResult` (16 bytes: `width`, `height`, `row_stride`, `data_size`) plus `row_stride * height` bitmap bytes — `\Font\<name>`; requires READ access. |
 
 ### SMP observability (CpuStats = 24, ThreadStats = 25)
 
@@ -533,6 +540,8 @@ Supported set classes:
 | 74 | DisplayMapBuffer | Map a writable XRGB8888 surface into the caller's mmap region (`DisplayMap` 16 bytes; returns surface base VA) — `\Device\Display`; requires WRITE access and claims the caller's VT (#465) |
 | 75 | DisplayPresent | Present the caller's surface to the GOP framebuffer (`DisplayPresent` 24 bytes; optional damage rect via flags bit0); no-op when the surface VT is inactive — `\Device\Display` (#465) |
 | 76 | DisplayFreeBuffer | Release the caller's display surface, unmap its pages and return the VT to text mode (empty payload; idempotent) — `\Device\Display` (#465) |
+| 77 | FontLoad | Load a PSF1/PSF2 file from VFS into `\Font\<name>` (`FontLoadInfo`: `path[256]`, `name[64]`, `flags: u32`; bit 0 = make default) — target `\Font` or a Font object; admin only |
+| 78 | FontSetDefault | Select an existing loaded font by name as the console default (`name[64]`, NUL-terminated) — target `\Font` or a Font object; admin only |
 
 Process objects carry an explicit lifecycle state (`Initializing`, `Suspended`, `Runnable`, `Running`, `Terminating`, `Quiescent`, `Reclaimed`). `Initializing` processes are private to the kernel scheduler: they are not inserted into `\Process\<pid>`, cannot be opened through the namespace, and both `ProcessActivate` and `ObWait` refuse activation until finalization installs the child security token, argv, inherited standard streams and a per-process SecurityDescriptor. `ProcessActivate` requires a handle opened with `ACCESS_WRITE` and revalidates the current DACL against the caller token; `ObWait` requires `ACCESS_READ` (and `ACCESS_WRITE` for automatic activation of a suspended process). `ProcessTerminate`, `SetForegroundProcess` and priority changes enforce the same handle-right + DACL contract. The per-process DACL grants SYSTEM/Administrators full control, the creator and child tokens full control, and ordinary Users read/query access. Failed finalization/creation rolls back the private objects, namespace entry, user slot and heap slot.
 
@@ -654,6 +663,29 @@ IRQ path) into a bounded per-VT lock-free ring drained by `MousePoll`
 - `MousePoll` drains up to `buf_size / 16` events and returns bytes written,
   or 0 when the ring is empty. It is non-blocking and requires a READ handle
   on `\Device\Mouse`; events go to the caller's active VT.
+
+## Font Objects (`\Font\`)
+
+The kernel Font Manager (`neodos-kernel/src/graphics/font.rs`) parses PSF1 and
+PSF2 fonts and registers loaded fonts as `ObType::Font = 26` objects under
+`\Font\`. `\Font\Default` is a sentinel (`native_id = u32::MAX`) that always
+resolves to the active default font; `\Font\Cascade\` is reserved for a future
+fallback chain. Font objects are kernel-created only.
+
+- Boot loads the embedded 8x16 PSF fallback before VFS is available, then
+  reads `FontManager\FontPath` (`C:\NeoDOS\System\Fonts`) and
+  `FontManager\DefaultFont` (`Vga8x16`) from
+  `\Registry\Machine\System\CurrentControlSet\Services\FontManager`,
+  enumerates every `.psf` in `FontPath` and registers each as
+  `\Font\<file-stem>`, then selects `DefaultFont`.
+- `FontMetrics` (67) and `FontGlyph` (68) expose dimensions and glyph bitmaps
+  to Ring 3 (`libneodos::font`); `FontLoad` (77) and `FontSetDefault` (78)
+  are admin-only mutations.
+- The text console uses the default font's cell width/height for layout,
+  scrolling, cursor placement and shadow-buffer redraws.
+- The GUI (`ui-kit`) embeds the PSF assets from `data/fonts/`, exposes
+  `Small`/`Normal`/`Large` faces and selects its default face from
+  `FontManager\DefaultFont` with a 8x16 fallback.
 
 ## ObError Codes
 

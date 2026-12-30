@@ -258,8 +258,11 @@ fn build_default_system_hive(
     const _V_NETD_DNAME: u32 = 81;
     const _V_DURABILITY: u32 = 82;
     const _V_NEODISK_TEST: u32 = 83;
+    const _FONT: u32 = 84;
+    const _V_FONT_DEFAULT: u32 = 85;
+    const _V_FONT_PATH: u32 = 86;
 
-    b.next_idx = 84;
+    b.next_idx = 87;
 
     let tests_val: u32 = if enable_tests { 1 } else { 0 };
     let net_test_val: u32 = if enable_network_test { 1 } else { 0 };
@@ -348,6 +351,10 @@ fn build_default_system_hive(
     // Locale
     b.add_value(_V_LANG, "Language", REG_SZ, b"es-ES", NULL_CELL, _LOC_KEY);
 
+    // Font Manager: system PSF fonts directory and default font name.
+    b.add_value(_V_FONT_DEFAULT, "DefaultFont", REG_SZ, b"Vga8x16\0", NULL_CELL, _FONT);
+    b.add_value(_V_FONT_PATH, "FontPath", REG_SZ, b"C:\\NeoDOS\\System\\Fonts\0", _V_FONT_DEFAULT, _FONT);
+
     // Balanced chain: PowerButtonAction → LidAction → CpuPolicy → HibernateEnabled → SleepTimeout → DisplayTimeout
     b.add_value(_V_BAL_DT, "DisplayTimeout", REG_DWORD, &10u32.to_le_bytes(), NULL_CELL, _BAL);
     b.add_value(_V_BAL_ST, "SleepTimeout", REG_DWORD, &30u32.to_le_bytes(), _V_BAL_DT, _BAL);
@@ -383,10 +390,11 @@ fn build_default_system_hive(
     b.add_key(_NETAPPLIER, "NetApplier", _SVC, NULL_CELL, _NETD, _V_NA_DNAME, NULL_CELL, 0);
     b.add_key(_NETD, "Netd", _SVC, NULL_CELL, _NTPD, _V_NETD_DNAME, NULL_CELL, 0);
     b.add_key(_NTPD, "Ntpd", _SVC, _NTPPARAM, _NET, _V_NTP_DNAME, NULL_CELL, 0);
+    b.add_key(_FONT, "FontManager", _SVC, NULL_CELL, NULL_CELL, _V_FONT_PATH, NULL_CELL, 0);
     b.add_key(_NTPPARAM, "Parameters", _NTPD, NULL_CELL, NULL_CELL, _V_NTP_EN, NULL_CELL, 0);
     b.add_key(_IF0, "0", _IFC, NULL_CELL, NULL_CELL, _V_IP, NULL_CELL, 0);
     b.add_key(_IFC, "Interfaces", _NET, _IF0, NULL_CELL, NULL_CELL, NULL_CELL, 0);
-    b.add_key(_NET, "Network", _SVC, _IFC, NULL_CELL, NULL_CELL, NULL_CELL, 0);
+    b.add_key(_NET, "Network", _SVC, _IFC, _FONT, NULL_CELL, NULL_CELL, 0);
     b.add_key(_COMP, "ComputerName", _CTL, NULL_CELL, _LOC_KEY, _V_COMPNAME, NULL_CELL, 0);
     b.add_key(_LOC_KEY, "Locale", _CTL, NULL_CELL, _SM, _V_LANG, NULL_CELL, 0);
     b.add_key(_ENV, "Environment", _SM, NULL_CELL, NULL_CELL, _V_PATH, NULL_CELL, 0);
@@ -721,6 +729,20 @@ mod tests {
         assert_eq!(st.display, "2", "StartType must be Auto");
         let dn = value(&r, &applier, "DisplayName").expect("DisplayName");
         assert!(dn.display.contains("Network Configuration Applier"), "DisplayName: {}", dn.display);
+    }
+
+    /// Font Manager configuration lives in the SYSTEM hive so the kernel and
+    /// userland read the same source of truth (FontPath + DefaultFont).
+    #[test]
+    fn default_hive_has_font_manager() {
+        let r = build_default_system_hive(false, false, false, false, None);
+        let key = "SYSTEM\\CurrentControlSet\\Services\\FontManager";
+        assert!(find_key_path(&r, key).is_some(), "FontManager key missing");
+        let def = value(&r, key, "DefaultFont").expect("DefaultFont");
+        assert!(def.display.contains("Vga8x16"), "DefaultFont: {}", def.display);
+        let path = value(&r, key, "FontPath").expect("FontPath");
+        assert!(path.display.contains("System") && path.display.contains("Fonts"),
+                "FontPath: {}", path.display);
     }
 
     /// #372: the default hive must expose the resident `Netd` Ring 3 service

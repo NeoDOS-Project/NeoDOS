@@ -226,23 +226,51 @@ impl<'a> Canvas<'a> {
     }
 
     fn draw_glyph(&mut self, x: i32, y: i32, ch: u8, color: u32, scale: i32) {
-        if !(32..=126).contains(&ch) {
+        let face = font::face_for_scale(scale);
+        self.draw_glyph_face(x, y, ch, color, face);
+    }
+
+    fn blit_glyph(&mut self, f: &font::Font, x: i32, y: i32, ch: u8, color: u32) {
+        if ch < 32 {
             return;
         }
-        let glyph = &font::FONT[(ch - 32) as usize];
-        for (row_idx, &bits) in glyph.iter().enumerate() {
-            let row = row_idx as i32;
-            for col in 0..8 {
-                if bits & (0x80 >> col) != 0 {
-                    let px = x + col * scale;
-                    let py = y + row * scale;
-                    if scale == 1 {
-                        self.put(px, py, color);
-                    } else {
-                        self.fill(px, py, scale, scale, color);
-                    }
+        let Some(glyph) = f.glyph(ch as u32) else { return };
+        let w = f.width() as i32;
+        let h = f.height() as i32;
+        let stride = f.bytes_per_row();
+        for row in 0..h {
+            for col in 0..w {
+                let byte = glyph[(row as usize) * stride + (col as usize) / 8];
+                if byte & (0x80 >> ((col as usize) % 8)) != 0 {
+                    self.put(x + col, y + row, color);
                 }
             }
+        }
+    }
+
+    pub fn draw_glyph_face(&mut self, x: i32, y: i32, ch: u8, color: u32, face: font::FontFace) {
+        let f = font::font(face);
+        self.blit_glyph(&f, x, y, ch, color);
+    }
+
+    pub fn draw_text_face(&mut self, x: i32, y: i32, text: &[u8], color: u32, face: font::FontFace, shadow: bool) {
+        let f = font::font(face);
+        let adv = f.width() as i32;
+        if shadow {
+            let mut sx = x + 1;
+            for &ch in text {
+                if ch != b' ' {
+                    self.blit_glyph(&f, sx, y + 1, ch, 0x050914);
+                }
+                sx += adv;
+            }
+        }
+        let mut cx = x;
+        for &ch in text {
+            if ch != b' ' {
+                self.blit_glyph(&f, cx, y, ch, color);
+            }
+            cx += adv;
         }
     }
 
@@ -255,20 +283,8 @@ impl<'a> Canvas<'a> {
         scale: i32,
         shadow: bool,
     ) {
-        if shadow {
-            let mut sx = x + scale;
-            for &ch in text {
-                self.draw_glyph(sx, y + scale, ch, 0x050914, scale);
-                sx += 8 * scale;
-            }
-        }
-        let mut cx = x;
-        for &ch in text {
-            if ch != b' ' {
-                self.draw_glyph(cx, y, ch, color, scale);
-            }
-            cx += 8 * scale;
-        }
+        let face = font::face_for_scale(scale);
+        self.draw_text_face(x, y, text, color, face, shadow);
     }
 
     pub fn draw_text_centered(
@@ -280,8 +296,10 @@ impl<'a> Canvas<'a> {
         scale: i32,
         shadow: bool,
     ) {
-        let x = cx - (text.len() as i32 * 8 * scale) / 2;
-        self.draw_text(x, y, text, color, scale, shadow);
+        let face = font::face_for_scale(scale);
+        let adv = font::font(face).width() as i32;
+        let x = cx - (text.len() as i32 * adv) / 2;
+        self.draw_text_face(x, y, text, color, face, shadow);
     }
 
     pub fn draw_icon(&mut self, x: i32, y: i32, s: i32, kind: u8) {

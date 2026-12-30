@@ -37,6 +37,8 @@ pub enum ObType {
     Display = 24,
     /// Kernel-created mouse input device (`\Device\Mouse`).
     Mouse = 25,
+    /// Kernel-created bitmap font resource (`\Font\<name>`).
+    Font = 26,
 }
 
 impl ObType {
@@ -68,6 +70,7 @@ impl ObType {
             ObType::Sam => "SAM",
             ObType::Display => "DISPLAY",
             ObType::Mouse => "MOUSE",
+            ObType::Font => "FONT",
         }
     }
 }
@@ -244,6 +247,10 @@ pub enum ObInfoClass {
     DisplayInfo = 65,
     /// Non-blocking relative mouse event poll: out array of 16-byte `MouseEvent`.
     MousePoll = 66,
+    /// Font metrics (`FontMetricsInfo`, 24 bytes) — `\Font\<name>`.
+    FontMetrics = 67,
+    /// Font glyph lookup (`FontGlyphQuery` in -> `FontGlyphResult` + bitmap).
+    FontGlyph = 68,
 }
 
 /// Info classes for sys_ob_set_info (RAX=43).
@@ -375,6 +382,10 @@ pub enum ObSetInfoClass {
     DisplayPresent = 75,
     /// Release the caller's display surface and release its VT (#465).
     DisplayFreeBuffer = 76,
+    /// Load a PSF font file from VFS into `\Font\<name>` (admin only).
+    FontLoad = 77,
+    /// Select the default font object by name from `\Font\` (admin only).
+    FontSetDefault = 78,
 }
 
 // ═══════════════════════════════════════════════════════════════════════

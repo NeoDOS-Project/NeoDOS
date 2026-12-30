@@ -333,6 +333,30 @@ pub fn ensure_boot_defaults() {
             &0u32.to_le_bytes());
     }
 
+    // ── CurrentControlSet\Services\FontManager — system fonts config ──
+    // The kernel Font Manager loads every `.psf` under FontPath and selects
+    // DefaultFont. Both values are seeded by gen-hiv; these defaults only
+    // cover an empty or older hive.
+    let fontmgr = crate::cm::cm_open_key(0, "CurrentControlSet\\Services")
+        .ok()
+        .and_then(|services| {
+            crate::cm::cm_open_key(services, "FontManager")
+                .or_else(|_| crate::cm::cm_create_key(services, "FontManager"))
+                .ok()
+        });
+    if let Some(fontmgr) = fontmgr {
+        if crate::cm::cm_query_value(fontmgr, "FontPath").is_err() {
+            let _ = crate::cm::cm_set_value(
+                fontmgr, "FontPath", hive::REG_SZ, b"C:\\NeoDOS\\System\\Fonts",
+            );
+        }
+        if crate::cm::cm_query_value(fontmgr, "DefaultFont").is_err() {
+            let _ = crate::cm::cm_set_value(
+                fontmgr, "DefaultFont", hive::REG_SZ, b"Vga8x16",
+            );
+        }
+    }
+
     // ── CurrentControlSet\Services\Network\Interfaces\0 — network defaults ──
     let if0 = crate::cm::cm_open_key(0, "CurrentControlSet\\Services\\Network\\Interfaces\\0")
         .or_else(|_| crate::cm::cm_create_key(0, "CurrentControlSet\\Services\\Network\\Interfaces\\0"));

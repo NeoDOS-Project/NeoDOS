@@ -324,8 +324,8 @@ pub(crate) fn emergency_write_str(s: &str) {
         if !r.fb.is_valid() {
             return;
         }
-        let max_row = (r.fb.height / font::FONT_HEIGHT).max(1);
-        let max_col = (r.fb.width / font::FONT_WIDTH).max(1);
+        let max_row = (r.fb.height / font::cell_height()).max(1);
+        let max_col = (r.fb.width / font::cell_width()).max(1);
         let mut row = EMERGENCY_ROW.load(Ordering::Relaxed).min(max_row - 1);
         let mut col = EMERGENCY_COL.load(Ordering::Relaxed).min(max_col - 1);
         let fg = 0xAAAAAA;
@@ -336,7 +336,7 @@ pub(crate) fn emergency_write_str(s: &str) {
                 b'\n' => { col = 0; row += 1; }
                 0x20..=0x7e => {
                     font::draw_char_on(
-                        r, byte, col * font::FONT_WIDTH, row * font::FONT_HEIGHT, fg, bg,
+                        r, byte, col * font::cell_width(), row * font::cell_height(), fg, bg,
                     );
                     col += 1;
                 }
