@@ -683,6 +683,10 @@ fn dhcp_apply(net: &NetAbiTable, config: &DhcpConfig) {
 3. El kernel construya header UDP+IP+Ethernet desde `socket_send`
 4. Receive path: UDP paquetes entrantes dispatch al socket bind al puerto 68
 
+El cliente `dhcpd` valida `op`/`htype`/`hlen`, `xid` aleatorio por transacción y
+`chaddr` contra la MAC de la interfaz, y descarta ACK/OFFER con dirección o
+`server_id` incoherentes con el estado del lease.
+
 ### 3.4 nslookup.nxe — resolución DNS (implementado)
 
 ```text
@@ -738,7 +742,10 @@ a esa dirección.
 **Consultas a los servidores:** se prueban en orden. `NXDOMAIN` corta la
 búsqueda de inmediato; un timeout o servidor inalcanzable pasa al siguiente.
 Solo se implementa resolución A/IPv4 (y seguimiento de CNAME); no hay fallback
-TCP (una respuesta con el bit TC se reporta como `Truncated`). La espera de
+TCP (una respuesta con el bit TC se reporta como `Truncated`). Las consultas
+usan IDs de transacción del CSPRNG del kernel, validan que la Question de la
+respuesta coincida con el nombre/tipo/clase consultados y rechazan punteros de
+compresión cíclicos o fuera de rango. La espera de
 respuesta UDP usa un presupuesto de tiempo RDTSC acotado; el scheduler ya
 ofrece `ObWait` para sockets y `sys_sleep_ms` con duración.
 
