@@ -90,7 +90,6 @@ core::arch::global_asm!(
 
 extern "C" {
     fn execute_usermode_asm(entry: u64, stack: u64, cs: u64, ss: u64);
-    fn exit_to_kernel();
 }
 
 pub fn execute_usermode(entry_point: u64, stack_pointer: u64) {

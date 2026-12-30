@@ -943,8 +943,7 @@ pub struct UserSlot {
 static SLOT_USED: [core::sync::atomic::AtomicBool; USER_SLOT_COUNT as usize] =
     [const { core::sync::atomic::AtomicBool::new(false) }; USER_SLOT_COUNT as usize];
 /// Dynamic NXE code range assigned to each logical slot by
-/// `alloc_user_slot_for_span`. Slot 0 uses the fixed legacy range in
-/// `user_slot_code_base`/`user_slot_code_size`.
+/// `alloc_user_slot_for_span`.
 static SLOT_CODE_BASE: [core::sync::atomic::AtomicU64; USER_SLOT_COUNT as usize] =
     [const { core::sync::atomic::AtomicU64::new(0) }; USER_SLOT_COUNT as usize];
 static SLOT_CODE_SIZE: [core::sync::atomic::AtomicU64; USER_SLOT_COUNT as usize] =
@@ -952,7 +951,7 @@ static SLOT_CODE_SIZE: [core::sync::atomic::AtomicU64; USER_SLOT_COUNT as usize]
 /// #476: pid that last allocated the slot (diagnostic owner tag).
 static SLOT_OWNER: [core::sync::atomic::AtomicU32; USER_SLOT_COUNT as usize] =
     [const { core::sync::atomic::AtomicU32::new(0) }; USER_SLOT_COUNT as usize];
-/// #476: has this slot ever been handed out by `alloc_user_slot`? Synthetic
+/// #476: has this slot ever been handed out by `alloc_user_slot_for_span`? Synthetic
 /// test Eprocesses have a `user_slot` without a real allocation; only real
 /// allocations may raise a FREE_BAD on the free path.
 static SLOT_ALLOCATED: [core::sync::atomic::AtomicBool; USER_SLOT_COUNT as usize] =
@@ -1080,7 +1079,7 @@ pub fn used_heap_slots() -> usize {
     HEAP_SLOT_USED[..MAX_HEAP_SLOTS].iter().filter(|s| s.load(Ordering::Relaxed)).count()
 }
 
-/// Number of user slots currently claimed (`alloc_user_slot` minus
+/// Number of user slots currently claimed (`alloc_user_slot_for_span` minus
 /// `free_user_slot`). Diagnostic and regression surface for slot leaks.
 pub fn used_user_slots() -> usize {
     use core::sync::atomic::Ordering;
@@ -1120,7 +1119,7 @@ pub fn user_slot_stack_top(_slot_idx: u8) -> u64 {
 
 /// #477 regression: the atomic slot-claim helpers must never hand out a slot
 /// that is already claimed, and must skip contended slots. This is the
-/// primitive both `alloc_user_slot` and `alloc_heap_slot` now use.
+/// primitive both `alloc_user_slot_for_span` and `alloc_heap_slot` now use.
 pub fn register_slot_tests() {
     use core::sync::atomic::AtomicBool;
     crate::testing::register("paging_slot_claim_atomic", || {
@@ -1697,12 +1696,6 @@ pub fn alloc_user_slot_for_span(span: u64) -> Option<UserSlot> {
     })
 }
 
-/// Allocate a slot for the largest possible image (compatibility helper; new
-/// callers should pass the real `elf::image_span`).
-pub fn alloc_user_slot() -> Option<UserSlot> {
-    alloc_user_slot_for_span(USER_MAX_IMAGE_SPAN)
-}
-
 /// Free a previously allocated user slot by index.
 pub fn free_user_slot(slot_idx: u8) {
     use core::sync::atomic::Ordering;
@@ -1712,7 +1705,7 @@ pub fn free_user_slot(slot_idx: u8) {
         let was_used = SLOT_USED[idx].swap(false, Ordering::AcqRel);
         if allocated && !was_used {
             // #476 FREE_BAD: freeing an already-free user slot (a shared slot
-            // freed twice after a concurrent `alloc_user_slot`).
+            // freed twice after a concurrent `alloc_user_slot_for_span`).
             crate::slab::record_free_bad_at(
                 crate::slab::FreeBadKind::AlreadyFree, "paging_user_slot",
                 idx as u64, SLOT_OWNER[idx].load(Ordering::Relaxed) as u64);
