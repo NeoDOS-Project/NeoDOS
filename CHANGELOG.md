@@ -49,6 +49,21 @@
   every second) instead of the hardcoded `12:34`. Bumped `desktop 0.4.0` /
   `neotop 0.2.2`.
 
+### Desktop / Window focus
+
+- **Generic focus and stacking:** added `userbin/desktop/src/focus.rs` with
+  opaque `WindowId`s, stacking order, hit-testing and keyboard focus that do
+  not depend on application types. Clicking a window raises/focuses it with
+  active/inactive title bars, desktop/taskbar clicks clear focus, taskbar
+  state reflects the active window, and launch/restore/minimize/close choose
+  the next focus automatically.
+- **Keyboard routing:** the desktop drains the VT keyboard queue every frame
+  and forwards bytes only to the focused visible window that accepts keyboard,
+  discarding otherwise so background/minimized NeoShell never replays stale
+  keys; queued input is flushed after the DoomRS full-screen handoff. New GUI
+  programs register a rect and keyboard capability and add only their content
+  adapter. Bumped `desktop 0.6.0`.
+
 ### Userland games — DoomRS + NXP
 
 - **DoomRS (`userbin/doomrs`):** ported the safe-Rust DOOM engine to no_std

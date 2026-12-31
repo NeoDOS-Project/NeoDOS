@@ -96,6 +96,7 @@
 
 | Document | Description |
 |----------|-------------|
+| [Desktop](userland/desktop.md) | Ring 3 Win95 desktop shell, windows and launchers |
 | [DoomRS](userland/doomrs.md) | no_std Rust DOOM port and NXP package |
 | [Shell](userland/shell.md) | Commands, pipeline, TAB, user binaries |
 | [libneodos](userland/libneodos.md) | User-mode library API |

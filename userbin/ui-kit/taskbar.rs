@@ -25,10 +25,10 @@ fn task_rect_at(c: &Canvas, x: i32, title: &[u8]) -> (i32, i32, i32, i32) {
 }
 
 /// Hit-test the visible task buttons (in draw order).
-pub fn hit_task(c: &Canvas, titles: &[&[u8]], px: i32, py: i32) -> Option<usize> {
+pub fn hit_task(c: &Canvas, tasks: &[Task<'_>], px: i32, py: i32) -> Option<usize> {
     let mut x = TASK_X;
-    for (i, title) in titles.iter().enumerate() {
-        let (bx, by, bw, bh) = task_rect_at(c, x, title);
+    for (i, task) in tasks.iter().enumerate() {
+        let (bx, by, bw, bh) = task_rect_at(c, x, task.title);
         if px >= bx && px < bx + bw && py >= by && py < by + bh {
             return Some(i);
         }

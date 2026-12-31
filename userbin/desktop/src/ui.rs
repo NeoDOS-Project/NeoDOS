@@ -3,6 +3,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::gfx::Canvas;
+use desktop::focus::{WindowId, MAX_WINDOWS};
 use crate::icon::{self, ICON_PIXELS};
 use crate::taskbar::{self, Task};
 use crate::term::Terminal;
@@ -206,49 +207,92 @@ pub struct DesktopWindow {
     pub minimized: bool,
 }
 
+/// App-specific content drawn inside a registered desktop window. Focus and
+/// stacking come from `WindowView`/`FocusManager`, so adding a new variant here
+/// does not change window-focus logic.
+#[derive(Clone, Copy)]
+pub enum WindowContent<'a> {
+    NeoTop(DesktopWindow),
+    Terminal(DesktopWindow, &'a Terminal),
+}
+
+#[derive(Clone, Copy)]
+pub struct WindowView<'a> {
+    pub id: WindowId,
+    pub content: WindowContent<'a>,
+    pub active: bool,
+}
+
+const EMPTY_TASK: Task<'static> = Task {
+    title: b"",
+    kind: 0,
+    pressed: false,
+    icon: None,
+};
+
+fn build_tasks(windows: &[WindowView<'_>]) -> ([Task<'static>; MAX_WINDOWS], usize) {
+    let neotop_px = neotop_icon();
+    let shell_px = neoshell_icon();
+    let mut tasks = [EMPTY_TASK; MAX_WINDOWS];
+    let mut count = 0usize;
+    for view in windows {
+        if count >= MAX_WINDOWS {
+            break;
+        }
+        tasks[count] = match &view.content {
+            WindowContent::NeoTop(win) => Task {
+                title: b"NeoTop",
+                kind: 6,
+                pressed: view.active && !win.minimized,
+                icon: neotop_px,
+            },
+            WindowContent::Terminal(win, _) => Task {
+                title: termwin::NEOSHELL_TITLE,
+                kind: 2,
+                pressed: view.active && !win.minimized,
+                icon: shell_px,
+            },
+        };
+        count += 1;
+    }
+    (tasks, count)
+}
+
 pub fn draw_desktop(
     c: &mut Canvas,
     selected_icon: Option<usize>,
-    neotop: Option<DesktopWindow>,
-    terminal: Option<(DesktopWindow, &Terminal)>,
+    windows: &[WindowView<'_>],
 ) {
     c.fill(0, 0, W, H, 0x008080);
     draw_desktop_icons(c, selected_icon);
     let neotop_px = neotop_icon();
     let shell_px = neoshell_icon();
-    let mut tasks = [Task {
-        title: b"",
-        kind: 0,
-        pressed: false,
-        icon: None,
-    }; 2];
-    let mut task_count = 0usize;
 
-    if let Some(win) = &neotop {
-        if !win.minimized {
-            draw_neotop_window(c, win, neotop_px);
+    for view in windows {
+        match &view.content {
+            WindowContent::NeoTop(win) if !win.minimized => {
+                draw_neotop_window(c, win, neotop_px, view.active);
+            }
+            WindowContent::Terminal(win, term) if !win.minimized => {
+                draw_terminal_window(c, win, *term, shell_px, view.active);
+            }
+            _ => {}
         }
-        tasks[task_count] = Task {
-            title: b"NeoTop",
-            kind: 6,
-            pressed: !win.minimized,
-            icon: neotop_px,
-        };
-        task_count += 1;
     }
-    if let Some((win, term)) = &terminal {
-        if !win.minimized {
-            draw_terminal_window(c, win, *term, shell_px);
-        }
-        tasks[task_count] = Task {
-            title: termwin::NEOSHELL_TITLE,
-            kind: 2,
-            pressed: !win.minimized,
-            icon: shell_px,
-        };
-        task_count += 1;
-    }
-    taskbar::draw(c, &tasks[..task_count]);
+    let (tasks, count) = build_tasks(windows);
+    taskbar::draw(c, &tasks[..count]);
+}
+
+/// Taskbar hit-test returning the opaque window id under `(px, py)`.
+pub fn task_hit(
+    c: &Canvas,
+    windows: &[WindowView<'_>],
+    px: i32,
+    py: i32,
+) -> Option<WindowId> {
+    let (tasks, count) = build_tasks(windows);
+    taskbar::hit_task(c, &tasks[..count], px, py)
+        .and_then(|index| windows.get(index).map(|view| view.id))
 }
 
 fn icon_top(i: usize) -> i32 {
@@ -303,7 +347,12 @@ fn draw_desktop_icons(c: &mut Canvas, selected: Option<usize>) {
     }
 }
 
-fn draw_neotop_window(c: &mut Canvas, win: &DesktopWindow, icon_pixels: Option<&[u32]>) {
+fn draw_neotop_window(
+    c: &mut Canvas,
+    win: &DesktopWindow,
+    icon_pixels: Option<&[u32]>,
+    active: bool,
+) {
     window::draw_frame(
         c,
         win.x,
@@ -314,6 +363,7 @@ fn draw_neotop_window(c: &mut Canvas, win: &DesktopWindow, icon_pixels: Option<&
         6,
         icon_pixels,
         win.maximized,
+        active,
     );
     let (cx, cy, cw, ch) = window::client_rect(win.x, win.y, win.w, win.h);
     wm::blit_client_scaled(c, cx, cy, cw, ch);
@@ -324,6 +374,7 @@ fn draw_terminal_window(
     win: &DesktopWindow,
     term: &Terminal,
     icon_pixels: Option<&[u32]>,
+    active: bool,
 ) {
-    termwin::draw_frame(c, win, term, icon_pixels);
+    termwin::draw_frame(c, win, term, icon_pixels, active);
 }

@@ -256,6 +256,7 @@ pub fn draw_frame(
     win: &DesktopWindow,
     term: &Terminal,
     icon_pixels: Option<&[u32]>,
+    active: bool,
 ) {
     window::draw_frame(
         c,
@@ -267,6 +268,7 @@ pub fn draw_frame(
         2,
         icon_pixels,
         win.maximized,
+        active,
     );
     let (cx, cy, cw, ch) = window::client_rect(win.x, win.y, win.w, win.h);
     term.render(c, cx, cy, cw, ch);
