@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+### Maintenance
+
+- Removed an unused TLB shootdown wrapper detected by the CI dead-code guard.
+- Updated the boot and desktop documentation and corrected a VFS source link.
+
 ### Font Manager
 
 - **PSF1/PSF2 Font Manager:** replaced the hardcoded 8x16 bitmap with a

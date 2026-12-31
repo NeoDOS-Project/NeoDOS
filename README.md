@@ -16,7 +16,7 @@ NeoDOS es un sistema operativo de 64 bits escrito en Rust con arquitectura híbr
 ## Arquitectura en 30 segundos
 
 ```text
-Boot UEFI → Bootloader → Kernel (fases de boot) → NeoInit (PID 1) → NeoShell (Ring 3)
+Boot UEFI → Bootloader → Kernel → NeoInit (PID 1) → Desktop (Ring 3) → NeoShell
 ```
 
 El kernel se organiza en 5 capas verticales:
@@ -35,7 +35,7 @@ El kernel se organiza en 5 capas verticales:
 | --------- | -------- |
 | **Kernel** | v0.59.0 — SSDT RAX 0-99, 31 fases de boot |
 | **Drivers NEM** | Drivers standalone NEM v3 (PS/2, serial, RTC, ACPI, PCI, ATA, AHCI, virtio-blk) + referencia |
-| **User-mode** | NeoShell Ring 3, utilidades .NXE y bibliotecas compartidas .NXL |
+| **User-mode** | Escritorio gráfico y NeoShell en Ring 3, DoomRS, utilidades .NXE y bibliotecas compartidas .NXL |
 | **Object Manager** | Ob unificado: handles, KOBJ, URN, seguridad (RAX 60-66) |
 | **Input** | 4 Virtual Terminals (Alt+F1-F4), per-VT input queues, shadow buffers |
 | **Virtual Terminals** | Console state save/restore per VT, framebuffer shadow redraw |
@@ -90,6 +90,8 @@ neodev clean             # limpia artefactos de build
 | [Memory](docs/memory/memory.md) | Buddy allocator, slab, demand paging |
 | [Drivers](docs/drivers/overview.md) | NEM format, certificación, capacidades |
 | [Filesystem](docs/filesystem/overview.md) | NeoFS, VFS, IoStack |
+| [Desktop](docs/userland/desktop.md) | Escritorio gráfico, ventanas y lanzadores |
+| [DoomRS](docs/userland/doomrs.md) | Motor, recursos y ejecución de DoomRS |
 | [Repository Architecture](docs/architecture/repository.md) | Propuesta de organización multi-repositorio |
 | [Documentation Index](docs/README.md) | Índice maestro de documentación |
 | [Testing](docs/development/testing.md) | Test suite, harness y caveats |

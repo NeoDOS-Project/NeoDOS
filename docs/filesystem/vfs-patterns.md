@@ -44,7 +44,7 @@ match crate::globals::VFS.lock().read_file(inode_num, 0, &mut buf) {
 
 ## Core Vfs Struct Definition
 
-**File**: [`neodos-kernel/src/fs/vfs.rs`](../../neodos-kernel/src/fs/vfs.rs)
+**File**: [`neodos-kernel/src/fs/vfs/mod.rs`](../../neodos-kernel/src/fs/vfs/mod.rs)
 
 ```rust
 pub struct Vfs {

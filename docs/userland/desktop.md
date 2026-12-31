@@ -7,8 +7,9 @@ privileges.
 
 ## Startup and lifecycle
 
-- `SYSTEM` hive default `CurrentControlSet\Services\NeoInit\DefaultShell`
-  points to `C:\NeoDOS\System\desktop.nxe`, and `desktop` is part of
+- The kernel and NeoInit fallback for `CurrentControlSet\Services\NeoInit\DefaultShell`
+  points to `C:\NeoDOS\System\desktop.nxe`; `gen-hiv` instead defaults to
+  `C:\Programs\desktop.nxe` unless a shell path is supplied. `desktop` is part of
   `system_bins` in `neodev.toml`, so NeoInit starts it directly instead of
   `neoshell.nxe`.
 - On startup the desktop opens `\Device\Display`, maps a 1024x768 XRGB8888
