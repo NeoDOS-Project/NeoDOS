@@ -22,7 +22,7 @@ use libboot_abi::{
 /// Project release code (`0x00MMmmPP`), informational only (mirrors
 /// `KERNEL_VERSION_CODE` in the kernel). Boot compatibility is enforced by
 /// `BOOT_ABI_VERSION` / `BOOTINFO_STRUCT_SIZE`, not by this value.
-const RELEASE_VERSION_CODE: u32 = (59) << 8 | 0; // v0.59.0
+const RELEASE_VERSION_CODE: u32 = (59) << 8 | 1; // v0.59.1
 
 #[uefi::entry]
 fn efi_main() -> Status {

@@ -92,7 +92,7 @@ pub const KERNEL_CODENAME: &str = "The Rusty DOS Revival";
 /// Project release code (`0x00MMmmPP`). Informational only: boot compatibility
 /// is enforced through `libboot_abi::BOOT_ABI_VERSION` / `struct_size`, not
 /// this value.
-const KERNEL_VERSION_CODE: u32 = (59) << 8 | 0; // v0.59.0
+const KERNEL_VERSION_CODE: u32 = (59) << 8 | 1; // v0.59.1
 
 /// Kernel's required boot ABI marker. The bootloader reads this ELF section
 /// (`.neodos.boot`) and rejects an incompatible kernel before jumping to it.

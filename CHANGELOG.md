@@ -2,6 +2,10 @@
 
 <!-- markdownlint-disable MD013 MD024 MD056 -->
 
+## v0.59.1 — 2026-12-30
+
+- fix: run boot-time kernel tests only when the test registry hive enables them.
+
 ## v0.59.0 — 2026-12-30
 
 Release con userland gráfico Ring 3: API de display/framebuffer, ratón,

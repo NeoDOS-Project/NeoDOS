@@ -787,13 +787,24 @@ pub unsafe fn init(boot_info: &BootInfo) -> ! {
 
     // ── Run kernel self-tests at boot (for auto_test.py) ──
     {
-        let (passed, failed) = testing::run_all();
-        if failed == 0 {
-            println!("All {} kernel tests passed.", passed);
+        // The same registry switch enables the user-mode test suites.
+        // Normal images default to zero; neodev test uses a test hive with 1.
+        let enable_tests = crate::cm::cm_open_key(0, "CurrentControlSet\\Services\\NeoInit")
+            .ok()
+            .and_then(|key| crate::cm::cm_query_value(key, "EnableTests").ok())
+            .and_then(|value| value.as_dword())
+            .unwrap_or(0) != 0;
+        if enable_tests {
+            let (passed, failed) = testing::run_all();
+            if failed == 0 {
+                println!("All {} kernel tests passed.", passed);
+            } else {
+                println!("{} kernel tests passed, {} failed.", passed, failed);
+            }
+            println!("ALL_TESTS_COMPLETE");
         } else {
-            println!("{} kernel tests passed, {} failed.", passed, failed);
+            println!("[+] Boot tests disabled");
         }
-        println!("ALL_TESTS_COMPLETE");
         // Phase 5.3/11: verify SCHED_TEST_MODE never leaks after suite
         let leak = crate::scheduler::SCHED_TEST_MODE.load(core::sync::atomic::Ordering::SeqCst);
         crate::serial_println!("[SCHED_TEST_MODE] after suite = {} (expected false)", leak);

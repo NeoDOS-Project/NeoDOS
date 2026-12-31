@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "neodos_kernel"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "lazy_static",
  "libboot-abi",
