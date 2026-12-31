@@ -223,6 +223,14 @@ pub fn active_root() -> u64 {
     crate::hal::read_cr3() & PTE_ADDR_MASK
 }
 
+/// Root recorded as installed on a specific CPU (0 if never recorded).
+pub fn active_root_on_cpu(cpu: usize) -> u64 {
+    if cpu >= MAX_CPUS {
+        return 0;
+    }
+    ACTIVE_ROOT[cpu].load(Ordering::Acquire)
+}
+
 /// True when any CPU still has `root` installed.
 pub fn is_root_active(root: u64) -> bool {
     let root = root & PTE_ADDR_MASK;

@@ -38,6 +38,15 @@ doomrs [/IWAD:<path>] [/SKILL:<1-5>] [/WARP:<ep>:<map>] [/TICS:<n>] [/HELP]
 - Raw keyboard scancodes are polled for held/edge state (layout independent
   WASD) and `MousePoll` supplies relative turn movement.
 
+## Desktop integration
+
+`desktop.nxe` shows a DoomRS shortcut whose icon is decoded from the NXE
+`NEM_ICON` metadata. Double-clicking it releases the desktop display surface
+and spawns `C:\NeoDOS\System\Tools\doomrs.nxe` on the same graphics VT; DoomRS
+runs full-screen and uses the raw keyboard and mouse directly. When the game
+exits, the desktop remaps its surface, redraws and logs `desktop restored`.
+See [Desktop](desktop.md) for the desktop window model.
+
 ## NXP package
 
 `userbin/doomrs/neopkg.toml` builds `org.neodos/doomrs` (kind `app`,

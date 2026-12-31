@@ -29,6 +29,7 @@ mod ui;
 #[path = "../../ui-kit/window_proto.rs"] mod window_proto;
 mod wm;
 
+use desktop::focus::{FocusManager, Rect, WindowId, MAX_WINDOWS};
 use gfx::Canvas;
 use libneodos::display::Display;
 use libneodos::mouse::{Mouse, MouseEvent};
@@ -106,33 +107,98 @@ fn term_view(term: &termwin::TerminalWindow) -> Option<ui::DesktopWindow> {
     })
 }
 
-fn task_titles(
-    wm: &wm::WindowManager,
-    term: &termwin::TerminalWindow,
-) -> ([&'static [u8]; 2], usize, Option<usize>, Option<usize>) {
-    let empty: &'static [u8] = b"";
-    let mut titles = [empty; 2];
+const EMPTY_VIEW: ui::WindowView<'static> = ui::WindowView {
+    id: WindowId::NONE,
+    content: ui::WindowContent::NeoTop(ui::DesktopWindow {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+        maximized: false,
+        minimized: false,
+    }),
+    active: false,
+};
+
+/// Build the render list in stacking order (bottom first) from the generic
+/// focus registry. Apps are looked up by opaque window id, so new window
+/// types only need to add a content variant, not focus logic.
+fn collect_views<'a>(
+    focus: &FocusManager,
+    wm: &'a wm::WindowManager,
+    term: &'a termwin::TerminalWindow,
+    neotop_id: Option<WindowId>,
+    term_id: Option<WindowId>,
+) -> ([ui::WindowView<'a>; MAX_WINDOWS], usize) {
+    let mut views: [ui::WindowView<'a>; MAX_WINDOWS] = [EMPTY_VIEW; MAX_WINDOWS];
     let mut count = 0usize;
-    let mut neotop_idx = None;
-    let mut term_idx = None;
-    if wm.is_open() {
-        titles[count] = b"NeoTop";
-        neotop_idx = Some(count);
-        count += 1;
+    for i in 0..focus.order_len() {
+        let Some(id) = focus.order_id(i) else { continue };
+        if count >= MAX_WINDOWS {
+            break;
+        }
+        if Some(id) == term_id {
+            if let Some(win) = term_view(term) {
+                views[count] = ui::WindowView {
+                    id,
+                    content: ui::WindowContent::Terminal(win, &term.term),
+                    active: focus.is_active(id),
+                };
+                count += 1;
+            }
+        } else if Some(id) == neotop_id {
+            if let Some(win) = neotop_view(wm) {
+                views[count] = ui::WindowView {
+                    id,
+                    content: ui::WindowContent::NeoTop(win),
+                    active: focus.is_active(id),
+                };
+                count += 1;
+            }
+        }
     }
-    if term.is_open() {
-        titles[count] = termwin::NEOSHELL_TITLE;
-        term_idx = Some(count);
-        count += 1;
-    }
-    (titles, count, neotop_idx, term_idx)
+    (views, count)
 }
 
-fn poll_keyboard(term: &mut termwin::TerminalWindow) {
-    if !term.is_visible() {
-        return;
+fn sync_window_rects(
+    focus: &mut FocusManager,
+    wm: &wm::WindowManager,
+    term: &termwin::TerminalWindow,
+    neotop_id: Option<WindowId>,
+    term_id: Option<WindowId>,
+) {
+    if let Some(id) = neotop_id {
+        if wm.is_open() {
+            let (x, y, w, h) = wm.rect();
+            focus.update_rect(id, Rect { x, y, w, h });
+        }
     }
-    for _ in 0..4 {
+    if let Some(id) = term_id {
+        if term.is_open() {
+            let (x, y, w, h) = term.rect();
+            focus.update_rect(id, Rect { x, y, w, h });
+        }
+    }
+}
+
+fn set_rect(focus: &mut FocusManager, id: Option<WindowId>, rect: (i32, i32, i32, i32)) {
+    if let Some(id) = id {
+        focus.update_rect(
+            id,
+            Rect {
+                x: rect.0,
+                y: rect.1,
+                w: rect.2,
+                h: rect.3,
+            },
+        );
+    }
+}
+
+/// Drain the VT keyboard queue every frame so keys typed while focus is on
+/// the desktop (or on a minimized window) are not replayed later.
+fn drain_keyboard(mut deliver: impl FnMut(&[u8])) {
+    for _ in 0..16 {
         let mut fds = [syscall::PollFd {
             fd: 0,
             events: syscall::POLLIN,
@@ -145,7 +211,7 @@ fn poll_keyboard(term: &mut termwin::TerminalWindow) {
         let mut buf = [0u8; 32];
         match syscall::sys_read(0, &mut buf) {
             Ok(n) if n > 0 => {
-                term.send_input(&buf[..n]);
+                deliver(&buf[..n]);
                 if n < buf.len() {
                     break;
                 }
@@ -158,12 +224,15 @@ fn poll_keyboard(term: &mut termwin::TerminalWindow) {
 fn redraw_scene(
     canvas: &mut Canvas,
     selected_icon: Option<usize>,
+    focus: &FocusManager,
     wm: &wm::WindowManager,
     term: &termwin::TerminalWindow,
+    neotop_id: Option<WindowId>,
+    term_id: Option<WindowId>,
     pointer: &mut cursor::Cursor,
 ) {
-    let terminal = term_view(term).map(|view| (view, &term.term));
-    ui::draw_desktop(canvas, selected_icon, neotop_view(wm), terminal);
+    let (views, count) = collect_views(focus, wm, term, neotop_id, term_id);
+    ui::draw_desktop(canvas, selected_icon, &views[..count]);
     pointer.redraw_after_background_change(canvas);
 }
 
@@ -231,6 +300,10 @@ pub extern "C" fn _start() -> ! {
     let mut selected_icon: Option<usize> = None;
     let mut wm = wm::WindowManager::new();
     let mut term_win = termwin::TerminalWindow::new();
+    let mut focus = FocusManager::new();
+    let mut term_id: Option<WindowId> = None;
+    let mut neotop_id: Option<WindowId> = None;
+    let mut saved_focus: Option<WindowId> = None;
     ui::load_app_icons();
     let mut first_present = true;
     let mut logged_mouse = false;
@@ -263,7 +336,16 @@ pub extern "C" fn _start() -> ! {
             // deltas starting from (0,0); spawn there so the guest cursor
             // tracks the host pointer 1:1 from the very first movement.
             let mut pointer = cursor::Cursor::spawn(&mut canvas, 0, 0);
-            redraw_scene(&mut canvas, selected_icon, &wm, &term_win, &mut pointer);
+            redraw_scene(
+                &mut canvas,
+                selected_icon,
+                &focus,
+                &wm,
+                &term_win,
+                neotop_id,
+                term_id,
+                &mut pointer,
+            );
 
             if let Err(e) = display.present(None) {
                 write_str(b"[desktop] present failed errno ");
@@ -278,11 +360,13 @@ pub extern "C" fn _start() -> ! {
             let mut events = [MouseEvent::NONE; 64];
             let mut last_buttons = 0u32;
             let mut last_click_icon: Option<usize> = None;
+            let mut last_icon_focus: Option<WindowId> = None;
             let mut last_click_ms: u64 = 0;
             let mut last_clock = taskbar::current_time();
             let mut clock_poll_ticks = 0u32;
 
             loop {
+                sync_window_rects(&mut focus, &wm, &term_win, neotop_id, term_id);
                 let mut total_dx = 0i32;
                 let mut total_dy = 0i32;
                 let mut final_buttons = last_buttons;
@@ -330,69 +414,93 @@ pub extern "C" fn _start() -> ! {
                         let now = syscall::ob_uptime_ms().unwrap_or(0);
                         let mut handled_click = false;
 
-                        if term_win.is_visible() {
-                            if let Some(action) = term_win.caption_at(pointer.x, pointer.y) {
-                                handled_click = true;
-                                match action {
-                                    CaptionAction::Close => {
-                                        term_win.close();
-                                        write_str(b"[desktop] neoshell closed\r\n");
+                        // Any click inside the topmost window activates and
+                        // raises it before dispatching caption/title actions.
+                        if let Some(hit_id) = focus.hit_test(pointer.x, pointer.y) {
+                            handled_click = true;
+                            last_click_icon = None;
+                            focus.activate(hit_id);
+                            full_redraw = true;
+                            cursor_damage = None;
+
+                            if Some(hit_id) == term_id {
+                                if let Some(action) = term_win.caption_at(pointer.x, pointer.y) {
+                                    match action {
+                                        CaptionAction::Close => {
+                                            term_win.close();
+                                            focus.unregister(hit_id);
+                                            term_id = None;
+                                            write_str(b"[desktop] neoshell closed\r\n");
+                                        }
+                                        CaptionAction::Minimize => {
+                                            term_win.minimize();
+                                            focus.set_minimized(hit_id, true);
+                                            write_str(b"[desktop] neoshell minimized\r\n");
+                                        }
+                                        CaptionAction::Maximize => {
+                                            term_win.toggle_maximize();
+                                            set_rect(&mut focus, term_id, term_win.rect());
+                                        }
                                     }
-                                    CaptionAction::Minimize => {
-                                        term_win.minimize();
-                                        write_str(b"[desktop] neoshell minimized\r\n");
-                                    }
-                                    CaptionAction::Maximize => {
-                                        term_win.toggle_maximize();
-                                    }
+                                } else if term_win.title_hit(pointer.x, pointer.y) {
+                                    term_win.start_drag(pointer.x, pointer.y);
                                 }
-                                full_redraw = true;
-                                cursor_damage = None;
-                            } else if term_win.title_hit(pointer.x, pointer.y) {
-                                handled_click = true;
-                                term_win.start_drag(pointer.x, pointer.y);
-                            }
-                        }
-                        if !handled_click && wm.is_visible() {
-                            if let Some(action) = wm.caption_at(pointer.x, pointer.y) {
-                                handled_click = true;
-                                match action {
-                                    CaptionAction::Close => {
-                                        wm.close();
-                                        write_str(b"[desktop] neotop closed\r\n");
+                            } else if Some(hit_id) == neotop_id {
+                                if let Some(action) = wm.caption_at(pointer.x, pointer.y) {
+                                    match action {
+                                        CaptionAction::Close => {
+                                            wm.close();
+                                            focus.unregister(hit_id);
+                                            neotop_id = None;
+                                            write_str(b"[desktop] neotop closed\r\n");
+                                        }
+                                        CaptionAction::Minimize => {
+                                            wm.minimize();
+                                            focus.set_minimized(hit_id, true);
+                                            write_str(b"[desktop] neotop minimized\r\n");
+                                        }
+                                        CaptionAction::Maximize => {
+                                            wm.toggle_maximize();
+                                            set_rect(&mut focus, neotop_id, wm.rect());
+                                        }
                                     }
-                                    CaptionAction::Minimize => {
-                                        wm.minimize();
-                                        write_str(b"[desktop] neotop minimized\r\n");
-                                    }
-                                    CaptionAction::Maximize => {
-                                        wm.toggle_maximize();
-                                    }
+                                } else if wm.title_hit(pointer.x, pointer.y) {
+                                    wm.start_drag(pointer.x, pointer.y);
                                 }
-                                full_redraw = true;
-                                cursor_damage = None;
-                            } else if wm.title_hit(pointer.x, pointer.y) {
-                                handled_click = true;
-                                wm.start_drag(pointer.x, pointer.y);
                             }
                         }
 
                         if !handled_click {
-                            let (titles, count, neotop_idx, term_idx) = task_titles(&wm, &term_win);
-                            if let Some(hit) = taskbar::hit_task(&canvas, &titles[..count], pointer.x, pointer.y) {
+                            let hit_id = {
+                                let (views, count) = collect_views(
+                                    &focus, &wm, &term_win, neotop_id, term_id,
+                                );
+                                ui::task_hit(&canvas, &views[..count], pointer.x, pointer.y)
+                            };
+                            if let Some(id) = hit_id {
                                 handled_click = true;
-                                if Some(hit) == neotop_idx {
-                                    if wm.is_minimized() {
-                                        wm.restore_minimized();
-                                    } else {
-                                        wm.minimize();
-                                    }
-                                } else if Some(hit) == term_idx {
-                                    if term_win.is_minimized() {
-                                        term_win.restore_minimized();
-                                    } else {
+                                last_click_icon = None;
+                                if focus.is_active(id) && !focus.is_minimized(id) {
+                                    if Some(id) == term_id {
                                         term_win.minimize();
+                                        write_str(b"[desktop] neoshell minimized\r\n");
+                                    } else if Some(id) == neotop_id {
+                                        wm.minimize();
+                                        write_str(b"[desktop] neotop minimized\r\n");
                                     }
+                                    focus.set_minimized(id, true);
+                                } else if focus.is_minimized(id) {
+                                    if Some(id) == term_id {
+                                        term_win.restore_minimized();
+                                        write_str(b"[desktop] neoshell restored\r\n");
+                                    } else if Some(id) == neotop_id {
+                                        wm.restore_minimized();
+                                        write_str(b"[desktop] neotop restored\r\n");
+                                    }
+                                    focus.set_minimized(id, false);
+                                    focus.activate(id);
+                                } else {
+                                    focus.activate(id);
                                 }
                                 full_redraw = true;
                                 cursor_damage = None;
@@ -401,42 +509,100 @@ pub extern "C" fn _start() -> ! {
 
                         if !handled_click {
                             if let Some(idx) = ui::hit_desktop_icon(pointer.x, pointer.y) {
+                                handled_click = true;
                                 let double = last_click_icon == Some(idx)
                                     && now.saturating_sub(last_click_ms) <= 500;
                                 if idx == ui::NEOSHELL_ICON_INDEX && double {
                                     last_click_icon = None;
                                     selected_icon = Some(idx);
+                                    focus.clear_focus();
                                     if !term_win.is_open() {
                                         term_win.launch();
+                                        if term_win.is_open() {
+                                            let (x, y, w, h) = term_win.rect();
+                                            if let Some(id) = focus.register(
+                                                Rect { x, y, w, h },
+                                                true,
+                                            ) {
+                                                term_id = Some(id);
+                                                focus.activate(id);
+                                            } else {
+                                                term_win.close();
+                                                write_str(b"[desktop] window table full\r\n");
+                                            }
+                                        }
                                     } else if term_win.is_minimized() {
                                         term_win.restore_minimized();
+                                        if let Some(id) = term_id {
+                                            focus.set_minimized(id, false);
+                                            focus.activate(id);
+                                        }
+                                    } else if let Some(id) = term_id {
+                                        focus.activate(id);
                                     }
                                     full_redraw = true;
                                     cursor_damage = None;
                                 } else if idx == ui::NEOTOP_ICON_INDEX && double {
                                     last_click_icon = None;
                                     selected_icon = Some(idx);
+                                    focus.clear_focus();
                                     if !wm.is_open() {
                                         wm.launch();
+                                        if wm.is_open() {
+                                            let (x, y, w, h) = wm.rect();
+                                            if let Some(id) = focus.register(
+                                                Rect { x, y, w, h },
+                                                false,
+                                            ) {
+                                                neotop_id = Some(id);
+                                                focus.activate(id);
+                                            } else {
+                                                wm.close();
+                                                write_str(b"[desktop] window table full\r\n");
+                                            }
+                                        }
                                     } else if wm.is_minimized() {
                                         wm.restore_minimized();
+                                        if let Some(id) = neotop_id {
+                                            focus.set_minimized(id, false);
+                                            focus.activate(id);
+                                        }
+                                    } else if let Some(id) = neotop_id {
+                                        focus.activate(id);
                                     }
                                     full_redraw = true;
                                     cursor_damage = None;
                                 } else if idx == ui::DOOMRS_ICON_INDEX && double {
                                     last_click_icon = None;
                                     selected_icon = Some(idx);
+                                    saved_focus = last_icon_focus.take();
+                                    focus.clear_focus();
                                     launch_doom = true;
                                     break;
                                 } else {
                                     last_click_icon = Some(idx);
                                     last_click_ms = now;
+                                    last_icon_focus = focus.focus_window();
                                     if selected_icon != Some(idx) {
                                         selected_icon = Some(idx);
                                         full_redraw = true;
                                         cursor_damage = None;
                                     }
+                                    if focus.clear_focus() {
+                                        full_redraw = true;
+                                        cursor_damage = None;
+                                    }
                                 }
+                            }
+                        }
+
+                        // Clicking the desktop/taskbar outside any window
+                        // returns focus to the desktop.
+                        if !handled_click {
+                            last_click_icon = None;
+                            if focus.clear_focus() {
+                                full_redraw = true;
+                                cursor_damage = None;
                             }
                         }
                     }
@@ -445,6 +611,7 @@ pub extern "C" fn _start() -> ! {
                         if wm.is_dragging() {
                             if let Some((ox, oy, nx, ny)) = wm.drag_to(pointer.x, pointer.y) {
                                 full_redraw = true;
+                                set_rect(&mut focus, neotop_id, wm.rect());
                                 let ux0 = ox.min(nx);
                                 let uy0 = oy.min(ny);
                                 let ux1 = (ox + WIN_W).max(nx + WIN_W);
@@ -455,6 +622,7 @@ pub extern "C" fn _start() -> ! {
                         } else if term_win.is_dragging() {
                             if let Some((ox, oy, nx, ny)) = term_win.drag_to(pointer.x, pointer.y) {
                                 full_redraw = true;
+                                set_rect(&mut focus, term_id, term_win.rect());
                                 let ux0 = ox.min(nx);
                                 let uy0 = oy.min(ny);
                                 let ux1 = (ox + termwin::TERM_W).max(nx + termwin::TERM_W);
@@ -470,7 +638,15 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
 
-                poll_keyboard(&mut term_win);
+                let keyboard_target = focus.keyboard_target();
+                let deliver_to_term = keyboard_target.is_some()
+                    && keyboard_target == term_id
+                    && term_win.is_visible();
+                drain_keyboard(|bytes| {
+                    if deliver_to_term {
+                        term_win.send_input(bytes);
+                    }
+                });
 
                 // Refresh the taskbar clock once per second even while idle.
                 clock_poll_ticks = clock_poll_ticks.wrapping_add(1);
@@ -484,7 +660,16 @@ pub extern "C" fn _start() -> ! {
                 }
 
                 if full_redraw {
-                    redraw_scene(&mut canvas, selected_icon, &wm, &term_win, &mut pointer);
+                    redraw_scene(
+                        &mut canvas,
+                        selected_icon,
+                        &focus,
+                        &wm,
+                        &term_win,
+                        neotop_id,
+                        term_id,
+                        &mut pointer,
+                    );
                     if let Some((dx, dy, dw, dh)) = drag_damage {
                         present::present_damage(&display, &info, dx, dy, dw, dh);
                     } else {
@@ -497,13 +682,34 @@ pub extern "C" fn _start() -> ! {
                 match wm.poll_pipe() {
                     wm::PipeEvent::Frame => {
                         if wm.is_visible() {
-                            redraw_scene(&mut canvas, selected_icon, &wm, &term_win, &mut pointer);
+                            redraw_scene(
+                                &mut canvas,
+                                selected_icon,
+                                &focus,
+                                &wm,
+                                &term_win,
+                                neotop_id,
+                                term_id,
+                                &mut pointer,
+                            );
                             let (wx, wy, ww, wh) = wm.rect();
                             present::present_damage(&display, &info, wx, wy, ww, wh);
                         }
                     }
                     wm::PipeEvent::Closed => {
-                        redraw_scene(&mut canvas, selected_icon, &wm, &term_win, &mut pointer);
+                        if let Some(id) = neotop_id.take() {
+                            focus.unregister(id);
+                        }
+                        redraw_scene(
+                            &mut canvas,
+                            selected_icon,
+                            &focus,
+                            &wm,
+                            &term_win,
+                            neotop_id,
+                            term_id,
+                            &mut pointer,
+                        );
                         let _ = display.present(None);
                     }
                     wm::PipeEvent::None => {}
@@ -512,12 +718,35 @@ pub extern "C" fn _start() -> ! {
                 let term_was_open = term_win.is_open();
                 let term_changed = term_win.poll_output();
                 let term_now_open = term_win.is_open();
+                if term_was_open && !term_now_open {
+                    if let Some(id) = term_id.take() {
+                        focus.unregister(id);
+                    }
+                }
                 if term_changed || term_was_open != term_now_open {
                     if term_was_open != term_now_open {
-                        redraw_scene(&mut canvas, selected_icon, &wm, &term_win, &mut pointer);
+                        redraw_scene(
+                            &mut canvas,
+                            selected_icon,
+                            &focus,
+                            &wm,
+                            &term_win,
+                            neotop_id,
+                            term_id,
+                            &mut pointer,
+                        );
                         let _ = display.present(None);
                     } else if term_win.is_visible() {
-                        redraw_scene(&mut canvas, selected_icon, &wm, &term_win, &mut pointer);
+                        redraw_scene(
+                            &mut canvas,
+                            selected_icon,
+                            &focus,
+                            &wm,
+                            &term_win,
+                            neotop_id,
+                            term_id,
+                            &mut pointer,
+                        );
                         let (wx, wy, ww, wh) = term_win.rect();
                         present::present_damage(&display, &info, wx, wy, ww, wh);
                     }
@@ -539,5 +768,11 @@ pub extern "C" fn _start() -> ! {
             write_str(b"\r\n");
         }
         run_doomrs();
+        // Keys typed while the game owned the VT must not leak to NeoShell
+        // when the desktop remaps its surface.
+        drain_keyboard(|_| {});
+        if let Some(id) = saved_focus.take() {
+            focus.activate(id);
+        }
     }
 }
