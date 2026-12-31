@@ -74,7 +74,8 @@ NeoDOS Kernel (x86_64-unknown-none)
    - ABI validation + ABI freeze check (PHASE 3.9)
    - Kernel self-tests + netpump kernel-thread spawn + benchmarks (PHASE 4)
    - Auto-start services (PHASE 4): start System/Auto services in dependency order
-   - Ring 3 shell via NeoInit PID 1 (neoshell.nxe, kernel self-tests + user commands)
+   - NeoInit (PID 1) starts the configured Ring 3 shell, desktop.nxe by default;
+     the desktop can launch neoshell.nxe for user commands
 ```
 
 ## Disco único GPT
@@ -647,7 +648,7 @@ Tests run automatically at boot. The kernel runs its `test_case!` suite. After b
 - **process**: `Process` struct with PID, state, registers, `user_slot`, `cwd_drive`/`cwd_path`, `heap_base`/`heap_break`, `waiting_for`, `kernel_stack` (private `Option<Box<AlignedKStack>>`), `handle_table` (unified handle table: files, pipes, devices, events), `mmap_regions`, `ob_id` (optional Ob reference)
 - **scheduler**: round-robin (`schedule()`), timer-driven (`on_timer_tick` every 100 ticks ≈ 5.5 Hz), procesos ilimitados (Vec\<Option\`Eprocess\`\> dinámica), idle process (PID 0) siempre presente. `recycle_terminated(pid)` removes a process from the table, dropping its kernel stack and freeing the slot. `cleanup_terminated_process(pid)` is the public wrapper called from `cmd_run` (sys_exit path) and `sys_waitpid`.
 - **usermode**: Ring 3 execution via `execute_usermode_asm` (IRETQ), process lifecycle in `spawn_usermode`/`wait_for_process`/`sys_exit` → `exit_to_kernel`. On exit: external resources freed in `syscall_dispatch`, then `cmd_run` calls `cleanup_terminated_process(pid)` to recycle the slot and free the kernel stack. The `KILL` command calls `kill_pid()` which does complete cleanup including heap, mmap, pipes, user slot, and kernel stack, then recycles the slot immediately.
-- **shell**: Ring 3 shell (`neoshell.nxe`) via NeoInit (PID 1), PATH dispatch to .NXE commands, TAB autocomplete, pipeline support, environment variables
+- **shell**: NeoInit (PID 1) starts the configured shell, `desktop.nxe` by default. The desktop can launch the Ring 3 `neoshell.nxe`, which provides PATH dispatch to .NXE commands, TAB autocomplete, pipelines and environment variables.
 
 ## Kernel Safety and Synchronization (v0.10.4+)
 

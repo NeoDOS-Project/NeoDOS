@@ -695,11 +695,6 @@ fn shootdown_single_page_with_mask(page: u64, mask: u64) -> bool {
     crate::arch::x64::ipi::tlb_shootdown(page, page + 4096, mask).is_ok()
 }
 
-/// Perform a cross-CPU TLB shootdown for a range of pages.
-fn shootdown_range(start: u64, end: u64) -> bool {
-    shootdown_range_with_mask(start, end, build_tlb_target_mask())
-}
-
 /// Range shootdown with an explicit target mask; local `invlpg` still runs
 /// when `mask == 0`, so no stale translation survives a single-CPU unmap/free.
 fn shootdown_range_with_mask(start: u64, end: u64, mask: u64) -> bool {
