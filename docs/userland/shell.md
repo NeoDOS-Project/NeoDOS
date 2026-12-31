@@ -2,7 +2,12 @@
 
 ## Architecture
 
-Ring 3 binary `neoshell.nxe` in `userbin/neoshell/`. Spawned by NeoInit (PID 1) during Phase 4 boot. Communicates with kernel exclusively via Ob API and foundation syscalls. Runs as a regular user-mode process; no special kernel privileges.
+Ring 3 binary `neoshell.nxe` in `userbin/neoshell/`. Since the desktop became
+the default shell, NeoInit (PID 1) spawns `desktop.nxe`, and double-clicking
+the NeoShell desktop icon spawns `neoshell.nxe` inside a desktop terminal
+window over stdin/stdout pipes (see [Desktop](desktop.md)). The same binary can
+still be used directly on the text console. It communicates with the kernel
+exclusively via Ob API and foundation syscalls; no special kernel privileges.
 
 ## Command Dispatch
 
@@ -26,7 +31,7 @@ Built-in commands are not pipeable. Only .NXE binaries can appear in pipelines.
 
 ## Process Interrupts (Ctrl+C)
 
-While a foreground command runs, NeoShell declares the child as the foreground process of the active VT (`ObSetInfoClass::SetForegroundProcess`) and then blocks in `ObWait`. The designation is explicit: the kernel does **not** infer it from `ObWait`, because NeoInit also waits on NeoShell and that would make Ctrl+C at a fresh prompt kill the shell. Pressing Ctrl+C makes the keyboard handler (IRQ context) queue an IRQ-safe, high-priority work item, and the termination runs later from syscall context (`kill_pid` + `wake_waiters`) so `ObWait` returns and the shell reaches the prompt again. When the child exits or is terminated, the foreground marker is cleared.
+While a foreground command runs, NeoShell declares the child as the foreground process of the active VT (`ObSetInfoClass::SetForegroundProcess`) and then blocks in `ObWait`. The designation is explicit: the kernel does **not** infer it from `ObWait`, because NeoInit also waits on NeoShell and that would make Ctrl+C at a fresh prompt kill the shell. Pressing Ctrl+C makes the keyboard handler (IRQ context) queue an IRQ-safe, high-priority work item, and the termination runs later from syscall context (`kill_pid` + `wake_waiters`) so `ObWait` returns and the shell reaches the prompt again. When the child exits or is terminated, the foreground marker is cleared. If no foreground process is declared, Ctrl+C delivers `ETX` (`0x03`) to the VT instead of being decoded as a printable `c`; NeoShell's line editor ignores it, and in a desktop NeoShell window it never terminates the desktop process.
 
 This is a default terminate action, not a POSIX signal API: no handler, job control or suspend/resume. `ping /t` (continuous) is the first consumer.
 
@@ -160,11 +165,12 @@ RAM-only, así que los cambios desaparecen al reiniciar.
 
 ## userbin/.NXE Binaries
 
-All 42 user-mode binaries, each a standalone `.NXE` ELF file in `userbin/<name>/`:
+User-mode binaries, each a standalone `.NXE` ELF file in `userbin/<name>/`:
 
 | Binary | Category | Description |
 | -------- | ---------- | ------------- |
-| neoshell | core | Interactive command shell |
+| desktop | core | Win95-style graphical shell, default `DefaultShell`; runs NeoShell and NeoTop in windows and launches DoomRS full-screen (see [Desktop](desktop.md)) |
+| neoshell | core | Interactive command shell; runs on the console or inside a desktop terminal window |
 | neoinit | core | PID 1 — system initialization |
 | neomem | monitor | Memory usage display |
 | neotop | monitor | `neotop v0.2`: dynamic process/thread monitor with real CPU% from two kernel snapshots (PID/TID, names, state, CPU, idle/current, CPU% per process; `ObInfoClass::ProcessSnapshot`). Controls: `q` quit, `r` refresh. When launched with stdout on a pipe (desktop double-click), acts as the independent NeoTop window-content provider; the desktop Win95 window supports drag, minimize, maximize/restore and close. |

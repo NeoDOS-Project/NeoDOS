@@ -427,6 +427,24 @@ pub fn register_tests() {
         test_true!(ring.is_empty());
     });
 
+    // Ctrl+C with no foreground process must deliver ETX (0x03), not fall
+    // through to layout decoding (which used to type a literal 'c').
+    test_case!("kbd_ctrl_c_without_foreground_emits_etx", {
+        use crate::input::manager::{foreground_pid, set_foreground_pid};
+        let vt = crate::input::active_vt();
+        let saved = foreground_pid();
+        set_foreground_pid(0);
+        while crate::input::pop_byte_from_vt(vt).is_some() {}
+        let mut kbd = NeoKbd::new();
+        kbd.process_scancode(0x1D, true); // Ctrl make
+        kbd.process_scancode(0x2E, true); // C make
+        kbd.process_scancode(0x2E, false);
+        kbd.process_scancode(0x1D, false);
+        test_eq!(crate::input::pop_byte_from_vt(vt), Some(0x03));
+        test_eq!(crate::input::pop_byte_from_vt(vt), None);
+        set_foreground_pid(saved);
+    });
+
     // #388: NeoKBD config must round-trip through the mounted SYSTEM hive
     // via Cm key paths (not the Ob namespace) and survive hive serialization.
     test_case!("kbd_config_registry_roundtrip", {

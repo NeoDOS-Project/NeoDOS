@@ -302,12 +302,20 @@ impl NeoKbd {
 
         // Ctrl+C: physical 'C' (scancode 0x2E) with Ctrl held. Handled here,
         // before layout decoding, so it works regardless of the active layout's
-        // ctrl column. Interrupts the foreground process if there is one.
+        // ctrl column. Interrupts the foreground process if there is one;
+        // otherwise deliver ETX to the VT instead of letting layout decoding
+        // turn Ctrl+C into a printable 'c' (e.g. at a shell prompt or in the
+        // desktop NeoShell window).
         if (mods & KBD_CTRL) != 0 && code == 0x2E {
             if crate::input::manager::request_foreground_interrupt() {
                 crate::scheduler::request_resched();
                 return;
             }
+            if crate::input::push_byte(0x03).is_err() {
+                crate::serial_println!("[KBD] VT input queue full (4096), byte 0x03 dropped");
+            }
+            crate::syscall::wake_blocked_readers();
+            return;
         }
 
         let mapped = self.active_layout().and_then(|layout| {

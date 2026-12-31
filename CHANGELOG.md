@@ -49,6 +49,30 @@
   every second) instead of the hardcoded `12:34`. Bumped `desktop 0.4.0` /
   `neotop 0.2.2`.
 
+### Desktop / NeoShell window
+
+- **NeoShell terminal window:** the desktop can run `neoshell.nxe` inside an
+  80x24 Win95 terminal window over stdin/stdout pipes. The shared
+  `ui-kit/term.rs` grid parses ANSI/VT output (colors, cursor movement, clear,
+  UTF-8) and the desktop forwards keyboard input, supports drag, minimize,
+  maximize/restore, close and a taskbar button, and terminates the shell when
+  the window closes.
+- **Default shell and launchers:** `desktop.nxe` is now the default
+  `DefaultShell` and part of `system_bins`; the desktop loads NeoShell, NeoTop
+  and DoomRS icons from `NEM_ICON` NXE metadata and double-click launches
+  NeoTop in its window or DoomRS full-screen. The desktop releases its display
+  surface before DoomRS and remaps/redraws when the game exits.
+- **Input fixes:** IRQ1 ignores AUX mouse bytes, PS/2 mouse initialization
+  tolerates stray keyboard ACKs and the cursor moves 1:1 from `(0, 0)` for
+  RDP/VRDE pointer alignment. Ctrl+C delivers `ETX` when no command is in
+  the foreground instead of typing `c`, so it never closes the desktop.
+- **Display release:** unmapping a user address space targets TLB shootdowns
+  only at CPUs currently running that root, avoiding a cross-CPU deadlock when
+  the desktop frees its surface before DoomRS takes over the display.
+  Bumped `desktop 0.5.0` and `neoshell 0.4.2`; added
+  `docs/userland/desktop.md` and refreshed the NeoDOS CI `NEODEV_REV` pin to
+  merged NeoDev `d9cf8fe` (app resources in NXP and image, PR #89).
+
 ### Desktop / Window focus
 
 - **Generic focus and stacking:** added `userbin/desktop/src/focus.rs` with

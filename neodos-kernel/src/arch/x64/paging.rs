@@ -2859,6 +2859,29 @@ pub fn mmap_free_page(virt: u64) {
 /// Unmap an owned range in an explicit root in bounded chunks.  Each chunk is
 /// unmapped first, then a single shootdown is performed, and only after a
 /// successful ACK are its frames returned to the buddy allocator.
+/// TLB shootdown targets for user mappings owned by an explicit root: only
+/// CPUs currently running that address space can hold translations for it.
+/// Every CR3 install records its root in `ACTIVE_ROOT` and flushes non-global
+/// entries, so unrelated CPUs must not receive (and spin on) an IPI.
+fn tlb_mask_for_root(root: u64) -> u64 {
+    let my_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as usize;
+    let online = crate::arch::x64::cpu_local::online_mask();
+    let root = root & vmm::PTE_ADDR_MASK;
+    if root == 0 {
+        return 0;
+    }
+    let mut mask = 0u64;
+    for cpu in 0..crate::arch::x64::cpu_local::MAX_CPUS {
+        if cpu == my_cpu || (online & (1u64 << cpu)) == 0 {
+            continue;
+        }
+        if vmm::active_root_on_cpu(cpu) == root {
+            mask |= 1u64 << cpu;
+        }
+    }
+    mask
+}
+
 fn unmap_owned_range_in_root(root: u64, start: u64, end: u64) -> u32 {
     let root = root & PTE_ADDR_MASK;
     if root == 0 {
@@ -2868,6 +2891,7 @@ fn unmap_owned_range_in_root(root: u64, start: u64, end: u64) -> u32 {
     if root != (kernel_pml4() & PTE_ADDR_MASK) && !vmm::root_is_registered(root) {
         return 0;
     }
+    let root_mask = tlb_mask_for_root(root);
     let mut addr = start & !(PAGE_4K - 1);
     // Round the exclusive end UP so a non-page-aligned range also revokes the
     // final partial page instead of silently leaving it mapped (#940/#943 C8).
@@ -2908,7 +2932,7 @@ fn unmap_owned_range_in_root(root: u64, start: u64, end: u64) -> u32 {
         }
         if n > 0 {
             let last = addrs[n - 1] + PAGE_4K;
-            let ok = shootdown_range(chunk_start, last);
+            let ok = shootdown_range_with_mask(chunk_start, last, root_mask);
             for i in 0..n {
                 if owned[i] {
                     if ok {
@@ -3635,6 +3659,24 @@ pub fn register_paging_tests() {
         // Non-contiguous online set (e.g. CPU1 missing): only online id 2 targeted.
         test_eq!(tlb_target_mask(0, 0b0101), 0b0100);
         test_eq!(tlb_target_mask(2, 0b0101), 0b0001);
+    });
+
+    test_case!("tlb_mask_for_root_targets_only_active_cpus", {
+        let my_cpu = unsafe { crate::arch::x64::cpu_local::this_cpu_id() } as usize;
+        let my_root = vmm::active_root();
+        let mask = tlb_mask_for_root(my_root);
+        test_eq!(mask & (1u64 << my_cpu), 0);
+        // A root installed on no remote CPU needs no remote IPIs.
+        let unmapped_root = 0x0000_0DEA_D000_0000u64;
+        test_eq!(tlb_mask_for_root(unmapped_root), 0);
+        test_eq!(tlb_mask_for_root(0), 0);
+        for cpu in 0..crate::arch::x64::cpu_local::MAX_CPUS {
+            if cpu != my_cpu && vmm::active_root_on_cpu(cpu) == my_root {
+                test_true!(mask & (1u64 << cpu) != 0);
+            } else {
+                test_eq!(mask & (1u64 << cpu), 0);
+            }
+        }
     });
 
     test_case!("tlb_target_mask_empty_on_up", {
