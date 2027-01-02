@@ -20,7 +20,7 @@ extern crate alloc;
 
 use core::alloc::{GlobalAlloc, Layout};
 
-use libneodos::{args, mem, syscall};
+use libneodos::{args, i18n, mem, syscall, tr_id};
 use libtrust::store;
 use libtrust::{Entry, Source};
 
@@ -42,7 +42,47 @@ unsafe impl GlobalAlloc for SbrkAlloc {
 #[global_allocator]
 static ALLOC: SbrkAlloc = SbrkAlloc;
 
-const USAGE: &[u8] = b"uso: certctl list | show <huella> | import <fichero> | remove <huella> | status | repair\r\n";
+// NLT string IDs (must match locale/<lang>.toml).
+const IDS_USAGE: u32 = i18n::key_id("certctl.usage");
+const IDS_CLOCK: u32 = i18n::key_id("certctl.clock");
+const IDS_LIST_EMPTY: u32 = i18n::key_id("certctl.list.empty");
+const IDS_LIST_HEADER: u32 = i18n::key_id("certctl.list.header");
+const IDS_TOTAL_LABEL: u32 = i18n::key_id("certctl.total.label");
+const IDS_TOTAL_SYSTEM_MID: u32 = i18n::key_id("certctl.total.system_mid");
+const IDS_TOTAL_USER_END: u32 = i18n::key_id("certctl.total.user_end");
+const IDS_NOT_FOUND: u32 = i18n::key_id("certctl.not_found");
+const IDS_SHOW_FP: u32 = i18n::key_id("certctl.show.fp");
+const IDS_SHOW_TYPE: u32 = i18n::key_id("certctl.show.type");
+const IDS_TYPE_SERVER: u32 = i18n::key_id("certctl.type.server");
+const IDS_SHOW_ORIGIN: u32 = i18n::key_id("certctl.show.origin");
+const IDS_SHOW_SUBJECT: u32 = i18n::key_id("certctl.show.subject");
+const IDS_SHOW_ISSUER: u32 = i18n::key_id("certctl.show.issuer");
+const IDS_SHOW_VALIDITY: u32 = i18n::key_id("certctl.show.validity");
+const IDS_SHOW_LOCATION: u32 = i18n::key_id("certctl.show.location");
+const IDS_READ_FAIL: u32 = i18n::key_id("certctl.read_fail");
+const IDS_INSTALLED_PREFIX: u32 = i18n::key_id("certctl.installed_prefix");
+const IDS_USER_SUFFIX: u32 = i18n::key_id("certctl.user_suffix");
+const IDS_ALREADY_PREFIX: u32 = i18n::key_id("certctl.already_prefix");
+const IDS_SYSTEM_PREFIX: u32 = i18n::key_id("certctl.system_prefix");
+const IDS_SYSTEM_SUFFIX: u32 = i18n::key_id("certctl.system_suffix");
+const IDS_REJECTED_PREFIX: u32 = i18n::key_id("certctl.rejected_prefix");
+const IDS_DONE_LABEL: u32 = i18n::key_id("certctl.done_label");
+const IDS_DONE_INSTALLED_MID: u32 = i18n::key_id("certctl.done_installed_mid");
+const IDS_DONE_PRESENT_END: u32 = i18n::key_id("certctl.done_present_end");
+const IDS_REMOVE_SYSTEM: u32 = i18n::key_id("certctl.remove_system");
+const IDS_REMOVED_PREFIX: u32 = i18n::key_id("certctl.removed_prefix");
+const IDS_REMOVE_FAIL: u32 = i18n::key_id("certctl.remove_fail");
+const IDS_BUNDLE: u32 = i18n::key_id("certctl.bundle");
+const IDS_ABSENT: u32 = i18n::key_id("certctl.absent");
+const IDS_PRESENT: u32 = i18n::key_id("certctl.present");
+const IDS_VERSION: u32 = i18n::key_id("certctl.version");
+const IDS_BUILT: u32 = i18n::key_id("certctl.built");
+const IDS_ANCHORS: u32 = i18n::key_id("certctl.anchors");
+const IDS_USER_CAS: u32 = i18n::key_id("certctl.user_cas");
+const IDS_USABLE: u32 = i18n::key_id("certctl.usable");
+const IDS_IGNORED: u32 = i18n::key_id("certctl.ignored");
+const IDS_REPAIR: u32 = i18n::key_id("certctl.repair");
+const IDS_BAD_ARG: u32 = i18n::key_id("certctl.bad_arg");
 
 /// Largest import file we accept. A PEM bundle with several roots is far
 /// smaller; the extra byte detects a file that does not fit instead of
@@ -54,6 +94,16 @@ fn out(s: &[u8]) {
 }
 fn err(s: &[u8]) {
     let _ = syscall::sys_write(2, s);
+}
+fn print_usage(to_err: bool) {
+    let line = tr_id!(IDS_USAGE).as_bytes();
+    if to_err {
+        err(line);
+        err(b"\r\n");
+    } else {
+        out(line);
+        out(b"\r\n");
+    }
 }
 fn fail(s: &str) -> ! {
     err(b"certctl: ");
@@ -154,7 +204,7 @@ fn read_file(path: &str) -> Result<alloc::vec::Vec<u8>, ()> {
 fn now_or_fail() -> i64 {
     match libclock::system::unix_seconds() {
         Ok(now) => now,
-        Err(_) => fail("el reloj no es fiable; sincroniza la hora (ntpd) e inténtalo de nuevo"),
+        Err(_) => fail(tr_id!(IDS_CLOCK)),
     }
 }
 
@@ -162,10 +212,13 @@ fn cmd_list() {
     let system = store::system_entries();
     let user = store::user_entries();
     if system.is_empty() && user.is_empty() {
-        out(b"certctl: no hay anclas de confianza\r\n");
+        out(b"certctl: ");
+        out(tr_id!(IDS_LIST_EMPTY).as_bytes());
+        out(b"\r\n");
         return;
     }
-    out(b"[S] sistema  [U] usuario\r\n");
+    out(tr_id!(IDS_LIST_HEADER).as_bytes());
+    out(b"\r\n");
     let mut index = 1;
     for e in system.iter() {
         print_entry(index, e);
@@ -175,11 +228,12 @@ fn cmd_list() {
         print_entry(index, e);
         index += 1;
     }
-    out(b"total: ");
+    out(tr_id!(IDS_TOTAL_LABEL).as_bytes());
     dec(system.len() as u64);
-    out(b" del sistema, ");
+    out(tr_id!(IDS_TOTAL_SYSTEM_MID).as_bytes());
     dec(user.len() as u64);
-    out(b" de usuario\r\n");
+    out(tr_id!(IDS_TOTAL_USER_END).as_bytes());
+    out(b"\r\n");
 }
 
 fn find(target: &str) -> Option<Entry> {
@@ -200,30 +254,36 @@ fn find(target: &str) -> Option<Entry> {
 
 fn cmd_show(target: &str) {
     let Some(e) = find(target) else {
-        fail("no encuentro esa huella")
+        fail(tr_id!(IDS_NOT_FOUND))
     };
-    out(b"huella:    ");
+    out(tr_id!(IDS_SHOW_FP).as_bytes());
     out(e.fingerprint.as_bytes());
-    out(b"\r\ntipo:      ");
-    out(if e.is_ca { b"CA" } else { b"certificado de servidor" });
-    out(b"\r\norigen:    ");
+    out(b"\r\n");
+    out(tr_id!(IDS_SHOW_TYPE).as_bytes());
+    out(if e.is_ca { b"CA" } else { tr_id!(IDS_TYPE_SERVER).as_bytes() });
+    out(b"\r\n");
+    out(tr_id!(IDS_SHOW_ORIGIN).as_bytes());
     out(e.source.as_str().as_bytes());
-    out(b"\r\nsujeto:    ");
+    out(b"\r\n");
+    out(tr_id!(IDS_SHOW_SUBJECT).as_bytes());
     out(e.subject.as_bytes());
-    out(b"\r\nemisor:    ");
+    out(b"\r\n");
+    out(tr_id!(IDS_SHOW_ISSUER).as_bytes());
     out(e.issuer.as_bytes());
-    out(b"\r\nvalidez:   ");
+    out(b"\r\n");
+    out(tr_id!(IDS_SHOW_VALIDITY).as_bytes());
     date(e.not_before);
     out(b" .. ");
     date(e.not_after);
-    out(b"\r\nubicacion: ");
+    out(b"\r\n");
+    out(tr_id!(IDS_SHOW_LOCATION).as_bytes());
     out(e.location.as_bytes());
     out(b"\r\n");
 }
 
 fn cmd_import(path: &str) {
     let Ok(bytes) = read_file(path) else {
-        fail("no puedo leer el fichero")
+        fail(tr_id!(IDS_READ_FAIL))
     };
     let now = now_or_fail();
     let results = store::import_all(&bytes, now);
@@ -232,25 +292,28 @@ fn cmd_import(path: &str) {
     for r in results {
         match r {
             Ok(store::Imported::Installed(fp)) => {
-                out(b"instalada ");
+                out(tr_id!(IDS_INSTALLED_PREFIX).as_bytes());
                 out(&fp.as_bytes()[..16]);
-                out(b" (usuario)\r\n");
+                out(tr_id!(IDS_USER_SUFFIX).as_bytes());
+                out(b"\r\n");
                 installed += 1;
             }
             Ok(store::Imported::AlreadyUser(fp)) => {
-                out(b"ya instalada ");
+                out(tr_id!(IDS_ALREADY_PREFIX).as_bytes());
                 out(&fp.as_bytes()[..16]);
-                out(b" (usuario)\r\n");
+                out(tr_id!(IDS_USER_SUFFIX).as_bytes());
+                out(b"\r\n");
                 present += 1;
             }
             Ok(store::Imported::AlreadySystem(fp)) => {
-                out(b"ya es una CA del sistema ");
+                out(tr_id!(IDS_SYSTEM_PREFIX).as_bytes());
                 out(&fp.as_bytes()[..16]);
-                out(b" (no se duplica)\r\n");
+                out(tr_id!(IDS_SYSTEM_SUFFIX).as_bytes());
+                out(b"\r\n");
                 present += 1;
             }
             Err(e) => {
-                err(b"certctl: rechazado: ");
+                err(tr_id!(IDS_REJECTED_PREFIX).as_bytes());
                 err(e.as_str().as_bytes());
                 err(b"\r\n");
             }
@@ -259,11 +322,12 @@ fn cmd_import(path: &str) {
     if installed == 0 && present == 0 {
         syscall::sys_exit(1);
     }
-    out(b"hecho: ");
+    out(tr_id!(IDS_DONE_LABEL).as_bytes());
     dec(installed as u64);
-    out(b" instalada(s), ");
+    out(tr_id!(IDS_DONE_INSTALLED_MID).as_bytes());
     dec(present as u64);
-    out(b" ya presente(s)\r\n");
+    out(tr_id!(IDS_DONE_PRESENT_END).as_bytes());
+    out(b"\r\n");
 }
 
 fn cmd_remove(target: &str) {
@@ -272,7 +336,7 @@ fn cmd_remove(target: &str) {
     let fingerprint = match find(target) {
         Some(e) => {
             if e.source == Source::System {
-                fail("es una CA del sistema: no se puede eliminar (solo las importadas)");
+                fail(tr_id!(IDS_REMOVE_SYSTEM));
             }
             e.fingerprint
         }
@@ -281,35 +345,39 @@ fn cmd_remove(target: &str) {
             if t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
                 t
             } else {
-                fail("no encuentro esa huella")
+                fail(tr_id!(IDS_NOT_FOUND))
             }
         }
     };
     match store::remove(&fingerprint) {
         Ok(()) => {
-            out(b"eliminada ");
+            out(tr_id!(IDS_REMOVED_PREFIX).as_bytes());
             out(&fingerprint.as_bytes()[..16]);
             out(b"\r\n");
         }
-        Err(_) => fail("no se pudo eliminar"),
+        Err(_) => fail(tr_id!(IDS_REMOVE_FAIL)),
     }
 }
 
 fn cmd_status() {
     let (info, _) = store::system_bundle();
-    out(b"bundle del sistema: ");
+    out(tr_id!(IDS_BUNDLE).as_bytes());
     out(if info.count == 0 {
-        b"ausente"
+        tr_id!(IDS_ABSENT).as_bytes()
     } else {
-        b"presente"
+        tr_id!(IDS_PRESENT).as_bytes()
     });
-    out(b"\r\n  version: ");
+    out(b"\r\n");
+    out(tr_id!(IDS_VERSION).as_bytes());
     dec(info.version as u64);
-    out(b"\r\n  construido: ");
+    out(b"\r\n");
+    out(tr_id!(IDS_BUILT).as_bytes());
     date(info.built_unix);
-    out(b"\r\n  anclas: ");
+    out(b"\r\n");
+    out(tr_id!(IDS_ANCHORS).as_bytes());
     dec(info.count as u64);
-    out(b"\r\nCAs de usuario: ");
+    out(b"\r\n");
+    out(tr_id!(IDS_USER_CAS).as_bytes());
     dec(store::user_entries().len() as u64);
     out(b"\r\n");
 
@@ -319,11 +387,11 @@ fn cmd_status() {
         .or_else(|_| libclock::system::unix_seconds())
         .unwrap_or(0);
     let report = store::anchor_report(now);
-    out(b"anclas utilizables: ");
+    out(tr_id!(IDS_USABLE).as_bytes());
     dec(report.roots.len() as u64);
     out(b"\r\n");
     if !report.rejected.is_empty() {
-        out(b"ignoradas: ");
+        out(tr_id!(IDS_IGNORED).as_bytes());
         dec(report.rejected.len() as u64);
         out(b"\r\n");
         for r in report.rejected.iter().take(16) {
@@ -338,12 +406,12 @@ fn cmd_status() {
 
 fn run(argv: &[&[u8]]) -> i32 {
     if argv.is_empty() {
-        err(USAGE);
+        print_usage(true);
         return 2;
     }
     let cmd = argv[0];
     if cmd.eq_ignore_ascii_case(b"/?") {
-        out(USAGE);
+        print_usage(false);
         return 0;
     }
     let arg = argv.get(1).copied().unwrap_or(b"");
@@ -352,16 +420,16 @@ fn run(argv: &[&[u8]]) -> i32 {
         b"status" => cmd_status(),
         b"repair" => {
             let n = store::repair();
-            out(b"claves incompletas eliminadas: ");
+            out(tr_id!(IDS_REPAIR).as_bytes());
             dec(n as u64);
             out(b"\r\n");
         }
         b"show" | b"remove" | b"import" => {
             let Ok(a) = core::str::from_utf8(arg) else {
-                fail("argumento inválido")
+                fail(tr_id!(IDS_BAD_ARG))
             };
             if a.is_empty() {
-                err(USAGE);
+                print_usage(true);
                 return 2;
             }
             match cmd {
@@ -371,7 +439,7 @@ fn run(argv: &[&[u8]]) -> i32 {
             }
         }
         _ => {
-            err(USAGE);
+            print_usage(true);
             return 2;
         }
     }
@@ -391,6 +459,9 @@ fn split_args(line: &[u8]) -> alloc::vec::Vec<&[u8]> {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    libneodos::i18n::i18n_init();
+    libneodos::embed_catalogs!("certctl");
+    let _ = libneodos::i18n::i18n_load("certctl");
     let raw = args::read_args();
     let argv = split_args(args::trim_ascii(&raw));
     let code = run(&argv);
