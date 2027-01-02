@@ -4,6 +4,17 @@
 
 ## Unreleased
 
+### i18n coverage for remaining user binaries (#1174)
+
+- First batch of user binaries without an NLT catalog now embed one:
+  `durability` (probe markers preserved byte-for-byte in `en-US`), `snapshot`,
+  `certctl` and `neocurl`. Each gains `userbin/<app>/locale/{en-US,es-ES,ca-ES}.toml`,
+  `embed_catalogs!`, `tr_id!` resolution and a PATCH version bump; the shared
+  keymap is regenerated (1002 keys). `certctl` moves its previous Spanish
+  literals to `es-ES` and gains an English `en-US` base. Remaining apps
+  (`neoupdate`, `neodisk`, `httptest`, `nxptest`, `desktop`) follow in later
+  batches; `doomrs` is intentionally excluded.
+
 ### i18n catalog layout (#1172)
 
 - Moved the 186 translation sources (62 catalogs × `en-US`, `es-ES`, `ca-ES`)
