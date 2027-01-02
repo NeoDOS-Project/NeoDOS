@@ -29,7 +29,7 @@ use libneodos::tr_id;
 
 const APP_NAME: &str = "neotop";
 
-// ── Locale IDs (keep in sync with data/locale/*/neotop.toml) ──
+// ── Locale IDs (keep in sync with locale/<lang>.toml) ──
 const IDS_USAGE: u32 = libneodos::i18n::key_id("neotop.usage");
 const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("neotop.usage.line2");
 const IDS_USAGE_LINE3: u32 = libneodos::i18n::key_id("neotop.usage.line3");

@@ -58,7 +58,7 @@ fn wait_slice(fd: u8) -> bool {
     }
 }
 
-// NLT string IDs (must match data/locale/*/tcptest.toml).
+// NLT string IDs (must match locale/<lang>.toml).
 const IDS_FAIL_PREFIX: u32 = i18n::key_id("tcptest.fail.prefix");
 const IDS_WAIT_TIMEOUT_PREFIX: u32 = i18n::key_id("tcptest.wait.timeout.prefix");
 const IDS_SELFTEST: u32 = i18n::key_id("tcptest.selftest");

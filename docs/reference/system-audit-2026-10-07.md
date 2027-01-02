@@ -117,7 +117,7 @@ Escala **0–5** (0=inexistente, 5=producción estable): juicio cualitativo basa
 | Registry (Cm) | 4 | Syscalls 50–59, hive, tests |
 | Power / ACPI | 3 | Código en `power/`; Ob PowerState query pendiente |
 | Consola / VT / input | 4 | 4 VTs; pipeline kbd investigado |
-| i18n (NLT) | 3–4 | `data/locale/`, `tools/nltc`, runtime libneodos |
+| i18n (NLT) | 3–4 | `userbin/*/locale/` + `tools/neolocale/locale/` (compilan a `target/nlt/`), `tools/nltc`, runtime libneodos |
 | Userland / shell | 4 | neoshell, neoinit, utilidades core |
 | Paquetes (.NXP) | 2–3 | Diseño en docs; madurez menor que NXE |
 | Tooling dev | 4 | NeoDev + NeoTools + MCP (con bugs de paths) |

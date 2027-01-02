@@ -4,6 +4,26 @@
 
 ## Unreleased
 
+### i18n catalog layout (#1172)
+
+- Moved the 186 translation sources (62 catalogs × `en-US`, `es-ES`, `ca-ES`)
+  from the shared `data/locale/<lang>/<app>.toml` tree to per-app
+  `userbin/<app>/locale/<lang>.toml` files, with `neolocale` under
+  `tools/neolocale/locale/`; `data/locale/` is removed.
+- Catalogs now compile into `target/nlt/<lang>/<app>.nlt` (NeoDev ≥ 0.14.0,
+  `NEODEV_REV` bumped to `68c6436`) before the NXE/NXP build. `embed_catalogs!`
+  and `cmdtest`'s `ver.nlt` fixture include from `target/nlt/`; runtime loading
+  and NXP `resources/locale/...` packaging are unchanged.
+- `nltc` gains repository-aware modes (`--check-coverage --repo`,
+  `--generate-keymap --repo [--lang]`, `--generate-all --repo [out-dir]`) while
+  keeping the classic `<locale-dir>/<lang>/*.toml` layout for external language
+  packs; added unit tests (discovery, meta validation, coverage, byte-identical
+  keymap, `target/nlt` output). `scripts/check-i18n.sh` validates the new layout
+  and now also checks `tools/neolocale` bindings; the generated
+  `libneodos/src/i18n_keymap.rs` stays identical (895 keys).
+- PATCH-bumped the 61 user binaries that embed catalogs; `nltc` goes to 0.2.1.
+  Apps without a catalog (test probes, `doomrs`) are intentionally unchanged.
+
 ### Maintenance
 
 - Removed an unused TLB shootdown wrapper detected by the CI dead-code guard.

@@ -108,7 +108,7 @@ idioma” ni para recarga dinámica.
 | Ruta de catálogo: `C:\NeoDOS\System\Globalization\<locale>\<app>.nlt` | `i18n.rs:265-286` |
 | Cadena de fallback: exacta → idioma → canónico → `en-US` (máx. 4) | `i18n.rs:353-358`, `libnlt/src/lang.rs:179-207` |
 | Búsqueda de mensaje: recorre **todas** las tablas cargadas y devuelve el primer `id` coincidente | `i18n.rs:360-374` |
-| IDs por app empiezan en 1001 y se repiten entre apps | `tools/nltc/src/main.rs` (`auto_id = 1001`); `data/locale/*/*.toml` |
+| IDs por app empiezan en 1001 y se repiten entre apps | `tools/nltc/src/main.rs` (`auto_id = 1001`); `userbin/*/locale/*.toml` |
 | `i18n_get_id` devuelve `#<id>` como marcador de ausencia | `i18n.rs:376-437` |
 | Formateo regional: entero, moneda, fecha, hora | `i18n.rs:611-678` |
 | `i18n_region()` devuelve el bloque de la **primera** tabla cargada que tenga uno | `i18n.rs:475-485` |
@@ -165,10 +165,10 @@ datos no debe impedirlo.
 
 | Hecho | Evidencia |
 | --- | --- |
-| Locales desplegados: `ca-ES`, `en-US`, `es-ES` | `data/locale/` |
-| 47 NLT por locale; ~19 KiB en total por locale | `find data/locale/en-US -name '*.nlt'` |
+| Locales desplegados: `ca-ES`, `en-US`, `es-ES` | `userbin/*/locale/`, `tools/neolocale/locale/` |
+| 62 catálogos NLT por locale compilados a `target/nlt/<lang>/` | `ls target/nlt/en-US/*.nlt` |
 | Mayor NLT desplegado: `neocfg.nlt`, 1374 bytes | `find ... -printf '%s'` |
-| **Ningún `[region]` desplegado**: 0 ficheros | `grep -rl '\[region\]' data/locale` |
+| **Ningún `[region]` desplegado**: 0 ficheros | `grep -rl '\[region\]' userbin/*/locale tools/*/locale` |
 | El compilador soporta `[region]`, pero no hay datos | `tools/nltc/src/main.rs` |
 | `datetime` no usa `i18n_format_date/time`; usa `libntp::format_date/time` | `userbin/datetime/src/main.rs:56-78` |
 | `nxlocale region` muestra “no hay formatos regionales cargados” | `userbin/nxlocale/src/main.rs:141-160` |

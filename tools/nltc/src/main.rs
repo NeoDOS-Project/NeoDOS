@@ -6,6 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+mod layout;
+
 use libnlt::lang::{app_to_id, id_to_lang, lang_name, lang_to_id};
 use libnlt::{
     crc32, lzss, region, ENTRY_FLAG_PLURAL, FLAG_COMPRESSED, FLAG_REGION, FLAG_RTL, FLAG_SIGNED,
@@ -698,7 +700,7 @@ fn cmd_require_ids(input: &Path) {
 /// `--generate-keymap <locale-dir> [out.rs]` (#578): emit a sorted
 /// `("<app>.<NAME>", id)` table for compile-time `tr!` resolution.
 fn cmd_generate_keymap(locale_dir: &Path, output: Option<&Path>) {
-    let mut files: Vec<PathBuf> = match std::fs::read_dir(locale_dir) {
+    let files: Vec<PathBuf> = match std::fs::read_dir(locale_dir) {
         Ok(it) => it
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("toml"))
@@ -708,6 +710,11 @@ fn cmd_generate_keymap(locale_dir: &Path, output: Option<&Path>) {
             std::process::exit(2);
         }
     };
+    write_keymap(&files, output);
+}
+
+fn write_keymap(files: &[PathBuf], output: Option<&Path>) {
+    let mut files = files.to_vec();
     files.sort();
 
     let mut entries: Vec<(String, u32)> = Vec::new();
@@ -802,16 +809,25 @@ fn cmd_check_coverage(locale_dir: &Path, base_lang: &str) -> i32 {
         all.insert(lang, apps);
     }
 
+    report_coverage(
+        &all,
+        base_lang,
+        &format!("ERROR: no locale directories under '{}'", locale_dir.display()),
+    )
+}
+
+fn report_coverage(
+    all: &BTreeMap<String, BTreeMap<String, BTreeMap<String, u32>>>,
+    base_lang: &str,
+    empty_msg: &str,
+) -> i32 {
     let base_name = if all.contains_key(base_lang) {
         base_lang.to_string()
     } else {
         match all.keys().next() {
             Some(k) => k.clone(),
             None => {
-                eprintln!(
-                    "ERROR: no locale directories under '{}'",
-                    locale_dir.display()
-                );
+                eprintln!("{empty_msg}");
                 return 2;
             }
         }
@@ -819,7 +835,7 @@ fn cmd_check_coverage(locale_dir: &Path, base_lang: &str) -> i32 {
 
     let mut issues = 0usize;
     let base = all.get(&base_name).cloned().unwrap_or_default();
-    for (lang, apps) in &all {
+    for (lang, apps) in all {
         if *lang == base_name {
             continue;
         }
@@ -920,6 +936,9 @@ fn print_usage() {
     eprintln!("  nltc --check-coverage <locale-dir> [base-lang]");
     eprintln!("  nltc --generate-keymap <locale-dir> [out.rs]");
     eprintln!("  nltc --generate-all <locale-dir>");
+    eprintln!("  nltc --check-coverage --repo <root> [base-lang]");
+    eprintln!("  nltc --generate-keymap --repo <root> [--lang <lang>] [out.rs]");
+    eprintln!("  nltc --generate-all --repo <root> [out-dir] [options]");
     eprintln!();
     eprintln!("Options:");
     eprintln!("  --no-compress         Disable LZSS compression");
@@ -1333,6 +1352,9 @@ fn main() {
     if args.len() < 2 {
         print_usage();
         std::process::exit(1);
+    }
+    if args.iter().any(|a| a == "--repo") {
+        std::process::exit(layout::run_repo_command(&args));
     }
 
     match args[1].as_str() {

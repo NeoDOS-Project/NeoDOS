@@ -129,7 +129,7 @@ Status vocabulary used throughout (per the task's requirement to distinguish):
 | `datetime.nxe` | Displays local (default, TZif-backed) or UTC (`/U`); `/S` sets UTC; `/TZ:<iana>` sets timezone, `/TZ` shows it, `/ZONES` lists zones | `userbin/datetime/src/main.rs` | Implemented with `libtimezone` + i18n regional formats | — |
 | `libntp` | SNTPv4 parse + RFC 5905 offset/delay + UTC↔Unix↔civil; host tests | `libntp/src/lib.rs`; 19/19 tests pass | No authentication; second resolution; no discipline | High |
 | `ntpd.nxe` | Persistent SNTP service, Registry config, backoff, status publishing | `userbin/ntpd/src/main.rs`; `docs/services/ntpd.md` | Error masking (`clock set denied`); step-only (no slew); no auth | High |
-| Locale date/time formatting | `i18n_format_date`/`i18n_format_time` + `libnlt` `[region]` engine exist; `data/locale/*` ship `[region]` | `libneodos/src/i18n.rs`; `libnlt/src/region.rs` (+tests) | Used by `datetime` | — |
+| Locale date/time formatting | `i18n_format_date`/`i18n_format_time` + `libnlt` `[region]` engine exist; per-app `locale/*.toml` files ship `[region]` | `libneodos/src/i18n.rs`; `libnlt/src/region.rs` (+tests) | Used by `datetime` | — |
 | DNS resolution (userland) | UDP transport + cache in `libnet`; protocol in `libdns`; **blocking wait via `ob_wait_timeout`** | `libnet/src/dns.rs`; `libdns/src/*`; 27 pass / 1 ignored | Cache entries **never expire** (TTL ignored); no TCP fallback; kernel parser retired (#312) | High |
 | Kernel TCP state machine | Handshake/ACK/FIN/RTO/buffers; loopback e2e test | `neodos-kernel/src/net/tcp.rs`; `net/tests/net.rs:513` | No OOO reassembly; no window scale/congestion; no TIME_WAIT; no writability wake | High |
 | **Userland TCP connect** | **Works** **[re-audited]**: `SocketConnect` → `socket_connect_user` → `tcp_connect` (SYN); `netcli`/`netsrv`/`tcptest` validated | `syscall/ob/set/net.rs`; `net/socket.rs`; `userbin/tcptest`; #692 | — (fixed) | High |
@@ -755,7 +755,7 @@ Ordering is evidence-driven; Phase 1 is independent of Phases 2–5.
 - **Non-goals:** no HTTP/TLS; no automatic tzdata download; no full IANA kernel
   engine.
 - **Files:** `libneocfg/src/modules/*`, `userbin/neocfg/*`, `libtimezone/` (new),
-  `datetime/`, `libneodos/src/syscall/time.rs`, `data/locale/*`.
+  `datetime/`, `libneodos/src/syscall/time.rs`, `userbin/datetime/locale/`.
 - **Issues:** reuse #30/#323/#324/#326/#327/#330, #98, #357 (closed context),
   #579; propose new Date/Time issue + libtimezone issue.
 - **Acceptance:** each module shows real data; persistence confirmed or reported;

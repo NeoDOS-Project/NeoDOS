@@ -31,7 +31,7 @@ static ALLOC: SbrkAlloc = SbrkAlloc;
 
 const APP_NAME: &str = "uptime";
 
-// NLT string IDs (must match data/locale/*/uptime.toml).
+// NLT string IDs (must match locale/<lang>.toml).
 const IDS_USAGE: u32 = i18n::key_id("uptime.usage");
 const IDS_ERR_CLOCK_UNAVAILABLE: u32 = i18n::key_id("uptime.err.clock.unavailable");
 const IDS_UP: u32 = i18n::key_id("uptime.up");
