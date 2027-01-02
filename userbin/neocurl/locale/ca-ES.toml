@@ -1,0 +1,55 @@
+[meta]
+app = "neocurl"
+language = "ca-ES"
+
+[ids]
+"usage" = 1001
+"too_many_args" = 1002
+"data_value" = 1003
+"out_file" = 1004
+"max_time_ms" = 1005
+"max_time_invalid" = 1006
+"ca_value" = 1007
+"max_bytes_value" = 1008
+"max_bytes_invalid" = 1009
+"unknown_option" = 1010
+"one_url" = 1011
+"invalid_url" = 1012
+"invalid_ca_path" = 1013
+"ca_read" = 1014
+"clock_untrusted" = 1015
+"future_bundle" = 1016
+"stale_prefix" = 1017
+"stale_suffix" = 1018
+"no_anchors" = 1019
+"invalid_out_path" = 1020
+"create_out" = 1021
+"bytes_suffix" = 1022
+"body_too_large" = 1023
+"stdin_read" = 1024
+
+[strings]
+"usage" = "us: neocurl [/HEAD] [/INCLUDE] [/SILENT] [/DATA:<dades> | /DATA:@-] [/OUT:<fitxer>] [/MAX-TIME:<ms>] [/MAX-BYTES:<n>] URL"
+"too_many_args" = "massa arguments"
+"data_value" = "/DATA necessita un valor"
+"out_file" = "/OUT necessita un fitxer"
+"max_time_ms" = "/MAX-TIME necessita milisegons"
+"max_time_invalid" = "/MAX-TIME invalid"
+"ca_value" = "/CA necessita un fitxer de certificat"
+"max_bytes_value" = "/MAX-BYTES necessita un numero"
+"max_bytes_invalid" = "/MAX-BYTES invalid"
+"unknown_option" = "opcio desconeguda"
+"one_url" = "només s'admet una URL"
+"invalid_url" = "URL invalida"
+"invalid_ca_path" = "ruta --ca invalida"
+"ca_read" = "no es pot llegir el fitxer --ca"
+"clock_untrusted" = "el rellotge del sistema no es fiable; sincronitza'l (ntpd) i torna-ho a provar"
+"future_bundle" = "avis: el lot de confianca te data futura"
+"stale_prefix" = "neocurl: avis: el lot de confianca te "
+"stale_suffix" = " dies; reconstrueix la imatge per actualitzar-lo"
+"no_anchors" = "no hi ha ancores de confianca: falta el lot del sistema (vegeu --ca)"
+"invalid_out_path" = "ruta de sortida invalida"
+"create_out" = "no es pot crear el fitxer de sortida"
+"bytes_suffix" = " bytes"
+"body_too_large" = "cos de la peticio massa gran"
+"stdin_read" = "no es pot llegir l'entrada estandard"

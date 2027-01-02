@@ -27,7 +27,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use libhttp::{execute, BodySink, Deadline, HttpError, Limits, ResponseHead, Scheme, Url};
-use libneodos::{args, mem, syscall};
+use libneodos::{args, i18n, mem, syscall, tr_id};
 use libnet::http_transport::{HttpsTransport, TcpTransport};
 
 /// Size-class recycling allocator over `sbrk`.
@@ -133,7 +133,32 @@ unsafe impl GlobalAlloc for SbrkAlloc {
 #[global_allocator]
 static ALLOC: SbrkAlloc = SbrkAlloc;
 
-const USAGE: &[u8] = b"usage: neocurl [/HEAD] [/INCLUDE] [/SILENT] [/DATA:<data> | /DATA:@-] [/OUT:<file>] [/MAX-TIME:<ms>] [/MAX-BYTES:<n>] URL\r\n";
+// NLT string IDs (must match locale/<lang>.toml).
+const IDS_USAGE: u32 = i18n::key_id("neocurl.usage");
+const IDS_TOO_MANY_ARGS: u32 = i18n::key_id("neocurl.too_many_args");
+const IDS_DATA_VALUE: u32 = i18n::key_id("neocurl.data_value");
+const IDS_OUT_FILE: u32 = i18n::key_id("neocurl.out_file");
+const IDS_MAX_TIME_MS: u32 = i18n::key_id("neocurl.max_time_ms");
+const IDS_MAX_TIME_INVALID: u32 = i18n::key_id("neocurl.max_time_invalid");
+const IDS_CA_VALUE: u32 = i18n::key_id("neocurl.ca_value");
+const IDS_MAX_BYTES_VALUE: u32 = i18n::key_id("neocurl.max_bytes_value");
+const IDS_MAX_BYTES_INVALID: u32 = i18n::key_id("neocurl.max_bytes_invalid");
+const IDS_UNKNOWN_OPTION: u32 = i18n::key_id("neocurl.unknown_option");
+const IDS_ONE_URL: u32 = i18n::key_id("neocurl.one_url");
+const IDS_INVALID_URL: u32 = i18n::key_id("neocurl.invalid_url");
+const IDS_INVALID_CA_PATH: u32 = i18n::key_id("neocurl.invalid_ca_path");
+const IDS_CA_READ: u32 = i18n::key_id("neocurl.ca_read");
+const IDS_CLOCK_UNTRUSTED: u32 = i18n::key_id("neocurl.clock_untrusted");
+const IDS_FUTURE_BUNDLE: u32 = i18n::key_id("neocurl.future_bundle");
+const IDS_STALE_PREFIX: u32 = i18n::key_id("neocurl.stale_prefix");
+const IDS_STALE_SUFFIX: u32 = i18n::key_id("neocurl.stale_suffix");
+const IDS_NO_ANCHORS: u32 = i18n::key_id("neocurl.no_anchors");
+const IDS_INVALID_OUT_PATH: u32 = i18n::key_id("neocurl.invalid_out_path");
+const IDS_CREATE_OUT: u32 = i18n::key_id("neocurl.create_out");
+const IDS_BYTES_SUFFIX: u32 = i18n::key_id("neocurl.bytes_suffix");
+const IDS_BODY_TOO_LARGE: u32 = i18n::key_id("neocurl.body_too_large");
+const IDS_STDIN_READ: u32 = i18n::key_id("neocurl.stdin_read");
+
 const MAX_STDIN_BODY: usize = 256 * 1024;
 const WRITE_CHUNK: usize = 4096;
 
@@ -167,29 +192,32 @@ pub extern "C" fn _start() -> ! {
 }
 
 fn run(raw: &[u8]) -> Result<(), u32> {
+    i18n::i18n_init();
+    libneodos::embed_catalogs!("neocurl");
+    let _ = i18n::i18n_load("neocurl");
     let opts = match parse_args(raw) {
         Ok(opts) => opts,
         Err(ParseError::Help) => {
-            let _ = syscall::sys_write(1, USAGE);
+            print_usage(1);
             return Ok(());
         }
         Err(ParseError::Message(msg)) => {
             err(b"neocurl: ");
             err(msg.as_bytes());
             err(b"\r\n");
-            let _ = syscall::sys_write(2, USAGE);
+            print_usage(2);
             return Err(2);
         }
     };
 
     let Some(url_bytes) = opts.url else {
-        let _ = syscall::sys_write(2, USAGE);
+        print_usage(2);
         return Err(2);
     };
     let url_str = match core::str::from_utf8(url_bytes) {
         Ok(s) => s,
         Err(_) => {
-            fail("invalid URL");
+            fail(tr_id!(IDS_INVALID_URL));
             return Err(1);
         }
     };
@@ -206,13 +234,13 @@ fn run(raw: &[u8]) -> Result<(), u32> {
     let (ca_der, roots) = match opts.ca {
         Some(path) => {
             let Ok(path) = core::str::from_utf8(path) else {
-                fail("invalid --ca path");
+                fail(tr_id!(IDS_INVALID_CA_PATH));
                 return Err(1);
             };
             match read_ob_file(path) {
                 Ok(data) => (Some(data.clone()), alloc::vec![data]),
                 Err(()) => {
-                    fail("cannot read --ca file");
+                    fail(tr_id!(IDS_CA_READ));
                     return Err(1);
                 }
             }
@@ -224,7 +252,7 @@ fn run(raw: &[u8]) -> Result<(), u32> {
             let now = match libclock::system::trusted_now_unix() {
                 Ok(now) => now,
                 Err(_) => {
-                    fail("system clock not trusted; sync it (ntpd) and retry");
+                    fail(tr_id!(IDS_CLOCK_UNTRUSTED));
                     return Err(1);
                 }
             };
@@ -233,14 +261,15 @@ fn run(raw: &[u8]) -> Result<(), u32> {
                 libnet::http_transport::TrustStatus::Ok => {}
                 libnet::http_transport::TrustStatus::Future => {
                     if !opts.silent {
-                        fail("warning: trust bundle is dated in the future");
+                        fail(tr_id!(IDS_FUTURE_BUNDLE));
                     }
                 }
                 libnet::http_transport::TrustStatus::Stale { days } => {
                     if !opts.silent {
-                        err(b"neocurl: warning: trust bundle is ");
+                        err(tr_id!(IDS_STALE_PREFIX).as_bytes());
                         write_u64(2, days.max(0) as u64);
-                        err(b" days old; rebuild the image to refresh it\r\n");
+                        err(tr_id!(IDS_STALE_SUFFIX).as_bytes());
+                    err(b"\r\n");
                     }
                 }
             }
@@ -250,7 +279,7 @@ fn run(raw: &[u8]) -> Result<(), u32> {
         None => (None, alloc::vec::Vec::new()),
     };
     if is_https && roots.is_empty() {
-        fail("no trust anchors: system bundle missing (see --ca)");
+        fail(tr_id!(IDS_NO_ANCHORS));
         return Err(1);
     }
 
@@ -273,7 +302,7 @@ fn run(raw: &[u8]) -> Result<(), u32> {
 
     let request = if opts.head {
         if opts.data.is_some() || opts.data_stdin {
-            let _ = syscall::sys_write(2, USAGE);
+            print_usage(2);
             return Err(2);
         }
         libhttp::Request::head(url)
@@ -289,13 +318,13 @@ fn run(raw: &[u8]) -> Result<(), u32> {
     let mut out_fd = 1u8;
     if let Some(path) = opts.out {
         let Ok(path) = core::str::from_utf8(path) else {
-            fail("invalid output path");
+            fail(tr_id!(IDS_INVALID_OUT_PATH));
             return Err(1);
         };
         match syscall::ob_file_create(path) {
             Ok(fd) => out_fd = fd,
             Err(_) => {
-                fail("cannot create output file");
+                fail(tr_id!(IDS_CREATE_OUT));
                 return Err(1);
             }
         }
@@ -324,7 +353,8 @@ fn run(raw: &[u8]) -> Result<(), u32> {
                 write_dec(2, head.status as u32);
                 err(b" ");
                 write_u64(2, sink.count);
-                err(b" bytes\r\n");
+                err(tr_id!(IDS_BYTES_SUFFIX).as_bytes());
+                err(b"\r\n");
             }
             if out_fd != 1 {
                 let _ = syscall::ob_flush_file(out_fd);
@@ -427,7 +457,7 @@ fn parse_args(raw: &[u8]) -> Result<Options<'_>, ParseError> {
             continue;
         }
         if count == tokens.len() {
-            return Err(ParseError::Message("too many arguments"));
+            return Err(ParseError::Message(tr_id!(IDS_TOO_MANY_ARGS)));
         }
         tokens[count] = token;
         count += 1;
@@ -449,7 +479,7 @@ fn parse_args(raw: &[u8]) -> Result<Options<'_>, ParseError> {
             i += 1;
             let value = *tokens
                 .get(i)
-                .ok_or(ParseError::Message("/DATA needs a value"))?;
+                .ok_or(ParseError::Message(tr_id!(IDS_DATA_VALUE)))?;
             if value == b"@-" {
                 opts.data_stdin = true;
             } else {
@@ -465,7 +495,7 @@ fn parse_args(raw: &[u8]) -> Result<Options<'_>, ParseError> {
             i += 1;
             let value = *tokens
                 .get(i)
-                .ok_or(ParseError::Message("/OUT needs a file"))?;
+                .ok_or(ParseError::Message(tr_id!(IDS_OUT_FILE)))?;
             opts.out = Some(value);
         } else if let Some(value) = libntargs::switch_value(token, b"/OUT") {
             opts.out = Some(value);
@@ -473,9 +503,9 @@ fn parse_args(raw: &[u8]) -> Result<Options<'_>, ParseError> {
             i += 1;
             let value = tokens
                 .get(i)
-                .ok_or(ParseError::Message("/MAX-TIME needs milliseconds"))?;
+                .ok_or(ParseError::Message(tr_id!(IDS_MAX_TIME_MS)))?;
             opts.max_time_ms =
-                Some(parse_u32(value).ok_or(ParseError::Message("invalid /MAX-TIME"))?);
+                Some(parse_u32(value).ok_or(ParseError::Message(tr_id!(IDS_MAX_TIME_INVALID)))?);
         } else if let Some(value) = libntargs::switch_value(token, b"/MAX-TIME") {
             opts.max_time_ms =
                 Some(parse_u32(value).ok_or(ParseError::Message("invalid /MAX-TIME"))?);
@@ -483,7 +513,7 @@ fn parse_args(raw: &[u8]) -> Result<Options<'_>, ParseError> {
             i += 1;
             let value = *tokens
                 .get(i)
-                .ok_or(ParseError::Message("/CA needs a certificate file"))?;
+                .ok_or(ParseError::Message(tr_id!(IDS_CA_VALUE)))?;
             opts.ca = Some(value);
         } else if let Some(value) = libntargs::switch_value(token, b"/CA") {
             opts.ca = Some(value);
@@ -491,16 +521,16 @@ fn parse_args(raw: &[u8]) -> Result<Options<'_>, ParseError> {
             i += 1;
             let value = tokens
                 .get(i)
-                .ok_or(ParseError::Message("/MAX-BYTES needs a number"))?;
+                .ok_or(ParseError::Message(tr_id!(IDS_MAX_BYTES_VALUE)))?;
             opts.max_bytes =
-                Some(parse_u64(value).ok_or(ParseError::Message("invalid /MAX-BYTES"))?);
+                Some(parse_u64(value).ok_or(ParseError::Message(tr_id!(IDS_MAX_BYTES_INVALID)))?);
         } else if let Some(value) = libntargs::switch_value(token, b"/MAX-BYTES") {
             opts.max_bytes =
                 Some(parse_u64(value).ok_or(ParseError::Message("invalid /MAX-BYTES"))?);
         } else if libntargs::is_switch(token) || libntargs::is_gnu_flag(token) {
-            return Err(ParseError::Message("unknown option"));
+            return Err(ParseError::Message(tr_id!(IDS_UNKNOWN_OPTION)));
         } else if opts.url.is_some() {
-            return Err(ParseError::Message("only one URL is supported"));
+            return Err(ParseError::Message(tr_id!(IDS_ONE_URL)));
         } else {
             opts.url = Some(token);
         }
@@ -535,11 +565,11 @@ fn read_stdin(out: &mut alloc::vec::Vec<u8>) -> Result<(), &'static str> {
             Ok(0) => return Ok(()),
             Ok(n) => {
                 if out.len() + n > MAX_STDIN_BODY {
-                    return Err("request body too large");
+                    return Err(tr_id!(IDS_BODY_TOO_LARGE));
                 }
                 out.extend_from_slice(&buf[..n]);
             }
-            Err(_) => return Err("cannot read stdin"),
+            Err(_) => return Err(tr_id!(IDS_STDIN_READ)),
         }
     }
 }
@@ -564,6 +594,11 @@ fn print_head(fd: u8, head: &ResponseHead) {
 
 fn err(bytes: &[u8]) {
     let _ = syscall::sys_write(2, bytes);
+}
+
+fn print_usage(fd: u8) {
+    let _ = syscall::sys_write(fd, tr_id!(IDS_USAGE).as_bytes());
+    let _ = syscall::sys_write(fd, b"\r\n");
 }
 
 fn fail(message: &str) {

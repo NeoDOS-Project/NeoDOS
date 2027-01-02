@@ -15,7 +15,21 @@ fn noop_test_runner(_tests: &[&dyn Fn()]) {
 }
 
 use libneodos::fs::File;
-use libneodos::syscall;
+use libneodos::{i18n, syscall, tr_id};
+
+// NLT string IDs (must match locale/<lang>.toml).
+const IDS_START: u32 = i18n::key_id("durability.start");
+const IDS_FAIL_CONTENT: u32 = i18n::key_id("durability.fail.content");
+const IDS_FAIL_FSCK_QUERY: u32 = i18n::key_id("durability.fail.fsck_query");
+const IDS_FAIL_FSCK_ERRORS: u32 = i18n::key_id("durability.fail.fsck_errors");
+const IDS_WARNINGS: u32 = i18n::key_id("durability.warnings");
+const IDS_FAIL_CREATE: u32 = i18n::key_id("durability.fail.create");
+const IDS_FAIL_WRITE: u32 = i18n::key_id("durability.fail.write");
+const IDS_FAIL_FLUSH: u32 = i18n::key_id("durability.fail.flush");
+const IDS_BASELINE_ERRORS: u32 = i18n::key_id("durability.baseline.errors");
+const IDS_BASELINE_QUERY_FAILED: u32 = i18n::key_id("durability.baseline.query_failed");
+const IDS_READY: u32 = i18n::key_id("durability.ready");
+const IDS_PASS: u32 = i18n::key_id("durability.pass");
 
 const PATH: &str = "C:\\DURA.TXT";
 const PAYLOAD: &[u8] = b"DURA_OK";
@@ -34,31 +48,38 @@ fn write_u32(mut v: u32) {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    write_str(b"[DURABILITY] start\r\n");
+    i18n::i18n_init();
+    libneodos::embed_catalogs!("durability");
+    let _ = i18n::i18n_load("durability");
+    write_str(tr_id!(IDS_START).as_bytes());
+    write_str(b"\r\n");
 
     if let Ok(mut file) = File::open(PATH) {
         let mut buf = [0u8; 16];
         let n = file.read(&mut buf).unwrap_or(0);
         if &buf[..n] != PAYLOAD {
-            write_str(b"[DURABILITY] FAIL content\r\n");
+            write_str(tr_id!(IDS_FAIL_CONTENT).as_bytes());
+        write_str(b"\r\n");
             syscall::sys_exit(1);
         }
         let stats = match syscall::ob_fsck_status_deep(file.fd()) {
             Ok(stats) => stats,
             Err(_) => {
-                write_str(b"[DURABILITY] FAIL fsck-query\r\n");
+                write_str(tr_id!(IDS_FAIL_FSCK_QUERY).as_bytes());
+            write_str(b"\r\n");
                 syscall::sys_exit(1);
             }
         };
         // The verdict is read-only: a repair would mask a post-reset
         // inconsistency (#1117).
         if stats.errors == 0 {
-            write_str(b"[DURABILITY] PASS\r\n");
+            write_str(tr_id!(IDS_PASS).as_bytes());
+        write_str(b"\r\n");
             syscall::sys_exit(0);
         }
-        write_str(b"[DURABILITY] FAIL fsck errors=");
+        write_str(tr_id!(IDS_FAIL_FSCK_ERRORS).as_bytes());
         write_u32(stats.errors);
-        write_str(b" warnings=");
+        write_str(tr_id!(IDS_WARNINGS).as_bytes());
         write_u32(stats.warnings);
         write_str(b"\r\n");
         syscall::sys_exit(1);
@@ -67,31 +88,38 @@ pub extern "C" fn _start() -> ! {
     let fd = match syscall::ob_file_create(PATH) {
         Ok(fd) => fd,
         Err(_) => {
-            write_str(b"[DURABILITY] FAIL create\r\n");
+            write_str(tr_id!(IDS_FAIL_CREATE).as_bytes());
+            write_str(b"\r\n");
             syscall::sys_exit(1);
         }
     };
     if syscall::sys_ob_set_info(fd, syscall::ObSetInfoClass::WriteContent, PAYLOAD).is_err() {
         let _ = syscall::sys_close(fd);
-        write_str(b"[DURABILITY] FAIL write\r\n");
+        write_str(tr_id!(IDS_FAIL_WRITE).as_bytes());
+        write_str(b"\r\n");
         syscall::sys_exit(1);
     }
     if syscall::ob_flush_file(fd).is_err() {
         let _ = syscall::sys_close(fd);
-        write_str(b"[DURABILITY] FAIL flush\r\n");
+        write_str(tr_id!(IDS_FAIL_FLUSH).as_bytes());
+        write_str(b"\r\n");
         syscall::sys_exit(1);
     }
     match syscall::ob_fsck_status_deep(fd) {
         Ok(stats) => {
-            write_str(b"[DURABILITY] BASELINE errors=");
+            write_str(tr_id!(IDS_BASELINE_ERRORS).as_bytes());
             write_u32(stats.errors);
-            write_str(b" warnings=");
+            write_str(tr_id!(IDS_WARNINGS).as_bytes());
             write_u32(stats.warnings);
             write_str(b"\r\n");
         }
-        Err(_) => write_str(b"[DURABILITY] BASELINE query-failed\r\n"),
+        Err(_) => {
+            write_str(tr_id!(IDS_BASELINE_QUERY_FAILED).as_bytes());
+            write_str(b"\r\n");
+        }
     }
     let _ = syscall::sys_close(fd);
-    write_str(b"[DURABILITY] READY\r\n");
+    write_str(tr_id!(IDS_READY).as_bytes());
+    write_str(b"\r\n");
     syscall::sys_exit(0);
 }

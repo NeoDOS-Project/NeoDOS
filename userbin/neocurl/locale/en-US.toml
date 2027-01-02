@@ -1,0 +1,55 @@
+[meta]
+app = "neocurl"
+language = "en-US"
+
+[ids]
+"usage" = 1001
+"too_many_args" = 1002
+"data_value" = 1003
+"out_file" = 1004
+"max_time_ms" = 1005
+"max_time_invalid" = 1006
+"ca_value" = 1007
+"max_bytes_value" = 1008
+"max_bytes_invalid" = 1009
+"unknown_option" = 1010
+"one_url" = 1011
+"invalid_url" = 1012
+"invalid_ca_path" = 1013
+"ca_read" = 1014
+"clock_untrusted" = 1015
+"future_bundle" = 1016
+"stale_prefix" = 1017
+"stale_suffix" = 1018
+"no_anchors" = 1019
+"invalid_out_path" = 1020
+"create_out" = 1021
+"bytes_suffix" = 1022
+"body_too_large" = 1023
+"stdin_read" = 1024
+
+[strings]
+"usage" = "usage: neocurl [/HEAD] [/INCLUDE] [/SILENT] [/DATA:<data> | /DATA:@-] [/OUT:<file>] [/MAX-TIME:<ms>] [/MAX-BYTES:<n>] URL"
+"too_many_args" = "too many arguments"
+"data_value" = "/DATA needs a value"
+"out_file" = "/OUT needs a file"
+"max_time_ms" = "/MAX-TIME needs milliseconds"
+"max_time_invalid" = "invalid /MAX-TIME"
+"ca_value" = "/CA needs a certificate file"
+"max_bytes_value" = "/MAX-BYTES needs a number"
+"max_bytes_invalid" = "invalid /MAX-BYTES"
+"unknown_option" = "unknown option"
+"one_url" = "only one URL is supported"
+"invalid_url" = "invalid URL"
+"invalid_ca_path" = "invalid --ca path"
+"ca_read" = "cannot read --ca file"
+"clock_untrusted" = "system clock not trusted; sync it (ntpd) and retry"
+"future_bundle" = "warning: trust bundle is dated in the future"
+"stale_prefix" = "neocurl: warning: trust bundle is "
+"stale_suffix" = " days old; rebuild the image to refresh it"
+"no_anchors" = "no trust anchors: system bundle missing (see --ca)"
+"invalid_out_path" = "invalid output path"
+"create_out" = "cannot create output file"
+"bytes_suffix" = " bytes"
+"body_too_large" = "request body too large"
+"stdin_read" = "cannot read stdin"
