@@ -15,6 +15,40 @@
 
 use libneodos::args;
 use libneodos::syscall::{self, ob_access};
+use libneodos::{i18n, tr_id};
+
+// NLT string IDs (must match locale/<lang>.toml).
+const IDS_FAIL_PREFIX: u32 = i18n::key_id("snapshot.fail.prefix");
+const IDS_HELP_USAGE: u32 = i18n::key_id("snapshot.help.usage");
+const IDS_HELP_LIST: u32 = i18n::key_id("snapshot.help.list");
+const IDS_HELP_CREATE: u32 = i18n::key_id("snapshot.help.create");
+const IDS_HELP_RESTORE: u32 = i18n::key_id("snapshot.help.restore");
+const IDS_HELP_DELETE: u32 = i18n::key_id("snapshot.help.delete");
+const IDS_HELP_PURGE: u32 = i18n::key_id("snapshot.help.purge");
+const IDS_HELP_EXTRACT: u32 = i18n::key_id("snapshot.help.extract");
+const IDS_LIST_HEADER: u32 = i18n::key_id("snapshot.list.header");
+const IDS_ERR_OPEN_VOLUME: u32 = i18n::key_id("snapshot.err.open_volume");
+const IDS_ERR_LIST: u32 = i18n::key_id("snapshot.err.list");
+const IDS_CREATED_PREFIX: u32 = i18n::key_id("snapshot.created.prefix");
+const IDS_CREATED_SUFFIX: u32 = i18n::key_id("snapshot.created.suffix");
+const IDS_ERR_CREATE: u32 = i18n::key_id("snapshot.err.create");
+const IDS_RESTORED_PREFIX: u32 = i18n::key_id("snapshot.restored.prefix");
+const IDS_RESTORED_SUFFIX: u32 = i18n::key_id("snapshot.restored.suffix");
+const IDS_ERR_RESTORE: u32 = i18n::key_id("snapshot.err.restore");
+const IDS_DELETED_PREFIX: u32 = i18n::key_id("snapshot.deleted.prefix");
+const IDS_DELETED_SUFFIX: u32 = i18n::key_id("snapshot.deleted.suffix");
+const IDS_ERR_DELETE: u32 = i18n::key_id("snapshot.err.delete");
+const IDS_PURGED: u32 = i18n::key_id("snapshot.purged");
+const IDS_ERR_PURGE: u32 = i18n::key_id("snapshot.err.purge");
+const IDS_ERR_SRC_PATH: u32 = i18n::key_id("snapshot.err.src_path");
+const IDS_ERR_DST_PATH: u32 = i18n::key_id("snapshot.err.dst_path");
+const IDS_EXTRACTED_PREFIX: u32 = i18n::key_id("snapshot.extracted.prefix");
+const IDS_EXTRACTED_BYTES_MID: u32 = i18n::key_id("snapshot.extracted.bytes_mid");
+const IDS_EXTRACTED_SUFFIX: u32 = i18n::key_id("snapshot.extracted.suffix");
+const IDS_ERR_EXTRACT: u32 = i18n::key_id("snapshot.err.extract");
+const IDS_RESTORE_NEEDS_ID: u32 = i18n::key_id("snapshot.restore.needs_id");
+const IDS_DELETE_NEEDS_ID: u32 = i18n::key_id("snapshot.delete.needs_id");
+const IDS_EXTRACT_NEEDS_ARGS: u32 = i18n::key_id("snapshot.extract.needs_args");
 
 const ENTRY_SIZE: usize = 24;
 
@@ -107,31 +141,42 @@ fn drive_of_path(s: &[u8]) -> Option<u8> {
 }
 
 fn fail(msg: &[u8]) -> ! {
-    out(b"\r\nSNAPSHOT: ");
+    out(b"\r\n");
+    out(tr_id!(IDS_FAIL_PREFIX).as_bytes());
     out(msg);
     out(b"\r\n\r\n");
     syscall::sys_exit(1);
 }
 
 fn help() {
-    out(b"\r\nSNAPSHOT [LIST|CREATE|RESTORE|DELETE|PURGE|EXTRACT] [args] [drive:]\r\n");
-    out(b"  LIST                    list snapshots (default)\r\n");
-    out(b"  CREATE                  create a snapshot, prints its id\r\n");
-    out(b"  RESTORE <id>            roll the volume back to snapshot <id>\r\n");
-    out(b"  DELETE <id>             delete snapshot <id>\r\n");
-    out(b"  PURGE                   delete all snapshots\r\n");
-    out(b"  EXTRACT <id> <src> <dst>  copy <src> as of <id> to <dst>\r\n\r\n");
+    out(b"\r\n");
+    out(tr_id!(IDS_HELP_USAGE).as_bytes());
+    out(b"\r\n");
+    out(tr_id!(IDS_HELP_LIST).as_bytes());
+    out(b"\r\n");
+    out(tr_id!(IDS_HELP_CREATE).as_bytes());
+    out(b"\r\n");
+    out(tr_id!(IDS_HELP_RESTORE).as_bytes());
+    out(b"\r\n");
+    out(tr_id!(IDS_HELP_DELETE).as_bytes());
+    out(b"\r\n");
+    out(tr_id!(IDS_HELP_PURGE).as_bytes());
+    out(b"\r\n");
+    out(tr_id!(IDS_HELP_EXTRACT).as_bytes());
+    out(b"\r\n\r\n");
 }
 
 fn do_list(drive: u8) -> ! {
     let fd = match open_root(drive) {
         Ok(fd) => fd,
-        Err(_) => fail(b"cannot open volume"),
+        Err(_) => fail(tr_id!(IDS_ERR_OPEN_VOLUME).as_bytes()),
     };
     let mut buf = [0u8; 64 * ENTRY_SIZE];
     match syscall::sys_ob_snapshot_list(fd, &mut buf) {
         Ok(n) => {
-            out(b"\r\nID   TIMESTAMP   ROOT\r\n");
+            out(b"\r\n");
+            out(tr_id!(IDS_LIST_HEADER).as_bytes());
+            out(b"\r\n");
             for i in 0..n.min(64) {
                 let off = i * ENTRY_SIZE;
                 let id = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
@@ -150,7 +195,7 @@ fn do_list(drive: u8) -> ! {
         }
         Err(_) => {
             let _ = syscall::sys_close(fd);
-            fail(b"list failed")
+            fail(tr_id!(IDS_ERR_LIST).as_bytes())
         }
     }
 }
@@ -158,19 +203,21 @@ fn do_list(drive: u8) -> ! {
 fn do_create(drive: u8) -> ! {
     let fd = match open_root(drive) {
         Ok(fd) => fd,
-        Err(_) => fail(b"cannot open volume"),
+        Err(_) => fail(tr_id!(IDS_ERR_OPEN_VOLUME).as_bytes()),
     };
     match syscall::sys_ob_snapshot_create(fd) {
         Ok(id) => {
-            out(b"\r\nSnapshot ");
+            out(b"\r\n");
+            out(tr_id!(IDS_CREATED_PREFIX).as_bytes());
             out_u64(id);
-            out(b" created.\r\n\r\n");
+            out(tr_id!(IDS_CREATED_SUFFIX).as_bytes());
+            out(b"\r\n\r\n");
             let _ = syscall::sys_close(fd);
             syscall::sys_exit(0)
         }
         Err(_) => {
             let _ = syscall::sys_close(fd);
-            fail(b"create failed")
+            fail(tr_id!(IDS_ERR_CREATE).as_bytes())
         }
     }
 }
@@ -178,19 +225,21 @@ fn do_create(drive: u8) -> ! {
 fn do_restore(drive: u8, id: u64) -> ! {
     let fd = match open_root(drive) {
         Ok(fd) => fd,
-        Err(_) => fail(b"cannot open volume"),
+        Err(_) => fail(tr_id!(IDS_ERR_OPEN_VOLUME).as_bytes()),
     };
     match syscall::sys_ob_snapshot_restore(fd, id) {
         Ok(()) => {
-            out(b"\r\nRestored to snapshot ");
+            out(b"\r\n");
+            out(tr_id!(IDS_RESTORED_PREFIX).as_bytes());
             out_u64(id);
-            out(b".\r\n\r\n");
+            out(tr_id!(IDS_RESTORED_SUFFIX).as_bytes());
+            out(b"\r\n\r\n");
             let _ = syscall::sys_close(fd);
             syscall::sys_exit(0)
         }
         Err(_) => {
             let _ = syscall::sys_close(fd);
-            fail(b"restore failed (unknown id?)")
+            fail(tr_id!(IDS_ERR_RESTORE).as_bytes())
         }
     }
 }
@@ -198,19 +247,21 @@ fn do_restore(drive: u8, id: u64) -> ! {
 fn do_delete(drive: u8, id: u64) -> ! {
     let fd = match open_root(drive) {
         Ok(fd) => fd,
-        Err(_) => fail(b"cannot open volume"),
+        Err(_) => fail(tr_id!(IDS_ERR_OPEN_VOLUME).as_bytes()),
     };
     match syscall::sys_ob_snapshot_delete(fd, id) {
         Ok(()) => {
-            out(b"\r\nSnapshot ");
+            out(b"\r\n");
+            out(tr_id!(IDS_DELETED_PREFIX).as_bytes());
             out_u64(id);
-            out(b" deleted.\r\n\r\n");
+            out(tr_id!(IDS_DELETED_SUFFIX).as_bytes());
+            out(b"\r\n\r\n");
             let _ = syscall::sys_close(fd);
             syscall::sys_exit(0)
         }
         Err(_) => {
             let _ = syscall::sys_close(fd);
-            fail(b"delete failed (unknown id?)")
+            fail(tr_id!(IDS_ERR_DELETE).as_bytes())
         }
     }
 }
@@ -218,17 +269,19 @@ fn do_delete(drive: u8, id: u64) -> ! {
 fn do_purge(drive: u8) -> ! {
     let fd = match open_root(drive) {
         Ok(fd) => fd,
-        Err(_) => fail(b"cannot open volume"),
+        Err(_) => fail(tr_id!(IDS_ERR_OPEN_VOLUME).as_bytes()),
     };
     match syscall::sys_ob_snapshot_purge(fd) {
         Ok(()) => {
-            out(b"\r\nAll snapshots purged.\r\n\r\n");
+            out(b"\r\n");
+            out(tr_id!(IDS_PURGED).as_bytes());
+            out(b"\r\n\r\n");
             let _ = syscall::sys_close(fd);
             syscall::sys_exit(0)
         }
         Err(_) => {
             let _ = syscall::sys_close(fd);
-            fail(b"purge failed")
+            fail(tr_id!(IDS_ERR_PURGE).as_bytes())
         }
     }
 }
@@ -236,35 +289,40 @@ fn do_purge(drive: u8) -> ! {
 fn do_extract(drive: u8, id: u64, src: &[u8], dst: &[u8]) -> ! {
     let src = match core::str::from_utf8(src) {
         Ok(s) => s,
-        Err(_) => fail(b"invalid src path"),
+        Err(_) => fail(tr_id!(IDS_ERR_SRC_PATH).as_bytes()),
     };
     let dst = match core::str::from_utf8(dst) {
         Ok(s) => s,
-        Err(_) => fail(b"invalid dst path"),
+        Err(_) => fail(tr_id!(IDS_ERR_DST_PATH).as_bytes()),
     };
     let fd = match open_root(drive) {
         Ok(fd) => fd,
-        Err(_) => fail(b"cannot open volume"),
+        Err(_) => fail(tr_id!(IDS_ERR_OPEN_VOLUME).as_bytes()),
     };
     match syscall::sys_ob_snapshot_extract(fd, id, src, dst) {
         Ok(bytes) => {
-            out(b"\r\nExtracted ");
+            out(b"\r\n");
+            out(tr_id!(IDS_EXTRACTED_PREFIX).as_bytes());
             out_u64(bytes);
-            out(b" bytes from snapshot ");
+            out(tr_id!(IDS_EXTRACTED_BYTES_MID).as_bytes());
             out_u64(id);
-            out(b".\r\n\r\n");
+            out(tr_id!(IDS_EXTRACTED_SUFFIX).as_bytes());
+            out(b"\r\n\r\n");
             let _ = syscall::sys_close(fd);
             syscall::sys_exit(0)
         }
         Err(_) => {
             let _ = syscall::sys_close(fd);
-            fail(b"extract failed (unknown id or file?)")
+            fail(tr_id!(IDS_ERR_EXTRACT).as_bytes())
         }
     }
 }
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    i18n::i18n_init();
+    libneodos::embed_catalogs!("snapshot");
+    let _ = i18n::i18n_load("snapshot");
     let raw = args::read_args();
     let a = args::trim_ascii(&raw);
     if a.is_empty() {
@@ -301,21 +359,21 @@ pub extern "C" fn _start() -> ! {
     } else if eq_ci(cmd, b"RESTORE") {
         let id = match parse_id(toks[1]) {
             Some(id) => id,
-            None => fail(b"RESTORE needs <id>"),
+            None => fail(tr_id!(IDS_RESTORE_NEEDS_ID).as_bytes()),
         };
         let drive = parse_drive(toks[2]).unwrap_or_else(current_drive);
         do_restore(drive, id);
     } else if eq_ci(cmd, b"DELETE") {
         let id = match parse_id(toks[1]) {
             Some(id) => id,
-            None => fail(b"DELETE needs <id>"),
+            None => fail(tr_id!(IDS_DELETE_NEEDS_ID).as_bytes()),
         };
         let drive = parse_drive(toks[2]).unwrap_or_else(current_drive);
         do_delete(drive, id);
     } else if eq_ci(cmd, b"EXTRACT") {
         let id = match parse_id(toks[1]) {
             Some(id) => id,
-            None => fail(b"EXTRACT needs <id> <src> <dst>"),
+            None => fail(tr_id!(IDS_EXTRACT_NEEDS_ARGS).as_bytes()),
         };
         if toks[2].is_empty() || toks[3].is_empty() {
             fail(b"EXTRACT needs <id> <src> <dst>");
