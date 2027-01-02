@@ -2,19 +2,19 @@
 
 This document describes the *current* NeoDOS boot/runtime architecture as implemented in the repository.
 
-> **⚠️ NUEVA GUÍA ARQUITECTÓNICA:** Para la visión a largo plazo (v0.40 → v1.0), el plan director,
-> el diagnóstico de arquitectura, el roadmap por versiones y las decisiones de diseño estratégicas,
-> consultar [`vision.md`](vision.md).
+> **⚠️ NEW ARCHITECTURE GUIDE:** For the long-term vision (v0.40 → v1.0), the master plan,
+> the architecture assessment, version roadmap and strategic design decisions,
+> see [`vision.md`](vision.md).
 >
-> Este documento describe el estado actual. El documento de visión describe hacia dónde vamos.
+> This document describes the current state. The vision document describes the intended direction.
 
 ## v0.57.0 — Kernel Foundation
 
-Esta release consolida el aislamiento por proceso (PML4/CR3 privados), el modelo
-de memoria virtual y TLB, el scheduler SMP (bitmap online, terminación remota
-diferida, locks de timer/semáforo sin inversión), el endurecimiento de ACL/
-sesiones/secciones, el ciclo de vida NEM y el watchdog NMI independiente del
-tick. La ABI pública se mantiene en v8 y NEM sin cambios incompatibles.
+This release consolidates per-process isolation (private PML4/CR3), virtual memory
+and TLB handling, the SMP scheduler (online bitmap, deferred remote termination,
+and timer/semaphore locks without inversion), ACL/session/section hardening,
+the NEM lifecycle and the tick-independent NMI watchdog. The public ABI remains
+v8, with no incompatible NEM changes.
 
 ## Boot Flow
 
@@ -62,8 +62,8 @@ NeoDOS Kernel (x86_64-unknown-none)
    - Input Manager init (VT subsystem, A4.4)
    - Keyboard Manager init (PHASE 3.875): NeoKBD loads layouts, creates \Device\Keyboard
    - Driver Isolation Layer (PHASE 3.80, X4): 16×1 MB slots @ 0x30000000
-   - Driver Manager (PHASE 3.85): escaneo PCI → matching declarativo (manifest.rs) →
-     carga selectiva solo de drivers con hardware detectado (device/ + driver_manager.rs)
+   - Driver Manager (PHASE 3.85): PCI scan → declarative matching (manifest.rs) →
+     selective loading of drivers only for detected hardware (device/ + driver_manager.rs)
    - AHCI port reclaim — BootAhci DMA register fix after NEM AHCI init (PHASE 3.86)
    - NEM bridges + DLL loader (PHASE 3.87): RTC bridge, hot reload, NXL region + loading
    - Networking init (PHASE 3.88): ARP cache, \Device\Tcp/\Device\Udp. NICs via NEM drivers
@@ -78,9 +78,9 @@ NeoDOS Kernel (x86_64-unknown-none)
      the desktop can launch neoshell.nxe for user commands
 ```
 
-## Disco único GPT
+## Single GPT disk
 
-Todo el sistema cabe en una sola imagen de disco con tabla de particiones GUID (GPT):
+The entire system fits in one disk image with a GUID partition table (GPT):
 
 ```text
 ┌──────────────────────────────┐
@@ -89,23 +89,22 @@ Todo el sistema cabe en una sola imagen de disco con tabla de particiones GUID (
 │  LBA 2–33: Partition Table  │
 │  LBA 34–2047: (alignment)   │
 │  LBA 2048–206847: ESP/FAT32 │  ← bootloader.efi + kernel.elf
-│  LBA 206848–227327: NeoDOS  │  ← Sistema de archivos NeoDOS
+│  LBA 206848–227327: NeoDOS  │  ← NeoDOS filesystem
 │  ... backup GPT ...         │
 └──────────────────────────────┘
 ```
 
-La imagen se genera con NeoDev (`neodev build --image`, implementado en `neodev/src/image.rs`),
-que utiliza `sfdisk` (util-linux) para crear la tabla GPT y luego copia los datos de cada
-partición en su offset correcto.
-El kernel incluye `drivers/storage/gpt.rs` que parsea la tabla y encuentra la partición NeoDOS
-por su GUID de tipo (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`).
+NeoDev generates the image (`neodev build --image`, implemented in `neodev/src/image.rs`),
+using `sfdisk` (util-linux) to create the GPT and copy each partition to its correct offset.
+The kernel includes `drivers/storage/gpt.rs`, which parses the table and finds the NeoDOS
+partition by its type GUID (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`).
 
-> **Propuesta de rediseño:** el layout interno de `C:` y su migración a una
-> arquitectura estilo NT se describen en [Disk Layout](disk-layout.md).
+> **Redesign proposal:** the internal layout of `C:` and its migration to an
+> NT-style architecture are described in [Disk Layout](disk-layout.md).
 
-## ATA, PCI DMA y AHCI
+## ATA, PCI DMA and AHCI
 
-El kernel usa una arquitectura de dos niveles para ATA:
+The kernel uses a two-tier architecture for ATA:
 
 ### Boot stub (`neodos-kernel/src/drivers/hw/ata.rs`)
 
@@ -127,7 +126,7 @@ ATA. The AHCI driver uses DMA polling per port with separate buffers, supports A
 DMA EXT) and ATAPI (PACKET + READ_10 CDB). If AHCI has no active ports, falls back to ATA boot
 stub (or NEM ATA driver once loaded).
 
-`base_lba` se configura en `main.rs` después de parsear la GPT.
+`base_lba` is configured in `main.rs` after parsing the GPT.
 
 ## RAM Disk
 
@@ -216,7 +215,7 @@ NeoDOS implements a **layered driver architecture**. Built-in kernel drivers go 
 
 ### 0. Object Manager — Ob (`src/object/`)
 
-Unified object manager system for creating, tracking, referencing, and enumerating kernel objects. Replaces legacy KOBJ (eliminado en v0.46). Includes hierarchical object namespace with symbolic links (NT5), case-insensitive path lookup, and VFS mount point integration.
+Unified object manager system for creating, tracking, referencing, and enumerating kernel objects. Replaces legacy KOBJ (removed in v0.46). Includes hierarchical object namespace with symbolic links (NT5), case-insensitive path lookup, and VFS mount point integration.
 
 | Concept | Location | Description |
 | --------- | ---------- | ------------- |
@@ -646,7 +645,7 @@ Tests run automatically at boot. The kernel runs its `test_case!` suite. After b
 - **fs**: **VFS layer** (`fs/vfs.rs`) — `Vfs` struct with 26 drive slots (A-Z), `FileSystem` trait (`read`/`write`/`lookup`/`readdir`/`mkdir`/`create`/`stat`/`remove_file`/`remove_dir`/`rename`), `VfsNode { inode, mode, size }`, path resolution with `walk_components`, mount point support. Implementations: `NeoDosFsV2` (native format, mounted on C:), `Fat32Driver` (ESP, mounted on A:). **Mount points** (`vfs/mount.rs`) register `ObType::MountPoint` entries and DosDevices symlinks via `MountManager`.
 - **memory**: frame allocator (bitmap, 4 GiB max), external heap allocator (`linked_list_allocator` 16 MB @ 0x0240_0000), user heap demand-paging (0x10000000..0x1C000000, 192 MB, 16 × 12 MB slots → 4 KB PTs)
 - **process**: `Process` struct with PID, state, registers, `user_slot`, `cwd_drive`/`cwd_path`, `heap_base`/`heap_break`, `waiting_for`, `kernel_stack` (private `Option<Box<AlignedKStack>>`), `handle_table` (unified handle table: files, pipes, devices, events), `mmap_regions`, `ob_id` (optional Ob reference)
-- **scheduler**: round-robin (`schedule()`), timer-driven (`on_timer_tick` every 100 ticks ≈ 5.5 Hz), procesos ilimitados (Vec\<Option\`Eprocess\`\> dinámica), idle process (PID 0) siempre presente. `recycle_terminated(pid)` removes a process from the table, dropping its kernel stack and freeing the slot. `cleanup_terminated_process(pid)` is the public wrapper called from `cmd_run` (sys_exit path) and `sys_waitpid`.
+- **scheduler**: round-robin (`schedule()`), timer-driven (`on_timer_tick` every 100 ticks ≈ 5.5 Hz), unlimited processes (dynamic Vec\<Option\`Eprocess\`\>), idle process (PID 0) always present. `recycle_terminated(pid)` removes a process from the table, dropping its kernel stack and freeing the slot. `cleanup_terminated_process(pid)` is the public wrapper called from `cmd_run` (sys_exit path) and `sys_waitpid`.
 - **usermode**: Ring 3 execution via `execute_usermode_asm` (IRETQ), process lifecycle in `spawn_usermode`/`wait_for_process`/`sys_exit` → `exit_to_kernel`. On exit: external resources freed in `syscall_dispatch`, then `cmd_run` calls `cleanup_terminated_process(pid)` to recycle the slot and free the kernel stack. The `KILL` command calls `kill_pid()` which does complete cleanup including heap, mmap, pipes, user slot, and kernel stack, then recycles the slot immediately.
 - **shell**: NeoInit (PID 1) starts the configured shell, `desktop.nxe` by default. The desktop can launch the Ring 3 `neoshell.nxe`, which provides PATH dispatch to .NXE commands, TAB autocomplete, pipelines and environment variables.
 
@@ -709,19 +708,19 @@ See `docs/development/debugging.md` for a walkthrough.
 
 ## Current vs. Ideal Architecture Summary
 
-| Aspecto | Actual | Ideal (v1.0) | Prioridad |
+| Aspect | Current | Ideal (v1.0) | Priority |
 | --------- | -------- | --------------- | ----------- |
-| **Arrays fijos** | 8 subsistemas con límites duros (16 EPROCESS, 32 KTHREAD, 16 pipes, etc.) | Slab\`T\` dinámico + Vec overflow | **ALTA — v0.41** |
-| **Buddy bitmap** | 16384 words → 4GB máximo | Bitmap dinámico por rango o radix tree | **ALTA — v0.40** |
-| **User window** | 36 MB (0x400000..0x2400000): rango de código dinámico, pila 256 KiB separada, arena de hilos 1 MiB | Completado | **COMPLETADO — v0.59+** |
-| **Static buffers** | BIN_BUF[64KB], CMD_BUF[64KB] globales | Allocación dinámica por llamada | **ALTA — v0.40** |
-| **ASLR** | v1 (PIE + load_offset, slot aleatorio) | ASLR v2 pila+heap, v3 full | MEDIA — v0.44 |
-| **Scheduler lookup** | O(n) linear scan | Hash map o radix tree por TID | MEDIA — v0.41 |
-| **Seguridad** | SID+Token+ACL (groups/privileges/session_id), SAM database, admin bypass completo | SACL, audit | MEDIA — v0.43 |
-| **KWait** | Unified Wait Engine (7 WaitReason, kwait_block/wake, KWait integration) | Completado | **COMPLETADO — v0.42** |
-| **Device Tree** | Detección ad-hoc (PCI scan, ACPI, HPET, IOAPIC) | Árbol jerárquico + Resource Manager | MEDIA — v0.45 |
-| **Registry** | boot.cfg, system.cfg, input.cfg textuales | Hive persistente cell-based (NT Cm) | MEDIA — v0.44 |
-| **Networking** | TCP/IP + UDP (e1000 NIC, ARP, IPv4, ICMP, TCP, UDP, socket ObType, KWait) | Completado | **COMPLETADO — v0.47** |
-| **IOCP** | No existe (IRP sí, pero sin completion ports) | IoCompletionPort para apps async | BAJA — v0.48 |
+| **Fixed arrays** | 8 subsystems with hard limits (16 EPROCESS, 32 KTHREAD, 16 pipes, etc.) | Slab\`T\` dynamic + Vec overflow | **HIGH — v0.41** |
+| **Buddy bitmap** | 16384 words → 4GB maximum | Dynamic bitmap per range or radix tree | **HIGH — v0.40** |
+| **User window** | 36 MB (0x400000..0x2400000): dynamic code range, separate 256 KiB stack, 1 MiB thread arena | Completed | **COMPLETED — v0.59+** |
+| **Static buffers** | BIN_BUF[64KB], CMD_BUF[64KB] global | Dynamic allocation per call | **HIGH — v0.40** |
+| **ASLR** | v1 (PIE + load_offset, random slot) | ASLR v2 stack+heap, v3 full | MEDIUM — v0.44 |
+| **Scheduler lookup** | O(n) linear scan | Hash map or radix tree per TID | MEDIUM — v0.41 |
+| **Security** | SID+Token+ACL (groups/privileges/session_id), SAM database, full admin bypass | SACL, audit | MEDIUM — v0.43 |
+| **KWait** | Unified Wait Engine (7 WaitReason, kwait_block/wake, KWait integration) | Completed | **COMPLETED — v0.42** |
+| **Device Tree** | Ad-hoc detection (PCI scan, ACPI, HPET, IOAPIC) | Hierarchical tree + Resource Manager | MEDIUM — v0.45 |
+| **Registry** | boot.cfg, system.cfg, input.cfg text files | Persistent cell-based hive (NT Cm) | MEDIUM — v0.44 |
+| **Networking** | TCP/IP + UDP (e1000 NIC, ARP, IPv4, ICMP, TCP, UDP, socket ObType, KWait) | Completed | **COMPLETED — v0.47** |
+| **IOCP** | Not present (IRPs exist, but without completion ports) | IoCompletionPort for async apps | LOW — v0.48 |
 
 Forward-looking architecture reference: [`vision.md`](vision.md).

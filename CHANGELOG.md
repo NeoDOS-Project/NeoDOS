@@ -41,6 +41,7 @@
 
 ### Maintenance
 
+- Made the main project documentation accessible in English and added a Spanish README.
 - Removed an unused TLB shootdown wrapper detected by the CI dead-code guard.
 - Updated the boot and desktop documentation and corrected a VFS source link.
 - Cleaned compiler warnings across `libneodos`, `libnlt`, `libi18n-pack`,

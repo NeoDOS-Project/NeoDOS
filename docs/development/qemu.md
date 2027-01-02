@@ -5,9 +5,9 @@
 Run NeoDOS QEMU virtual machines without `sudo`, following the principle of
 least privilege.
 
-> **Nota:** los antiguos `scripts/qemu-debug.sh` y `scripts/setup-network.sh` fueron
-> sustituidos por NeoDev (`neodev run --net <user|bridge|tap>`) y por
-> `data/setup-network.sh` respectivamente.
+> **Note:** the former `scripts/qemu-debug.sh` and `scripts/setup-network.sh`
+> have been replaced by NeoDev (`neodev run --net <user|bridge|tap>`) and
+> `data/setup-network.sh`, respectively.
 
 ## Quick Start
 
@@ -22,7 +22,7 @@ neodev run --net bridge
 ## Networking Modes
 
 NeoDOS supports three networking modes, selected with
-`neodev run --net <modo>`:
+`neodev run --net <mode>`:
 
 | Mode | Flag | Sudo needed? | Guest → Internet | Host → Guest | Setup |
 | ------ | ------ | ------------- | ----------------- | ------------- | ------- |
