@@ -2,6 +2,9 @@
 
 > **Version:** v0.59 | **Tests:** 1714 (kernel) | **ABI:** v8
 
+The main documentation is in English. Some historical investigations and
+design documents remain in their original Spanish.
+
 ## Architecture
 
 | Document | Description |
@@ -9,7 +12,7 @@
 | [Overview](architecture/overview.md) | System architecture, boot flow, GPT layout, subsystem map |
 | [Source of Truth](architecture/source-of-truth.md) | Enforceable invariants, MUST/MUST NOT rules |
 | [Storage Management](architecture/storage-management.md) | NEODISK model and Storage Management API (#493) |
-| [Vision](architecture/vision.md) | Long-term strategy v0.40 → v1.0 |
+| [Vision](architecture/vision.md) | Historical long-term strategy v0.40 → v1.0 (Spanish) |
 | [Repository Architecture](architecture/repository.md) | Multi-repo proposal, dependency analysis |
 | [AHCI Stability](architecture/ahci-stability.md) | AHCI stability improvements, multi-sector read batching |
 | [Disk Layout](architecture/disk-layout.md) | NT-style disk layout proposal (WIP, not implemented) |
@@ -118,10 +121,10 @@
 | [Testing](development/testing.md) | Test suites, how to add tests |
 | [Capability Discovery](development/capability-discovery.md) | Mandatory agent workflow: discover, verify, file Issues, report |
 | [Contributing](development/contributing.md) | Contribution guide, workflow, conventions |
-| [Triple Fault Audit](development/triple-fault-audit.md) | Diagnóstico técnico y auditoría del reinicio por Triple Fault |
-| [GPF netd Audit — Fase 1](development/audit-gpf-netd-fase1-2026-08-30.md) | Auditoría forense Fase 1: GPF en `iretq` al seleccionar `netd` — verificada instrucción-a-instrucción |
-| [GPF netd Audit — Completa](development/audit-gpf-netd-2026-08-30.md) | Auditoría completa GPF netd A-K + validación forense 2026-09-17 |
-| [Graphify](development/graphify.md) | Herramienta auxiliar: grafo de conocimiento para agentes IA (workspace, crates, syscalls, drivers) |
+| [Triple Fault Audit](development/triple-fault-audit.md) | Technical investigation of a triple-fault reboot (Spanish) |
+| [GPF netd Audit — Phase 1](development/audit-gpf-netd-fase1-2026-08-30.md) | Instruction-level forensic audit of a GPF in `iretq` when selecting `netd` (Spanish) |
+| [GPF netd Audit — Complete](development/audit-gpf-netd-2026-08-30.md) | Complete netd GPF audit A–K and forensic validation (Spanish) |
+| [Graphify](development/graphify.md) | Knowledge graph for AI agents: workspace, crates, syscalls and drivers (Spanish) |
 | [Network Recovery — Forensic Report](development/net-recovery-2026-09-26.md) | e1000 NEM ABI / DMA ring alignment / DHCP service recovery (netd, SMP) |
 | [Network Recovery — VirtualBox Validation](development/net-recovery-vbox-validation-2026-09-26.md) | Bridged e1000 validation of the network stack in VirtualBox |
 
@@ -135,7 +138,7 @@
 | [F-01/F-02 Adversarial Audit](investigation/f01-f02-adversarial-audit.md) | SMP current identity, zombie reap, stack UAF |
 | [KBD Input Queue Investigation](investigation/kbd-input-queue-investigation.md) | Keyboard input queue investigation |
 | [KBD Investigation Report](investigation/kbd-investigation-report.md) | Keyboard subsystem investigation report |
-| [KBD Pipeline — Fase 0](investigation/kbd-pipeline-fase0.md) | Black-box + white-box keyboard pipeline |
+| [KBD Pipeline — Phase 0](investigation/kbd-pipeline-fase0.md) | Black-box + white-box keyboard pipeline |
 | [KBD SMP Queue Validation](investigation/kbd-smp-queue-validation.md) | Keyboard SMP queue validation report |
 | [#293 SMP4 shell GPF](investigation/smp4-shell-gpf-2026-09-27.md) | GPF in the shell `iretq` of `syscall_handler_asm` |
 | [#331 SMP>1 exit TLB-shootdown self-deadlock](investigation/smp331-exit-tlb-shootdown-self-deadlock.md) | Recursive `SCHEDULER` lock in process-exit page free |
@@ -157,7 +160,7 @@
 | [#488 boot-thread IRETQ false positive](investigation/issue-488-boot-iretq-audit-fix.md) | `IRETQ_BAD_FRAME` exemption |
 | [#491 ntpd clock-set denied](investigation/issue-491-ntpd-clock-set-denied.md) | Stale RTC NEM driver in the image; build-pipeline root cause |
 | [#501 NeoInit SUSP](investigation/issue-501-neoinit-suspend.md) | Bootstrap hand-off marked the wrong thread; shell never started |
-| [Revisión issues `type/bug` — 2026-10-01](investigation/issue-review-type-bug-2026-10-01.md) | Issue triage on `investigate/376-phase2` |
+| [`type/bug` issue review — 2026-10-01](investigation/issue-review-type-bug-2026-10-01.md) | Issue triage on `investigate/376-phase2` |
 | [Scheduler state-invariant audit](investigation/scheduler-state-invariants-2026-09-29.md) | Scheduler invariants (2026-09-29) |
 | [Code Health Audit — 2026-09](investigation/audit-code-health-2026-09.md) | Code health audit |
 | [VFS concurrency baseline (#83/#519)](investigation/vfs-lock-contention-83-baseline.md) | Lock topology, order graph, contention hot spots, baseline |
@@ -195,8 +198,8 @@
 | Document | Description |
 |----------|-------------|
 | [History](reference/history.md) | Project history |
-| [System Audit (2026-10-07)](reference/system-audit-2026-10-07.md) | Auditoría integral SO: madurez, riesgos, docs vs código |
-| [Audit Report](reference/audit-report.md) | Auditoría separación de repos (histórica; migración ejecutada) |
+| [System Audit (2026-10-07)](reference/system-audit-2026-10-07.md) | OS maturity, risks and documentation versus code (Spanish) |
+| [Audit Report](reference/audit-report.md) | Historical repository separation audit; migration completed (Spanish) |
 | [Glossary](reference/glossary.md) | Terminology and acronyms |
 | [Boot Audit — NeoShell](boot_audit_neoshell.md) | Boot/NeoShell audit |
 | [Scheduler Audit](scheduler_audit.md) | Scheduler P0 audit — runqueue invariants |
@@ -205,7 +208,7 @@
 
 | Document | Description |
 |----------|-------------|
-| [ROADMAP.md](../ROADMAP.md) | Master roadmap: phases, milestones, priorities |
+| [ROADMAP.md](../ROADMAP.md) | Roadmap: phases, milestones, priorities (Spanish) |
 | [roadmap/improvements.md](../roadmap/improvements.md) | Local task list (synced with GitHub Issues) |
 | [CHANGELOG.md](../CHANGELOG.md) | Release changelog |
 
