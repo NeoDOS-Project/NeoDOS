@@ -513,6 +513,7 @@ fn catalog_id_map(source: &NltSource) -> BTreeMap<String, u32> {
 ///
 /// Intentionally a lightweight line parser (no full Rust front-end): it only
 /// understands decimal `u32` constants, which is what translation id files use.
+#[cfg(test)]
 fn parse_rust_u32_consts(text: &str) -> BTreeMap<String, u32> {
     let mut out = BTreeMap::new();
     for raw in text.lines() {

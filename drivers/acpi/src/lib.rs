@@ -26,7 +26,6 @@ extern "C" {
     fn hst_outl(port: u16, val: u32);
     fn hst_inl(port: u16) -> u32;
     fn hst_outw(port: u16, val: u16);
-    fn hst_outb(port: u16, val: u8);
     fn hst_log(level: u32, msg: *const u8, len: usize);
 }
 

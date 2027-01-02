@@ -27,7 +27,7 @@ C:\
 └── System\
     ├── Tools\                     # System administration .NXE
     │   ├── kill pri fsck progress neotop
-    │   ├── dhcpd netcfg netapplier ipconfig cpuinfo neolocale dhcptest
+    │   ├── dhcpd netcfg netapplier ipconfig cpuinfo dhcptest
     │   ├── nslookup
     │   └── reboot shtest stresscmd tree ver vol   # movidos aquí por capacidad
     ├── Libraries\                 # fs.nxl math.nxl console.nxl net.nxl

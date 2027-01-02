@@ -8,6 +8,20 @@
 
 - Removed an unused TLB shootdown wrapper detected by the CI dead-code guard.
 - Updated the boot and desktop documentation and corrected a VFS source link.
+- Cleaned compiler warnings across `libneodos`, `libnlt`, `libi18n-pack`,
+  `libneocfg` and host tools (`crashdump` build error included); `nltc` drops
+  semver metadata from its `toml` requirement (`libconsole-nxl` 0.1.2 and
+  `libmath-nxl` 0.1.1 warning cleanup).
+- NEM drivers build natively in NeoDev (`neodev build --nem`): `[package.metadata.nem]`
+  in each `drivers/*/Cargo.toml` replaces the per-driver `build_nem.py` scripts and
+  `tools/nem-pack.py`. Warnings from `rustc` are no longer swallowed, driver build
+  failures fail the build, and image packaging uses the discovered drivers instead
+  of a hardcoded list. Removed unused `hst_outb` extern declaration in `drivers/acpi`.
+  Requires NeoDev >= 0.13.2 (`NEODEV_REV` bumped to the post-0.13.2 `main` commit).
+- Moved the host-only NLT validator/inspector `neolocale` from `userbin/neolocale`
+  to `tools/neolocale` alongside `nltc`: it is a `std` host tool, not a Ring 3
+  `.NXE` binary, so `neodev build` (>= 0.13.1, strict exit codes) no longer fails
+  looking for `target/x86_64-unknown-none/release/neolocale`.
 
 ### Font Manager
 

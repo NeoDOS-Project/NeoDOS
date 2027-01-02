@@ -246,7 +246,7 @@ responsabilidad de `libtimezone` cuando exista.
 | Herramienta | Estado | Uso |
 | --- | --- | --- |
 | `tools/nltc` | Implementada | Compila TOML → NLTv3; genera IDs, keymap, Rust |
-| `userbin/neolocale` | Implementada (host) | Valida, stats, diff, coverage, crea TOML |
+| `tools/neolocale` | Implementada (host) | Valida, stats, diff, coverage, crea TOML |
 | `userbin/nxlocale` | Implementada (Ring 3) | `list`, `current`, `region`, `set` |
 | `userbin/neocfg` | Implementada (TUI) | Módulo Locale en stub |
 | `scripts/check-i18n.sh` | Implementado | Cobertura, IDs congelados, bindings, keymap |

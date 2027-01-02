@@ -364,11 +364,11 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         }
         ("GET", p) if p.starts_with("/status/") => {
             let code = p[8..].parse::<u16>().unwrap_or(404);
-            let mut body = format!("status-{code}").into_bytes();
+            let body = format!("status-{code}").into_bytes();
             respond(&mut stream, code, CT_TEXT, &body, true)
         }
         _ => {
-            let mut body = b"status-404".to_vec();
+            let body = b"status-404".to_vec();
             respond(&mut stream, 404, CT_TEXT, &body, true)
         }
     }

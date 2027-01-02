@@ -16,3 +16,6 @@ debug = false
 
 [profile.dev]
 panic = "abort"
+
+[package.metadata.nem]
+category = "system"

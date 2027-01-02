@@ -166,7 +166,9 @@ static mut EMBEDDED_COUNT: usize = 0;
 /// [`crate::embed_catalogs!`]). Re-registering an app replaces its table.
 pub fn register_embedded(app: &'static str, catalogs: &'static [EmbeddedCatalog]) {
     unsafe {
-        for slot in EMBEDDED_APPS.iter_mut().take(EMBEDDED_COUNT) {
+        let count = *core::ptr::addr_of!(EMBEDDED_COUNT);
+        let slots = &mut *core::ptr::addr_of_mut!(EMBEDDED_APPS);
+        for slot in slots.iter_mut().take(count) {
             if let Some((name, _)) = slot {
                 if *name == app {
                     *slot = Some((app, catalogs));
@@ -174,16 +176,16 @@ pub fn register_embedded(app: &'static str, catalogs: &'static [EmbeddedCatalog]
                 }
             }
         }
-        if EMBEDDED_COUNT < MAX_EMBEDDED_APPS {
-            EMBEDDED_APPS[EMBEDDED_COUNT] = Some((app, catalogs));
-            EMBEDDED_COUNT += 1;
+        if count < MAX_EMBEDDED_APPS {
+            slots[count] = Some((app, catalogs));
+            *core::ptr::addr_of_mut!(EMBEDDED_COUNT) = count + 1;
         }
     }
 }
 
 /// Number of apps whose catalogs are embedded in this NXE.
 pub fn embedded_catalog_count() -> usize {
-    unsafe { EMBEDDED_COUNT }
+    unsafe { *core::ptr::addr_of!(EMBEDDED_COUNT) }
 }
 
 /// Number of locales embedded for `app` (0 when the app did not register any).
@@ -193,7 +195,9 @@ pub fn embedded_locale_count(app: &str) -> usize {
 
 fn embedded_for(app: &str) -> Option<&'static [EmbeddedCatalog]> {
     unsafe {
-        for slot in EMBEDDED_APPS.iter().take(EMBEDDED_COUNT) {
+        let count = *core::ptr::addr_of!(EMBEDDED_COUNT);
+        let slots = &*core::ptr::addr_of!(EMBEDDED_APPS);
+        for slot in slots.iter().take(count) {
             if let Some((name, catalogs)) = slot {
                 if *name == app {
                     return Some(catalogs);
@@ -539,7 +543,7 @@ fn format_sid(bytes: &[u8], len: usize, out: &mut [u8; 48]) -> usize {
         return 0;
     }
     let mut p = 0usize;
-    let mut push = |src: &[u8], out: &mut [u8; 48], p: &mut usize| {
+    let push = |src: &[u8], out: &mut [u8; 48], p: &mut usize| {
         for &b in src {
             if *p < out.len() {
                 out[*p] = b;
@@ -1347,7 +1351,7 @@ pub fn i18n_set_language(tag: &str) {
 /// Reload all loaded tables (hot language switch).
 pub fn i18n_reload_all() {
     let mut current = [0u8; MAX_APP_NAME];
-    let mut current_len = 0usize;
+    let current_len;
     unsafe {
         current.copy_from_slice(&*core::ptr::addr_of!(CURRENT_APP));
         current_len = CURRENT_APP_LEN;
@@ -1580,7 +1584,9 @@ pub fn i18n_available_locales() -> &'static str {
 
         // Locales shipped inside the NXE are always available, even when the
         // image does not pack the base catalog tree (embedded catalogs).
-        for slot in EMBEDDED_APPS.iter().take(EMBEDDED_COUNT) {
+        let embedded_count = *core::ptr::addr_of!(EMBEDDED_COUNT);
+        let embedded_apps = &*core::ptr::addr_of!(EMBEDDED_APPS);
+        for slot in embedded_apps.iter().take(embedded_count) {
             if let Some((_, catalogs)) = slot {
                 for catalog in catalogs.iter() {
                     push(catalog.locale.as_bytes());

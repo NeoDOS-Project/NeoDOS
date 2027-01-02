@@ -137,11 +137,7 @@ const UNIT_BASES: [u64; 5] = [
     1024 * 1024 * 1024 * 1024,
 ];
 
-pub const UNIT_B: u32 = 0;
-pub const UNIT_KB: u32 = 1;
-pub const UNIT_MB: u32 = 2;
 pub const UNIT_GB: u32 = 3;
-pub const UNIT_TB: u32 = 4;
 
 pub fn kib_to_bytes(kib: u64) -> u64 { kib.saturating_mul(1024) }
 pub fn bytes_to_kib(bytes: u64) -> u64 { bytes / 1024 }
