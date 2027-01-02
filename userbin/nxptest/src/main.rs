@@ -102,19 +102,36 @@ static ALLOC: SbrkAlloc = SbrkAlloc;
 const SEED: [u8; 32] = [0x5Au8; 32];
 const OTHER_SEED: [u8; 32] = [0xA5u8; 32];
 
+// NLT string IDs (must match locale/<lang>.toml). Protocol markers stay
+// byte-identical in every locale because host tooling greps the serial log.
+const IDS_TAG: u32 = libneodos::i18n::key_id("nxptest.tag");
+const IDS_PASS: u32 = libneodos::i18n::key_id("nxptest.pass");
+const IDS_FAIL: u32 = libneodos::i18n::key_id("nxptest.fail");
+const IDS_PASSED: u32 = libneodos::i18n::key_id("nxptest.passed");
+const IDS_FAILURES_PREFIX: u32 = libneodos::i18n::key_id("nxptest.failures_prefix");
+const IDS_SOME_FAILED: u32 = libneodos::i18n::key_id("nxptest.some_failed");
+const IDS_COMPLETE: u32 = libneodos::i18n::key_id("nxptest.complete");
+const IDS_E2E_FAILED_PREFIX: u32 = libneodos::i18n::key_id("nxptest.e2e_failed_prefix");
+
 fn out(s: &[u8]) {
     let _ = syscall::sys_write(1, s);
 }
 fn line(s: &str) {
-    out(b"\r\n[NXPTEST] ");
+    out(b"\r\n");
+    out(libneodos::tr_id!(IDS_TAG).as_bytes());
     out(s.as_bytes());
     out(b"\r\n");
 }
 fn result(name: &str, ok: bool, failures: &mut u32) {
-    out(b"[NXPTEST] ");
+    out(libneodos::tr_id!(IDS_TAG).as_bytes());
     out(name.as_bytes());
     out(b": ");
-    out(if ok { b"PASS\r\n" } else { b"FAIL\r\n" });
+    out(if ok {
+        libneodos::tr_id!(IDS_PASS).as_bytes()
+    } else {
+        libneodos::tr_id!(IDS_FAIL).as_bytes()
+    });
+    out(b"\r\n");
     if !ok {
         *failures += 1;
     }
@@ -601,7 +618,7 @@ fn e2e_tests(failures: &mut u32) {
             );
         }
         Err(e) => {
-            let mut msg = String::from("e2e_install failed: ");
+            let mut msg = String::from(libneodos::tr_id!(IDS_E2E_FAILED_PREFIX));
             msg.push_str(e.as_str());
             line(&msg);
             result("e2e_install_verify_remove", false, failures);
@@ -611,6 +628,9 @@ fn e2e_tests(failures: &mut u32) {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    libneodos::i18n::i18n_init();
+    libneodos::embed_catalogs!("nxptest");
+    let _ = libneodos::i18n::i18n_load("nxptest");
     let raw = libneodos::args::read_args();
     let args = libneodos::args::trim_ascii(&raw);
     let e2e = libntargs::eq_switch(args, b"/E2E");
@@ -621,16 +641,18 @@ pub extern "C" fn _start() -> ! {
         self_tests(&mut failures);
     }
     if failures == 0 {
-        line("NXPTEST_PASSED");
+        line(libneodos::tr_id!(IDS_PASSED));
     } else {
-        let mut buf = String::from("failures=");
+        let mut buf = String::from(libneodos::tr_id!(IDS_FAILURES_PREFIX));
         {
             use core::fmt::Write;
             let _ = write!(buf, "{}", failures);
         }
         line(&buf);
-        out(b"SOME_TESTS_FAILED\r\n");
+        out(libneodos::tr_id!(IDS_SOME_FAILED).as_bytes());
+    out(b"\r\n");
     }
-    out(b"NXPTEST_COMPLETE\r\n");
+    out(libneodos::tr_id!(IDS_COMPLETE).as_bytes());
+    out(b"\r\n");
     syscall::sys_exit(if failures == 0 { 0 } else { 1 })
 }
