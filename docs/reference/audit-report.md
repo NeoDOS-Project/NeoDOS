@@ -10,6 +10,12 @@
 > **Objetivo:** Identificar componentes separables, justificar cada decisión y proponer una hoja de ruta de migración.
 >
 > **Nota (estado actual, 2026-09-30):** auditoría histórica; la migración ya se ejecutó.
+>
+> **Nota de rutas (2027-01, #1172):** las rutas del directorio compartido de
+> catálogos de idioma citadas en el análisis reflejan el layout de 2026-07. Las
+> fuentes TOML viven ahora en `userbin/<app>/locale/<lang>.toml` y
+> `tools/neolocale/locale/<lang>.toml`, y los `.nlt` compilados se generan en
+> `target/nlt/<lang>/<app>.nlt`.
 > Los `scripts/*` citados cambiaron: `check_deps.py` → `neodev check-deps`,
 > `crash_analyzer.py` → `tools/crashdump`, `gen_nlt*.py` → `tools/nltc`,
 > `gen_system_hiv.py` → `tools/gen-hiv`, `setup-network.sh` → `data/setup-network.sh`,
@@ -269,7 +275,7 @@ Wrapper de red que depende de `libneodos` y `libnet-nxl`. Misma justificación q
 
 | Componente | Contenido | Independencia |
 |------------|-----------|---------------|
-| `data/locale/{en-US,es-ES,ca-ES}/` | 47 archivos TOML + 47 NLT compilados por locale (282 archivos total) | Alta — datos de traducción puros |
+| `userbin/<app>/locale/{en-US,es-ES,ca-ES}.toml` + `tools/neolocale/locale/` | 47 archivos TOML + 47 NLT compilados por locale (282 archivos total) en el momento del informe; los `.nlt` se generan ahora en `target/nlt/` | Alta — datos de traducción puros |
 | `data/keyboard/` | KLC sources + KBD compilados | Alta — datos de layouts de teclado |
 
 **Veredicto: MIGRAR CUANDO EXISTA API ESTABLE.** Los datos de traducción son el candidato ideal para un repositorio comunitario. Cualquier persona puede contribuir traducciones sin conocer el kernel. Sin embargo, el formato NLT aún está en desarrollo (I18N-P7..P12 planean compresión, UTF-16, pluralización, etc.). Propuesta: **NeoTranslations** (post-v1.0, cuando el formato NLT esté congelado).
@@ -548,7 +554,7 @@ Configuración del entorno de desarrollo AI.
 
 **Componentes:**
 
-- `data/locale/` — archivos fuente TOML + NLT compilados
+- `userbin/<app>/locale/` y `tools/neolocale/locale/` — fuentes TOML por app + NLT compilados a `target/nlt/`
 - `data/keyboard/` — layouts de teclado
 - `tools/nltc/` — compilador NLT
 - `tools/kbdcompile/` — compilador de teclados
@@ -647,7 +653,7 @@ NeoDrivers (MIGRAR POST-V1.0)
 └── drivers/*
 
 NeoTranslations (MIGRAR POST-V1.0)
-├── data/locale/*
+├── userbin/*/locale/* (+ tools/neolocale/locale/*)
 ├── data/keyboard/*
 ├── tools/nltc
 ├── tools/kbdcompile
@@ -675,7 +681,7 @@ NeoDocs (EVALUAR POST-V1.0)
 | NEM ABI (host services table) | Versionada (v8), no congelada | drivers → kernel |
 | NXE format | Documentado, estable | userbin, tools |
 | NXP format | Documentado, estable | tools/nxpkg |
-| NLT format | Documentado, en evolución | data/locale, tools/nltc |
+| NLT format | Documentado, en evolución | userbin/*/locale + tools/*/locale, tools/nltc |
 
 ### 5.2 APIs que deberían crearse
 
@@ -736,7 +742,7 @@ NeoDOS-Project/ (GitHub Organization)
 │   └── Standalone NEM drivers
 │
 └── NeoTranslations (MIGRAR POST-V1.0)
-    ├── data/locale/
+    ├── userbin/*/locale/ (+ tools/neolocale/locale/)
     ├── data/keyboard/
     ├── tools/nltc/
     ├── tools/kbdcompile/
@@ -825,7 +831,7 @@ NeoDOS-Project/ (GitHub Organization)
 | `scripts/gen_system_hiv.py` | Mantener en NeoDOS | Conoce estructura del Registry |
 | `scripts/mcp_server/` | **Migrar inmediatamente** | Python independiente |
 | `scripts/setup-network.sh` | Mantener en NeoDOS | Configuración de desarrollo |
-| `data/locale/` | **Migrar post-v1.0** | Datos de traducción, comunitario |
+| `userbin/*/locale/`, `tools/neolocale/locale/` | **Migrar post-v1.0** | Datos de traducción por app, comunitario |
 | `data/keyboard/` | **Migrar post-v1.0** | Layouts de teclado |
 | `docs/` | Mantener en NeoDOS (reevaluar post-v1.0) | Referencias cruzadas con código activo |
 | `skills/` | Mantener en NeoDOS | Atados a AGENTS.md |
@@ -863,7 +869,7 @@ MIGRAR INMEDIATAMENTE (3):
 
 MIGRAR POST-V1.0 (API ESTABLE) (3):
   ⏳ NeoDrivers (drivers/*)
-  ⏳ NeoTranslations (data/locale/ + nltc + kbdcompile)
+  ⏳ NeoTranslations (catalogos por app en locale/ + nltc + kbdcompile)
   ⏳ NeoDocs (docs/* — reevaluar)
 
 MANTENER EN NEODOS (25+):

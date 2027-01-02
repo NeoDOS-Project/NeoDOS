@@ -40,7 +40,7 @@ const TIMEOUT_MS: u64 = 100;
 
 const APP_NAME: &str = "netcli";
 
-// NLT string IDs (must match data/locale/*/netcli.toml).
+// NLT string IDs (must match locale/<lang>.toml).
 const IDS_FAIL_PREFIX: u32 = i18n::key_id("netcli.fail.prefix");
 const IDS_TIMEOUT_PREFIX: u32 = i18n::key_id("netcli.timeout.prefix");
 const IDS_CONNECTING: u32 = i18n::key_id("netcli.connecting");

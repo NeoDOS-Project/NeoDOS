@@ -73,7 +73,7 @@ libneodos           ←─── userbin/* (61 binaries), libnet, libneodos-nxl
 libnet-nxl          ───→ kernel (net subsystem)
 libnet              ───→ libneodos, libnet-nxl
 neodev (host)       ───→ build artifacts (read-only)
-nltc (host)         ───→ data/locale (translation sources)
+nltc (host)         ───→ userbin/*/locale, tools/*/locale (TOML) → target/nlt
 kbdcompile (host)   ───→ data/keyboard (layout sources)
 ```
 
@@ -115,7 +115,7 @@ kbdcompile (host)   ───→ data/keyboard (layout sources)
 | `scripts/mcp_server` | Python, completely independent. |
 | `scripts/check_deps.py` | Python, standalone validation. |
 | `scripts/gen_*` | Python, host-side data generation. |
-| `data/locale/*` | Translation data, independent of code. |
+| `userbin/*/locale/*`, `tools/*/locale/*` | Per-app translation TOML sources (compiled to `target/nlt/`). |
 | `docs/*` | Documentation, independent. |
 | `skills/*` | AI agent config, independent. |
 | `.opencode/` | AI dev environment config, independent. |
@@ -147,7 +147,7 @@ kbdcompile (host)   ───→ data/keyboard (layout sources)
 | `nltc, kbdcompile, xkbcompile` | `NeoToolchain` or separate | Host-side compilers for OS data formats. Can evolve independently of kernel version. |
 | `nxdump, nxeinfo, nxpkg` | [`NeoTools`](https://github.com/NeoDOS-Project/NeoTools) | UX-focused analysis tools. Independent release cycle. Useful for OS analysis even without building kernel. |
 | `scripts/mcp_server` | `NeoMCP` | Python MCP server for AI-assisted development. Completely independent of kernel. |
-| `data/locale/*` | `NeoTranslations` | Translation data. Community contributions don't need kernel access. Can be translated entirely by non-developers. |
+| `userbin/*/locale/*` | `NeoTranslations` (optional future split) | Per-app translation TOML data. Community contributions don't need kernel access. Can be translated entirely by non-developers. |
 
 ### 3.3 Mantener integrado por el momento
 
@@ -241,7 +241,7 @@ NeoDOS-Project/
 
 | Attribute | Value |
 |-----------|-------|
-| Contents | `data/locale/*.toml` files, `nltc` compiler, `gen_nlt*.py` scripts |
+| Contents | Per-app `locale/*.toml` sources, `nltc` compiler (`gen_nlt*.py` scripts are legacy) |
 | Dependencies | nltc (Rust, standalone), Python 3 |
 | Versioning | Independent from kernel. Could track by locale version. |
 | Release strategy | Tagged releases bundled with NeoDOS releases |

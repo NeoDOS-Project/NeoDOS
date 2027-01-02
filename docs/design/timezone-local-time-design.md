@@ -57,7 +57,7 @@
   `ob_set_datetime`).
 - **Formatting is locale-blind**: `datetime` uses `libntp::format_date`
   (`DD/MM/YY`); `i18n_format_date`/`i18n_format_time` exist but are unused and
-  no `[region]` block ships in `data/locale/*`.
+  no `[region]` block ships in the per-app `locale/*.toml` files.
 
 ### 1.3 Reusable abstractions
 
@@ -276,7 +276,7 @@ The same tree is packed into `C:\NeoDOS\System\Zoneinfo` and shipped as the
 | `libneodos/src/syscall/time.rs` | Add read wrappers + `ob_set_timezone` |
 | `userbin/datetime/src/main.rs` | Use `libtimezone` + `i18n_format_date`/`i18n_format_time` |
 | `libneocfg/src/modules/` + `userbin/neocfg/src/neodos_platform.rs` | Add Date/Time & Time Zone module (see `docs/design/neocfg-design.md`) |
-| `data/locale/{en-US,es-ES,ca-ES}/*.toml` | Ship `[region]` date/time patterns |
+| `userbin/*/locale/{en-US,es-ES,ca-ES}.toml` | Ship `[region]` date/time patterns |
 | `docs/registry/registry.md`, `docs/kernel/objects.md`, `docs/kernel/syscalls.md` | Document the new values/classes |
 
 ### 3.6 Semantics
@@ -498,7 +498,7 @@ Sequential, independently testable steps:
 9. **datetime.** Switch display to `libtimezone` + `i18n_format_date`/
    `i18n_format_time`; keep `/U` and `/S` semantics (`/S` still sets UTC).
 10. **i18n region data.** Ship `[region]` blocks in
-    `data/locale/{en-US,es-ES,ca-ES}/*.toml`; verify with `nltc`.
+    `userbin/*/locale/{en-US,es-ES,ca-ES}.toml`; verify with `nltc --check-coverage --repo .`.
 11. **neocfg Date/Time module.** Implement via `libneocfg` + the new wrappers
     (per `docs/design/neocfg-design.md`); persistence-truthful UI.
 12. **Docs + validation.** Update `docs/kernel/objects.md`, `docs/kernel/syscalls.md`,

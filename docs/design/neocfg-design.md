@@ -1056,7 +1056,7 @@ pub enum Intent {
 > **IDs numéricos** (`libneodos::i18n::i18n_get_id(u32)` + `tr_id!`), no claves
 > string. El seam `Translator` se adapta a ese modelo: los módulos emiten
 > `u32` y la UI los resuelve. Los catálogos viven en
-> `data/locale/{en-US,es-ES,ca-ES}/neocfg.toml` (compilados a `.nlt` con `nltc`)
+> `userbin/neocfg/locale/{en-US,es-ES,ca-ES}.toml` (compilados a `target/nlt/<lang>/neocfg.nlt` con `nltc`/NeoDev)
 > y las constantes se espejan en `libneocfg/src/i18n_keys.rs`.
 
 ```rust

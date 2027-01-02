@@ -174,7 +174,7 @@ const I18N_HELLO: &[u8] = include_bytes!("../../../libi18n/testdata/hello.nlt");
 /// Compressed + UTF-16LE NLTv3 fixture with a plural group (#885).
 const I18N_PLURAL: &[u8] = include_bytes!("../../../libi18n/testdata/plural.nlt");
 /// Real image catalog stored compressed (phase 3 decode path).
-const I18N_VER: &[u8] = include_bytes!("../../../data/locale/en-US/ver.nlt");
+const I18N_VER: &[u8] = include_bytes!("../../../target/nlt/en-US/ver.nlt");
 /// Phase 4 regional profiles (#886).
 const I18N_REGION_EN: &[u8] = include_bytes!("../../../libi18n/testdata/region-en.nlt");
 const I18N_REGION_ES: &[u8] = include_bytes!("../../../libi18n/testdata/region-es.nlt");

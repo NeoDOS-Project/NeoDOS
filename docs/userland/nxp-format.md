@@ -181,7 +181,7 @@ nxpbuild app/ org.neodos/MyApp 1.0.0 build/myapp.nxp --sign-key @key.hex
 # Include specific files and locale resources
 nxpbuild userbin org.neodos/neoget 0.2.0 data/packages/neoget.nxp \
   --manifest userbin/neoget/neopkg.toml --include neoget.nxe \
-  --add resources/locale/en-US/neoget.nlt=data/locale/en-US/neoget.nlt
+  --add resources/locale/en-US/neoget.nlt=target/nlt/en-US/neoget.nlt
 
 # Repository index and bundle
 nxpbuild index repo/index.nxi repo/a.nxp repo/b.nxp --sign-key @key.hex

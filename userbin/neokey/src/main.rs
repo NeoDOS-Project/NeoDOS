@@ -18,7 +18,7 @@ use libneodos::syscall;
 
 const APP_NAME: &str = "neokey";
 
-// ── Locale IDs (keep in sync with data/locale/*/neokey.toml) ──
+// ── Locale IDs (keep in sync with locale/<lang>.toml) ──
 // NOTE: kept in `main.rs` because `scripts/check-i18n.sh` verifies the
 // code<->catalog bindings against this file only.
 const IDS_USAGE: u32 = libneodos::i18n::key_id("neokey.usage");

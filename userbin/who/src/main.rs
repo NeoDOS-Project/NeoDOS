@@ -14,7 +14,7 @@ const MAX_SESSIONS: usize = 16;
 
 const APP_NAME: &str = "who";
 
-// NLT string IDs (must match data/locale/*/who.toml).
+// NLT string IDs (must match locale/<lang>.toml).
 const IDS_ERR_NO_SESSIONS: u32 = i18n::key_id("who.err.no.sessions");
 const IDS_ERR_ENUM: u32 = i18n::key_id("who.err.enum");
 const IDS_NO_ACTIVE_SESSIONS: u32 = i18n::key_id("who.no.active.sessions");

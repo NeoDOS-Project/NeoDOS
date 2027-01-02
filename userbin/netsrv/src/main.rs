@@ -40,7 +40,7 @@ const TIMEOUT_MS: u64 = 100;
 
 const APP_NAME: &str = "netsrv";
 
-// NLT string IDs (must match data/locale/*/netsrv.toml).
+// NLT string IDs (must match locale/<lang>.toml).
 const IDS_FAIL_PREFIX: u32 = i18n::key_id("netsrv.fail.prefix");
 const IDS_LISTENING: u32 = i18n::key_id("netsrv.listening");
 const IDS_CONNECTION: u32 = i18n::key_id("netsrv.connection");

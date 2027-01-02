@@ -8,7 +8,7 @@ use libneodos::{i18n, mem, syscall, tr_id};
 
 const APP_NAME: &str = "nslookup";
 
-// NLT string IDs (must match data/locale/*/nslookup.toml).
+// NLT string IDs (must match locale/<lang>.toml).
 const IDS_USAGE: u32 = libneodos::i18n::key_id("nslookup.usage");
 const IDS_USAGE_LINE2: u32 = libneodos::i18n::key_id("nslookup.usage.line2");
 const IDS_SERVER: u32 = libneodos::i18n::key_id("nslookup.server");

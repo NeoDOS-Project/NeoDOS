@@ -127,7 +127,12 @@ nltc --list-langs                          List known languages
 nltc --lang-id <tag> / --app-id <name>     Show numeric IDs
 nltc --info <file.nlt>                     Inspect a binary NLT
 nltc --verify <file.nlt> [hex-pubkey]      Verify an Ed25519 signature
-nltc --generate-all <locale-dir> [options] Compile a whole locale directory
+nltc --generate-all <locale-dir> [options] Compile a locale directory's TOMLs
+nltc --check-coverage <locale-dir> [base]  Check locale key/id coverage
+nltc --generate-keymap <dir> [out.rs]      Generate keymap from <dir>/*.toml
+nltc --check-coverage --repo <root> [base] Check the per-app layout coverage
+nltc --generate-keymap --repo <root> [out.rs] Generate the per-app keymap (en-US)
+nltc --generate-all --repo <root> [out-dir]  Compile per-app sources to target/nlt
 
 Options:
   --no-compress         Disable LZSS compression
@@ -137,10 +142,35 @@ Options:
   --verbose             Print build statistics
 ```
 
-### NeoDev integration
+### Source layout and NeoDev integration
 
-`neodev build` / `neodev image` compile every `.toml` under `data/locale/` to
-`.nlt` before generating the disk image.
+Per-application TOML sources live next to each app's code:
+
+- `userbin/<app>/locale/<lang>.toml` for the 61 user binaries with a catalog.
+- `tools/<app>/locale/<lang>.toml` for host tools that own a catalog
+  (`tools/neolocale/locale/` for `neolocale`).
+
+`<lang>` is the BCP-47 tag (`en-US`, `es-ES`, `ca-ES`) and must match
+`[meta].language`; `[meta].app` must match `<app>`. The old shared
+`data/locale/` tree no longer exists.
+
+`neodev build` / `neodev image` (NeoDev ≥ 0.14.0) discover these sources and
+compile them with `nltc` into `target/nlt/<lang>/<app>.nlt` **before** building
+the `.NXE` binaries and `.nxp` packages. `embed_catalogs!` (and `cmdtest`'s
+`ver.nlt` fixture) include their `.nlt` bytes from `target/nlt/`, and `.nxp`
+packages bundle them as `resources/locale/<lang>/<app>.nlt`.
+
+Without NeoDev, generate `target/nlt` directly from the repository root:
+
+```bash
+nltc --generate-all --repo .
+```
+
+External language packs (out-of-tree `<pack-dir>/<lang>/<app>.toml` trees) keep
+using the classic `<locale-dir>` modes:
+`nltc --check-coverage <pack-dir>`,
+`nltc --generate-all <pack-dir>/<lang>` and
+`neolocale check <pack-dir> en-US`.
 
 ---
 
@@ -234,7 +264,7 @@ Two authoring styles:
    Regenerate after catalog changes:
 
    ```bash
-   nltc --generate-keymap data/locale/en-US libneodos/src/i18n_keymap.rs
+   nltc --generate-keymap --repo . libneodos/src/i18n_keymap.rs
    scripts/check-i18n.sh      # fails on drift / missing / mismatched keys
    ```
 
@@ -312,6 +342,10 @@ libneodos::embed_catalogs!("ver");   // en-US, es-ES, ca-ES .nlt in .rodata
 let _ = i18n::i18n_load("ver");
 ```
 
+`embed_catalogs!("app")` embeds `target/nlt/{en-US,es-ES,ca-ES}/app.nlt`, which
+NeoDev (or `nltc --generate-all --repo .`) compiles from
+`userbin/<app>/locale/<lang>.toml` before the NXE is built.
+
 `i18n_load` prefers the embedded bytes (verified/decoded exactly like a file),
 then falls back to `C:\NeoDOS\System\Globalization\<locale>\<app>.nlt` for
 language packs. The image sets `[project] pack_locale_catalogs = false` because
@@ -370,10 +404,10 @@ runtime (`libnlt`), and unit tests assert known ids are unique and stay below
 | `nxlocale`  | list, current, region, set (Ring 3 .NXE)     |
 
 ```bash
-nltc --scaffold miapp es-ES > miapp.toml
-nltc --generate-rust miapp.toml src/ids.rs
-nltc miapp.toml data/locale/es-ES/miapp.nlt
-neolocale check data/locale en-US
+nltc --scaffold miapp es-ES > userbin/miapp/locale/es-ES.toml
+nltc --generate-rust userbin/miapp/locale/es-ES.toml src/ids.rs
+nltc --generate-all --repo .
+neolocale check <external-pack-dir> en-US   # external language packs only
 ```
 
 ---
@@ -391,17 +425,26 @@ live in the NLT system and be translated to:
 
 ## 12. Adding a Language
 
-1. Create `data/locale/{locale}/` with a `.toml` per app.
-2. Run `nltc --generate-all data/locale/{locale}`.
-3. The runtime loads `C:\System\Locale\{locale}\` automatically.
+1. Add `<locale>.toml` (with `language = "<locale>"` in `[meta]`) under every
+   existing `userbin/<app>/locale/` and `tools/neolocale/locale/` directory,
+   using the same keys and frozen ids as `en-US` (`scripts/check-i18n.sh`
+   enforces this).
+2. Run `nltc --generate-all --repo .` (or `neodev build`) and
+   `scripts/check-i18n.sh`.
+3. Non-embedded locales are loaded from installed language packs
+   (`C:\NeoDOS\System\Globalization\<locale>\`) and the VFS fallback paths; to
+   also embed a new locale in the base NXEs, extend the `embed_catalogs!` macro.
 4. Unknown tags fall back to a CRC32-hashed ID.
+
+Apps without a `locale/` directory (standalone probes or games such as
+`doomrs`) simply do not ship an NLT catalog and are absent from the keymap.
 
 ## 13. Adding a Key
 
 1. Add an explicit entry to `[ids]` and the matching value to `[strings]` in
    **all** locale sources (entry ids are a stable ABI — never auto-assigned).
-2. Recompile: `nltc --generate-all data/locale/{locale}`.
-3. Regenerate the keymap: `nltc --generate-keymap data/locale/en-US libneodos/src/i18n_keymap.rs`.
+2. Recompile: `nltc --generate-all --repo .` (or `neodev build`).
+3. Regenerate the keymap: `nltc --generate-keymap --repo . libneodos/src/i18n_keymap.rs`.
 4. Use the key: `tr!("myapp.IDS_NEW")`, or `tr_id!(IDS_NEW)` with a numeric const.
 5. `scripts/check-i18n.sh` must pass (coverage, frozen ids, bindings, keymap).
 

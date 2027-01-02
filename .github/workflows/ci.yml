@@ -23,7 +23,7 @@ env:
   # update cannot turn the build red on its own.
   KERNEL_TOOLCHAIN: nightly-2026-12-06
   # Pinned NeoDev commit (no releases / no crates.io package upstream).
-  NEODEV_REV: 4e595545f5ae14d8df674f75b291f208ea17e64d
+  NEODEV_REV: 68c6436479690cd53cf00b58f1c4490ecd278068
 
 jobs:
   kernel:
