@@ -1,0 +1,31 @@
+[meta]
+app = "durability"
+language = "es-ES"
+
+[ids]
+"start" = 1001
+"fail.content" = 1002
+"fail.fsck_query" = 1003
+"fail.fsck_errors" = 1004
+"warnings" = 1005
+"fail.create" = 1006
+"fail.write" = 1007
+"fail.flush" = 1008
+"baseline.errors" = 1009
+"baseline.query_failed" = 1010
+"ready" = 1011
+"pass" = 1012
+
+[strings]
+"start" = "[DURABILITY] inicio"
+"fail.content" = "[DURABILITY] FAIL contenido"
+"fail.fsck_query" = "[DURABILITY] FAIL consulta-fsck"
+"fail.fsck_errors" = "[DURABILITY] FAIL errores-fsck="
+"warnings" = " avisos="
+"fail.create" = "[DURABILITY] FAIL crear"
+"fail.write" = "[DURABILITY] FAIL escribir"
+"fail.flush" = "[DURABILITY] FAIL volcar"
+"baseline.errors" = "[DURABILITY] BASELINE errores="
+"baseline.query_failed" = "[DURABILITY] BASELINE consulta-fallida"
+"ready" = "[DURABILITY] READY"
+"pass" = "[DURABILITY] PASS"
