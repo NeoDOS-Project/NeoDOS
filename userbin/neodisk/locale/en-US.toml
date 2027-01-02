@@ -1,0 +1,77 @@
+[meta]
+app = "neodisk"
+language = "en-US"
+
+[ids]
+"help.usage" = 1001
+"help.interactive" = 1002
+"help.list_partition" = 1003
+"help.json_volume" = 1004
+"help.mount_volume" = 1005
+"help.unmount_assign_remove" = 1006
+"help.format_volume" = 1007
+"help.create_partition" = 1008
+"help.delete_partition" = 1009
+"header.disks" = 1010
+"header.partitions" = 1011
+"header.volumes" = 1012
+"header.mounts" = 1013
+"row.disk_prefix" = 1014
+"row.partition_prefix" = 1015
+"row.sectors" = 1016
+"partition.none" = 1017
+"disk.size_mb" = 1018
+"partition.disk" = 1019
+"partition.start" = 1020
+"partition.name" = 1021
+"err.select_disk_first" = 1022
+"status.disk_selected" = 1023
+"mount.as_prefix" = 1024
+"partition.created_prefix" = 1025
+"status.deleted" = 1026
+"err.system_partition_force" = 1027
+"status.formatted" = 1028
+"err.fat32_unsupported" = 1029
+"status.unmounted" = 1030
+"status.assigned" = 1031
+"session.banner" = 1032
+"confirm.prompt" = 1033
+"confirm.rejected" = 1034
+"err.destructive_requires_yes" = 1035
+
+[strings]
+"help.usage" = "neodisk [list disk|partition|volume|mount] [/DISK:n] [/JSON]"
+"help.interactive" = "  neodisk                       interactive session"
+"help.list_partition" = "  neodisk list partition /DISK:0"
+"help.json_volume" = "  neodisk /JSON list volume"
+"help.mount_volume" = "  neodisk mount volume 0 1 [/LETTER:D]"
+"help.unmount_assign_remove" = "  neodisk unmount D: | assign D: E: | remove E:"
+"help.format_volume" = "  neodisk format volume 0 1 /FS:ne2 /LABEL:DATA /YES"
+"help.create_partition" = "  neodisk create partition /DISK:0 /TYPE:neofs /SIZE:64"
+"help.delete_partition" = "  neodisk delete partition /DISK:0 1 [/FORCE]"
+"header.disks" = "Disks:"
+"header.partitions" = "Partitions:"
+"header.volumes" = "Volumes:"
+"header.mounts" = "Mounts:"
+"row.disk_prefix" = "  Disk "
+"row.partition_prefix" = "  Partition "
+"row.sectors" = "  sectors="
+"partition.none" = "  (none)"
+"disk.size_mb" = "  size_mb="
+"partition.disk" = "  disk="
+"partition.start" = "  start="
+"partition.name" = "  name="
+"err.select_disk_first" = "neodisk: select a disk first (select disk N)"
+"status.disk_selected" = "Disk selected."
+"mount.as_prefix" = "Mounted as "
+"partition.created_prefix" = "Created partition "
+"status.deleted" = "Deleted."
+"err.system_partition_force" = "neodisk: system partition; add /FORCE"
+"status.formatted" = "Formatted."
+"err.fat32_unsupported" = "neodisk: FAT32 runtime format is not supported"
+"status.unmounted" = "Unmounted."
+"status.assigned" = "Assigned."
+"session.banner" = "NEODISK (read-only storage CLI)"
+"confirm.prompt" = "Type YES to confirm: "
+"confirm.rejected" = "Rejected (confirmation must be exactly YES)."
+"err.destructive_requires_yes" = "neodisk: destructive operation requires /YES (or /DRYRUN)"

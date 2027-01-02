@@ -22,6 +22,7 @@ fn noop_test_runner(_tests: &[&dyn Fn()]) {
 #[path = "../../ui-kit/present.rs"] mod present;
 #[path = "../../ui-kit/taskbar.rs"] mod taskbar;
 #[path = "../../ui-kit/term.rs"] mod term;
+mod i18n_ids;
 mod termwin;
 mod ui;
 #[path = "../../ui-kit/widgets.rs"] mod widgets;
@@ -282,6 +283,10 @@ fn run_doomrs() {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    libneodos::i18n::i18n_init();
+    libneodos::embed_catalogs!("desktop");
+    let _ = libneodos::i18n::i18n_load("desktop");
+
     let display = match Display::open() {
         Ok(d) => d,
         Err(e) => {

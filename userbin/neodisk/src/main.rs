@@ -7,10 +7,17 @@
 #![no_std]
 #![no_main]
 
+mod display;
+mod text_ids;
+
+use display::*;
+use text_ids::*;
+
 use libneodos::syscall;
 use libneodos::syscall::storage::{
-    self, StorageDisk, StorageMount, StoragePartition, StorageVolume,
+    StorageDisk, StorageMount, StoragePartition, StorageVolume,
 };
+use libneodos::{i18n, tr_id};
 
 const EXIT_OK: u32 = 0;
 const EXIT_USAGE: u32 = 2;
@@ -20,94 +27,6 @@ const EXIT_IO: u32 = 7;
 const EXIT_FS: u32 = 8;
 const EXIT_UNSUPPORTED: u32 = 5;
 const EXIT_DESTRUCTIVE: u32 = 9;
-
-fn write_str(s: &[u8]) {
-    let _ = syscall::sys_write(1, s);
-}
-
-fn write_marker(s: &[u8]) {
-    let mut buf = [0u8; 256];
-    let n = s.len().min(250);
-    buf[..2].copy_from_slice(b"\r\n");
-    buf[2..2 + n].copy_from_slice(&s[..n]);
-    buf[2 + n..4 + n].copy_from_slice(b"\r\n");
-    write_str(&buf[..4 + n]);
-}
-
-fn write_u64(mut v: u64) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    if v == 0 {
-        write_str(b"0");
-        return;
-    }
-    while v > 0 {
-        i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-    }
-    write_str(&buf[i..]);
-}
-
-fn write_hex16(guid: &[u8; 16]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let groups = [4usize, 2, 2, 2, 6];
-    let mut pos = 0usize;
-    for (g, len) in groups.iter().enumerate() {
-        if g > 0 {
-            write_str(b"-");
-        }
-        for _ in 0..*len {
-            let b = guid[pos];
-            write_str(&[HEX[(b >> 4) as usize], HEX[(b & 0xF) as usize]]);
-            pos += 1;
-        }
-    }
-}
-
-fn out_str(buf: &[u8]) -> &str {
-    storage::storage_str(buf)
-}
-
-fn utf16_name(raw: &[u8; 72]) -> [u8; 37] {
-    // GPT names are UTF-16LE; the CLI renders ASCII until a NUL.
-    let mut name = [0u8; 37];
-    let mut len = 0usize;
-    let mut i = 0usize;
-    while i + 1 < raw.len() && len < 36 {
-        let ch = u16::from_le_bytes([raw[i], raw[i + 1]]);
-        if ch == 0 {
-            break;
-        }
-        name[len] = if ch < 0x80 { ch as u8 } else { b'?' };
-        len += 1;
-        i += 2;
-    }
-    name
-}
-
-fn json_str(s: &str) {
-    write_str(b"\"");
-    for &b in s.as_bytes() {
-        match b {
-            b'"' => write_str(b"\\\""),
-            b'\\' => write_str(b"\\\\"),
-            0x20..=0x7E => write_str(&[b]),
-            _ => write_str(b"?"),
-        }
-    }
-    write_str(b"\"");
-}
-
-fn json_header(command: &str) {
-    write_str(b"{\"schema\":\"neodisk/1\",\"ok\":true,\"command\":\"");
-    write_str(command.as_bytes());
-    write_str(b"\",\"data\":[");
-}
-
-fn json_footer() {
-    write_str(b"]}\r\n");
-}
 
 fn read_storage() -> Result<u8, u32> {
     syscall::sys_ob_open("\\Global\\Info\\Storage", syscall::ob_access::READ)
@@ -122,7 +41,7 @@ fn list_disks(json: bool) -> u32 {
     }; 16];
     let n = syscall::storage_list_disks(fd, &mut items).unwrap_or(0);
     let _ = syscall::sys_close(fd);
-    if json { json_header("list.disk"); } else { write_str(b"Disks:\r\n"); }
+    if json { json_header("list.disk"); } else { write_str(tr_id!(IDS_HEADER_DISKS).as_bytes()); write_str(b"\r\n"); }
     for (i, d) in items[..n].iter().enumerate() {
         let name = out_str(&d.name);
         if json {
@@ -134,10 +53,10 @@ fn list_disks(json: bool) -> u32 {
             write_str(b",\"bytes\":"); write_u64(d.num_sectors.saturating_mul(512));
             write_str(b"}");
         } else {
-            write_str(b"  Disk "); write_u64(d.index as u64);
+            write_str(tr_id!(IDS_ROW_DISK_PREFIX).as_bytes()); write_u64(d.index as u64);
             write_str(b"  "); write_str(name.as_bytes());
-            write_str(b"  sectors="); write_u64(d.num_sectors);
-            write_str(b"  size_mb=");
+            write_str(tr_id!(IDS_ROW_SECTORS).as_bytes()); write_u64(d.num_sectors);
+            write_str(tr_id!(IDS_DISK_SIZE_MB).as_bytes());
             write_u64(d.num_sectors.saturating_mul(512) / (1024 * 1024));
             write_str(b"\r\n");
         }
@@ -154,7 +73,7 @@ fn list_partitions(disk: u32, json: bool) -> u32 {
     }; 16];
     let n = syscall::storage_list_partitions(fd, disk, &mut items).unwrap_or(0);
     let _ = syscall::sys_close(fd);
-    if json { json_header("list.partition"); } else { write_str(b"Partitions:\r\n"); }
+    if json { json_header("list.partition"); } else { write_str(tr_id!(IDS_HEADER_PARTITIONS).as_bytes()); write_str(b"\r\n"); }
     for (i, p) in items[..n].iter().enumerate() {
         let name_buf = utf16_name(&p.name);
         let name = out_str(&name_buf);
@@ -172,15 +91,15 @@ fn list_partitions(disk: u32, json: bool) -> u32 {
             write_str(b",\"name\":"); json_str(name);
             write_str(b"}");
         } else {
-            write_str(b"  Partition "); write_u64(p.number as u64);
-            write_str(b"  disk="); write_u64(p.disk as u64);
-            write_str(b"  start="); write_u64(p.base_lba);
-            write_str(b"  sectors="); write_u64(p.sector_count);
-            write_str(b"  name="); write_str(name.as_bytes());
+            write_str(tr_id!(IDS_ROW_PARTITION_PREFIX).as_bytes()); write_u64(p.number as u64);
+            write_str(tr_id!(IDS_PARTITION_DISK).as_bytes()); write_u64(p.disk as u64);
+            write_str(tr_id!(IDS_PARTITION_START).as_bytes()); write_u64(p.base_lba);
+            write_str(tr_id!(IDS_ROW_SECTORS).as_bytes()); write_u64(p.sector_count);
+            write_str(tr_id!(IDS_PARTITION_NAME).as_bytes()); write_str(name.as_bytes());
             write_str(b"\r\n");
         }
     }
-    if n == 0 { if json { json_footer(); } else { write_str(b"  (none)\r\n"); } return EXIT_NOT_FOUND; }
+    if n == 0 { if json { json_footer(); } else { write_str(tr_id!(IDS_PARTITION_NONE).as_bytes()); write_str(b"\r\n"); } return EXIT_NOT_FOUND; }
     if json { json_footer(); }
     EXIT_OK
 }
@@ -193,7 +112,7 @@ fn list_volumes(json: bool) -> u32 {
     }; 32];
     let n = syscall::storage_list_volumes(fd, &mut items).unwrap_or(0);
     let _ = syscall::sys_close(fd);
-    if json { json_header("list.volume"); } else { write_str(b"Volumes:\r\n"); }
+    if json { json_header("list.volume"); } else { write_str(tr_id!(IDS_HEADER_VOLUMES).as_bytes()); write_str(b"\r\n"); }
     for (i, v) in items[..n].iter().enumerate() {
         let fs = out_str(&v.fs_type);
         let label = out_str(&v.label[..v.label_len as usize]);
@@ -211,7 +130,7 @@ fn list_volumes(json: bool) -> u32 {
             write_str(b"  "); 
             if v.letter == 0 { write_str(b"-:  "); } else { write_str(&[v.letter]); write_str(b":  "); }
             write_str(fs.as_bytes()); write_str(b"  "); write_str(label.as_bytes());
-            write_str(b"  sectors="); write_u64(v.total_sectors as u64);
+            write_str(tr_id!(IDS_ROW_SECTORS).as_bytes()); write_u64(v.total_sectors as u64);
             write_str(b"\r\n");
         }
     }
@@ -227,7 +146,7 @@ fn list_mounts(json: bool) -> u32 {
     }; 16];
     let n = syscall::storage_list_mounts(fd, &mut items).unwrap_or(0);
     let _ = syscall::sys_close(fd);
-    if json { json_header("list.mount"); } else { write_str(b"Mounts:\r\n"); }
+    if json { json_header("list.mount"); } else { write_str(tr_id!(IDS_HEADER_MOUNTS).as_bytes()); write_str(b"\r\n"); }
     for (i, m) in items[..n].iter().enumerate() {
         let fs = out_str(&m.fs_type);
         let device = out_str(&m.device[..m.device_len as usize]);
@@ -488,18 +407,6 @@ fn verify_test() -> u32 {
     }
 }
 
-fn help() {
-    write_str(b"\r\nneodisk [list disk|partition|volume|mount] [/DISK:n] [/JSON]\r\n");
-    write_str(b"  neodisk                       interactive session\r\n");
-    write_str(b"  neodisk list partition /DISK:0\r\n");
-    write_str(b"  neodisk /JSON list volume\r\n");
-    write_str(b"  neodisk mount volume 0 1 [/LETTER:D]\r\n");
-    write_str(b"  neodisk unmount D: | assign D: E: | remove E:\r\n");
-    write_str(b"  neodisk format volume 0 1 /FS:ne2 /LABEL:DATA /YES\r\n");
-    write_str(b"  neodisk create partition /DISK:0 /TYPE:neofs /SIZE:64\r\n");
-    write_str(b"  neodisk delete partition /DISK:0 1 [/FORCE]\r\n\r\n");
-}
-
 fn map_err(e: i64) -> u32 {
     match e {
         syscall::EPERM | syscall::EACCES => 6,
@@ -570,7 +477,7 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
                     }
                     match disk {
                         Some(d) => list_partitions(d, json),
-                        None => { write_str(b"neodisk: select a disk first (select disk N)\r\n"); EXIT_SELECTION }
+                        None => { write_str(tr_id!(IDS_ERR_SELECT_DISK_FIRST).as_bytes()); write_str(b"\r\n"); EXIT_SELECTION }
                     }
                 }
                 "volume" | "volumes" | "filesystem" | "filesystems" => list_volumes(json),
@@ -581,7 +488,7 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
         "select" => {
             let Some(kind) = toks.next() else { return EXIT_USAGE; };
             let Some(n) = toks.next().and_then(|v| v.parse::<u32>().ok()) else { return EXIT_USAGE; };
-            if kind == "disk" { *selected_disk = Some(n); write_str(b"Disk selected.\r\n"); EXIT_OK }
+            if kind == "disk" { *selected_disk = Some(n); write_str(tr_id!(IDS_STATUS_DISK_SELECTED).as_bytes()); write_str(b"\r\n"); EXIT_OK }
             else { EXIT_USAGE }
         }
         "detail" => {
@@ -610,7 +517,7 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
             }
             match syscall::storage_mount_partition(disk, part, letter) {
                 Ok(l) => {
-                    write_str(b"Mounted as "); write_str(&[l]); write_str(b":\r\n"); EXIT_OK
+                    write_str(tr_id!(IDS_MOUNT_AS_PREFIX).as_bytes()); write_str(&[l]); write_str(b":\r\n"); EXIT_OK
                 }
                 Err(e) => map_fs_err(e),
             }
@@ -643,7 +550,7 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
             if size_mb == 0 { return EXIT_USAGE; }
             match syscall::storage_create_partition(disk, type_code, size_mb * 2048, force, dry) {
                 Ok(slot) => {
-                    write_str(b"Created partition "); write_u64(slot as u64); write_str(b":\r\n");
+                    write_str(tr_id!(IDS_PARTITION_CREATED_PREFIX).as_bytes()); write_u64(slot as u64); write_str(b":\r\n");
                     EXIT_OK
                 }
                 Err(e) => map_err(e),
@@ -668,9 +575,9 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
             }
             let Some(part) = part else { return EXIT_USAGE; };
             match syscall::storage_delete_partition(disk, part, force, dry) {
-                Ok(()) => { write_str(b"Deleted.\r\n"); EXIT_OK }
+                Ok(()) => { write_str(tr_id!(IDS_STATUS_DELETED).as_bytes()); write_str(b"\r\n"); EXIT_OK }
                 Err(e) if e == syscall::EBUSY && !force => {
-                    write_str(b"neodisk: system partition; add /FORCE\r\n");
+                    write_str(tr_id!(IDS_ERR_SYSTEM_PARTITION_FORCE).as_bytes()); write_str(b"\r\n");
                     EXIT_DESTRUCTIVE
                 }
                 Err(e) => map_err(e),
@@ -700,10 +607,10 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
             }
             let label = core::str::from_utf8(&label[..label_len]).unwrap_or("");
             match syscall::storage_format(disk, part, fs, label, force, dry) {
-                Ok(()) => { write_str(b"Formatted.\r\n"); EXIT_OK }
+                Ok(()) => { write_str(tr_id!(IDS_STATUS_FORMATTED).as_bytes()); write_str(b"\r\n"); EXIT_OK }
                 Err(e) => {
                     if e == syscall::ENOSYS {
-                        write_str(b"neodisk: FAT32 runtime format is not supported\r\n");
+                        write_str(tr_id!(IDS_ERR_FAT32_UNSUPPORTED).as_bytes()); write_str(b"\r\n");
                     }
                     map_fs_err(e)
                 }
@@ -712,7 +619,7 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
         "unmount" | "remove" => {
             let Some(letter) = toks.next().and_then(parse_letter) else { return EXIT_USAGE; };
             match syscall::storage_unmount(letter) {
-                Ok(()) => { write_str(b"Unmounted.\r\n"); EXIT_OK }
+                Ok(()) => { write_str(tr_id!(IDS_STATUS_UNMOUNTED).as_bytes()); write_str(b"\r\n"); EXIT_OK }
                 Err(e) => map_err(e),
             }
         }
@@ -720,7 +627,7 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
             let Some(from) = toks.next().and_then(parse_letter) else { return EXIT_USAGE; };
             let Some(to) = toks.next().and_then(parse_letter) else { return EXIT_USAGE; };
             match syscall::storage_assign(from, to) {
-                Ok(()) => { write_str(b"Assigned.\r\n"); EXIT_OK }
+                Ok(()) => { write_str(tr_id!(IDS_STATUS_ASSIGNED).as_bytes()); write_str(b"\r\n"); EXIT_OK }
                 Err(e) => map_err(e),
             }
         }
@@ -732,6 +639,9 @@ fn dispatch(args: &str, json: bool, selected_disk: &mut Option<u32>) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    i18n::i18n_init();
+    libneodos::embed_catalogs!("neodisk");
+    let _ = i18n::i18n_load("neodisk");
     let raw = libneodos::args::read_args();
     let text = core::str::from_utf8(libneodos::args::trim_ascii(&raw)).unwrap_or("");
     let lowered_has = |needle: &str| text.split_whitespace().any(|t| t.eq_ignore_ascii_case(needle));
@@ -771,7 +681,9 @@ pub extern "C" fn _start() -> ! {
 
     if command.is_empty() {
         // Minimal interactive session.
-        write_str(b"\r\nNEODISK (read-only storage CLI)\r\n");
+        write_str(b"\r\n");
+        write_str(tr_id!(IDS_SESSION_BANNER).as_bytes());
+        write_str(b"\r\n");
         let mut selected: Option<u32> = None;
         let mut line = [0u8; 128];
         loop {
@@ -786,7 +698,7 @@ pub extern "C" fn _start() -> ! {
                 syscall::sys_exit(EXIT_OK);
             }
             if destructive_gate(cmd).is_some() {
-                write_str(b"Type YES to confirm: ");
+                write_str(tr_id!(IDS_CONFIRM_PROMPT).as_bytes());
                 let mut answer_buf = [0u8; 16];
                 let m = match syscall::sys_read(0, &mut answer_buf) {
                     Ok(m) => m,
@@ -794,7 +706,9 @@ pub extern "C" fn _start() -> ! {
                 };
                 let answer = core::str::from_utf8(&answer_buf[..m]).unwrap_or("").trim();
                 if answer != "YES" {
-                    write_str(b"\r\nRejected (confirmation must be exactly YES).\r\n");
+                    write_str(b"\r\n");
+                    write_str(tr_id!(IDS_CONFIRM_REJECTED).as_bytes());
+                    write_str(b"\r\n");
                     continue;
                 }
             }
@@ -808,7 +722,8 @@ pub extern "C" fn _start() -> ! {
         syscall::sys_exit(EXIT_OK);
     }
     if let Some(code) = destructive_gate(command) {
-        write_str(b"neodisk: destructive operation requires /YES (or /DRYRUN)\r\n");
+        write_str(tr_id!(IDS_ERR_DESTRUCTIVE_REQUIRES_YES).as_bytes());
+        write_str(b"\r\n");
         syscall::sys_exit(code);
     }
     syscall::sys_exit(dispatch(command, json, &mut None))

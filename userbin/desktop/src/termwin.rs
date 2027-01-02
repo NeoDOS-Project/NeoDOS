@@ -1,7 +1,9 @@
 //! Desktop terminal window running `neoshell.nxe` over pipes.
 
 use libneodos::syscall::{self, ObSetInfoClass};
+use libneodos::tr_id;
 use crate::gfx::Canvas;
+use crate::i18n_ids::*;
 use crate::taskbar;
 use crate::term::Terminal;
 use crate::window::{self, CaptionAction, WindowState};
@@ -9,7 +11,6 @@ use crate::ui::DesktopWindow;
 
 const NEOSHELL_OB_PATH: &str =
     "\\Global\\FileSystem\\C:\\NeoDOS\\System\\neoshell.nxe";
-pub const NEOSHELL_TITLE: &[u8] = b"NeoShell";
 pub const TERM_W: i32 = crate::term::CLIENT_W + 8;
 pub const TERM_H: i32 = crate::term::CLIENT_H + 32;
 
@@ -264,7 +265,7 @@ pub fn draw_frame(
         win.y,
         win.w,
         win.h,
-        NEOSHELL_TITLE,
+        tr_id!(IDS_APP_NEOSHELL).as_bytes(),
         2,
         icon_pixels,
         win.maximized,

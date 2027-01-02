@@ -37,7 +37,7 @@ pub fn hit_task(c: &Canvas, tasks: &[Task<'_>], px: i32, py: i32) -> Option<usiz
     None
 }
 
-pub fn draw(c: &mut Canvas, tasks: &[Task<'_>]) {
+pub fn draw(c: &mut Canvas, tasks: &[Task<'_>], start_label: &[u8]) {
     let w = c.w;
     let h = c.h;
     let ty = h - TASKBAR_H;
@@ -47,7 +47,7 @@ pub fn draw(c: &mut Canvas, tasks: &[Task<'_>]) {
 
     // Start button (plain text, no trademarked logo).
     bevel_raised(c, 2, ty + 3, 74, 23);
-    c.draw_text(17, ty + 6, b"Start", 0x000000, 1, false);
+    c.draw_text(17, ty + 6, start_label, 0x000000, 1, false);
 
     c.vline(80, ty + 4, 20, 0x808080);
     c.vline(81, ty + 4, 20, 0xFFFFFF);
