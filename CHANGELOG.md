@@ -11,9 +11,13 @@
   `certctl` and `neocurl`. Each gains `userbin/<app>/locale/{en-US,es-ES,ca-ES}.toml`,
   `embed_catalogs!`, `tr_id!` resolution and a PATCH version bump; the shared
   keymap is regenerated (1002 keys). `certctl` moves its previous Spanish
-  literals to `es-ES` and gains an English `en-US` base. Remaining apps
-  (`neoupdate`, `neodisk`, `httptest`, `nxptest`, `desktop`) follow in later
-  batches; `doomrs` is intentionally excluded.
+  literals to `es-ES` and gains an English `en-US` base.
+- Second batch: the `httptest` and `nxptest` guest E2E probes embed catalogs
+  whose serial protocol markers (`HTTP-E2E`, `PASS/FAIL`, `CLOCK/RNG`,
+  `NXPTEST_PASSED/COMPLETE`, ...) stay byte-identical across the three locales
+  so host parsers are unaffected; test case names remain stable literals.
+  Shared keymap regenerated (1014 keys). The remaining apps (`neoupdate`,
+  `neodisk`, `desktop`) follow in the third batch; `doomrs` is excluded.
 
 ### i18n catalog layout (#1172)
 

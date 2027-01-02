@@ -24,7 +24,7 @@ extern crate alloc;
 use core::alloc::{GlobalAlloc, Layout};
 
 use libhttp::{execute, BodySink, Deadline, HttpError, Limits, Request, ResponseHead, Scheme, Url};
-use libneodos::{args, mem, syscall};
+use libneodos::{args, i18n, mem, syscall, tr_id};
 use libnet::http_transport::TcpTransport;
 
 struct SbrkAlloc;
@@ -45,7 +45,11 @@ unsafe impl GlobalAlloc for SbrkAlloc {
 #[global_allocator]
 static ALLOC: SbrkAlloc = SbrkAlloc;
 
-const USAGE: &[u8] = b"usage: httptest BASE_URL   (e.g. httptest http://10.0.2.2:18080)\r\n";
+// NLT string IDs (must match locale/<lang>.toml).
+const IDS_USAGE: u32 = i18n::key_id("httptest.usage");
+const IDS_INVALID_BASE: u32 = i18n::key_id("httptest.invalid_base");
+const IDS_HTTPS_UNSUPPORTED: u32 = i18n::key_id("httptest.https_unsupported");
+const IDS_INVALID_URL: u32 = i18n::key_id("httptest.invalid_url");
 
 const HELLO_BODY: &[u8] = b"hello-from-host\n";
 const CHUNKED_BODY: &[u8] = b"chunk-one-chunk-two-chunk-three\n";
@@ -57,10 +61,14 @@ const HUGE_BYTES: u64 = 1048576;
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    i18n::i18n_init();
+    libneodos::embed_catalogs!("httptest");
+    let _ = i18n::i18n_load("httptest");
     let raw = args::read_args();
     let trimmed = args::trim_ascii(&raw);
     if trimmed.split(|&b| b == b' ' || b == b'\t' || b == 0).any(|t| t == b"/?") {
-        let _ = syscall::sys_write(1, USAGE);
+        out_str(1, tr_id!(IDS_USAGE).as_bytes());
+        out_str(1, b"\r\n");
         syscall::sys_exit(0);
     }
     let code = run(trimmed);
@@ -69,11 +77,12 @@ pub extern "C" fn _start() -> ! {
 
 fn run(raw: &[u8]) -> u32 {
     let Some(base_bytes) = first_arg(raw) else {
-        let _ = syscall::sys_write(2, USAGE);
+        out_str(2, tr_id!(IDS_USAGE).as_bytes());
+        out_str(2, b"\r\n");
         return 2;
     };
     let Ok(base) = core::str::from_utf8(base_bytes) else {
-        fail("invalid base URL");
+        fail(tr_id!(IDS_INVALID_BASE));
         return 2;
     };
     let base = base.trim_end_matches('/');
@@ -85,7 +94,7 @@ fn run(raw: &[u8]) -> u32 {
         }
     };
     if parsed.scheme != Scheme::Http {
-        fail("HTTPS is not supported yet (libtls pending)");
+        fail(tr_id!(IDS_HTTPS_UNSUPPORTED));
         return 2;
     }
 
@@ -257,7 +266,7 @@ impl Tests {
         expect_len: Option<u64>,
     ) {
         let Some(url) = self.url(path) else {
-            self.report(name, false, b"invalid URL");
+            self.report(name, false, tr_id!(IDS_INVALID_URL).as_bytes());
             return;
         };
         let limits = Limits::default();
@@ -277,7 +286,7 @@ impl Tests {
 
     fn head(&mut self, name: &'static str, path: &str, expect_status: u16) {
         let Some(url) = self.url(path) else {
-            self.report(name, false, b"invalid URL");
+            self.report(name, false, tr_id!(IDS_INVALID_URL).as_bytes());
             return;
         };
         let limits = Limits::default();
@@ -299,7 +308,7 @@ impl Tests {
         expect_body: &'static [u8],
     ) {
         let Some(url) = self.url(path) else {
-            self.report(name, false, b"invalid URL");
+            self.report(name, false, tr_id!(IDS_INVALID_URL).as_bytes());
             return;
         };
         let limits = Limits::default();
@@ -318,7 +327,7 @@ impl Tests {
         limits.total_timeout_ms = 500;
         limits.read_timeout_ms = 500;
         let Some(url) = self.url(path) else {
-            self.report(name, false, b"invalid URL");
+            self.report(name, false, tr_id!(IDS_INVALID_URL).as_bytes());
             return;
         };
         self.expect_error(name, url, &limits, WantErr::Timeout);
@@ -340,7 +349,7 @@ impl Tests {
 
     fn expect_error_raw(&mut self, name: &'static str, raw: &str, limits: &Limits, want: WantErr) {
         let Ok(url) = Url::parse(raw) else {
-            self.report(name, false, b"invalid URL");
+            self.report(name, false, tr_id!(IDS_INVALID_URL).as_bytes());
             return;
         };
         self.expect_error(name, url, limits, want);
