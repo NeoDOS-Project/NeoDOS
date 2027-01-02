@@ -1,0 +1,15 @@
+[meta]
+app = "httptest"
+language = "es-ES"
+
+[ids]
+"usage" = 1001
+"invalid_base" = 1002
+"https_unsupported" = 1003
+"invalid_url" = 1004
+
+[strings]
+"usage" = "uso: httptest URL_BASE   (p. ej. httptest http://10.0.2.2:18080)"
+"invalid_base" = "URL base invalida"
+"https_unsupported" = "HTTPS aun no esta soportado (libtls pendiente)"
+"invalid_url" = "URL invalida"
