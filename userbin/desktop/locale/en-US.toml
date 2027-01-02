@@ -1,0 +1,23 @@
+[meta]
+app = "desktop"
+language = "en-US"
+
+[ids]
+"icon.my_documents" = 1001
+"icon.studio" = 1002
+"icon.recycle_bin" = 1003
+"app.neoshell" = 1004
+"app.neotop" = 1005
+"app.doomrs" = 1006
+"window.neotop_title" = 1007
+"taskbar.start" = 1008
+
+[strings]
+"icon.my_documents" = "My Documents"
+"icon.studio" = "Studio"
+"icon.recycle_bin" = "Recycle Bin"
+"app.neoshell" = "NeoShell"
+"app.neotop" = "NeoTop"
+"app.doomrs" = "DoomRS"
+"window.neotop_title" = "NeoTop - System Monitor"
+"taskbar.start" = "Start"

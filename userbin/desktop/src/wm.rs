@@ -14,7 +14,6 @@ use crate::window_proto::{
 };
 
 const NEOTOP_OB_PATH: &str = "\\Global\\FileSystem\\C:\\NeoDOS\\System\\Tools\\neotop.nxe";
-const NEOTOP_TITLE: &[u8] = b"NeoTop - System Monitor";
 
 struct ClientBuf(UnsafeCell<[u32; CLIENT_PIXELS]>);
 // SAFETY: desktop is single-threaded; window frames are parsed and drawn on
@@ -367,8 +366,6 @@ impl WindowManager {
         PipeEvent::None
     }
 }
-
-pub const NEOTOP_WINDOW_TITLE: &[u8] = NEOTOP_TITLE;
 
 /// Blit the current client framebuffer into a destination rectangle, using
 /// nearest-neighbour scaling when the window is maximized.

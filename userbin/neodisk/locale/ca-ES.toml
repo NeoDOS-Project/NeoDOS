@@ -1,0 +1,77 @@
+[meta]
+app = "neodisk"
+language = "ca-ES"
+
+[ids]
+"help.usage" = 1001
+"help.interactive" = 1002
+"help.list_partition" = 1003
+"help.json_volume" = 1004
+"help.mount_volume" = 1005
+"help.unmount_assign_remove" = 1006
+"help.format_volume" = 1007
+"help.create_partition" = 1008
+"help.delete_partition" = 1009
+"header.disks" = 1010
+"header.partitions" = 1011
+"header.volumes" = 1012
+"header.mounts" = 1013
+"row.disk_prefix" = 1014
+"row.partition_prefix" = 1015
+"row.sectors" = 1016
+"partition.none" = 1017
+"disk.size_mb" = 1018
+"partition.disk" = 1019
+"partition.start" = 1020
+"partition.name" = 1021
+"err.select_disk_first" = 1022
+"status.disk_selected" = 1023
+"mount.as_prefix" = 1024
+"partition.created_prefix" = 1025
+"status.deleted" = 1026
+"err.system_partition_force" = 1027
+"status.formatted" = 1028
+"err.fat32_unsupported" = 1029
+"status.unmounted" = 1030
+"status.assigned" = 1031
+"session.banner" = 1032
+"confirm.prompt" = 1033
+"confirm.rejected" = 1034
+"err.destructive_requires_yes" = 1035
+
+[strings]
+"help.usage" = "neodisk [list disk|partition|volume|mount] [/DISK:n] [/JSON]"
+"help.interactive" = "  neodisk                       sessió interactiva"
+"help.list_partition" = "  neodisk list partition /DISK:0"
+"help.json_volume" = "  neodisk /JSON list volume"
+"help.mount_volume" = "  neodisk mount volume 0 1 [/LETTER:D]"
+"help.unmount_assign_remove" = "  neodisk unmount D: | assign D: E: | remove E:"
+"help.format_volume" = "  neodisk format volume 0 1 /FS:ne2 /LABEL:DATA /YES"
+"help.create_partition" = "  neodisk create partition /DISK:0 /TYPE:neofs /SIZE:64"
+"help.delete_partition" = "  neodisk delete partition /DISK:0 1 [/FORCE]"
+"header.disks" = "Discs:"
+"header.partitions" = "Particions:"
+"header.volumes" = "Volums:"
+"header.mounts" = "Muntatges:"
+"row.disk_prefix" = "  Disc "
+"row.partition_prefix" = "  Partició "
+"row.sectors" = "  sectors="
+"partition.none" = "  (cap)"
+"disk.size_mb" = "  mida_mb="
+"partition.disk" = "  disc="
+"partition.start" = "  inici="
+"partition.name" = "  nom="
+"err.select_disk_first" = "neodisk: selecciona primer un disc (select disk N)"
+"status.disk_selected" = "Disc seleccionat."
+"mount.as_prefix" = "Muntat com "
+"partition.created_prefix" = "Partició creada "
+"status.deleted" = "Eliminada."
+"err.system_partition_force" = "neodisk: partició del sistema; afegeix /FORCE"
+"status.formatted" = "Formatat."
+"err.fat32_unsupported" = "neodisk: el format FAT32 en temps d'execució no és compatible"
+"status.unmounted" = "Desmuntat."
+"status.assigned" = "Assignat."
+"session.banner" = "NEODISK (CLI d'emmagatzematge de només lectura)"
+"confirm.prompt" = "Escriu YES per confirmar: "
+"confirm.rejected" = "Rebutjat (la confirmació ha de ser exactament YES)."
+"err.destructive_requires_yes" = "neodisk: l'operació destructiva requereix /YES (o /DRYRUN)"

@@ -438,6 +438,9 @@ live in the NLT system and be translated to:
 
 Apps without a `locale/` directory (standalone probes or games such as
 `doomrs`) simply do not ship an NLT catalog and are absent from the keymap.
+`desktop`, `neodisk` and `neoupdate` embed English, Spanish and Catalan
+catalogs; NeoDisk's JSON and test markers and NeoUpdate's stored history
+remain stable across languages.
 
 ## 13. Adding a Key
 

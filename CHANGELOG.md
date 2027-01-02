@@ -18,6 +18,10 @@
   so host parsers are unaffected; test case names remain stable literals.
   Shared keymap regenerated (1014 keys). The remaining apps (`neoupdate`,
   `neodisk`, `desktop`) follow in the third batch; `doomrs` is excluded.
+- Third batch: `neoupdate`, `neodisk` and `desktop` embed English, Spanish
+  and Catalan catalogs. NeoDisk retains its JSON and test protocol markers;
+  NeoUpdate retains stored history in its original format. Each app receives a
+  PATCH version bump, and the shared keymap is regenerated.
 
 ### i18n catalog layout (#1172)
 

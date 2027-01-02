@@ -1,0 +1,68 @@
+use libneopkg::{Error, UpdateResult};
+use libneodos::tr_id;
+
+pub fn error_text(error: &Error) -> &'static str {
+    match error {
+        Error::TooSmall => tr_id!(1077),
+        Error::BadMagic => tr_id!(1078),
+        Error::BadHeaderCrc => tr_id!(1079),
+        Error::BadBounds => tr_id!(1080),
+        Error::BadEntryTable => tr_id!(1081),
+        Error::BadStringPool => tr_id!(1082),
+        Error::BadPath => tr_id!(1083),
+        Error::DuplicatePath => tr_id!(1084),
+        Error::CaseCollision => tr_id!(1085),
+        Error::TooManyEntries => tr_id!(1086),
+        Error::BadManifest => tr_id!(1087),
+        Error::BadFormat => tr_id!(1088),
+        Error::DuplicateTag => tr_id!(1089),
+        Error::BadKind => tr_id!(1090),
+        Error::BadVersion => tr_id!(1091),
+        Error::BadCrc => tr_id!(1092),
+        Error::BufferTooSmall => tr_id!(1093),
+        Error::UnsupportedVersion => tr_id!(1094),
+        Error::UnsupportedCompression => tr_id!(1095),
+        Error::BadFooter => tr_id!(1096),
+        Error::BadSignatureBlock => tr_id!(1097),
+        Error::MissingHash => tr_id!(1098),
+        Error::BadHash => tr_id!(1099),
+        Error::PayloadHashMismatch => tr_id!(1100),
+        Error::MissingField => tr_id!(1101),
+        Error::TooLarge => tr_id!(1102),
+        Error::UnsignedPackage => tr_id!(1103),
+        Error::UntrustedKey => tr_id!(1104),
+        Error::RevokedKey => tr_id!(1105),
+        Error::BadSignature => tr_id!(1106),
+        Error::BadReleaseCounter => tr_id!(1107),
+        Error::RollbackRejected => tr_id!(1108),
+        Error::PackageNotFound => tr_id!(1109),
+        Error::VersionNotFound => tr_id!(1110),
+        Error::DependencyFailed => tr_id!(1111),
+        Error::Conflict => tr_id!(1112),
+        Error::SameNameConflict => tr_id!(1113),
+        Error::RepoNotFound => tr_id!(1114),
+        Error::RepoIndexInvalid => tr_id!(1115),
+        Error::IndexEntryNotFound => tr_id!(1116),
+        Error::AlreadyInstalled => tr_id!(1117),
+        Error::NotInstalled => tr_id!(1118),
+        Error::NotAdmin => tr_id!(1119),
+        Error::Io => tr_id!(1120),
+        Error::ReadOnly => tr_id!(1121),
+        Error::TransactionFailed => tr_id!(1122),
+        Error::RecoveryNeeded => tr_id!(1123),
+        Error::InvalidState => tr_id!(1124),
+        Error::Incompatible => tr_id!(1125),
+        Error::Unsupported => tr_id!(1126),
+    }
+}
+
+pub fn result_text(result: Option<UpdateResult>) -> &'static str {
+    match result {
+        Some(UpdateResult::UpToDate) => tr_id!(1127),
+        Some(UpdateResult::UpdatesAvailable) => tr_id!(1128),
+        Some(UpdateResult::Updated) => tr_id!(1129),
+        Some(UpdateResult::RolledBack) => tr_id!(1130),
+        Some(UpdateResult::Failed) => tr_id!(1131),
+        None => tr_id!(1132),
+    }
+}

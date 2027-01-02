@@ -17,10 +17,17 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use libneodos::syscall;
+use libneodos::tr_id;
 use libneopkg::guest::{os_version, GuestDownloader, GuestFs, RegistryStore};
 use libneopkg::{
     nxp, Engine, Error, InstallOptions, PackageKind, PendingUpgrade, UpdateResult, UpdateStatus,
 };
+
+mod text_ids;
+mod messages;
+mod persisted_errors;
+use messages::result_text;
+use text_ids::*;
 
 /// Recycling sbrk allocator (mirrors `neoget`; large package buffers are
 /// recycled so downloads and verification do not grow the heap permanently).
@@ -137,38 +144,37 @@ fn err_line(s: &str) {
     err(b"\r\n");
 }
 fn fail(msg: &str) -> ! {
-    err(b"neoupdate: ");
+    err(tr_id!(IDS_ERROR_PREFIX).as_bytes());
     err_line(msg);
     syscall::sys_exit(1)
 }
 fn fail_err(e: Error) -> ! {
-    err(b"neoupdate: ERROR: ");
-    err_line(e.as_str());
+    err(tr_id!(IDS_ERROR_TAG).as_bytes());
+    err_line(messages::error_text(&e));
     syscall::sys_exit(1)
 }
 
 fn usage() {
-    out_line("NeoDOS Update - system and package updater");
-    out_line("Usage: neoupdate /COMMAND [options]");
+    out_line(tr_id!(IDS_USAGE_TITLE));
+    out_line(tr_id!(IDS_USAGE_USAGE));
     out_line("");
-    out_line("Commands:");
-    out_line("  /CHECK            Sync repositories and list available updates");
-    out_line("  /INSTALL          Sync repositories and install all package updates");
-    out_line("  /BASE             Stage the signed kernel base into the inactive A/B slot");
-    out_line("  /BASE /ROLLBACK   Switch back to the other A/B kernel slot");
-    out_line("  /ROLLBACK         Restore the previous upgrade transaction");
-    out_line("  /STATUS           Show the last update status (no network)");
-    out_line("  /RECOVER          Roll back interrupted transactions");
-    out_line("  /HISTORY          Show transaction history");
-    out_line("  /VERSION          Show neoupdate and NeoDOS versions");
-    out_line("  /?                Show this help");
+    out_line(tr_id!(IDS_USAGE_COMMANDS));
+    out_line(tr_id!(IDS_USAGE_CMD_CHECK));
+    out_line(tr_id!(IDS_USAGE_CMD_INSTALL));
+    out_line(tr_id!(IDS_USAGE_CMD_BASE));
+    out_line(tr_id!(IDS_USAGE_CMD_BASE_ROLLBACK));
+    out_line(tr_id!(IDS_USAGE_CMD_ROLLBACK));
+    out_line(tr_id!(IDS_USAGE_CMD_STATUS));
+    out_line(tr_id!(IDS_USAGE_CMD_RECOVER));
+    out_line(tr_id!(IDS_USAGE_CMD_HISTORY));
+    out_line(tr_id!(IDS_USAGE_CMD_VERSION));
+    out_line(tr_id!(IDS_USAGE_CMD_HELP));
     out_line("");
-    out_line("Options: /LIMIT:<n>");
-    out_line("Run as Administrator. /BASE updates the kernel with A/B recovery; the");
-    out_line("bootloader falls back automatically if the new slot fails validation.");
-    out_line("Bootloader self-update stays with the image. Restart after NXL/base updates.");
+    out_line(tr_id!(IDS_USAGE_OPTIONS));
+    out_line(tr_id!(IDS_USAGE_ADMIN));
+    out_line(tr_id!(IDS_USAGE_FALLBACK));
+    out_line(tr_id!(IDS_USAGE_RESTART_NOTE));
 }
-
 fn switch_name(tok: &[u8]) -> &[u8] {
     let end = tok.iter().position(|&b| b == b':').unwrap_or(tok.len());
     &tok[..end]
@@ -187,7 +193,7 @@ fn sw_val<'a>(tokens: &[&'a [u8]], name: &[u8]) -> Option<&'a str> {
 
 fn format_utc(secs: u64) -> String {
     if secs == 0 {
-        return String::from("never");
+        return String::from(tr_id!(IDS_TIME_NEVER));
     }
     match libntp::unix_secs_to_utc(secs as i64) {
         Some(dt) => format!(
@@ -200,17 +206,6 @@ fn format_utc(secs: u64) -> String {
             dt.second
         ),
         None => format!("{}", secs),
-    }
-}
-
-fn result_text(result: Option<UpdateResult>) -> &'static str {
-    match result {
-        Some(UpdateResult::UpToDate) => "UpToDate",
-        Some(UpdateResult::UpdatesAvailable) => "UpdatesAvailable",
-        Some(UpdateResult::Updated) => "Updated",
-        Some(UpdateResult::RolledBack) => "RolledBack",
-        Some(UpdateResult::Failed) => "Failed",
-        None => "Never",
     }
 }
 
@@ -259,7 +254,13 @@ fn cmd_check(eng: &mut Engine<'_>) -> ! {
     let sync = match eng.update_all() {
         Ok(list) => {
             for (name, count) in list {
-                out_line(&format!("Synced {} ({} package(s))", name, count));
+                out_line(&format!(
+                    "{} {} ({} {})",
+                    tr_id!(IDS_CHECK_SYNCED),
+                    name,
+                    count,
+                    tr_id!(IDS_COMMON_PACKAGES)
+                ));
             }
             Ok(())
         }
@@ -273,12 +274,17 @@ fn cmd_check(eng: &mut Engine<'_>) -> ! {
         Err(e) => record_failure(eng, &mut status, e),
     };
     if pending.is_empty() {
-        out_line("Everything is up to date.");
+        out_line(tr_id!(IDS_CHECK_UP_TO_DATE));
         status.result = Some(UpdateResult::UpToDate);
         status.available = 0;
         status.details = String::new();
     } else {
-        out_line(&format!("Updates available ({} package(s)):", pending.len()));
+        out_line(&format!(
+            "{} ({} {}):",
+            tr_id!(IDS_CHECK_UPDATES_AVAILABLE),
+            pending.len(),
+            tr_id!(IDS_COMMON_PACKAGES)
+        ));
         for p in &pending {
             out_line(&format!("  {} {} -> {}", p.name, p.installed, p.available));
         }
@@ -297,7 +303,13 @@ fn cmd_install(eng: &mut Engine<'_>) -> ! {
         .update_all()
         .map(|list| {
             for (name, count) in list {
-                out_line(&format!("Synced {} ({} package(s))", name, count));
+                out_line(&format!(
+                    "{} {} ({} {})",
+                    tr_id!(IDS_CHECK_SYNCED),
+                    name,
+                    count,
+                    tr_id!(IDS_COMMON_PACKAGES)
+                ));
             }
         })
         .and_then(|_| eng.upgrade_all(InstallOptions::default()));
@@ -306,7 +318,7 @@ fn cmd_install(eng: &mut Engine<'_>) -> ! {
         Err(e) => record_failure(eng, &mut status, e),
     };
     if report.upgraded.is_empty() {
-        out_line("Everything is up to date.");
+        out_line(tr_id!(IDS_CHECK_UP_TO_DATE));
         status.result = Some(UpdateResult::UpToDate);
         status.available = 0;
         status.details = String::new();
@@ -318,15 +330,18 @@ fn cmd_install(eng: &mut Engine<'_>) -> ! {
         .iter()
         .any(|(name, _, _)| name.contains("/nxl-"));
     out_line(&format!(
-        "Upgraded {} package(s) (transaction {})",
+        "{} {} {} ({} {})",
+        tr_id!(IDS_INSTALL_UPGRADED),
         report.upgraded.len(),
+        tr_id!(IDS_COMMON_PACKAGES),
+        tr_id!(IDS_COMMON_TRANSACTION),
         report.transaction
     ));
     for (name, old, new) in &report.upgraded {
         out_line(&format!("  {} {} -> {}", name, old, new));
     }
     if reboot_needed {
-        out_line("Restart NeoDOS to load the updated NXL libraries.");
+        out_line(tr_id!(IDS_INSTALL_RESTART_NXL));
     }
     status.result = Some(UpdateResult::Updated);
     status.available = 0;
@@ -350,13 +365,18 @@ fn cmd_rollback(eng: &mut Engine<'_>) -> ! {
             status.details = format!("Rolled back transaction {}", rb.transaction);
             persist(eng, &mut status);
             out_line(&format!(
-                "Rolled back transaction {} ({} file(s), {} package(s)).",
-                rb.transaction, rb.files_restored, rb.packages_restored
+                "{} {} ({} {}, {} {}).",
+                tr_id!(IDS_ROLLBACK_ROLLED_BACK_TX),
+                rb.transaction,
+                rb.files_restored,
+                tr_id!(IDS_COMMON_FILES),
+                rb.packages_restored,
+                tr_id!(IDS_COMMON_PACKAGES)
             ));
-            out_line("Restart NeoDOS to use the previous versions.");
+            out_line(tr_id!(IDS_ROLLBACK_RESTART_PREVIOUS));
             syscall::sys_exit(0);
         }
-        Err(Error::InvalidState) => fail("no rollback snapshot available"),
+        Err(Error::InvalidState) => fail(tr_id!(IDS_ROLLBACK_NO_SNAPSHOT)),
         Err(e) => fail_err(e),
     }
 }
@@ -407,7 +427,13 @@ fn fs_write_existing(path: &str, data: &[u8]) -> Result<(), Error> {
         }
         off = end;
         if data.len() > 1024 * 1024 && off >= next_report {
-            out_line(&format!("  written {} / {} bytes", off, data.len()));
+            out_line(&format!(
+                "  {} {} / {} {}",
+                tr_id!(IDS_PROGRESS_WRITTEN),
+                off,
+                data.len(),
+                tr_id!(IDS_COMMON_BYTES)
+            ));
             next_report += 1024 * 1024;
         }
     }
@@ -501,15 +527,20 @@ fn stage_base_package(eng: &mut Engine<'_>) -> Result<(String, u8), Error> {
                 .then(a.release_counter.cmp(&b.release_counter))
         })
         .ok_or(Error::PackageNotFound)?;
-    out_line("Fetching base package...");
+    out_line(tr_id!(IDS_BASE_FETCHING));
     let data = eng.fetch_verified_entry(&entry)?;
-    out_line(&format!("Fetched base package ({} bytes).", data.len()));
+    out_line(&format!(
+        "{} ({} {}).",
+        tr_id!(IDS_BASE_FETCHED),
+        data.len(),
+        tr_id!(IDS_COMMON_BYTES)
+    ));
     let parsed = nxp::parse(&data)?;
     let file = parsed
         .files()
         .find(|f| f.path == "kernel.elf")
         .ok_or(Error::MissingField)?;
-    out_line("Checking kernel boot ABI...");
+    out_line(tr_id!(IDS_BASE_CHECKING_ABI));
     let marker = libboot_abi::read_kernel_elf_marker(file.data)
         .map_err(|_| Error::Incompatible)?;
     if marker.magic != libboot_abi::KERNEL_BOOT_MARKER_MAGIC
@@ -528,13 +559,23 @@ fn stage_base_package(eng: &mut Engine<'_>) -> Result<(String, u8), Error> {
         return Err(Error::Incompatible);
     }
     out_line(&format!(
-        "Boot ABI v{} (struct {} bytes) compatible.",
-        marker.abi_version, marker.struct_size
+        "{} v{} ({} {} {}) {}.",
+        tr_id!(IDS_BOOT_ABI),
+        marker.abi_version,
+        tr_id!(IDS_BOOT_STRUCT),
+        marker.struct_size,
+        tr_id!(IDS_COMMON_BYTES),
+        tr_id!(IDS_BOOT_COMPATIBLE)
     ));
     if let Some(version) = runtime_boot.version.as_deref() {
         out_line(&format!(
-            "Running bootloader {} (boot ABI v{}) verified.",
-            version, expected_abi
+            "{} {} {} ({} v{}) {}.",
+            tr_id!(IDS_BOOT_RUNNING),
+            tr_id!(IDS_COMMON_BOOTLOADER),
+            version,
+            tr_id!(IDS_BOOT_ABI_LOWER),
+            expected_abi,
+            tr_id!(IDS_BOOT_VERIFIED)
         ));
     }
     let state = read_slot_state();
@@ -543,13 +584,17 @@ fn stage_base_package(eng: &mut Engine<'_>) -> Result<(String, u8), Error> {
     let mut path = String::from("A:\\");
     path.push_str(rel);
     out_line(&format!(
-        "Writing kernel payload ({} bytes) to A:{} ...",
-        file.data.len(), rel
+        "{} ({} {}) {} A:{} ...",
+        tr_id!(IDS_BASE_WRITING_PAYLOAD),
+        file.data.len(),
+        tr_id!(IDS_COMMON_BYTES),
+        tr_id!(IDS_COMMON_TO),
+        rel
     ));
     fs_write_existing(&path, file.data)?;
-    out_line("Verifying kernel slot...");
+    out_line(tr_id!(IDS_BASE_VERIFYING_SLOT));
     fs_verify_exact(&path, file.data)?;
-    out_line("Updating boot slot state...");
+    out_line(tr_id!(IDS_BASE_UPDATING_SLOT));
     let next = libboot_abi::slot::SlotState {
         active: target_slot,
         tries: libboot_abi::slot::SLOT_TRIES_MAX,
@@ -574,14 +619,15 @@ fn cmd_base(eng: &mut Engine<'_>, tokens: &[&[u8]]) -> ! {
         status.result = Some(UpdateResult::RolledBack);
         status.available = 0;
         status.reboot_required = true;
-        status.details = format!(
-            "base boot slot {} selected",
-            if target == libboot_abi::slot::SLOT_A { "A" } else { "B" }
-        );
+        let label = if target == libboot_abi::slot::SLOT_A { "A" } else { "B" };
+        status.details = format!("base boot slot {} selected", label);
         persist(eng, &mut status);
         out_line(&format!(
-            "Base rollback scheduled: slot {} (restart required).",
-            if target == libboot_abi::slot::SLOT_A { "A" } else { "B" }
+            "{} {} {} ({}).",
+            tr_id!(IDS_BASE_ROLLBACK_SCHEDULED),
+            tr_id!(IDS_COMMON_SLOT),
+            label,
+            tr_id!(IDS_COMMON_RESTART_REQUIRED)
         ));
         syscall::sys_exit(0);
     }
@@ -589,7 +635,7 @@ fn cmd_base(eng: &mut Engine<'_>, tokens: &[&[u8]]) -> ! {
     status.last_check = eng.fs.now_unix();
     let result = eng.update_all().and_then(|list| {
         for (name, count) in list {
-            out_line(&format!("Synced {} ({} package(s))", name, count));
+            out_line(&format!("{} {} ({} {})", tr_id!(IDS_CHECK_SYNCED), name, count, tr_id!(IDS_COMMON_PACKAGES)));
         }
         stage_base_package(eng)
     });
@@ -602,8 +648,8 @@ fn cmd_base(eng: &mut Engine<'_>, tokens: &[&[u8]]) -> ! {
             status.details = format!("base org.neodos/base {} -> slot {}", version, label);
             persist(eng, &mut status);
             out_line(&format!(
-                "Base update staged: org.neodos/base {} -> slot {} (restart required).",
-                version, label
+                "{} org.neodos/base {} -> {} {} ({}).",
+                tr_id!(IDS_BASE_STAGED), version, tr_id!(IDS_COMMON_SLOT), label, tr_id!(IDS_COMMON_RESTART_REQUIRED)
             ));
             syscall::sys_exit(0);
         }
@@ -613,38 +659,45 @@ fn cmd_base(eng: &mut Engine<'_>, tokens: &[&[u8]]) -> ! {
 
 fn cmd_status(eng: &mut Engine<'_>) -> ! {
     let status = UpdateStatus::load(&*eng.store).unwrap_or_default();
-    out_line("NeoDOS Update status");
-    out_line(&format!("  OS version:        {}", os_version()));
+    out_line(tr_id!(IDS_STATUS_TITLE));
+    out_line(&format!("  {:<18} {}", tr_id!(IDS_STATUS_OS_VERSION), os_version()));
     let boot = read_runtime_boot();
     match (boot.version.as_deref(), boot.abi_version, boot.struct_size) {
         (Some(version), Some(abi), Some(size)) => out_line(&format!(
-            "  Bootloader:        {} (boot ABI v{}, struct {} bytes)",
-            version, abi, size
+            "  {:<18} {} ({} v{}, {} {} {})",
+            tr_id!(IDS_STATUS_BOOTLOADER), version, tr_id!(IDS_STATUS_BOOT_ABI), abi, tr_id!(IDS_BOOT_STRUCT), size, tr_id!(IDS_COMMON_BYTES)
         )),
-        (Some(version), _, _) => out_line(&format!("  Bootloader:        {}", version)),
-        _ => out_line("  Bootloader:        unknown"),
+        (Some(version), _, _) => out_line(&format!("  {:<18} {}", tr_id!(IDS_STATUS_BOOTLOADER), version)),
+        _ => out_line(&format!("  {:<18} {}", tr_id!(IDS_STATUS_BOOTLOADER), tr_id!(IDS_COMMON_UNKNOWN))),
     }
-    out_line(&format!("  Last check:        {}", format_utc(status.last_check)));
-    out_line(&format!("  Result:            {}", result_text(status.result)));
-    out_line(&format!("  Available updates: {}", status.available));
+    out_line(&format!("  {:<18} {}", tr_id!(IDS_STATUS_LAST_CHECK), format_utc(status.last_check)));
+    out_line(&format!("  {:<18} {}", tr_id!(IDS_STATUS_RESULT), result_text(status.result)));
+    out_line(&format!("  {:<18} {}", tr_id!(IDS_STATUS_AVAILABLE), status.available));
     out_line(&format!(
-        "  Last upgrade:      {} package(s) (transaction {})",
-        status.last_upgraded, status.last_transaction
+        "  {:<18} {} {} ({} {})",
+        tr_id!(IDS_STATUS_LAST_UPGRADE), status.last_upgraded, tr_id!(IDS_COMMON_PACKAGES), tr_id!(IDS_COMMON_TRANSACTION), status.last_transaction
     ));
-    out_line(&format!("  Installed packages: {}", status.installed_packages));
-    out_line(&format!("  Repositories:      {}", status.repositories));
+    out_line(&format!("  {:<18} {}", tr_id!(IDS_STATUS_INSTALLED), status.installed_packages));
+    out_line(&format!("  {:<18} {}", tr_id!(IDS_STATUS_REPOSITORIES), status.repositories));
     out_line(&format!(
-        "  Reboot required:   {}",
-        if status.reboot_required { "yes" } else { "no" }
+        "  {:<18} {}",
+        tr_id!(IDS_STATUS_REBOOT), if status.reboot_required { tr_id!(IDS_COMMON_YES) } else { tr_id!(IDS_COMMON_NO) }
     ));
     let slot = read_slot_state();
     out_line(&format!(
-        "  Base boot slot:    {} (tries {})",
-        if slot.active == libboot_abi::slot::SLOT_A { "A" } else { "B" },
-        slot.tries
+        "  {:<18} {} ({} {})",
+        tr_id!(IDS_STATUS_BASE_SLOT), if slot.active == libboot_abi::slot::SLOT_A { "A" } else { "B" },
+        tr_id!(IDS_STATUS_TRIES), slot.tries
     ));
     if !status.details.is_empty() {
-        out_line(&format!("  Details:           {}", status.details));
+        let detail = if status.result == Some(UpdateResult::Failed) {
+            persisted_errors::error_id(&status.details)
+                .map(libneodos::i18n::i18n_get_id)
+                .unwrap_or(&status.details)
+        } else {
+            &status.details
+        };
+        out_line(&format!("  {:<18} {}", tr_id!(IDS_STATUS_DETAILS), detail));
     }
     syscall::sys_exit(0)
 }
@@ -652,7 +705,7 @@ fn cmd_status(eng: &mut Engine<'_>) -> ! {
 fn cmd_recover(eng: &mut Engine<'_>) -> ! {
     match eng.recover() {
         Ok(n) => {
-            out_line(&format!("Recovered {} transaction(s).", n));
+            out_line(&format!("{} {} {}.", tr_id!(IDS_RECOVER_RECOVERED), n, tr_id!(IDS_COMMON_TRANSACTIONS)));
             syscall::sys_exit(0);
         }
         Err(e) => fail_err(e),
@@ -666,7 +719,7 @@ fn cmd_history(eng: &mut Engine<'_>, tokens: &[&[u8]]) -> ! {
     match eng.get_history(limit) {
         Ok(list) => {
             if list.is_empty() {
-                out_line("No transactions recorded.");
+                out_line(tr_id!(IDS_HISTORY_EMPTY));
             }
             for h in list {
                 out_line(&format!(
@@ -682,6 +735,9 @@ fn cmd_history(eng: &mut Engine<'_>, tokens: &[&[u8]]) -> ! {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    libneodos::i18n::i18n_init();
+    libneodos::embed_catalogs!("neoupdate");
+    let _ = libneodos::i18n::i18n_load("neoupdate");
     let raw = libneodos::args::read_args();
     let args = libneodos::args::trim_ascii(&raw);
     if args.is_empty() || libneodos::args::is_help_flag(args) {
@@ -695,7 +751,7 @@ pub extern "C" fn _start() -> ! {
     let first = tokens[0];
     if !libntargs::is_switch(first) {
         usage();
-        fail("commands use NT switches, e.g. /CHECK or /INSTALL");
+        fail(tr_id!(IDS_CLI_NOT_SWITCHES));
     }
     let mut store = RegistryStore::new();
     let mut fs = GuestFs::new();
@@ -724,11 +780,11 @@ pub extern "C" fn _start() -> ! {
             "neoupdate {} (NeoDOS {}, bootloader {})",
             env!("CARGO_PKG_VERSION"),
             version,
-            boot.version.as_deref().unwrap_or("unknown")
+            boot.version.as_deref().unwrap_or(tr_id!(IDS_COMMON_UNKNOWN))
         ));
         syscall::sys_exit(0);
     } else {
         usage();
-        fail("unknown command (use /? for help)");
+        fail(tr_id!(IDS_CLI_UNKNOWN));
     }
 }

@@ -1,5 +1,5 @@
 name = "org.neodos/neoupdate"
-version = "0.3.1"
+version = "0.3.2"
 description = "NeoDOS Update system and package updater"
 author = "NeoDOS Team"
 license = "MIT"

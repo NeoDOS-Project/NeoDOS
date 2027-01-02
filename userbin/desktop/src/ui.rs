@@ -8,9 +8,11 @@ use crate::icon::{self, ICON_PIXELS};
 use crate::taskbar::{self, Task};
 use crate::term::Terminal;
 use crate::termwin;
+use crate::i18n_ids::*;
 use crate::widgets::dotted_border;
 use crate::window;
 use crate::wm;
+use libneodos::tr_id;
 
 const W: i32 = 1024;
 const H: i32 = 768;
@@ -241,13 +243,13 @@ fn build_tasks(windows: &[WindowView<'_>]) -> ([Task<'static>; MAX_WINDOWS], usi
         }
         tasks[count] = match &view.content {
             WindowContent::NeoTop(win) => Task {
-                title: b"NeoTop",
+                title: tr_id!(IDS_APP_NEOTOP).as_bytes(),
                 kind: 6,
                 pressed: view.active && !win.minimized,
                 icon: neotop_px,
             },
             WindowContent::Terminal(win, _) => Task {
-                title: termwin::NEOSHELL_TITLE,
+                title: tr_id!(IDS_APP_NEOSHELL).as_bytes(),
                 kind: 2,
                 pressed: view.active && !win.minimized,
                 icon: shell_px,
@@ -280,7 +282,7 @@ pub fn draw_desktop(
         }
     }
     let (tasks, count) = build_tasks(windows);
-    taskbar::draw(c, &tasks[..count]);
+    taskbar::draw(c, &tasks[..count], tr_id!(IDS_TASKBAR_START).as_bytes());
 }
 
 /// Taskbar hit-test returning the opaque window id under `(px, py)`.
@@ -316,12 +318,12 @@ pub fn hit_desktop_icon(x: i32, y: i32) -> Option<usize> {
 fn draw_desktop_icons(c: &mut Canvas, selected: Option<usize>) {
     let kinds: [u8; 6] = [1, 2, 3, 4, 6, 0];
     let labels: [&[u8]; 6] = [
-        b"My Documents",
-        b"NeoShell",
-        b"Studio",
-        b"Recycle Bin",
-        b"NeoTop",
-        b"DoomRS",
+        tr_id!(IDS_ICON_MY_DOCUMENTS).as_bytes(),
+        tr_id!(IDS_APP_NEOSHELL).as_bytes(),
+        tr_id!(IDS_ICON_STUDIO).as_bytes(),
+        tr_id!(IDS_ICON_RECYCLE_BIN).as_bytes(),
+        tr_id!(IDS_APP_NEOTOP).as_bytes(),
+        tr_id!(IDS_APP_DOOMRS).as_bytes(),
     ];
 
     if let Some(sel) = selected.filter(|&i| i < 6) {
@@ -359,7 +361,7 @@ fn draw_neotop_window(
         win.y,
         win.w,
         win.h,
-        wm::NEOTOP_WINDOW_TITLE,
+        tr_id!(IDS_WINDOW_NEOTOP_TITLE).as_bytes(),
         6,
         icon_pixels,
         win.maximized,
