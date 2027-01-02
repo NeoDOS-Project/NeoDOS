@@ -417,7 +417,7 @@ Commands:
 ```
 
 **Location:** `userbin/nxlocale/` — Ring 3 .NXE binary.
-*(Note: `userbin/neolocale` is the host-side NLT file tool — validate, stats,
+*(Note: `tools/neolocale` is the host-side NLT file tool — validate, stats,
 diff, check, create; it is not a Ring 3 binary.)*
 
 ### 6.6 nxverify — Integrity verification (Ring 3 .NXE)

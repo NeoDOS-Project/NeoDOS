@@ -26,8 +26,8 @@ Create or modify a NEM driver correctly — from standalone `.o` through
   `isolation.rs`, `dependency/mod.rs`, `boot_loader/mod.rs`, manager, hot-reload)
 - Hardware drivers: `src/drivers/hw/` (`pci`, `ata`, `ahci`, `nvme`,
   `virtio_blk`, `ps2`, `rtc`); storage: `src/drivers/storage/`
-- Example driver: `drivers/e1000/` (`src/lib.rs`, `build_nem.py`)
-- Packer: `tools/nem-pack.py`
+- Example driver: `drivers/e1000/` (`src/lib.rs`, `Cargo.toml` with `[package.metadata.nem]`)
+- Build & packer: `neodev build --nem` (native Rust in NeoDev: `rustc` + built-in NEM v3 packer; no Python scripts)
 
 ## NEM v3 format (80-byte header)
 
@@ -76,13 +76,34 @@ for a complete example.
 
 ### 2. Build and pack the driver
 
-Each driver carries a `build_nem.py` that compiles the Rust sources to an object
-and runs the packer. At the project level use `neodev build --nem`, or:
+`neodev build --nem` compiles and packs every `drivers/<dir>/` crate that has a
+`[package.metadata.nem]` table in its `Cargo.toml`. NeoDev runs `rustc` directly
+(inheriting stdout/stderr so warnings are never hidden) and packs the `.o` into
+NEM v3 in-process; no `build_nem.py` or `nem-pack.py` scripts are used.
+
+```toml
+[package.metadata.nem]
+category = "boot"   # optional: "boot" (0, default "system"), "system" (1), "demand" (2)
+```
+
+Supported keys (all optional except that the table itself marks the crate as a
+NEM driver): `name` (default: directory name, must match `<name>.nem` expected by
+the kernel loader), `category` (`"boot"`/`"system"`/`"demand"` or `0`/`1`/`2`),
+`driver-type` (default `2`), `abi-min` (default `1`), `abi-target` (default `1`),
+`abi-max` (default `2`), `flags` (default `0`), `target` (default
+`"x86_64-unknown-none"`) and `src` (default: `[lib].path` or `src/lib.rs`).
+`abi-min <= abi-target <= abi-max` is enforced. Unknown keys are rejected.
+
+Output goes to `<tmp>/nem_drivers_<pid>/{BOOT,SYSTEM,DEMAND}/<name>.nem` and image
+builds package all discovered drivers into `/NeoDOS/System/drivers/<name>.nem`.
+`neodev build --nem` exits non-zero if any driver fails to compile or pack.
+
+Equivalent manual `rustc` invocation (debugging only; `neodev` packs the `.o`):
 
 ```bash
-python3 tools/nem-pack.py <input.o> <output.nem> \
-    --name <name> --type <0-5> --category <0-2> \
-    --abi-min 1 --abi-target 1 --abi-max 2
+rustc --target x86_64-unknown-none --crate-type lib --emit obj \
+    -C panic=abort -C debuginfo=0 -C opt-level=z -C codegen-units=1 \
+    -C relocation-model=static --edition 2021 -o /tmp/<name>.o src/lib.rs
 ```
 
 ### 3. Choose the category
@@ -158,7 +179,7 @@ Driver state is observable through the Object Manager:
 - Declaring `abi_max` above what the kernel supports.
 - Requesting `CAP_ISOLATION` / escalation without testing (DEMAND cannot escalate).
 - Assuming the old `nem_driver!` macro exists — drivers are standalone libs with
-  `#[no_mangle]` entry points, packed by `nem-pack.py`.
+  `#[no_mangle]` entry points, compiled and packed by `neodev build --nem`.
 - Bumping `ABI_TARGET` without updating `AGENTS.md` docs.
 
 ## Final checklist

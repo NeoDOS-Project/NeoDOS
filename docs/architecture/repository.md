@@ -28,7 +28,7 @@ neodos/
 ├── libnet/                 # User-mode networking library
 ├── userbin/                # 61 user binaries (PID 1, shell, utilities)
 ├── drivers/                # 10 standalone NEM drivers
-├── tools/                  # Rust host tools (crash dump, hives, i18n, keyboard, HTTP E2E) + nem-pack.py
+├── tools/                  # Rust host tools (crash dump, hives, i18n, keyboard, HTTP E2E)
 │   ├── crashdump/          # Crash dump decoder
 │   ├── gen-hiv/            # Registry hive generator
 │   ├── kbdcompile/         # Keyboard layout compiler (.klc → .kbd)

@@ -76,7 +76,7 @@ Definición de hecho para Tier 2:
 | `.cargo/config.toml` | **75**; 71 con `-melf_x86_64` |
 | Userbin | 64 crates, 63 configs, 63 `.nxe` |
 | NXL | 6 crates |
-| Drivers NEM | 10, con `build_nem.py` |
+| Drivers NEM | 9, compilados y empaquetados por `neodev build --nem` |
 | Syscalls asignadas | 37; `MAX_VALID = 99`; tabla de 256 |
 | ABI | v8; `INT 0x80`; RAX/RBX/RCX/RDX/R8/R9 |
 | Toolchain | `nightly-2026-12-06`; targets aarch64 disponibles |

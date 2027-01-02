@@ -6,7 +6,7 @@
 //! The same code is shared by:
 //!   * `tools/nltc`   — the TOML → NLT compiler (host, std).
 //!   * `libneodos`    — the Ring 3 runtime loader.
-//!   * `userbin/neolocale` / `userbin/nxlocale` — inspection tools.
+//!   * `tools/neolocale` / `userbin/nxlocale` — inspection tools.
 //!
 //! Supported formats:
 //!   * **NLTv2** — numeric-ID index, UTF-8 strings, binary search. Read-only
