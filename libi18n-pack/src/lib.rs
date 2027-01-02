@@ -449,10 +449,12 @@ fn push(out: &mut [u8], pos: &mut usize, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(feature = "signatures")]
 fn push_u32(out: &mut [u8], pos: &mut usize, value: u32) -> Result<(), Error> {
     push(out, pos, &value.to_le_bytes())
 }
 
+#[cfg(feature = "signatures")]
 fn canonical_manifest(
     tag: &str,
     version: &str,

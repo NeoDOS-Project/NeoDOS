@@ -59,7 +59,7 @@ struct CrashDump {
     thread_state: u8,
     cpu_id: u8,
     pml4: [u64; 512],
-    _trace_count: u32,
+    trace_count: u32,
     trace_events: Vec<TraceEvent>,
 }
 
@@ -107,9 +107,6 @@ impl CrashDump {
             off += 8;
         }
 
-        let reg_names = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi",
-                         "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
-                         "rsp", "rip", "rflags"];
         let mut gprs = [0u64; 17];
         for g in &mut gprs {
             *g = read_u64_le(data, off);
@@ -138,7 +135,7 @@ impl CrashDump {
             off += 8;
         }
 
-        let _trace_count = read_u32_le(data, off);
+        let trace_count = read_u32_le(data, off);
         off += 32; // +28 pad
 
         let mut trace_events = Vec::new();
@@ -225,7 +222,7 @@ impl CrashDump {
         }
 
         println!();
-        println!("  --- Trace Buffer ({:3} events) ---", self.trace_events.len());
+        println!("  --- Trace Buffer ({:3} events, {} in header) ---", self.trace_events.len(), self.trace_count);
         let mut count = 0;
         for ev in &self.trace_events {
             if ev.timestamp != 0 {

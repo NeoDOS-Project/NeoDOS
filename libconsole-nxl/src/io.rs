@@ -1,7 +1,5 @@
 //! Low-level console I/O: syscall wrappers, string helpers and output API.
 
-use core::arch::asm;
-
 // ── Syscall wrappers ───────────────────────────
 
 pub(crate) unsafe fn sys_write(fd: u8, buf: *const u8, len: usize) -> i64 {

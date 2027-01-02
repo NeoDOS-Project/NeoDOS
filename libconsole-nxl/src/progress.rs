@@ -262,7 +262,7 @@ fn spinner_emit() {
 
 #[no_mangle]
 pub unsafe extern "C" fn console_spinner_begin(title: *const u8) {
-    let s = &mut SPINNER;
+    let s = &mut *core::ptr::addr_of_mut!(SPINNER);
     s.active = true;
     s.frame = 0;
     s.msg_len = 0;
@@ -276,7 +276,7 @@ pub unsafe extern "C" fn console_spinner_begin(title: *const u8) {
 
 #[no_mangle]
 pub extern "C" fn console_spinner_update() {
-    let s = unsafe { &mut SPINNER };
+    let s = unsafe { &mut *core::ptr::addr_of_mut!(SPINNER) };
     if !s.active { return; }
     s.frame = s.frame.wrapping_add(1);
     spinner_emit();
@@ -284,7 +284,7 @@ pub extern "C" fn console_spinner_update() {
 
 #[no_mangle]
 pub extern "C" fn console_spinner_finish() {
-    let s = unsafe { &mut SPINNER };
+    let s = unsafe { &mut *core::ptr::addr_of_mut!(SPINNER) };
     if !s.active { return; }
     s.active = false;
     let mut buf = [0u8; 4];

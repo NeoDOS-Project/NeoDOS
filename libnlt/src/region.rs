@@ -834,9 +834,8 @@ mod tests {
     #[test]
     fn v2_plural_rules_are_evaluated_from_data() {
         let mut rules = [0u8; 128];
-        let mut pos = 0usize;
+        let mut pos = 1usize;
         rules[0] = 3;
-        pos = 1;
         let programs: [(u8, &[u8]); 3] = [
             (1, &[0, 1, 10, 2, 1, 0, 1, 100, 3, 11, 5]),
             (3, &[0, 1, 10, 4, 2, 4, 0, 1, 100, 4, 12, 14, 7, 5]),

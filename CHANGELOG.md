@@ -8,6 +8,10 @@
 
 - Removed an unused TLB shootdown wrapper detected by the CI dead-code guard.
 - Updated the boot and desktop documentation and corrected a VFS source link.
+- Cleaned compiler warnings across `libneodos`, `libnlt`, `libi18n-pack`,
+  `libneocfg` and host tools (`crashdump` build error included); `nltc` drops
+  semver metadata from its `toml` requirement (`libconsole-nxl` 0.1.2 and
+  `libmath-nxl` 0.1.1 warning cleanup).
 
 ### Font Manager
 
